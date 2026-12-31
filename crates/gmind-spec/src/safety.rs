@@ -3140,8 +3140,10 @@ pub fn mark_group_fire(client: &mut impl GhostClient, world: &mut WorldState, sn
 
 /// Whether it is as warm outside as in a sun that is too weak to heat a ship much. Not when nobody knows how warm it is.
 pub fn is_mild_sunlight(external_k: f64, sunlit_k: f64) -> bool {
-    // The game says 295 K inside a station and for up to 30 s after a landing.
-    is_sunlight(external_k) && external_k < sunlit_k && external_k != 295.0
+    // The game says 295 K inside a station and after a jump/landing until the ship moves or casts.
+    is_sunlight(external_k)
+        && external_k < sunlit_k
+        && !ghost_world::thermal::is_post_landing_sentinel_temp(external_k)
 }
 
 /// Opens the safety chain when the ship has to leave raiders behind, and no player. Unless a player attacks, the escape

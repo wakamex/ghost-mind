@@ -112,6 +112,7 @@ impl SystemStarThermal {
             || self.stars.len() > 1
             || !is_sunlight(external_k)
             || !external_k.is_finite()
+            || ghost_world::thermal::is_post_landing_sentinel_temp(external_k)
         {
             return;
         }

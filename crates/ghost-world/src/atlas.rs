@@ -401,7 +401,7 @@ impl SystemAtlas {
     /// system. Skips multi-sun systems because one scalar frostline cannot represent multiple
     /// distinct suns or partial shading of one sun.
     pub fn record_sunlight(&mut self, ws: &WorldState) {
-        if !is_sunlight(ws.external_k) {
+        if !is_sunlight(ws.external_k) || crate::thermal::is_post_landing_sentinel_temp(ws.external_k) {
             return;
         }
         let suns = ws.effective_suns();
@@ -764,7 +764,6 @@ impl Atlas {
                             sys.stars.push(lm.position);
                         }
                         if sys.stars.len() <= 1
-                            && sys.frostline_m.is_none()
                             && let Some(f) = lm.frostline_m.filter(|f| f.is_finite() && *f > 0.0)
                         {
                             sys.frostline_m = Some(f);
@@ -828,7 +827,6 @@ impl Atlas {
                     .count();
                 if entry_sun_count <= 1
                     && sys.stars.len() <= 1
-                    && sys.frostline_m.is_none()
                     && let Some(f) = entry.frostline_m.filter(|f| f.is_finite() && *f > 0.0)
                 {
                     sys.frostline_m = Some(f);
@@ -1640,5 +1638,47 @@ mod tests {
             (atlas.landing_external_k(102, [1.0e11, 0.0, 0.0], 0.0).unwrap() - expected_2).abs() < 1e-6,
             "refreshing sun landmark without sun_frostline_m must preserve loaded sun_frostline_m"
         );
+    }
+
+    #[test]
+    fn record_sunlight_ignores_post_jump_295k_sentinel_and_merge_landmarks_overrides_stale_frostline() {
+        let mut atlas = Atlas::default();
+        atlas.system_mut(105).record_stars(&[[0.0, 0.0, 0.0]], 1_000);
+        let mut ws = WorldState {
+            pos: [9.4e12, 0.0, 0.0],
+            external_k: 295.0,
+            suns: vec![[0.0, 0.0, 0.0]],
+            ..WorldState::default()
+        };
+        atlas.system_mut(105).record_sunlight(&ws);
+        ws.pos = [9.4e12 + 5_000.0, 0.0, 0.0];
+        atlas.system_mut(105).record_sunlight(&ws);
+        assert!(
+            atlas.system(105).unwrap().frostline_m.is_none(),
+            "295 K post-jump sentinel must never calibrate frostline_m"
+        );
+
+        // Authoritative landmarks.json frostline must heal a previously stale/poisoned local value.
+        atlas.system_mut(105).frostline_m = Some(3.6e13);
+        let table: LandmarksTable = serde_json::from_str(
+            r#"{
+                "schema_version": 1,
+                "systems": {
+                    "105": {
+                        "name": "SYS-COLD",
+                        "frostline_m": 5.27e10,
+                        "landmarks": [
+                            {"kind": "sun", "name": "Star", "position": [0.0, 0.0, 0.0]}
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        atlas.merge_landmarks(&table);
+        let fl = atlas.system(105).unwrap().frostline_m.unwrap();
+        assert!((fl - 5.27e10).abs() < 1.0, "expected landmarks frostline 5.27e10, got {fl}");
+        let cold_k = atlas.worst_case_sunlit_k(105, [2.08e12, 0.0, 0.0], 43_663_000.0).unwrap();
+        assert!(cold_k < 30.0, "expected cold ~24 K arrival, got {cold_k}");
     }
 }

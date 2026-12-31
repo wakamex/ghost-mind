@@ -414,6 +414,13 @@ pub fn is_sunlight(external_k: f64) -> bool {
     external_k > SHADOW_TEMP_K + 0.5
 }
 
+/// Returns `true` when `external_k` is the game's uninitialized 295 K ambient reading reported
+/// inside stations and immediately after a Stargate jump or Cast landing (before the ship moves
+/// or begins another cast). Such readings must never calibrate a system's star frostline.
+pub fn is_post_landing_sentinel_temp(external_k: f64) -> bool {
+    external_k.is_finite() && (external_k - 295.0).abs() <= 0.5
+}
+
 /// Computes combined external temperature (K) from one or more stars `(frostline_m, distance_m, t_max_k)`
 /// using the radiative equilibrium formula:
 /// `T_i = min(t_max_k, 150 * sqrt(frostline_m / max(1, distance_m)))`,

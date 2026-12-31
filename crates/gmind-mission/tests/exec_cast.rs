@@ -2144,6 +2144,97 @@ mod cast_tests {
         );
         assert!(readonly.history().iter().all(|c| c.command != "unlink_modules"));
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn post_jump_295k_reading_uses_landmarks_or_map_info_and_still_refuses_hot_blind_arrival() {
+        let gate_pos = [9.43e12, 0.0, 0.0];
+        let cold_target = [2.08e12, 0.0, 0.0];
+        let spread_m = 43_663_000.0;
+
+        let make_mock = || {
+            let mut m = MockClient::new();
+            m.set_holds_lease(true);
+            m.set_default(
+                "get_ship_state",
+                json!({
+                    "in_space": true, "ball_id": "self-1", "solar_system_id": 501,
+                    "position": gate_pos, "speed": 0.0, "max_speed": 80.0
+                }),
+            );
+            // Game reports uninitialized 295.0 K immediately after a Stargate jump.
+            m.set_default("get_temperature", json!({"external": 295.0, "internal": 134.0, "overheat_at": 500.0}));
+            m.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+            m.set_default("get_vitals", json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}));
+            m.set_default("list_ships", json!({"ships": []}));
+            m.set_default("list_nearby", json!({"objects": []}));
+            m.set_default("list_cargo", json!({"items": []}));
+            m.set_default("list_modules", json!({"modules": [
+                {"module_id": 1, "type_name": "Leap", "online": true},
+                {"module_id": 2, "type_name": "Leap Booster", "online": true},
+                {"module_id": 3, "type_name": "Torchlighter", "online": true},
+                {"module_id": 4, "type_name": "Cast Torch", "online": true}
+            ]}));
+            m.set_default("list_landmarks", json!({"landmarks": [
+                {"kind": "Sun", "name": "Star", "item_id": 10, "position": [0.0, 0.0, 0.0]},
+                {"kind": "Planet", "name": "Cold Rock", "item_id": 20, "position": [2.08e12, 0.0, 0.0]}
+            ]}));
+            m.set_default("get_map_info", json!({
+                "celestials": [{"kind": "planet", "name": "Cold Rock", "item_id": 20}],
+                "header": [{"label": "Local Temperature", "text": "24 K"}]
+            }));
+            m
+        };
+
+        // 1. With no atlas frostline and a 295.0 K post-jump reading: infer_frostline_from_reading
+        //    must ignore 295.0 K so resolve_system_star_thermal falls through to get_map_info (24 K)
+        //    and certify_cast accepts the 43,663 km spread cold arrival.
+        let mut mock = make_mock();
+        let thermal = gmind_mission::exec::gate::resolve_system_star_thermal(
+            &mut mock,
+            501,
+            None,
+            Some(gate_pos),
+            295.0,
+            true,
+        )
+        .await;
+        let cold_k = thermal.worst_case_sunlit_k(cold_target, spread_m).expect("calibrated via get_map_info");
+        assert!(cold_k < 30.0, "expected ~24 K from get_map_info (not 629 K from 295 K), got {cold_k}");
+        let snap = read_safety_snapshot(&mut mock, &SafetyLimits::default()).await.unwrap();
+        let dec = snap.certify_cast(Some(cold_target), spread_m, cold_k, true, 0, &[]);
+        assert!(
+            matches!(dec, ghost_world::safety_filter::SafetyDecision::Allow { .. }),
+            "cold arrival after 295 K jump reading must be allowed, got {dec:?}"
+        );
+
+        // 2. With landmarks/atlas frostline = 52.7e9 m: arrival predicts ~24 K directly without
+        //    even needing get_map_info, and certify_cast allows it.
+        let mut atlas = ghost_world::atlas::Atlas::default();
+        atlas.system_mut(501).record_stars(&[[0.0, 0.0, 0.0]], 1_000);
+        atlas.system_mut(501).frostline_m = Some(52.7e9);
+        let mut mock_atlas = make_mock();
+        let thermal_atlas = gmind_mission::exec::gate::resolve_system_star_thermal(
+            &mut mock_atlas,
+            501,
+            Some(&atlas),
+            Some(gate_pos),
+            295.0,
+            true,
+        )
+        .await;
+        let atlas_k = thermal_atlas.worst_case_sunlit_k(cold_target, spread_m).unwrap();
+        assert!(atlas_k < 30.0, "expected ~24 K from atlas frostline, got {atlas_k}");
+        let dec_atlas = snap.certify_cast(Some(cold_target), spread_m, atlas_k, true, 0, &[]);
+        assert!(matches!(dec_atlas, ghost_world::safety_filter::SafetyDecision::Allow { .. }));
+
+        // 3. A genuinely hot blind arrival (e.g. 629 K from a real star frostline) with 43,663 km
+        //    spread must STILL be refused with blind-arrival cast cap shortfall.
+        let dec_hot = snap.certify_cast(Some(cold_target), spread_m, 629.0, true, 0, &[]);
+        assert!(
+            matches!(dec_hot, ghost_world::safety_filter::SafetyDecision::RejectInfeasible { ref reason, .. } if reason.contains("blind-arrival cast cap shortfall")),
+            "genuinely hot blind arrival must still be refused, got {dec_hot:?}"
+        );
+    }
 }
 
 mod duo_cast_tests {
