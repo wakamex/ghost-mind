@@ -13,7 +13,7 @@ use crate::exec::flight::recent_cloak_message;
 use crate::exec::pace::up_to;
 use crate::friends::{Friends, know_tribe_now};
 use crate::safety::{CRAFT_PARKED_SPEED_MPS, NearbyShipSummary, is_empty_hull, list_ships};
-use crate::step::CanAmount;
+use crate::step::{CanAmount, resolve_hold_amount};
 use anyhow::{Context, Result, bail, ensure};
 use ghost_world::shapes::parse_id_string;
 use gmind_client::GhostClient;
@@ -509,14 +509,18 @@ pub async fn execute_can_put(
             .with_context(|| format!("no \"{item}\" in cargo"))?;
         let total: f64 = have.iter().map(|s| s.quantity).sum();
         let qty = match amount {
-            CanAmount::All(_) => total,
-            CanAmount::Quantity(q) => *q,
+            CanAmount::All(_) => {
+                ensure!(total > ROUNDING, "no \"{item}\" in cargo");
+                total
+            }
+            CanAmount::Quantity(q) => resolve_hold_amount(*q, total).with_context(|| {
+                if total <= ROUNDING {
+                    format!("no \"{item}\" in cargo")
+                } else {
+                    format!("only {total:.3} \"{item}\" in cargo, not {q:.3}")
+                }
+            })?,
         };
-        ensure!(qty > ROUNDING, "no \"{item}\" in cargo");
-        ensure!(
-            qty <= total + ROUNDING,
-            "only {total:.3} \"{item}\" in cargo, not {qty:.3}"
-        );
         before_totals.insert(item.clone(), total);
         placed.insert(item.clone(), qty);
         plan.push(pick_stacks(have, qty, &container_free));
@@ -2140,5 +2144,71 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok["ball_id"], json!("888002"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn can_put_takes_all_when_within_one_unit_and_refuses_when_short_by_one_or_more() {
+        // Shared comparison boundary checks.
+        assert_eq!(resolve_hold_amount(12_142.0, 12_141.899), Some(12_141.899));
+        assert_eq!(resolve_hold_amount(513.0, 512.0), None);
+        assert_eq!(resolve_hold_amount(10.1, 9.1), None);
+        assert_eq!(resolve_hold_amount(50.0, 100.0), Some(50.0));
+        assert_eq!(resolve_hold_amount(1.0, 0.0), None);
+        assert_eq!(resolve_hold_amount(1.0, 0.5), Some(0.5));
+        assert_eq!(resolve_hold_amount(2.0, 1.0), None);
+
+        let opts = test_options(None);
+
+        // 1. 12,142 asked with 12,141.899 aboard puts 12,141.899 without splitting a stack.
+        let mut game = CanGame {
+            hold: vec![(1, "Tetrataenite".into(), 12_141.899)],
+            ..CanGame::default()
+        };
+        let items = BTreeMap::from([("Tetrataenite".into(), CanAmount::Quantity(12_142.0))]);
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let detail = execute_can_put(&mut game, &items, true, None, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(detail["ball_id"], json!("777001"));
+        assert_eq!(detail["items"]["Tetrataenite"], json!(12_141.899));
+        assert!(game.thrown);
+        assert!(
+            !game.calls.iter().any(|(c, _)| c == "split_stack"),
+            "rounded-up full-hold can_put must not split a stack: {:?}",
+            game.calls
+        );
+        assert!(game.hold.is_empty(), "all 12,141.899 should have left cargo");
+
+        // 2. Multi-stack rounded-up total (6,000.0 + 6,141.899 = 12,141.899) puts all without split.
+        let mut multi = CanGame {
+            hold: vec![
+                (1, "Tetrataenite".into(), 6_000.0),
+                (2, "Tetrataenite".into(), 6_141.899),
+            ],
+            ..CanGame::default()
+        };
+        let mut ctx_m = ExecContext::new(0.0, &opts);
+        let detail_m = execute_can_put(&mut multi, &items, true, None, &mut ctx_m)
+            .await
+            .unwrap();
+        let placed_m = detail_m["items"]["Tetrataenite"].as_f64().unwrap();
+        assert!((placed_m - 12_141.899).abs() < 1e-6, "placed_m={placed_m}");
+        assert!(!multi.calls.iter().any(|(c, _)| c == "split_stack"));
+        assert!(multi.hold.is_empty());
+
+        // 3. 513 asked with 512 aboard is refused and nothing is split or thrown.
+        let mut short = CanGame {
+            hold: vec![(1, "Tetrataenite".into(), 512.0)],
+            ..CanGame::default()
+        };
+        let short_items = BTreeMap::from([("Tetrataenite".into(), CanAmount::Quantity(513.0))]);
+        let mut ctx_s = ExecContext::new(0.0, &opts);
+        let err = execute_can_put(&mut short, &short_items, true, None, &mut ctx_s)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("only 512.000") && err.contains("not 513.000"), "{err}");
+        assert!(!short.thrown);
+        assert!(!short.calls.iter().any(|(c, _)| c == "split_stack" || c == "jettison"));
     }
 }

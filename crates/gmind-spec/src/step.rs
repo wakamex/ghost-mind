@@ -288,6 +288,29 @@ impl fmt::Display for CanAmount {
     }
 }
 
+/// Resolves a requested cargo hold transfer amount against what is `aboard`.
+///
+/// Cargo displays often round fractional quantities up to whole numbers (for example asking for
+/// `12,142` when `12,141.899` is aboard). When `requested` exceeds `aboard` by strictly less than
+/// one unit (`requested - aboard < 1.0`, guarding decimal-exact 1.0 differences against float
+/// representation noise), this clamps to `Some(aboard)` so the whole quantity is moved without
+/// splitting. Anything shorter by one unit or more returns `None` so callers refuse cleanly.
+pub fn resolve_hold_amount(requested: f64, aboard: f64) -> Option<f64> {
+    const MIN_CARGO: f64 = 1e-3;
+    const UNIT_SHORTAGE_EPS: f64 = 1e-9;
+    if !requested.is_finite() || !aboard.is_finite() || requested <= MIN_CARGO || aboard <= MIN_CARGO
+    {
+        return None;
+    }
+    if requested <= aboard {
+        Some(requested)
+    } else if requested - aboard < 1.0 - UNIT_SHORTAGE_EPS {
+        Some(aboard)
+    } else {
+        None
+    }
+}
+
 fn deserialize_optional_ball_id<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
 where
     D: Deserializer<'de>,

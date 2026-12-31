@@ -1739,71 +1739,94 @@ pub async fn execute_move_cargo(
     };
 
     let items = cargo["items"].as_array().cloned().unwrap_or_default();
-    let src_id = match (item_id, item_type.map(str::trim).filter(|s| !s.is_empty())) {
-        (Some(id), _) => {
-            if let Some(it) = items.iter().find(|i| i["item_id"].as_u64() == Some(id))
-                && it["container_id"].as_u64() == Some(dest_id)
-            {
-                return Ok(json!({"item_id": id, "container_id": dest_id, "moved": false, "already_there": true}));
+    let (src_id, src_qty, src_label): (u64, Option<f64>, String) =
+        match (item_id, item_type.map(str::trim).filter(|s| !s.is_empty())) {
+            (Some(id), _) => {
+                let found = items.iter().find(|i| i["item_id"].as_u64() == Some(id));
+                if let Some(it) = found
+                    && it["container_id"].as_u64() == Some(dest_id)
+                {
+                    return Ok(json!({"item_id": id, "container_id": dest_id, "moved": false, "already_there": true}));
+                }
+                let qty = found.and_then(|it| it["quantity"].as_f64());
+                let label = found
+                    .and_then(|it| it["type_name"].as_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("item {id}"));
+                (id, qty, label)
             }
-            id
-        }
-        (None, Some(ty)) => {
-            let matching: Vec<&Value> = items
-                .iter()
-                .filter(|i| {
-                    i["type_name"]
-                        .as_str()
-                        .is_some_and(|n| n.eq_ignore_ascii_case(ty))
-                })
-                .collect();
-            if matching.is_empty() {
-                bail!("no \"{ty}\" found in cargo");
-            }
-            let outside: Vec<&Value> = matching
-                .into_iter()
-                .filter(|i| i["container_id"].as_u64() != Some(dest_id))
-                .collect();
-            if outside.is_empty() {
-                return Ok(json!({"type": ty, "container_id": dest_id, "moved": false, "already_there": true}));
-            }
-            let picked = if let Some(need) = quantity {
-                outside
+            (None, Some(ty)) => {
+                let matching: Vec<&Value> = items
                     .iter()
-                    .copied()
-                    .find(|i| i["quantity"].as_f64().unwrap_or(0.0) >= need)
-                    .or_else(|| {
-                        outside
-                            .iter()
-                            .copied()
-                            .max_by(|a, b| {
+                    .filter(|i| {
+                        i["type_name"]
+                            .as_str()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(ty))
+                    })
+                    .collect();
+                if matching.is_empty() {
+                    bail!("no \"{ty}\" found in cargo");
+                }
+                let outside: Vec<&Value> = matching
+                    .into_iter()
+                    .filter(|i| i["container_id"].as_u64() != Some(dest_id))
+                    .collect();
+                if outside.is_empty() {
+                    return Ok(json!({"type": ty, "container_id": dest_id, "moved": false, "already_there": true}));
+                }
+                let picked = if let Some(need) = quantity {
+                    outside
+                        .iter()
+                        .copied()
+                        .find(|i| i["quantity"].as_f64().unwrap_or(0.0) >= need)
+                        .or_else(|| {
+                            outside.iter().copied().find(|i| {
+                                i["quantity"]
+                                    .as_f64()
+                                    .is_some_and(|q| gmind_spec::step::resolve_hold_amount(need, q).is_some())
+                            })
+                        })
+                        .or_else(|| {
+                            outside.iter().copied().max_by(|a, b| {
                                 a["quantity"]
                                     .as_f64()
                                     .unwrap_or(0.0)
                                     .total_cmp(&b["quantity"].as_f64().unwrap_or(0.0))
                             })
+                        })
+                } else {
+                    outside.iter().copied().max_by(|a, b| {
+                        a["quantity"]
+                            .as_f64()
+                            .unwrap_or(0.0)
+                            .total_cmp(&b["quantity"].as_f64().unwrap_or(0.0))
                     })
-            } else {
-                outside.iter().copied().max_by(|a, b| {
-                    a["quantity"]
-                        .as_f64()
-                        .unwrap_or(0.0)
-                        .total_cmp(&b["quantity"].as_f64().unwrap_or(0.0))
-                })
-            };
-            picked
-                .and_then(|i| i["item_id"].as_u64())
-                .with_context(|| format!("matched cargo stack for \"{ty}\" has no integer item_id"))?
-        }
-        (None, None) => bail!("move_cargo requires type or item_id"),
-    };
+                };
+                let stack = picked.with_context(|| format!("no \"{ty}\" found in cargo"))?;
+                let id = stack["item_id"]
+                    .as_u64()
+                    .with_context(|| format!("matched cargo stack for \"{ty}\" has no integer item_id"))?;
+                (id, stack["quantity"].as_f64(), ty.to_owned())
+            }
+            (None, None) => bail!("move_cargo requires type or item_id"),
+        };
 
     let mut order = json!({
         "item_id": src_id,
         "container_id": dest_id,
     });
     if let Some(q) = quantity {
-        order["quantity"] = json!(q);
+        if let Some(have) = src_qty {
+            let resolved = gmind_spec::step::resolve_hold_amount(q, have)
+                .with_context(|| format!("only {have:.3} \"{src_label}\" in cargo, not {q:.3}"))?;
+            // Only pass an explicit split quantity when moving strictly less than the stack;
+            // when a rounded-up request clamps to the full stack (`have < q`), move the stack whole.
+            if q <= have {
+                order["quantity"] = json!(resolved);
+            }
+        } else {
+            order["quantity"] = json!(q);
+        }
     }
     let result = call_with_fit_retry(client, "move_to_container", order, ctx).await?;
     if result["pending"] == true {

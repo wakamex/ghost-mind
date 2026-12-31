@@ -2980,6 +2980,55 @@ mod fit_tests {
         .unwrap();
         assert_eq!(same["already_there"], true);
         assert_eq!(client.history().iter().filter(|c| c.command == "move_to_container").count(), before);
+
+        // Rounded-up quantity (< 1 unit above stack) moves the whole stack without splitting;
+        // shortage of 1 unit or more refuses without calling move_to_container.
+        client.set_default(
+            "list_cargo",
+            json!({
+                "containers": [
+                    {"container_id": 801, "name": "Cargo Hold #A"},
+                    {"container_id": 802, "name": "Cargo Hold #B"}
+                ],
+                "items": [
+                    {"item_id": 910, "type_name": "Tetrataenite", "container_id": 801, "quantity": 12_141.899},
+                    {"item_id": 911, "type_name": "Carbon", "container_id": 801, "quantity": 512.0}
+                ]
+            }),
+        );
+        let moved_all = execute_move_cargo(
+            &mut client,
+            Some("Tetrataenite"),
+            None,
+            Some(802),
+            None,
+            Some(12_142.0),
+            &mut ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(moved_all["moved"], true);
+        let mc_all = client.history().iter().rfind(|c| c.command == "move_to_container").unwrap();
+        assert_eq!(mc_all.arguments, json!({"item_id": 910, "container_id": 802}));
+
+        let before_short = client.history().iter().filter(|c| c.command == "move_to_container").count();
+        let short_err = execute_move_cargo(
+            &mut client,
+            Some("Carbon"),
+            None,
+            Some(802),
+            None,
+            Some(513.0),
+            &mut ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(short_err.contains("only 512.000") && short_err.contains("not 513.000"), "{short_err}");
+        assert_eq!(
+            client.history().iter().filter(|c| c.command == "move_to_container").count(),
+            before_short
+        );
     }
 
     #[tokio::test]
