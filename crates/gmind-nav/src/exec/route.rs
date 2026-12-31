@@ -2615,17 +2615,19 @@ mod tests {
     const END: Vec3 = [500_700.0, 800.0, 900.0];
 
     /// Options with a hook that writes down what it is asked and gives these answers in turn.
+    /// Open-space `travel_styled` queries (neither `saved_site` nor `surroundings`) exit non-zero
+    /// immediately without touching `asked`, so `plan_way` answers stay deterministic under load.
     fn hook_that_says(answers: Vec<DetourReply>) -> (RunOptions, impl Fn() -> Vec<DetourQuery>) {
         let dir = tempfile::tempdir().unwrap();
         let answers: Vec<String> = answers.iter().map(|a| serde_json::to_string(a).unwrap()).collect();
         std::fs::write(dir.path().join("answers"), answers.join("\n") + "\n").unwrap();
         let asked = dir.path().join("asked");
         let script = format!(
-            "cd {} && cat >> asked && echo >> asked && sed -n $(wc -l < asked)p answers",
+            r#"cd {} && q=$(cat) && case "$q" in *'"saved_site":true'*|*'"surroundings":{{'*) printf '%s\n' "$q" >> asked && sed -n "$(wc -l < asked | tr -d ' ')p" answers ;; *) exit 1 ;; esac"#,
             dir.path().display()
         );
         let command = vec!["sh".into(), "-c".into(), script];
-        let hook = WaypointDetourHook { command, timeout: Duration::from_millis(1) };
+        let hook = WaypointDetourHook { command, timeout: Duration::from_secs(5) };
         let opts = RunOptions { detour_hook: Some(hook), ..RunOptions::default() };
         let queries = move || {
             let _kept = &dir;
@@ -2866,6 +2868,31 @@ mod tests {
             assert!(took_s < 120.0, "{case}: {took_s} s");
             assert_eq!(!game.ship.engaged.is_empty(), leaps, "{case}");
             assert_eq!(game.ship.flown_from.len(), legs, "{case}: {:?}", game.ship.flown_from);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hook_that_says_ignores_travel_styled_queries_across_20_consecutive_runs() {
+        let far_door = add(START, [30_000.0, 0.0, 0.0]);
+        let inside = add(far_door, [0.0, 0.0, 900.0]);
+        for run in 0..20 {
+            let (opts, queries) = hook_that_says(vec![
+                way(&[far_door, inside]),
+                way(&[inside]),
+                way(&[inside]),
+            ]);
+            let mut game = ship_in_the_hull();
+            game.ship.players = vec![("Partner", inside, [0.0; 3])];
+            let id = object_ball_id(&game.call("list_ships", json!({})).await.unwrap()["ships"][0]).unwrap();
+            fly_object_guarded(&mut game, &id, 150.0, 0.0, &opts)
+                .await
+                .unwrap_or_else(|err| panic!("run {run}: {err:#}"));
+            let recorded = queries();
+            assert_eq!(recorded.len(), 3, "run {run}: unexpected query count");
+            assert!(
+                recorded.iter().all(|q| q.saved_site || q.surroundings.is_some()),
+                "run {run}: open-space travel_styled query leaked into asked"
+            );
         }
     }
 
