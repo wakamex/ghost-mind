@@ -1027,6 +1027,7 @@ pub async fn execute_harvest(
     let mut last_scan_summary = BeltScanSummary::default();
     let mut last_rocks_by_type: BTreeMap<String, usize> = BTreeMap::new();
     let mut search_logged = false;
+    let mut no_targets_left = false;
 
     let poll = ctx.options.poll_interval;
     let mut empty_nearby_retries = 0u32;
@@ -1179,6 +1180,7 @@ pub async fn execute_harvest(
                     }),
                 );
             }
+            no_targets_left = true;
             break;
         };
         let ball_id = target_obj["ball_id"]
@@ -1526,6 +1528,24 @@ pub async fn execute_harvest(
         bail!(
             "harvest of \"{}\" yielded nothing aboard after {cuts} cut(s){why_note}",
             params.kind
+        );
+    }
+    if let Some(target) = want_stock
+        && gained < target
+        && hold_full.is_none()
+        && no_targets_left
+    {
+        let used_up_note = match used_up.len() {
+            0 => String::new(),
+            n => format!(" ({n} place(s) with nothing left to cut)"),
+        };
+        let left_out_note = left_out.last().map_or_else(String::new, |why| {
+            format!("; {} left out, the last because {why}", left_out.len())
+        });
+        bail!(
+            "harvest of \"{}\" ended short of stock ({gained:.1} / {target:.1} after {cuts} cut(s), {pieces_taken} piece(s)): nothing left to cut within {:.1} km{used_up_note}{left_out_note}",
+            params.kind,
+            search_range_m / 1_000.0,
         );
     }
 

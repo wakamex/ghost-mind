@@ -4073,6 +4073,64 @@ mod harvest_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn harvest_fails_short_of_stock_when_nothing_remains_to_cut() {
+        let mut client = MockClient::new();
+        seed_clean(&mut client);
+        client.set_default(
+            "list_modules",
+            json!({"modules": [{"module_id": "laser-1", "type_name": "Cutting Laser", "online": true}]}),
+        );
+        client.set_default("list_charges", json!({"loaded": {"type_name": "Lens"}, "available": []}));
+        client.set_default("list_overview", json!({"objects": []}));
+        client.set_default("start_mining", json!({"ok": true}));
+        client.set_default("stop_mining", json!({"ok": true}));
+        client.set_default("aim_mining", json!({"ok": true}));
+        client.set_default("get_beam_state", json!({"hitting": true, "target_ball_id": "debris-1"}));
+        client.set_default("take", json!({"ok": true}));
+        // First nearby shows one Cuttable Container Debris; after cutting it (marked spent because
+        // it is debris), no targets remain even though stock=110 and max_cuts=130.
+        client.set_default(
+            "list_nearby",
+            json!({"objects": [{"ball_id": "debris-1", "type_name": "Cuttable Container Debris", "group_name": "Debris", "distance": 150.0}]}),
+        );
+        // Initial cargo empty; after the single cut, 1 Debris is aboard (short of 110).
+        client.push_reply("list_cargo", json!({"items": []}));
+        client.push_reply("list_cargo", json!({"items": []}));
+        client.set_default(
+            "list_cargo",
+            json!({"items": [{"type_name": "Debris", "quantity": 1.0, "volume_m3": 1.0, "unit": "units"}]}),
+        );
+        let yields = BTreeMap::from([("Debris".to_owned(), 1.0)]);
+        let opts = fast_opts();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = execute_harvest(
+            &mut client,
+            &HarvestParams {
+                target: None,
+                kind: "Cuttable Container Debris",
+                stock: Some(110.0),
+                yields: &yields,
+                max_cuts: Some(130),
+                cut_s: Some(1),
+                max_rock_s: None,
+                search_range_m: Some(500.0),
+                require_clear_exit: None,
+            },
+            &mut ctx,
+        )
+        .await
+        .expect_err("harvest ending with 1 / 110 stock when nothing remains must fail")
+        .to_string();
+        assert!(err.contains("1.0 / 110.0"), "must report gained vs requested stock: {err}");
+        assert!(err.contains("nothing left to cut"), "must report why it stopped: {err}");
+        assert_eq!(
+            gmind_spec::script_ipc::classify_reason(&err),
+            "nothing_to_harvest",
+            "short-of-stock exhaustion must classify as nothing_to_harvest: {err}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_harvest_tried_again_goes_on_with_what_it_has_done() {
         let has = |cuts, seconds, spent: &[&str]| Haul {
             before: Some(0.0),

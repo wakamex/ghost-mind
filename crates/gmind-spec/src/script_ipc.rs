@@ -188,6 +188,7 @@ pub fn classify_reason(error: &str) -> &'static str {
     }
     if lower.contains("nothing_to_harvest")
         || lower.contains("no harvestable")
+        || lower.contains("nothing left to cut")
         || lower.contains("yielded 0 wanted stock")
         || lower.contains("yielded nothing aboard")
         || lower.contains("brought nothing aboard")
