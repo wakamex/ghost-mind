@@ -53,7 +53,13 @@ impl Sunlight {
     }
 
     pub fn shaded(&self, place: Vec3) -> bool {
-        self.shades.iter().any(|(centre, radius)| norm(sub(place, *centre)) < *radius)
+        // (the star is at the origin; what gives shade also gives it further out on the same line)
+        self.shades.iter().any(|(centre, radius)| {
+            let away = norm(*centre);
+            let along = place.iter().zip(centre).map(|(p, c)| p * c / away).sum::<f64>();
+            let aside = norm(sub(place, centre.map(|c| c * along / away)));
+            norm(sub(place, *centre)) < *radius || (along > away && aside < *radius)
+        })
     }
 
     pub fn external_k(&self, place: Vec3) -> f64 {
@@ -105,5 +111,14 @@ mod tests {
         (0..200).for_each(|_| sunlight.heat(PLACE, 1.0));
         assert!((6.0..8.0).contains(&sunlight.injuries), "{}", sunlight.injuries);
         assert!(!sunlight.injures && sunlight.internal_k < 20.0);
+    }
+
+    #[test]
+    fn a_rock_gives_shade_behind_it_and_nowhere_else() {
+        let mut sunlight = Sunlight::of(681.0, PLACE, 2.7);
+        sunlight.shades.push((PLACE, 700.0));
+        let at = |out: f64, aside: f64| sunlight.shaded([PLACE[0] + out, aside, 0.0]);
+        assert!(at(19_000.0, 0.0) && at(19_000.0, 650.0) && at(0.0, 650.0));
+        assert!(!at(19_000.0, 750.0) && !at(-1_000.0, 0.0) && !at(0.0, 750.0));
     }
 }
