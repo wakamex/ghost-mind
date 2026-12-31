@@ -446,6 +446,13 @@ enum Command {
     Plan {
         #[command(flatten)]
         missions: MissionArgs,
+        /// Hydrate ship state read-only from a ship's `.ndjson` telemetry/comms log and evaluate
+        /// heat, fuel, salves, and cast hardware offline without a live game connection.
+        #[arg(long = "from-log")]
+        from_log: Option<PathBuf>,
+        /// Optional local `atlas.json` path (used with `--from-log`; defaults to standard atlas path).
+        #[arg(long)]
+        atlas: Option<PathBuf>,
         /// Compare the new plan against a previously saved plan JSON file.
         #[arg(long = "diff")]
         diff_against: Option<PathBuf>,
@@ -2003,6 +2010,8 @@ async fn rt_dispatch(
         }
         Command::Plan {
             missions,
+            from_log,
+            atlas,
             diff_against,
             out,
             json: as_json,
@@ -2012,6 +2021,8 @@ async fn rt_dispatch(
                 character.as_deref(),
                 pid,
                 &missions,
+                from_log.as_deref(),
+                atlas.as_deref(),
                 diff_against.as_deref(),
                 out.as_deref(),
                 as_json,

@@ -685,6 +685,14 @@ impl CastEquipmentNeeds {
     }
 }
 
+pub(crate) fn is_cast_hardware_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.contains("torchlighter")
+        || low.contains("cast vector controller")
+        || low.contains("cast controller")
+        || low.contains("cast torch")
+}
+
 fn note_step_cast_needs(
     step: &Step,
     snap: &SafetySnapshot,
@@ -699,7 +707,17 @@ fn note_step_cast_needs(
             *caster_may_change = true;
             *torches_may_change = true;
         }
-        Step::Install { .. } | Step::InstallExterior { .. } | Step::SetModuleOnline { .. } => {
+        Step::Install { module_type: Some(ty), .. } => {
+            if is_cast_hardware_name(ty) {
+                *caster_may_change = true;
+            }
+        }
+        Step::InstallExterior { module_type, .. } => {
+            if is_cast_hardware_name(module_type) {
+                *caster_may_change = true;
+            }
+        }
+        Step::Install { module_type: None, .. } | Step::SetModuleOnline { .. } => {
             *caster_may_change = true;
         }
         Step::Craft { .. }

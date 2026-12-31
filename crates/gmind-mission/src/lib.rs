@@ -31,6 +31,7 @@ mod spec_tests;
 pub use gmind_spec::mission;
 pub use gmind_spec::overlay;
 pub use gmind_script::pack;
+pub mod offline_plan;
 pub mod plan;
 pub use gmind_spec::raid;
 mod refine;
@@ -144,6 +145,10 @@ pub use overlay::{
 pub use pack::{
     PackImportReport, PackMissionEntry, default_missions_dir, derive_pack_name, import_pack,
     is_git_source, list_pack_missions, resolve_mission_path, sanitize_pack_name,
+};
+pub use offline_plan::{
+    LogSnapshotClient, OfflineLegSummary, OfflinePlanReport, OfflineShipSummary,
+    format_offline_plan_report, plan_from_log,
 };
 pub use plan::{
     ExecutionPlan, MAX_APPLY_DRIFT_M, PlanDiff, StepPlanDiff, apply_plan, build_plan, diff_plans, format_plan_diff,

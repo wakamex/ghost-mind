@@ -385,19 +385,50 @@ pub(crate) fn cmd_verify(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn cmd_plan(
     program: &str,
     character: Option<&str>,
     pid: Option<u64>,
     missions: &MissionArgs,
+    from_log: Option<&Path>,
+    atlas_path: Option<&Path>,
     diff_against: Option<&Path>,
     out_path: Option<&Path>,
     as_json: bool,
 ) -> Result<()> {
     let mut options = default_options()?;
+    if let Some(path) = atlas_path {
+        options.atlas = Some(ghost_world::Atlas::load(path)?);
+    }
     let (loaded, _) = missions.load()?;
     // What is wrong with a mission is told even when the game does not run.
     vet(&loaded, true, &options)?;
+    if let Some(log_path) = from_log {
+        if diff_against.is_some() || out_path.is_some() {
+            bail!("--diff and --out require a live plan and cannot be combined with --from-log");
+        }
+        let report = gmind_mission::plan_from_log(log_path, &loaded, &options).await?;
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print!("{}", gmind_mission::format_offline_plan_report(&report));
+        }
+        if !report.feasible {
+            if !report.issues.is_empty() {
+                bail!(
+                    "offline plan refused ({} issue(s)): {}",
+                    report.issues.len(),
+                    report.issues.join("; ")
+                );
+            }
+            let mut reasons = Vec::new();
+            reasons.extend(report.missing_telemetry.iter().cloned());
+            reasons.extend(report.unresolved_steps.iter().cloned());
+            bail!("offline plan incomplete: {}", reasons.join("; "));
+        }
+        return Ok(());
+    }
     let baseline = |path: &Path| {
         let saved = saved_plan(path)?;
         saved.with_context(|| format!("{} holds no plan of `gmind plan --out`", path.display()))

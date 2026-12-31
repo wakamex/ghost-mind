@@ -1736,3 +1736,125 @@ fn comms_share_hours_and_unshare_support_json() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn plan_from_log_evaluates_mission_offline_json_and_text() {
+    let dir = std::env::temp_dir().join(format!("gmind-plan-from-log-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let atlas_path = dir.join("atlas.json");
+    let log_path = dir.join("ship.ndjson");
+    let ok_mission = dir.join("ok.json");
+    let bad_mission = dir.join("bad.json");
+
+    let mut atlas = gmind_mission::ghost_world::Atlas::default();
+    let sys = atlas.system_mut(42);
+    sys.system_name = "SYS-TEST".to_owned();
+    sys.stars = vec![[0.0, 0.0, 0.0]];
+    sys.frostline_m = Some(1.0e10 * (680.0_f64 / 150.0).powi(2));
+    sys.record_verified_shade(gmind_mission::ghost_world::atlas::AtlasShade {
+        point: [1.0e10, 20_000.0, 0.0],
+        occluder_ball_id: String::new(),
+        occluder_type_name: String::new(),
+        external_k: 2.7,
+        verified_ms: 1_700_000_000_000,
+        notes: "Safe Shade".to_owned(),
+    });
+    atlas.save(&atlas_path).unwrap();
+
+    let log = [
+        serde_json::json!({
+            "seq": 10, "ts_ms": 1_700_000_000_000u64, "asset_id": "9001", "kind": "poll", "name": "get_ship_state",
+            "result": {"ball_id": "9001", "ship_item_id": 9001, "ship_name": "Test Hull", "solar_system_id": 42, "in_space": true, "position": [1.0e10, 0.0, 0.0], "speed": 0.0, "max_speed": 75.0, "radius": 28.0}
+        }),
+        serde_json::json!({
+            "seq": 11, "ts_ms": 1_700_000_000_100u64, "asset_id": "9001", "kind": "poll", "name": "get_vitals",
+            "result": {"hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 400.0, "fuel_tanks": [{"fuel": 400.0, "capacity": 600.0, "online": true}]}
+        }),
+        serde_json::json!({
+            "seq": 12, "ts_ms": 1_700_000_000_200u64, "asset_id": "9001", "kind": "poll", "name": "get_temperature",
+            "result": {"internal": 60.0, "external": 2.7, "overheat_at": 500.0}
+        }),
+        serde_json::json!({
+            "seq": 13, "ts_ms": 1_700_000_000_300u64, "asset_id": "9001", "kind": "poll", "name": "list_modules",
+            "result": {"exterior_ceiling": 12, "modules": [
+                {"module_id": 10, "type_name": "Leap", "online": true},
+                {"module_id": 11, "type_name": "Leap Twin Booster", "online": true},
+                {"module_id": 12, "type_name": "Thruster", "online": true}
+            ]}
+        }),
+        serde_json::json!({
+            "seq": 14, "ts_ms": 1_700_000_000_400u64, "asset_id": "9001", "kind": "poll", "name": "list_cargo",
+            "result": {"items": [], "containers": [{"free": 200.0, "capacity": 200.0}]}
+        }),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    std::fs::write(&log_path, log).unwrap();
+
+    std::fs::write(
+        &ok_mission,
+        serde_json::json!({"name": "ok_hop", "steps": [{"do": "travel", "point": [1.0e10, 20_000.0, 0.0]}]}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &bad_mission,
+        serde_json::json!({
+            "name": "bad_cast",
+            "steps": [
+                {"do": "route", "point": [1.0e10, 15_000.0, 0.0]},
+                {"do": "cast", "gate_to": "SYS-NEXT"}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let ok_out = Command::new(gmind_bin())
+        .args([
+            "plan",
+            "--from-log",
+            log_path.to_str().unwrap(),
+            "--atlas",
+            atlas_path.to_str().unwrap(),
+            "--json",
+            ok_mission.to_str().unwrap(),
+        ])
+        .output()
+        .expect("gmind plan --from-log ok");
+    assert!(
+        ok_out.status.success(),
+        "expected exit 0 for feasible shaded hop: stderr={}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_json: serde_json::Value = serde_json::from_slice(&ok_out.stdout).unwrap();
+    assert_eq!(ok_json["feasible"], true);
+    assert_eq!(ok_json["legs"][0]["mode"], "leap");
+
+    let bad_out = Command::new(gmind_bin())
+        .args([
+            "plan",
+            "--from-log",
+            log_path.to_str().unwrap(),
+            "--atlas",
+            atlas_path.to_str().unwrap(),
+            "--json",
+            bad_mission.to_str().unwrap(),
+        ])
+        .output()
+        .expect("gmind plan --from-log bad");
+    assert!(!bad_out.status.success(), "expected non-zero exit for refused offline plan");
+    let bad_json: serde_json::Value = serde_json::from_slice(&bad_out.stdout).unwrap();
+    assert_eq!(bad_json["feasible"], false);
+    assert!(
+        bad_json["missing_hardware"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").contains("Torchlighter")),
+        "expected missing Torchlighter in json: {bad_json}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
