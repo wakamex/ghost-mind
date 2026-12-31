@@ -558,6 +558,8 @@ pub enum ScriptRequest {
         avoid_zones: Vec<AvoidZone>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         override_escape: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shield_on_failure: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fuel_reserve_kg: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

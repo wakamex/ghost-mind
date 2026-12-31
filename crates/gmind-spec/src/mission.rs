@@ -70,6 +70,11 @@ pub struct Mission {
     /// to manual `owner_held` control and hard anti-star safety).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub override_escape: bool,
+    /// When true, raises a fitted Displacement Shield if this mission fails (or ends as stuck),
+    /// once the ship is parked and below overheat. Defaults to false (the daemon never raises
+    /// the shield on failure unless the mission asks).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shield_on_failure: bool,
     /// Optional fuel reserve (kg, finite >= 0.0, including 0.0) replacing `overlay.fuel.escape_reserve_kg`
     /// everywhere gmind checks fuel for this mission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,6 +123,7 @@ impl Mission {
             max_death_chance: None,
             avoid_zones: Vec::new(),
             override_escape: false,
+            shield_on_failure: false,
             fuel_reserve_kg: None,
             return_casts: None,
             max_shell_injuries: None,
@@ -158,7 +164,13 @@ impl Mission {
 
     /// Special rights required by this mission under the owner's `overlay` settings.
     pub fn needed_rights_for_overlay(&self, overlay: &LocalOverlay) -> Vec<Right> {
-        needed_rights_for(&self.steps, self.when_attacked, self.max_death_chance, overlay)
+        let mut rights =
+            needed_rights_for(&self.steps, self.when_attacked, self.max_death_chance, overlay);
+        if self.shield_on_failure && !rights.contains(&Right::Shield) {
+            rights.push(Right::Shield);
+            rights.sort_by_key(|r| Right::ALL.iter().position(|a| a == r).unwrap_or(usize::MAX));
+        }
+        rights
     }
 }
 
@@ -295,6 +307,8 @@ fn parse_mission_doc(input: &str, is_kept: bool) -> Result<Mission> {
             #[serde(default)]
             override_escape: bool,
             #[serde(default)]
+            shield_on_failure: bool,
+            #[serde(default)]
             fuel_reserve_kg: Option<f64>,
             #[serde(default)]
             return_casts: Option<u32>,
@@ -352,6 +366,7 @@ fn parse_mission_doc(input: &str, is_kept: bool) -> Result<Mission> {
             max_death_chance: raw.max_death_chance,
             avoid_zones: raw.avoid_zones,
             override_escape: raw.override_escape,
+            shield_on_failure: raw.shield_on_failure,
             fuel_reserve_kg: raw.fuel_reserve_kg,
             return_casts: raw.return_casts,
             max_shell_injuries: raw.max_shell_injuries,
@@ -1322,5 +1337,19 @@ mod tests {
             ..LocalOverlay::default()
         };
         assert_eq!(drill_08.needed_rights_for_overlay(&lowered_ov), vec![Right::Fire, Right::AttackPlayer]);
+    }
+
+    #[test]
+    fn shield_on_failure_defaults_false_and_requires_shield_right() {
+        let plain = parse_mission_doc_str(r#"{"steps": [{"do": "wait", "seconds": 1}]}"#).unwrap();
+        assert!(!plain.shield_on_failure);
+        assert!(!plain.needed_rights().contains(&Right::Shield));
+
+        let guarded = parse_mission_doc_str(
+            r#"{"format": 1, "shield_on_failure": true, "steps": [{"do": "wait", "seconds": 1}]}"#,
+        )
+        .unwrap();
+        assert!(guarded.shield_on_failure);
+        assert!(guarded.needed_rights().contains(&Right::Shield));
     }
 }

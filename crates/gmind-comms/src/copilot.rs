@@ -841,17 +841,21 @@ impl Cockpit {
             ref steps,
             when_attacked,
             max_death_chance,
+            shield_on_failure,
             ref mut allow_rights,
             ..
         } = req
         {
             let overlay = self.resolve_overlay()?;
-            let needed = gmind_mission::mission::needed_rights_for(
+            let mut needed = gmind_mission::mission::needed_rights_for(
                 steps,
                 when_attacked,
                 max_death_chance,
                 &overlay,
             );
+            if shield_on_failure && !needed.contains(&Right::Shield) {
+                needed.push(Right::Shield);
+            }
             let lacks: Vec<&str> = needed
                 .iter()
                 .filter(|r| !pilot.has(**r))
@@ -1400,6 +1404,7 @@ impl ScriptTransport for CommsScriptTransport {
                 max_death_chance: opts.max_death_chance,
                 avoid_zones: opts.avoid_zones.clone(),
                 override_escape: opts.override_escape,
+                shield_on_failure: opts.shield_on_failure,
                 fuel_reserve_kg: opts.fuel_reserve_kg,
                 return_casts: opts.return_casts,
                 max_shell_injuries: opts.max_shell_injuries,
@@ -2299,6 +2304,7 @@ mod tests {
             max_death_chance: None,
             avoid_zones: Vec::new(),
             override_escape: false,
+            shield_on_failure: false,
             fuel_reserve_kg: None,
             return_casts: None,
             max_shell_injuries: None,
@@ -2329,6 +2335,7 @@ mod tests {
             max_death_chance: None,
             avoid_zones: Vec::new(),
             override_escape: false,
+            shield_on_failure: false,
             fuel_reserve_kg: None,
             return_casts: None,
             max_shell_injuries: None,
@@ -2477,6 +2484,7 @@ mod tests {
             max_death_chance: None,
             avoid_zones: Vec::new(),
             override_escape: false,
+            shield_on_failure: false,
             fuel_reserve_kg: None,
             return_casts: None,
             max_shell_injuries: None,
@@ -2708,6 +2716,7 @@ mod tests {
             max_death_chance,
             avoid_zones: Vec::new(),
             override_escape: false,
+            shield_on_failure: false,
             fuel_reserve_kg: None,
             return_casts: None,
             max_shell_injuries: None,
@@ -2952,5 +2961,44 @@ mod tests {
             assert_eq!(stop_ans.took_off, vec!["pre".to_owned()]);
             assert!(crew.stack().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn remote_fly_with_shield_on_failure_requires_shield_right() {
+        // Bob is allowed to fly, but NOT granted Right::Shield.
+        let crew = Crew::new().await;
+        crew.grants(&[]);
+        let req = ScriptRequest::Fly {
+            script_id: "s".into(),
+            claim_seq: None,
+            mode: ClaimMode::Normal,
+            order_id: "s:1".into(),
+            steps: gmind_mission::parse_mission_str(
+                r#"[{"do": "wait", "seconds": 5, "reason": "hold_in_shade", "until": "timer_elapsed"}]"#,
+            )
+            .unwrap(),
+            requires: Default::default(),
+            when_attacked: None,
+            max_death_chance: None,
+            avoid_zones: Vec::new(),
+            override_escape: false,
+            shield_on_failure: true,
+            allow_rights: Vec::new(),
+            fuel_reserve_kg: None,
+            return_casts: None,
+            max_shell_injuries: None,
+            on_stranger: None,
+            on_escape: None,
+            check_in_every_s: None,
+            stuck_after_check_ins: None,
+            switch_wait_s: None,
+        };
+        let ans = crew.gets(Order::Script(req), now_unix_ms()).await.unwrap();
+        let ScriptResponse::Outcome { outcome, .. } = ans.script_response.as_ref().unwrap() else {
+            panic!("expected refusal Outcome without Right::Shield, got {ans:?}");
+        };
+        assert_eq!(outcome.state, gmind_mission::OrderState::Refused);
+        assert_eq!(outcome.reason, "missing_right");
+        assert!(outcome.text.contains("shield"), "{outcome:?}");
     }
 }

@@ -2191,6 +2191,7 @@ async fn automatic_update_installs_with_harmless_stranger_and_resumes_interrupte
             max_death_chance: None,
             avoid_zones: Vec::new(),
             override_escape: false,
+            shield_on_failure: false,
             fuel_reserve_kg: None,
             return_casts: None,
             max_shell_injuries: None,

@@ -2834,6 +2834,7 @@ async fn orphaned_cast_on_reconnect_is_aborted_and_holds_steps_until_gone() {
         max_death_chance: None,
         avoid_zones: Vec::new(),
         override_escape: false,
+        shield_on_failure: false,
         fuel_reserve_kg: None,
         return_casts: None,
         max_shell_injuries: None,

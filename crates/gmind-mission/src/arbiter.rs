@@ -591,6 +591,9 @@ pub struct ActiveGoal {
     /// to manual `owner_held` control and hard anti-star safety).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub override_escape: bool,
+    /// When true, raises a fitted Displacement Shield if this mission fails (or ends as stuck).
+    #[serde(default)]
+    pub shield_on_failure: bool,
     /// Optional mission-level fuel reserve (kg, >= 0.0) replacing `overlay.fuel.escape_reserve_kg`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fuel_reserve_kg: Option<f64>,
@@ -3514,6 +3517,7 @@ pub fn mission_to_active_goal(
         max_death_chance: None,
         avoid_zones: Vec::new(),
         override_escape: false,
+        shield_on_failure: false,
         fuel_reserve_kg: None,
         return_casts: None,
         max_shell_injuries: None,
@@ -3568,6 +3572,7 @@ pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str, overlay: &crate::over
         max_death_chance: sm.mission.max_death_chance,
         avoid_zones: sm.mission.avoid_zones.clone(),
         override_escape: sm.mission.override_escape,
+        shield_on_failure: sm.mission.shield_on_failure,
         fuel_reserve_kg: sm.mission.fuel_reserve_kg,
         return_casts: sm.mission.return_casts,
         max_shell_injuries: sm.mission.max_shell_injuries,
@@ -4579,6 +4584,7 @@ impl StackWatch {
                 goal.max_death_chance = sm.mission.max_death_chance;
                 goal.avoid_zones = sm.mission.avoid_zones.clone();
                 goal.override_escape = sm.mission.override_escape;
+                goal.shield_on_failure = sm.mission.shield_on_failure;
                 goal.fuel_reserve_kg = sm.mission.fuel_reserve_kg;
                 goal.return_casts = sm.mission.return_casts;
                 goal.max_shell_injuries = sm.mission.max_shell_injuries;
@@ -4665,6 +4671,7 @@ impl StackWatch {
                 goal.max_death_chance = sm.mission.max_death_chance;
                 goal.avoid_zones = sm.mission.avoid_zones.clone();
                 goal.override_escape = sm.mission.override_escape;
+                goal.shield_on_failure = sm.mission.shield_on_failure;
                 goal.fuel_reserve_kg = sm.mission.fuel_reserve_kg;
                 goal.return_casts = sm.mission.return_casts;
                 goal.max_shell_injuries = sm.mission.max_shell_injuries;
@@ -5289,6 +5296,7 @@ pub(crate) mod tests {
             max_death_chance: None,
             avoid_zones: Vec::new(),
             override_escape: false,
+        shield_on_failure: false,
             fuel_reserve_kg: None,
             return_casts: None,
             max_shell_injuries: None,

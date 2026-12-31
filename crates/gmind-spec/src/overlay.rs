@@ -374,9 +374,9 @@ pub struct LocalOverlay {
     /// What the ship does when a player locks or hits it: `"leave"` (the default), `"defend"` or `"fight"`.
     #[serde(default, skip_serializing_if = "is_leave")]
     pub when_attacked: WhenAttacked,
-    /// When `true`, the daemon raises a fitted Displacement Shield while resting with nothing
-    /// about to move, cast, or repair, and lowers it before any order that needs the ship to move,
-    /// cast, or repair. Defaults to `false`.
+    /// Deprecated and ignored: the daemon no longer automatically raises or lowers the
+    /// Displacement Shield while idle. Missions control their own shield with `shield` steps
+    /// and `shield_on_failure`. Kept only so existing local `overlay.toml` files parse without error.
     #[serde(default, skip_serializing_if = "is_false")]
     pub shield_at_rest: bool,
     /// Optional bingo-fuel, home-return, and pre-emptive D-Fuel/Oxidiser printing policy (`[fuel]`).

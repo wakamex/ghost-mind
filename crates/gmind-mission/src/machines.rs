@@ -110,6 +110,7 @@ pub(crate) fn accept_script_fly_state(
     max_death_chance: Option<f64>,
     avoid_zones: Vec<crate::overlay::AvoidZone>,
     override_escape: bool,
+    shield_on_failure: bool,
     fuel_reserve_kg: Option<f64>,
     return_casts: Option<u32>,
     max_shell_injuries: Option<f64>,
@@ -420,6 +421,7 @@ pub(crate) fn accept_script_fly_state(
     goal.max_death_chance = max_death_chance;
     goal.avoid_zones = avoid_zones;
     goal.override_escape = override_escape;
+    goal.shield_on_failure = shield_on_failure;
     goal.fuel_reserve_kg = fuel_reserve_kg;
     goal.return_casts = return_casts;
     goal.max_shell_injuries = max_shell_injuries;
@@ -588,6 +590,7 @@ pub(crate) fn service_beside_script_ipc(
                 max_death_chance,
                 avoid_zones,
                 override_escape,
+                shield_on_failure,
                 fuel_reserve_kg,
                 return_casts,
                 max_shell_injuries,
@@ -617,6 +620,7 @@ pub(crate) fn service_beside_script_ipc(
                     max_death_chance,
                     avoid_zones,
                     override_escape,
+                    shield_on_failure,
                     fuel_reserve_kg,
                     return_casts,
                     max_shell_injuries,

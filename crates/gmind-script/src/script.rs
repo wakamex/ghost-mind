@@ -56,6 +56,7 @@ pub struct FlyOptions {
     pub max_death_chance: Option<f64>,
     pub avoid_zones: Vec<AvoidZone>,
     pub override_escape: bool,
+    pub shield_on_failure: bool,
     pub fuel_reserve_kg: Option<f64>,
     pub return_casts: Option<u32>,
     pub max_shell_injuries: Option<f64>,
@@ -186,6 +187,7 @@ impl ScriptTransport for LocalDaemonTransport {
                 max_death_chance: opts.max_death_chance,
                 avoid_zones: opts.avoid_zones.clone(),
                 override_escape: opts.override_escape,
+                shield_on_failure: opts.shield_on_failure,
                 fuel_reserve_kg: opts.fuel_reserve_kg,
                 return_casts: opts.return_casts,
                 max_shell_injuries: opts.max_shell_injuries,
@@ -1414,6 +1416,10 @@ fn parse_fly_payload(
                 opts.override_escape = serde_json::from_value(value.clone())
                     .map_err(|e| ("invalid_step", format!("invalid override_escape: {e}")))?;
             }
+            "shield_on_failure" => {
+                opts.shield_on_failure = serde_json::from_value(value.clone())
+                    .map_err(|e| ("invalid_step", format!("invalid shield_on_failure: {e}")))?;
+            }
             "fuel_reserve_kg" => {
                 let kg: Option<f64> = serde_json::from_value(value.clone())
                     .map_err(|e| ("invalid_step", format!("invalid fuel_reserve_kg: {e}")))?;
@@ -1480,7 +1486,7 @@ fn parse_fly_payload(
                 return Err((
                     "invalid_step",
                     format!(
-                        "unknown fly() option `{other}`; valid options: requires, when_attacked, max_death_chance, avoid_zones, override_escape, fuel_reserve_kg, return_casts, max_shell_injuries, on_stranger, on_escape, check_in_every_s, stuck_after_check_ins, switch_wait_s"
+                        "unknown fly() option `{other}`; valid options: requires, when_attacked, max_death_chance, avoid_zones, override_escape, shield_on_failure, fuel_reserve_kg, return_casts, max_shell_injuries, on_stranger, on_escape, check_in_every_s, stuck_after_check_ins, switch_wait_s"
                     ),
                 ));
             }
@@ -1560,6 +1566,7 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
             max_death_chance,
             avoid_zones,
             override_escape,
+            shield_on_failure,
             fuel_reserve_kg,
             return_casts,
             max_shell_injuries,
@@ -1571,6 +1578,7 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
         ) = match val {
             Value::Array(steps) => (
                 Value::Array(steps),
+                Value::Null,
                 Value::Null,
                 Value::Null,
                 Value::Null,
@@ -1606,6 +1614,7 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
                 let max_death_chance = map.remove("max_death_chance").unwrap_or(Value::Null);
                 let avoid_zones = map.remove("avoid_zones").unwrap_or(Value::Null);
                 let override_escape = map.remove("override_escape").unwrap_or(Value::Null);
+                let shield_on_failure = map.remove("shield_on_failure").unwrap_or(Value::Null);
                 let fuel_reserve_kg = map.remove("fuel_reserve_kg").unwrap_or(Value::Null);
                 let return_casts = map.remove("return_casts").unwrap_or(Value::Null);
                 let max_shell_injuries = map.remove("max_shell_injuries").unwrap_or(Value::Null);
@@ -1621,6 +1630,7 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
                     max_death_chance,
                     avoid_zones,
                     override_escape,
+                    shield_on_failure,
                     fuel_reserve_kg,
                     return_casts,
                     max_shell_injuries,
@@ -1642,6 +1652,7 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
             ("max_death_chance", max_death_chance),
             ("avoid_zones", avoid_zones),
             ("override_escape", override_escape),
+            ("shield_on_failure", shield_on_failure),
             ("fuel_reserve_kg", fuel_reserve_kg),
             ("return_casts", return_casts),
             ("max_shell_injuries", max_shell_injuries),
@@ -2118,5 +2129,28 @@ assert t.reason == "invalid_step"
         let bad_rep = run_script(bad_src, &cfg, &mut bad_transport).await.unwrap();
         assert!(bad_rep.completed, "bad switch_wait_s script failed: {:?}", bad_rep.error);
         assert!(bad_transport.flown.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fly_forwards_shield_on_failure_option() {
+        let src = r#"
+fly(wait(seconds=5, reason="hold_in_shade", until="timer_elapsed"))
+fly(wait(seconds=5, reason="hold_in_shade", until="timer_elapsed"), shield_on_failure=True)
+"#;
+        let cfg = ScriptRunConfig {
+            script_id: "shield-opt".into(),
+            ..Default::default()
+        };
+        let mut transport = StubTransport {
+            ship: json!({"solar_system_id": 100}),
+            flown: Vec::new(),
+            fly_opts: Vec::new(),
+            safe_point_replies: Default::default(),
+        };
+        let rep = run_script(src, &cfg, &mut transport).await.unwrap();
+        assert!(rep.completed, "script failed: {:?}", rep.error);
+        assert_eq!(transport.fly_opts.len(), 2);
+        assert!(!transport.fly_opts[0].shield_on_failure);
+        assert!(transport.fly_opts[1].shield_on_failure);
     }
 }

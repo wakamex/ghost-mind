@@ -873,6 +873,8 @@ pub struct LeapGame {
     pub gate_landing_m: f64,
     /// The outside temperature that quotes tell for the landing.
     pub landing_k: Option<f64>,
+    /// Optional landing spread in metres returned by `get_cast_quote` (defaults to 8.2 m).
+    pub landing_spread_m: Option<f64>,
     /// When the ship was sent through the gate.
     pub jumped_s: Option<f64>,
     /// How long each of the next orders to jump is held until it is refused, because SYS-B still loads.
@@ -1321,6 +1323,7 @@ impl LeapGame {
             gate_loads_s: VecDeque::new(),
             gate_landing_m: 60_000.0,
             landing_k: None,
+            landing_spread_m: None,
             players: Vec::new(),
             tribe: None,
             leaves_us_out: false,
@@ -1816,7 +1819,7 @@ impl LeapGame {
             "arrival": 1.0 - breaks,
             "break_chance": (breaks > 0.0).then_some(breaks),
             "break_warning": breaks > 0.1,
-            "castable": true, "cooldown_s": 0.0, "landing_spread": 8.2,
+            "castable": true, "cooldown_s": 0.0, "landing_spread": self.landing_spread_m.unwrap_or(8.2),
             "external_k": self.landing_k.or_else(|| self.shaded().then_some(3.0)),
             "distance": distance_m, "charge_s": charge_s(distance_m),
             "fuel_kg": CAST_FUEL_KG, "fuel_held_kg": self.fuel_kg, "fuel_short": false,

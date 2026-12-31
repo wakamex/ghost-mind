@@ -836,121 +836,54 @@ async fn a_shield_step_already_in_requested_state_completes_without_blocking_on_
 }
 
 #[tokio::test(start_paused = true)]
-async fn shield_at_rest_raises_when_idle_and_lowers_before_moving_casting_or_repairing() {
-    // 1. Default off: resting ship does not raise the shield.
-    let (mut game, _) = game_at_rest();
-    game.shield = Some(Shield::down());
-    let dir = temp_dir("shield_rest_off");
-    let (_, _) = Box::pin(watch_session(&mut game, &dir, 20, None)).await.unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(!game.is_shielded(), "shield must stay down when shield_at_rest is false");
+async fn daemon_never_shields_when_idle_and_missions_control_their_own_shield() {
+    // 1. Idle ship (even when a legacy overlay still sets deprecated `shield_at_rest = true`):
+    //    the daemon never raises the shield on its own.
+    for (tag, overlay_toml) in [("idle_default", ""), ("idle_legacy_overlay", "shield_at_rest = true\n")] {
+        let (mut game, _) = game_at_rest();
+        game.shield = Some(Shield::down());
+        let dir = temp_dir(tag);
+        let overlay_path = dir.join("overlay.toml");
+        std::fs::write(&overlay_path, overlay_toml).unwrap();
+        let (_, _) = Box::pin(watch_session(&mut game, &dir, 25, Some(overlay_path))).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!game.is_shielded(), "{tag}: daemon must not raise shield when idle");
+        assert_eq!(game.calls.get("activate_module").copied().unwrap_or(0), 0, "{tag}");
+    }
 
-    // 2. Enabled: raises at rest, then lowers cleanly before a travel mission with zero errors,
-    //    and raises again once the mission is done and cooldown has passed.
-    let (mut game, there) = game_at_rest();
-    game.shield = Some(Shield::down());
-    let dir = temp_dir("shield_rest_travel");
-    let overlay_path = dir.join("overlay.toml");
-    std::fs::write(&overlay_path, "shield_at_rest = true\n").unwrap();
-    let mission_dir = dir.clone();
-    let travel = json!([{"do": "flight", "to": "point", "point": there, "gap": 100}]).to_string();
-    game.then = Some((25.0, Box::new(move || put_on_stack(&mission_dir, &travel))));
-    let (_, log) = Box::pin(watch_session(&mut game, &dir, 140, Some(overlay_path))).await.unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(named(&log, "goal_error").is_empty(), "mission errored: {:?}", named(&log, "goal_error"));
-    assert_eq!(named(&log, "mission_done").len(), 1, "travel did not finish");
-    assert!(
-        game.calls.get("activate_module").copied().unwrap_or(0) >= 2,
-        "expected raise at rest + re-raise after travel: {:?}",
-        game.calls
-    );
-    assert_eq!(
-        game.calls.get("deactivate_module").copied().unwrap_or(0),
-        1,
-        "expected lower before travel: {:?}",
-        game.calls
-    );
-    assert!(game.is_shielded(), "expected shield back up at rest after travel + cooldown");
+    // 2. Mission that says nothing about its shield ends with no shield order from gmind.
+    {
+        let (mut game, there) = game_at_rest();
+        game.shield = Some(Shield::down());
+        let dir = temp_dir("mission_no_shield_end");
+        let overlay_path = dir.join("overlay.toml");
+        std::fs::write(&overlay_path, "shield_at_rest = true\n").unwrap();
+        put_on_stack(&dir, &json!([{"do": "flight", "to": "point", "point": there, "gap": 100}]).to_string());
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 60, Some(overlay_path))).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(named(&log, "mission_done").len(), 1);
+        assert!(!game.is_shielded(), "mission without shield step must end with shield down");
+        assert_eq!(game.calls.get("activate_module").copied().unwrap_or(0), 0);
+    }
 
-    // 3. Enabled with shield up and damaged hull: lowers before repairing, repairs hull, and stays down while damaged.
-    let (mut game, _) = game_at_rest();
-    game.shield = Some(Shield::up());
-    game.repair_unit = Some(RepairUnit::default());
-    game.ship.hull_damage = 200.0;
-    let dir = temp_dir("shield_rest_repair");
-    let overlay_path = dir.join("overlay.toml");
-    std::fs::write(&overlay_path, "shield_at_rest = true\n").unwrap();
-    let (_, _) = Box::pin(watch_session(&mut game, &dir, 45, Some(overlay_path))).await.unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(!repairs(&game).is_empty(), "expected repair run after lowering shield");
-    assert_eq!(game.hull_damage(), 0.0, "hull should be repaired");
-
-    // 4. Enabled with shield up while strong raiders are outside: holds shield up until raiders leave,
-    //    then lowers and finishes travel with zero goal_error.
-    let (mut game, there) = game_at_rest();
-    game.shield = Some(Shield::up());
-    game.raiders = vec![("Shambler", game.position, [0.0; 3]); 12];
-    game.later = vec![(30.0, |game| game.raiders.clear())];
-    let dir = temp_dir("shield_rest_danger_hold");
-    let overlay_path = dir.join("overlay.toml");
-    std::fs::write(&overlay_path, "shield_at_rest = true\n").unwrap();
-    put_on_stack(&dir, &json!([{"do": "flight", "to": "point", "point": there, "gap": 100}]).to_string());
-    let (_, log) = Box::pin(watch_session(&mut game, &dir, 90, Some(overlay_path))).await.unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(named(&log, "goal_error").is_empty(), "mission errored: {:?}", named(&log, "goal_error"));
-    let [(_, done_s)] = told(&log, "mission_done")[..] else { panic!("expected mission_done") };
-    assert!(done_s > 40.0, "should wait for raiders to leave at 30 s + 11 s drop, finished at {done_s} s");
-
-    // 5. Enabled in hot sunlight: does not immobilize the ship behind its shield.
-    let mut game = LeapGame::new([0.0, 600_000.0, 0.0], [500_000.0, 0.0, 0.0], 0.0);
-    game.rock = Some(([0.0, 0.0, 1.0e9], 500.0));
-    (game.sun_k, game.sunny_k, game.shield) = (560.0, 200.0, Some(Shield::down()));
-    let dir = temp_dir("shield_rest_hot_sun");
-    let overlay_path = dir.join("overlay.toml");
-    std::fs::write(&overlay_path, "shield_at_rest = true\n").unwrap();
-    let (_, _) = Box::pin(watch_session(&mut game, &dir, 15, Some(overlay_path))).await.unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(!game.is_shielded(), "must not raise shield in hot sunlight");
-
-    // 6. Enabled with shield down and max_speed == 0 (e.g. offline engine): neither raises nor spuriously lowers.
-    let (mut game, there) = game_at_rest();
-    game.shield = Some(Shield::down());
-    game.cruise_mps = 0.0;
-    let dir = temp_dir("shield_rest_cannot_move");
-    let overlay_path = dir.join("overlay.toml");
-    std::fs::write(&overlay_path, "shield_at_rest = true\n").unwrap();
-    put_on_stack(&dir, &json!([{"do": "flight", "to": "point", "point": there, "gap": 100}]).to_string());
-    let (_, _) = Box::pin(watch_session(&mut game, &dir, 15, Some(overlay_path))).await.unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(game.calls.get("activate_module").copied().unwrap_or(0), 0, "must not raise when max_speed == 0");
-    assert_eq!(
-        game.calls.get("deactivate_module").copied().unwrap_or(0),
-        0,
-        "must not try to lower a shield that is already down"
-    );
-
-    // 7. Enabled with shield up and scan_around on stack: lowers shield before scanning, completes
-    //    scan_around cleanly, and raises the shield again once back at rest.
-    let (mut game, _) = game_at_rest();
-    game.shield = Some(Shield::up());
-    let dir = temp_dir("shield_rest_scan_around");
-    let overlay_path = dir.join("overlay.toml");
-    std::fs::write(&overlay_path, "shield_at_rest = true\n").unwrap();
-    put_on_stack(&dir, &json!([{"do": "scan_around"}]).to_string());
-    let (_, log) = Box::pin(watch_session(&mut game, &dir, 15, Some(overlay_path))).await.unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(named(&log, "goal_error").is_empty(), "scan_around errored: {:?}", named(&log, "goal_error"));
-    assert_eq!(named(&log, "mission_done").len(), 1, "scan_around did not finish");
-    assert_eq!(
-        game.calls.get("deactivate_module").copied().unwrap_or(0),
-        1,
-        "expected shield lowered before scan_around"
-    );
-    assert!(
-        game.calls.get("directional_scan").copied().unwrap_or(0) >= 1,
-        "expected directional_scan to run after lowering shield"
-    );
-    assert!(game.is_shielded(), "expected shield raised again at rest after scan_around");
+    // 3. Mission that asks for the shield at its end gets it raised.
+    {
+        let (mut game, there) = game_at_rest();
+        game.shield = Some(Shield::down());
+        let dir = temp_dir("mission_explicit_shield_end");
+        put_on_stack(
+            &dir,
+            &json!([
+                {"do": "flight", "to": "point", "point": there, "gap": 100},
+                {"do": "shield", "up": true}
+            ])
+            .to_string(),
+        );
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(named(&log, "mission_done").len(), 1);
+        assert!(game.is_shielded(), "mission with trailing shield up step must raise the shield");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1985,16 +1918,22 @@ async fn p1_drop_backs_off_on_refusal_and_does_not_hold_shield_at_rest_down() {
     );
     assert!(!accepted.is_empty(), "expected P1:drop to succeed once jettison refusal cleared");
 
-    // 2. With shield_at_rest = true: refused P1:drop does not hold the Displacement Shield down.
-    let dir = temp_dir("p1_drop_shield_rest");
+    // 2. With a mission-requested pending shield raise (e.g. trailing `shield up` on cooldown):
+    //    refused P1:drop does not hold the requested shield raise down.
+    let dir = temp_dir("p1_drop_pending_shield");
     let overlay = dir.join("overlay.toml");
-    std::fs::write(&overlay, "shield_at_rest = true\ndrop = [\"Silica\"]\n").unwrap();
+    std::fs::write(&overlay, "drop = [\"Silica\"]\n").unwrap();
     let (mut game, _) = game_at_rest();
     game.shield = Some(Shield::down());
     game.refiner = Some(Refiner { job: Some((1, 1.0)), ..Refiner::default() });
     game.mock.set_default("list_cargo", silica_cargo);
     game.refuses = &["jettison"];
-    put_on_stack(&dir, &round);
+    let round_with_shield = json!([
+        {"do": "wreck_round", "lookouts": [], "refuel": false, "drop": ["Silica"]},
+        {"do": "shield", "up": true}
+    ])
+    .to_string();
+    put_on_stack(&dir, &round_with_shield);
     let (_, log) = Box::pin(watch_session(&mut game, &dir, 40, Some(overlay))).await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     assert!(
@@ -2003,7 +1942,7 @@ async fn p1_drop_backs_off_on_refusal_and_does_not_hold_shield_at_rest_down() {
     );
     assert!(
         game.is_shielded(),
-        "shield_at_rest must still raise the Displacement Shield when P1:drop is refused"
+        "mission-requested shield raise must still complete when P1:drop is refused"
     );
 }
 
@@ -2046,15 +1985,11 @@ async fn is_mission_over_does_not_hang_when_docked_or_shielded_after_refine_coll
 }
 
 #[tokio::test(start_paused = true)]
-async fn failed_mission_after_shield_down_raises_shield_back_up_without_shield_at_rest() {
-    // 1. Mission lowers the shield then fails on a later step in open cold space (not shaded)
-    // with shield_at_rest = false: daemon must raise the Displacement Shield back up automatically
-    // once cooldown clears instead of leaving the hull unshielded.
-    let dir = temp_dir("shield_after_fail");
-    let overlay = dir.join("overlay.toml");
-    std::fs::write(&overlay, "shield_at_rest = false\n").unwrap();
+async fn failed_mission_raises_shield_only_when_mission_sets_shield_on_failure() {
+    // 1. Mission lowers the shield then fails on a later step without `shield_on_failure`:
+    //    daemon must NOT log `shield_after_failure` or raise the shield on its own.
+    let dir = temp_dir("no_shield_after_fail_default");
     let (mut game, _) = game_at_rest();
-    // Cold open space (external_k = 120 K: above sunlit_k = 50 K so not shaded, below overheat).
     game.sunny_k = 120.0;
     game.shield = Some(Shield::up());
     let mission = json!([
@@ -2063,71 +1998,135 @@ async fn failed_mission_after_shield_down_raises_shield_back_up_without_shield_a
     ])
     .to_string();
     put_on_stack(&dir, &mission);
-    let (_, log) = Box::pin(watch_session(&mut game, &dir, 140, Some(overlay))).await.unwrap();
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 140, None)).await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(named(&log, "goal_failed").len(), 1, "travel past TRAVEL_MAX_M must fail");
-    assert_eq!(
-        named(&log, "shield_after_failure").len(),
-        1,
-        "must log shield_after_failure when a mission fails after lowering the shield: {log:?}"
+    assert_eq!(named(&log, "goal_failed").len(), 1, "flight past limit must fail");
+    assert!(
+        named(&log, "shield_after_failure").is_empty(),
+        "mission without shield_on_failure must not log shield_after_failure: {log:?}"
     );
     assert!(
-        game.is_shielded(),
-        "daemon must automatically raise the Displacement Shield back up after failure"
+        !game.is_shielded(),
+        "daemon must not raise shield after failure unless the mission asked"
     );
+    assert_eq!(game.calls.get("activate_module").copied().unwrap_or(0), 0);
 
-    // 2. Non-threat failure on a Leap-capable ship with shield already down, no shield down step,
-    // and shield_at_rest = false (even with a harmless 0% exposure reading on snap.danger): must
-    // NOT trigger shield_after_failure or raise the shield.
-    let dir2 = temp_dir("shield_not_raised_on_non_threat");
-    let overlay2 = dir2.join("overlay.toml");
-    std::fs::write(&overlay2, "shield_at_rest = false\n").unwrap();
+    // 2. Same failing mission WITH `"shield_on_failure": true`: daemon logs `shield_after_failure`
+    //    and raises the Displacement Shield once cooldown clears.
+    let dir2 = temp_dir("shield_after_fail_opt_in");
     let (mut game2, _) = game_at_rest();
-    game2.shield = Some(Shield::down());
-    let mission2 = json!([{"do": "flight", "to": "point", "point": [500_000_000.0, 0.0, 0.0]}]).to_string();
-    put_on_stack(&dir2, &mission2);
-    let (_, log2) = Box::pin(watch_session(&mut game2, &dir2, 30, Some(overlay2))).await.unwrap();
+    game2.sunny_k = 120.0;
+    game2.shield = Some(Shield::up());
+    let opt_in = json!({
+        "format": 1,
+        "shield_on_failure": true,
+        "steps": [
+            {"do": "shield", "up": false},
+            {"do": "flight", "to": "point", "point": [500_000_000.0, 0.0, 0.0]}
+        ]
+    })
+    .to_string();
+    std::fs::write(dir2.join("flight.json"), &opt_in).unwrap();
+    crate::stack::save_stack_file(
+        &dir2.join("stack.toml"),
+        &crate::stack::StackFile {
+            format: 1,
+            missions: vec![crate::stack::StackFileEntry {
+                assignment_id: None,
+                id: "flight".into(),
+                priority: 1,
+                path: dir2.join("flight.json").display().to_string(),
+                params: BTreeMap::new(),
+            }],
+        },
+    )
+    .unwrap();
+    let (_, log2) = Box::pin(watch_session(&mut game2, &dir2, 140, None)).await.unwrap();
     let _ = std::fs::remove_dir_all(&dir2);
     assert_eq!(named(&log2, "goal_failed").len(), 1);
-    assert!(
-        named(&log2, "shield_after_failure").is_empty(),
-        "non-threat failure without shield down must not log shield_after_failure: {log2:?}"
+    assert_eq!(
+        named(&log2, "shield_after_failure").len(),
+        1,
+        "mission with shield_on_failure=true must log shield_after_failure: {log2:?}"
     );
     assert!(
-        !game2.is_shielded(),
-        "non-threat failure with shield_at_rest = false must not raise the shield"
+        game2.is_shielded(),
+        "mission with shield_on_failure=true must raise shield after failure"
     );
 
-    // 3. Shield lowered via P0:shield_down (shield_at_rest = true) then foreground go_home fails
-    //    in cold open space (120 K > sunlit_k 50 K, below overheat): daemon must raise the shield
-    //    back up automatically instead of staying unshielded in sunlight.
-    let dir3 = temp_dir("shield_at_rest_cold_fail");
-    let overlay3 = dir3.join("overlay.toml");
-    std::fs::write(&overlay3, "shield_at_rest = true\n").unwrap();
-    let (mut game3, _) = game_at_rest();
-    game3.sunny_k = 120.0;
-    game3.shield = Some(Shield::up());
-    game3.mock.set_default("list_known_systems", json!({"systems": []}));
-    game3.mock.set_default("clear_route", json!({"ok": true}));
-    game3.mock.set_default("add_waypoint", json!({"pending": false}));
-    game3.mock.set_default("get_route", json!({"jumps": []}));
-    let mission3 = json!([{"do": "flight", "to": "home", "system_id": 30_000_999, "shade": false}]).to_string();
-    put_on_stack(&dir3, &mission3);
-    let (_, log3) = Box::pin(watch_session(&mut game3, &dir3, 140, Some(overlay3))).await.unwrap();
-    let _ = std::fs::remove_dir_all(&dir3);
-    assert_eq!(named(&log3, "goal_failed").len(), 1, "unroutable go_home must fail on attempt 1");
-    assert!(
-        game3.is_shielded(),
-        "shield_at_rest ship must raise Displacement Shield back up after failed go_home in cold space: {log3:?}"
-    );
+    // 3. Replay of a hot blind-arrival cast refusal after lowering the shield (heavy 1-booster hull
+    //    whose cast fails with blind-arrival cast cap shortfall): raises NO shield by default, and
+    //    raises the shield when `shield_on_failure: true` is set on the mission.
+    for (tag, shield_on_failure) in [("cast_fail_no_shield", false), ("cast_fail_with_shield", true)] {
+        let dir3 = temp_dir(tag);
+        let (mut game3, _) = game_at_rest();
+        game3.leap_mps = 1_000.0;
+        game3.fit_cast_gear();
+        game3.shield = Some(Shield::up());
+        game3.capacitor_mj = 250.0;
+        // 16 Gm cast with 487 km spread into hot star sunlight triggers blind-arrival cast cap shortfall.
+        game3.sunny_k = 730.0;
+        game3.landing_k = Some(730.0);
+        game3.landing_spread_m = Some(487_000.0);
+        let doc = json!({
+            "format": 1,
+            "shield_on_failure": shield_on_failure,
+            "steps": [
+                {"do": "shield", "up": false},
+                {"do": "cast", "point": [16_000_000_000.0, 0.0, 0.0], "refuel": false}
+            ]
+        })
+        .to_string();
+        std::fs::write(dir3.join("cast.json"), &doc).unwrap();
+        crate::stack::save_stack_file(
+            &dir3.join("stack.toml"),
+            &crate::stack::StackFile {
+                format: 1,
+                missions: vec![crate::stack::StackFileEntry {
+                    assignment_id: None,
+                    id: "cast".into(),
+                    priority: 1,
+                    path: dir3.join("cast.json").display().to_string(),
+                    params: BTreeMap::new(),
+                }],
+            },
+        )
+        .unwrap();
+        let (_, log3) = Box::pin(watch_session(&mut game3, &dir3, 140, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir3);
+        let failed = named(&log3, "goal_failed");
+        assert_eq!(failed.len(), 1, "{tag}: cast must fail: {log3:?}");
+        assert!(
+            failed[0]["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("blind-arrival cast cap shortfall"),
+            "{tag}: expected blind-arrival cast cap shortfall, got {:?}",
+            failed[0]
+        );
+        assert_eq!(
+            named(&log3, "shield_after_failure").len(),
+            usize::from(shield_on_failure),
+            "{tag}: shield_after_failure mismatch: {log3:?}"
+        );
+        assert_eq!(
+            game3.is_shielded(),
+            shield_on_failure,
+            "{tag}: final shield state mismatch"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn post_failure_shield_raise_survives_resting_orders_and_clears_on_flight() {
-    let failing = json!([
-        {"do": "shield", "up": false},
-        {"do": "flight", "to": "point", "point": [500_000_000.0, 0.0, 0.0]}
-    ])
+    let failing = json!({
+        "format": 1,
+        "shield_on_failure": true,
+        "steps": [
+            {"do": "shield", "up": false},
+            {"do": "flight", "to": "point", "point": [500_000_000.0, 0.0, 0.0]}
+        ]
+    })
     .to_string();
 
     // 1. Resting follow-up orders (refuel, wait, print) with `background = false` (returned by
