@@ -1,0 +1,70 @@
+name: cq verify
+
+on:
+  push:
+    branches: ["cq/**"]
+
+concurrency:
+  group: cq-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: cq-verify / lint (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          components: clippy
+          cache-key: lint-x86_64-unknown-linux-gnu
+      - name: Check gmind feature isolation
+        run: |
+          set -euo pipefail
+          cargo check -p gmind --no-default-features --locked
+          cargo check -p gmind --all-features --locked
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test-linux:
+    name: cq-verify / test (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: test-x86_64-unknown-linux-gnu
+      - name: Test workspace
+        run: cargo test --workspace --locked
+
+  build-linux:
+    name: cq-verify / build (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: release-x86_64-unknown-linux-gnu
+      - name: Build release binary
+        run: cargo build --release --locked --bin gmind
+      - name: Lint bundled missions
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          missions=(missions/*.py missions/*.json)
+          test "${#missions[@]}" -gt 0
+          for m in "${missions[@]}"; do
+            ./target/release/gmind lint --strict "$m"
+          done
