@@ -85,6 +85,23 @@ const MAX_POINT_HOP_SPLIT_DEPTH: u8 = 1;
 
 /// Maximum recursive split depth when returning home (depth 2 => up to 4 legs).
 const MAX_HOME_POINT_HOP_SPLIT_DEPTH: u8 = 2;
+/// Minimum landing spread (m) above which a blind-arrival capacitor shortfall triggers auto-splitting.
+pub const HOT_CAP_SPLIT_MIN_SPREAD_M: f64 = 10_000.0;
+/// Maximum split depth used when auto-splitting a high-spread hot cast on blind-arrival cap shortfall.
+pub const HOT_CAP_SPLIT_MAX_DEPTH: u8 = 2;
+/// Collinear first-hop fractions probed when auto-splitting a high-spread hot cast (largest first
+/// fraction is 0.5, so each split leaves at least half the remaining distance for the final hop).
+pub const HOT_CAP_SPLIT_FRACTIONS: [f64; 3] = [0.5, 1.0 / 3.0, 0.25];
+
+/// Shortest final-hop fraction of the original cast distance reachable by auto-splitting at
+/// [`HOT_CAP_SPLIT_MAX_DEPTH`].
+pub fn hot_cap_split_min_final_fraction() -> f64 {
+    let max_first_frac = HOT_CAP_SPLIT_FRACTIONS
+        .iter()
+        .copied()
+        .fold(0.0_f64, f64::max);
+    (1.0 - max_first_frac).powi(i32::from(HOT_CAP_SPLIT_MAX_DEPTH))
+}
 
 /// Maximum combined fuel (kg) allowed across a 2-leg split hop.
 const MAX_SPLIT_TOTAL_FUEL_KG: f64 = 500.0;
@@ -1001,9 +1018,9 @@ async fn execute_cast_depth(
             | SafetyDecision::PreemptForBackup { reason, .. }
                 if reason.contains(BLIND_ARRIVAL_CAP_SHORTFALL_PREFIX)
         );
-        let cap_split_max_depth = max_split_depth.max(2);
+        let cap_split_max_depth = max_split_depth.max(HOT_CAP_SPLIT_MAX_DEPTH);
         if !zero_spread_shortfall
-            && spread > 10_000.0
+            && spread > HOT_CAP_SPLIT_MIN_SPREAD_M
             && split_depth < cap_split_max_depth
             && let Some(to) = dest_pos.or(arrival_pos)
         {
@@ -2047,7 +2064,7 @@ async fn execute_split_hot_cap_hop(
     let mid = add(here, scale(way, 0.5));
 
     let mut candidates: Vec<(Vec3, bool)> = Vec::new();
-    for frac in [0.5, 1.0 / 3.0, 0.25] {
+    for frac in HOT_CAP_SPLIT_FRACTIONS {
         candidates.push((add(here, scale(way, frac)), false));
     }
     let perp = sub(mid, scale(line, dot(mid, line)));

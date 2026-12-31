@@ -7601,3 +7601,319 @@ async fn cast_over_capacity_refusal_reports_payload_and_capacity_kg_in_outcome_a
         failed_plain[0]
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn preflight_refuses_mission_with_impossible_blind_arrival_cast_cap_shortfall_before_first_step() {
+    use ghost_world::atlas::{Atlas, AtlasGate, AtlasLandmark};
+
+    let build_atlas = |with_dest_star: bool| {
+        let mut atlas = Atlas::default();
+        {
+            let home = atlas.system_mut(30_000_001);
+            home.system_name = "HOME-SYS".to_owned();
+            home.record_gate(AtlasGate {
+                to_system_id: 30_000_002,
+                to_system_name: "DEST-SYS".to_owned(),
+                recorded_ms: 1,
+            });
+            home.record_landmark(AtlasLandmark {
+                kind: "gate".to_owned(),
+                name: "Stargate (DEST-SYS)".to_owned(),
+                position: [1_000_000.0, 0.0, 0.0],
+                to_system_id: Some(30_000_002),
+                to_system_name: Some("DEST-SYS".to_owned()),
+                radius_m: None,
+                frostline_m: None,
+                sun_frostline_m: None,
+            });
+        }
+        {
+            let dest = atlas.system_mut(30_000_002);
+            dest.system_name = "DEST-SYS".to_owned();
+            if with_dest_star {
+                dest.stars.push([0.0, 0.0, 0.0]);
+                // Frostline 160 Gm -> at 10 Gm from star, sunlit temp is 600 K (>= 450 K overheat).
+                dest.frostline_m = Some(1.6e11);
+            }
+            dest.record_gate(AtlasGate {
+                to_system_id: 30_000_001,
+                to_system_name: "HOME-SYS".to_owned(),
+                recorded_ms: 1,
+            });
+            // Return gate 16 Gm from target point [1.0e10, 0.0, 0.0].
+            dest.record_landmark(AtlasLandmark {
+                kind: "gate".to_owned(),
+                name: "Stargate (HOME-SYS)".to_owned(),
+                position: [2.6e10, 0.0, 0.0],
+                to_system_id: Some(30_000_001),
+                to_system_name: Some("HOME-SYS".to_owned()),
+                radius_m: None,
+                frostline_m: None,
+                sun_frostline_m: None,
+            });
+        }
+        atlas
+    };
+
+    let cast_steps = parse_mission_str(
+        r#"[
+            {"do": "shield", "up": false},
+            {"do": "jump", "gate_to": "30000002"},
+            {"do": "cast", "point": [10000000000.0, 0.0, 0.0], "system": "30000002"}
+        ]"#,
+    )
+    .unwrap();
+    let hot_flight_50km_steps = parse_mission_str(
+        r#"[
+            {"do": "shield", "up": false},
+            {"do": "flight", "to": "point", "point": [10000050000.0, 0.0, 0.0]}
+        ]"#,
+    )
+    .unwrap();
+    let hot_cast_16gm_steps = parse_mission_str(
+        r#"[
+            {"do": "shield", "up": false},
+            {"do": "cast", "point": [10000000000.0, 0.0, 0.0], "refuel": false}
+        ]"#,
+    )
+    .unwrap();
+
+    for (
+        tag,
+        steps,
+        start_sys,
+        start_pos,
+        expected_step_idx,
+        expected_label,
+        cap_max_mj,
+        leap_mps,
+        spread_per_gm_m,
+        with_dest_star,
+        quote_arrival,
+        quote_miss_chance,
+        expect_refused,
+    ) in [
+        (
+            "small_cap_497_mj_cast_refused_while_walled",
+            &cast_steps,
+            30_000_001u64,
+            None,
+            2usize,
+            "step 3 (cast)",
+            497.0,
+            1_000.0,
+            None,
+            true,
+            None,
+            None,
+            true,
+        ),
+        (
+            "eris_497_mj_1000mps_proportional_spread_refused",
+            &hot_cast_16gm_steps,
+            30_000_002u64,
+            Some([26_000_000_000.0, 0.0, 0.0]),
+            1usize,
+            "step 2 (cast)",
+            497.0,
+            1_000.0,
+            Some(30_437.5),
+            true,
+            None,
+            None,
+            true,
+        ),
+        (
+            "splittable_497_mj_2078mps_proportional_spread_accepted",
+            &hot_cast_16gm_steps,
+            30_000_002u64,
+            Some([26_000_000_000.0, 0.0, 0.0]),
+            1usize,
+            "step 2 (cast)",
+            497.0,
+            2_078.0,
+            Some(30_437.5),
+            true,
+            None,
+            None,
+            false,
+        ),
+        (
+            "unsplit_180_mj_2078mps_proportional_spread_refused",
+            &hot_cast_16gm_steps,
+            30_000_002u64,
+            Some([26_000_000_000.0, 0.0, 0.0]),
+            1usize,
+            "step 2 (cast)",
+            180.0,
+            2_078.0,
+            Some(30_437.5),
+            true,
+            None,
+            None,
+            true,
+        ),
+        (
+            "hot_50km_flight_to_point_at_497_mj_accepted",
+            &hot_flight_50km_steps,
+            30_000_002u64,
+            Some([10_000_000_000.0, 0.0, 0.0]),
+            1usize,
+            "step 2 (flight)",
+            497.0,
+            1_000.0,
+            None,
+            true,
+            None,
+            None,
+            false,
+        ),
+        (
+            "large_cap_accepted",
+            &cast_steps,
+            30_000_001u64,
+            None,
+            2usize,
+            "step 3 (cast)",
+            2_500.0,
+            1_000.0,
+            None,
+            true,
+            None,
+            None,
+            false,
+        ),
+        (
+            "unknown_dest_star_accepted",
+            &cast_steps,
+            30_000_001u64,
+            None,
+            2usize,
+            "step 3 (cast)",
+            497.0,
+            1_000.0,
+            None,
+            false,
+            None,
+            None,
+            false,
+        ),
+        (
+            "miss_risk_split_candidate_accepted",
+            &cast_steps,
+            30_000_001u64,
+            None,
+            2usize,
+            "step 3 (cast)",
+            497.0,
+            1_000.0,
+            None,
+            true,
+            Some(0.98),
+            Some(0.12),
+            false,
+        ),
+    ] {
+        let (mut game, _) = game_at_rest();
+        game.set_leap_speed(leap_mps);
+        game.fit_cast_gear();
+        game.shield = Some(Shield::up());
+        // Simulate real Ghost Protocol walled/shielded quote (`castable: false` with valid spread/reaches).
+        game.quote_castable = Some(false);
+        game.quote_arrival = quote_arrival;
+        game.quote_miss_chance = quote_miss_chance;
+        game.ship.solar_system_id = start_sys;
+        if let Some(pos) = start_pos {
+            game.position = pos;
+        }
+        game.capacitor_capacity_mj = cap_max_mj;
+        game.capacitor_mj = cap_max_mj;
+        game.leap_drain_mw = 2.0;
+        game.spread_per_gm_m = spread_per_gm_m;
+        game.landing_spread_m = if spread_per_gm_m.is_some() {
+            None
+        } else {
+            Some(487_000.0)
+        };
+
+        let (dir, mut config) = in_folder(&format!("cast_cap_preflight_{tag}"));
+        let ipc = ScriptIpcPaths::from_daemon_dir(&dir);
+        let atlas_path = dir.join("atlas.json");
+        build_atlas(with_dest_star).save(&atlas_path).unwrap();
+        config.atlas_path = Some(atlas_path);
+        let mut s = begin(&mut game, &config, &LocalOverlay::default()).await;
+        let _ = s.step_once().await;
+
+        let req = ScriptRequest::Fly {
+            script_id: "coord".to_owned(),
+            claim_seq: None,
+            order_id: format!("ord-{tag}"),
+            steps: steps.clone(),
+            requires: Default::default(),
+            when_attacked: None,
+            max_death_chance: None,
+            avoid_zones: Vec::new(),
+            override_escape: false,
+            shield_on_failure: false,
+            fuel_reserve_kg: None,
+            return_casts: None,
+            max_shell_injuries: None,
+            on_stranger: None,
+            on_escape: None,
+            check_in_every_s: None,
+            stuck_after_check_ins: None,
+            switch_wait_s: None,
+            allow_rights: routine_rights(),
+            mode: ClaimMode::Normal,
+        };
+        let ask = ipc.round_trip("req-1", req, Duration::from_secs(20));
+        let mut ask = std::pin::pin!(ask);
+        let _ = tokio::time::timeout(Duration::from_millis(1), ask.as_mut()).await;
+        for _ in 0..2 {
+            let _ = s.step_once().await;
+        }
+        let resp = ask.await.unwrap();
+        if expect_refused {
+            let ScriptResponse::Outcome { outcome, .. } = resp else {
+                panic!("{tag}: expected immediate Outcome::Refused, got {resp:?}");
+            };
+            assert_eq!(outcome.state, OrderState::Refused, "{tag}: {outcome:?}");
+            assert_eq!(outcome.reason, "low_capacitor", "{tag}: {outcome:?}");
+            assert_eq!(
+                outcome.step, expected_step_idx as i64,
+                "{tag}: expected 0-based step {expected_step_idx}: {outcome:?}"
+            );
+            assert!(
+                outcome.text.contains(expected_label)
+                    && outcome.text.contains("blind-arrival cast cap shortfall")
+                    && outcome.text.contains("needs ")
+                    && outcome.text.contains(&format!("{cap_max_mj:.1} MJ")),
+                "{tag}: refusal must name step, MJ needed, and MJ held: {}",
+                outcome.text
+            );
+            assert!(s.state.goals.is_empty(), "{tag}: refused mission must not enter goals");
+            drop(s);
+            assert_eq!(
+                game.calls.get("deactivate_module").copied().unwrap_or(0),
+                0,
+                "{tag}: step 0 (shield down) must not run"
+            );
+            assert_eq!(
+                game.calls.get("jump").copied().unwrap_or(0),
+                0,
+                "{tag}: step 1 (jump) must not run"
+            );
+            assert_eq!(
+                game.calls.get("cast_plot").copied().unwrap_or(0),
+                0,
+                "{tag}: step 2 (cast) must not run"
+            );
+        } else {
+            assert!(
+                matches!(resp, ScriptResponse::Accepted { .. }),
+                "{tag}: expected Accepted, got {resp:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -4257,6 +4257,31 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     }
                     return (ScriptResponse::Outcome { outcome, claim_seq: granted_seq }, true);
                 }
+                if let Some(refusal) = crate::plan::check_cast_cap_for_goal(
+                    self.client,
+                    &goal.goal,
+                    &world.snap,
+                    Some(&self.atlas),
+                    self.polls.cached_modules(),
+                )
+                .await
+                {
+                    let outcome = OrderOutcome::refused(
+                        &order_id,
+                        "low_capacitor",
+                        refusal.message,
+                        refusal.step_idx as i64,
+                    );
+                    record_outcome_tracked(
+                        &mut self.state.order_outcomes,
+                        &mut self.state.pruned_order_ids,
+                        outcome.clone(),
+                    );
+                    if !background {
+                        self.state.refresh_script_claim_after_order(&script_id);
+                    }
+                    return (ScriptResponse::Outcome { outcome, claim_seq: granted_seq }, true);
+                }
                 goal.order_id = Some(order_id.clone());
                 goal.script_id = (!is_repeating_wreck_round).then(|| script_id.clone());
                 goal.background = background;
@@ -10367,7 +10392,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     &goal.goal,
                     &world.snap,
                     &self.options.overlay.fuel,
-                    self.options.atlas.as_ref(),
+                    Some(&self.atlas),
                     self.polls.cached_modules(),
                     self.polls.cached_cargo(),
                 )

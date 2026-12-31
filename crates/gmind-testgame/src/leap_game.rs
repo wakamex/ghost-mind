@@ -884,6 +884,14 @@ pub struct LeapGame {
     pub landing_spread_m: Option<f64>,
     /// Optional verbatim `get_cast_quote` reply returned instead of the synthetic quote.
     pub cast_quote_override: Option<Value>,
+    /// Optional explicit `castable` flag returned by `get_cast_quote` (defaults to `true`;
+    /// set to `Some(false)` to simulate a walled/shielded/pre-refuel ship whose quote still
+    /// reports `landing_spread` and `reaches`).
+    pub quote_castable: Option<bool>,
+    /// Optional explicit `arrival` probability returned by `get_cast_quote`.
+    pub quote_arrival: Option<f64>,
+    /// Optional explicit `miss_chance` probability returned by `get_cast_quote`.
+    pub quote_miss_chance: Option<f64>,
     /// When the ship was sent through the gate.
     pub jumped_s: Option<f64>,
     /// How long each of the next orders to jump is held until it is refused, because SYS-B still loads.
@@ -1361,6 +1369,9 @@ impl LeapGame {
             landing_k: None,
             landing_spread_m: None,
             cast_quote_override: None,
+            quote_castable: None,
+            quote_arrival: None,
+            quote_miss_chance: None,
             players: Vec::new(),
             tribe: None,
             leaves_us_out: false,
@@ -1855,6 +1866,11 @@ impl LeapGame {
             let back = normalize(sub(self.position, centre)).unwrap();
             return add(centre, scale(back, radius + self.gate_landing_m));
         }
+        if args["x"].is_null()
+            && let Some(d) = args["distance"].as_f64()
+        {
+            return add(self.position, [d, 0.0, 0.0]);
+        }
         ["x", "y", "z"].map(|axis| args[axis].as_f64().unwrap())
     }
 
@@ -1873,10 +1889,11 @@ impl LeapGame {
             too_far
         };
         json!({
-            "arrival": 1.0 - breaks,
+            "arrival": self.quote_arrival.unwrap_or(1.0 - breaks),
             "break_chance": (breaks > 0.0).then_some(breaks),
             "break_warning": breaks > 0.1,
-            "castable": true, "cooldown_s": 0.0, "landing_spread": self.spread_per_gm_m.map(|per_gm| per_gm * (distance_m / 1.0e9)).or(self.landing_spread_m).unwrap_or(8.2),
+            "miss_chance": self.quote_miss_chance,
+            "castable": self.quote_castable.unwrap_or(true), "cooldown_s": 0.0, "landing_spread": self.spread_per_gm_m.map(|per_gm| per_gm * (distance_m / 1.0e9)).or(self.landing_spread_m).unwrap_or(8.2),
             "external_k": self.landing_k.or_else(|| self.shaded().then_some(3.0)),
             "distance": distance_m, "charge_s": charge_s(distance_m),
             "fuel_kg": CAST_FUEL_KG, "fuel_held_kg": self.fuel_kg, "fuel_short": false,

@@ -2831,15 +2831,21 @@ pub async fn resolve_cast_leap_speed_mps(
     if let Some(stats_leap) = stats.as_ref().and_then(LeapShipParams::leap_speed_from_ship_stats_json) {
         return Some(stats_leap);
     }
-    if let Some(leap_out) = snapshot.leap_out_mps.filter(|&v| v.is_finite() && v > 500.0) {
-        return Some(leap_out);
-    }
-    client
+    if let Some(fitted) = client
         .call("list_modules", json!({}))
         .await
         .ok()
         .map(|m| ghost_world::wire::parse_fitted_modules(&m).estimated_leap_speed_mps)
         .filter(|&v| v.is_finite() && v > 0.0)
+    {
+        return Some(fitted);
+    }
+    // `snapshot.leap_out_mps` is the 20 km escape average speed (`top_mps * 4_000 / 6_500`);
+    // invert back to top Leap speed only when neither stats nor `list_modules` provided one.
+    snapshot
+        .leap_out_mps
+        .filter(|&v| v.is_finite() && v > 500.0)
+        .map(|v| v * (6_500.0 / 4_000.0))
 }
 
 /// Reads the ship's live [`LeapShipParams`] (fitted Leap/boosters, ship stats, and last observed

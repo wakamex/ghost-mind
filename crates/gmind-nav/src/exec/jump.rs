@@ -34,7 +34,7 @@ const JUMP_RETRY_APPROACH_GAP_M: f64 = 1_000.0;
 const SYSTEM_LOADS: Duration = Duration::from_secs(180);
 
 /// How far the ship flies to a gate. It casts to one that is farther away, which ends 60 km from the gate.
-const JUMP_MAX_APPROACH_DIST_M: f64 = 500_000.0;
+pub const JUMP_MAX_APPROACH_DIST_M: f64 = 500_000.0;
 
 /// Maximum sublight approach cycles when `fly_to` terminates early while still closing.
 const MAX_JUMP_APPROACH_ATTEMPTS: usize = 12;

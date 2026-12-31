@@ -501,34 +501,51 @@ pub fn evaluate_cast_quote(quote: &CastQuote, min_arrival_prob: f64) -> CastQuot
                 .unwrap_or_else(|| format!("not castable (limit={})", quote.limit)),
         };
     }
+    if let Some(verdict) = evaluate_cast_quote_quality(quote, min_arrival_prob) {
+        return verdict;
+    }
+    CastQuoteVerdict::Ready
+}
+
+/// Evaluates the landing-quality portion of a `CastQuote` (`arrival`, `break_chance` /
+/// `partial_chance`, `break_warning`, `miss_chance`, and `warning`), returning `Some(verdict)`
+/// when the cast fails the arrival/miss safety floor or `None` when quality passes.
+///
+/// Shared by [`evaluate_cast_quote`] and pre-departure cast preflight so both agree on which
+/// quotes split into shorter legs rather than refusing a whole-leg spread.
+pub fn evaluate_cast_quote_quality(
+    quote: &CastQuote,
+    min_arrival_prob: f64,
+) -> Option<CastQuoteVerdict> {
+    let max_miss_prob = (1.0 - min_arrival_prob).clamp(0.0, 1.0);
     let effective_break = quote.break_chance.or(quote.partial_chance);
     if quote.arrival < min_arrival_prob {
-        return CastQuoteVerdict::LowArrivalRisk {
+        return Some(CastQuoteVerdict::LowArrivalRisk {
             arrival: quote.arrival,
             min_arrival_prob,
-        };
+        });
     }
     if let Some(bc) = effective_break
         && bc > max_miss_prob + 1e-9
     {
-        return CastQuoteVerdict::LowArrivalRisk {
+        return Some(CastQuoteVerdict::LowArrivalRisk {
             arrival: (1.0 - bc).min(quote.arrival).max(0.0),
             min_arrival_prob,
-        };
+        });
     }
     if quote.break_warning {
         let implied_arrival = effective_break
             .map_or(quote.arrival.min(0.89), |bc| (1.0 - bc).min(quote.arrival))
             .max(0.0);
-        return CastQuoteVerdict::LowArrivalRisk {
+        return Some(CastQuoteVerdict::LowArrivalRisk {
             arrival: implied_arrival,
             min_arrival_prob,
-        };
+        });
     }
     if let Some(miss) = quote.miss_chance
         && miss > max_miss_prob + 1e-9
     {
-        return CastQuoteVerdict::MissRisk {
+        return Some(CastQuoteVerdict::MissRisk {
             miss_chance: miss,
             max_miss_prob,
             caustics: false,
@@ -539,11 +556,11 @@ pub fn evaluate_cast_quote(quote: &CastQuote, min_arrival_prob: f64) -> CastQuot
                     max_miss_prob * 100.0
                 )
             }),
-        };
+        });
     }
     if let Some(ref warn) = quote.warning {
         let low = warn.to_ascii_lowercase();
-        return CastQuoteVerdict::MissRisk {
+        return Some(CastQuoteVerdict::MissRisk {
             miss_chance: quote
                 .miss_chance
                 .or(effective_break)
@@ -551,9 +568,9 @@ pub fn evaluate_cast_quote(quote: &CastQuote, min_arrival_prob: f64) -> CastQuot
             max_miss_prob,
             caustics: low.contains("lands in the caustic") || low.contains("land in the caustic"),
             detail: warn.clone(),
-        };
+        });
     }
-    CastQuoteVerdict::Ready
+    None
 }
 
 /// Evaluates an in-system point-hop quote, refusing casts that cross the current system's edge

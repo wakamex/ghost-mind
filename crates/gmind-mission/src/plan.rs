@@ -1003,6 +1003,437 @@ async fn verify_cast_needs(
     Ok(())
 }
 
+/// Preflight refusal when a later cast step in a mission cannot pass the blind-arrival capacitor
+/// certifier even at 100% capacitor charge.
+#[derive(Debug, Clone)]
+pub(crate) struct CastCapPreflightRefusal {
+    /// 0-based index of the offending step in the mission.
+    pub step_idx: usize,
+    /// Human-readable refusal naming the step, MJ needed, and MJ the ship capacitor can hold.
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+struct PreflightCastCheck {
+    step_idx: usize,
+    step_label: &'static str,
+    solar_system_id: u64,
+    from_pos: [f64; 3],
+    target_pos: [f64; 3],
+}
+
+fn resolve_system_id_for_preflight(spec: &str, atlas: Option<&ghost_world::Atlas>) -> Option<u64> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed
+        .parse::<u64>()
+        .ok()
+        .or_else(|| atlas.and_then(|a| a.system_id_by_name(trimmed)))
+}
+
+fn gate_landmark_position_for_preflight(
+    atlas: &ghost_world::Atlas,
+    in_sys: u64,
+    to_sys: u64,
+) -> Option<[f64; 3]> {
+    if let Some(lm) = atlas
+        .system(in_sys)
+        .and_then(|s| s.landmarks.iter().find(|lm| lm.to_system_id == Some(to_sys)))
+    {
+        return Some(lm.position);
+    }
+    if let Some(to_name) = atlas
+        .system(to_sys)
+        .map(|s| s.system_name.trim())
+        .filter(|n| !n.is_empty())
+        && let Some(lm) = atlas.find_landmark(in_sys, to_name, Some("gate"))
+    {
+        return Some(lm.position);
+    }
+    if let Some(lm) = atlas.find_landmark(in_sys, &to_sys.to_string(), Some("gate")) {
+        return Some(lm.position);
+    }
+    if let Some(gate_name) = atlas
+        .system(in_sys)
+        .and_then(|s| s.gates.iter().find(|g| g.to_system_id == to_sys))
+        .map(|g| g.to_system_name.trim())
+        .filter(|n| !n.is_empty())
+        && let Some(lm) = atlas.find_landmark(in_sys, gate_name, Some("gate"))
+    {
+        return Some(lm.position);
+    }
+    None
+}
+
+fn collect_preflight_cast_checks<'a>(
+    steps: impl IntoIterator<Item = (usize, &'a Step)>,
+    snap: &SafetySnapshot,
+    atlas: Option<&ghost_world::Atlas>,
+) -> Vec<PreflightCastCheck> {
+    let mut checks = Vec::new();
+    let mut cur_sys = (snap.solar_system_id != 0).then_some(snap.solar_system_id);
+    let mut cur_pos = snap.position;
+    let mut fit_may_change = false;
+
+    for (step_idx, step) in steps {
+        if fit_may_change {
+            break;
+        }
+        match step {
+            Step::BoardShip { .. }
+            | Step::CrecheExit { .. }
+            | Step::Install { .. }
+            | Step::InstallExterior { .. }
+            | Step::Uninstall { .. }
+            | Step::MergeSection { .. }
+            | Step::DetachSection { .. }
+            | Step::DeliverSection { .. }
+            | Step::Acquire { .. }
+            | Step::Craft { fit: true, .. }
+            | Step::SetModuleOnline { .. } => {
+                fit_may_change = true;
+            }
+            Step::Flight(FlightTo::Point { point, system, .. }) => {
+                if let Some(sys_spec) = system.as_deref() {
+                    cur_sys = resolve_system_id_for_preflight(sys_spec, atlas);
+                }
+                cur_pos = Some(*point);
+            }
+            Step::Flight(FlightTo::Object { system, .. }) => {
+                if let Some(sys_spec) = system.as_deref() {
+                    let target_sys = resolve_system_id_for_preflight(sys_spec, atlas);
+                    if target_sys != cur_sys {
+                        cur_sys = target_sys;
+                    }
+                }
+                cur_pos = None;
+            }
+            Step::Flight(FlightTo::Home { system_id, .. }) => {
+                if let Some(id) = system_id {
+                    cur_sys = Some(*id);
+                }
+                cur_pos = None;
+            }
+            Step::Flight(FlightTo::Shade { .. } | FlightTo::Dock { .. } | FlightTo::Outside { .. }) => {
+                cur_pos = None;
+            }
+            Step::Jump { gate_to, target } => {
+                let prev_sys = cur_sys;
+                let dest_spec = gate_to.as_deref().or(match target.as_ref() {
+                    Some(Target::ByType(t)) => Some(t.type_name.as_str()),
+                    _ => None,
+                });
+                let next_sys = dest_spec.and_then(|spec| {
+                    let stripped = spec
+                        .trim()
+                        .strip_prefix("Stargate (")
+                        .and_then(|s| s.strip_suffix(')'))
+                        .unwrap_or(spec);
+                    resolve_system_id_for_preflight(stripped, atlas)
+                });
+                if gate_to.is_some()
+                    && let (Some(from_id), Some(to_id), Some(from_pos), Some(at)) =
+                        (prev_sys, next_sys, cur_pos, atlas)
+                    && from_id != to_id
+                    && let Some(gate_pos) = gate_landmark_position_for_preflight(at, from_id, to_id)
+                    && norm(sub(gate_pos, from_pos)) > crate::exec::jump::JUMP_MAX_APPROACH_DIST_M
+                {
+                    checks.push(PreflightCastCheck {
+                        step_idx,
+                        step_label: "jump",
+                        solar_system_id: from_id,
+                        from_pos,
+                        target_pos: gate_pos,
+                    });
+                }
+                cur_pos = match (prev_sys, next_sys, atlas) {
+                    (Some(from_id), Some(to_id), Some(at)) if from_id != to_id => {
+                        gate_landmark_position_for_preflight(at, to_id, from_id)
+                    }
+                    _ => None,
+                };
+                cur_sys = next_sys;
+            }
+            Step::LaidCast { system, point, .. } => {
+                if let Some(sys_spec) = system.as_deref() {
+                    cur_sys = resolve_system_id_for_preflight(sys_spec, atlas);
+                }
+                cur_pos = *point;
+            }
+            Step::Cast { point, gate_to, system, .. } => {
+                let dest_sys = match system.as_deref() {
+                    Some(sys_spec) => resolve_system_id_for_preflight(sys_spec, atlas),
+                    None => cur_sys,
+                };
+                let dest_pos = (*point).or_else(|| {
+                    let g = gate_to.as_deref()?;
+                    let sys_id = dest_sys?;
+                    let at = atlas?;
+                    if let Some(to_id) = resolve_system_id_for_preflight(g, Some(at))
+                        && let Some(pos) = gate_landmark_position_for_preflight(at, sys_id, to_id)
+                    {
+                        return Some(pos);
+                    }
+                    at.find_landmark(sys_id, g, Some("gate")).map(|lm| lm.position)
+                });
+                if let (Some(sys_id), Some(from_pos), Some(target_pos)) = (dest_sys, cur_pos, dest_pos)
+                    && cur_sys == Some(sys_id)
+                {
+                    checks.push(PreflightCastCheck {
+                        step_idx,
+                        step_label: "cast",
+                        solar_system_id: sys_id,
+                        from_pos,
+                        target_pos,
+                    });
+                }
+                cur_sys = dest_sys;
+                cur_pos = dest_pos;
+            }
+            Step::Wait { .. }
+            | Step::Recharge { .. }
+            | Step::Shield { .. }
+            | Step::Craft { .. }
+            | Step::FinishOrders { .. }
+            | Step::Use { .. }
+            | Step::CreateCrown { .. }
+            | Step::CrownShell { .. }
+            | Step::Inspect { .. }
+            | Step::Refuel { .. }
+            | Step::MoveModule { .. }
+            | Step::LinkModules { .. }
+            | Step::UnlinkModules { .. }
+            | Step::MoveCargo { .. }
+            | Step::LoadCharge { .. }
+            | Step::RenameShip { .. }
+            | Step::SetAssemblyPower { .. }
+            | Step::SetAssemblyModuleOnline { .. }
+            | Step::WaitPeer { .. } => {}
+            _ => {
+                cur_pos = None;
+            }
+        }
+    }
+    checks
+}
+
+fn collect_goal_steps_for_preflight<'a>(
+    node: &'a crate::arbiter::GoalKind,
+    base_idx: &mut usize,
+    out: &mut Vec<(usize, &'a Step)>,
+) {
+    match node {
+        crate::arbiter::GoalKind::DelegatedStep { step, completed, .. } => {
+            let idx = *base_idx;
+            *base_idx += 1;
+            if !*completed {
+                out.push((idx, step.as_ref()));
+            }
+        }
+        crate::arbiter::GoalKind::Sequence { steps, cursor } => {
+            for (offset, sub) in steps.iter().enumerate() {
+                if offset < *cursor {
+                    *base_idx += 1;
+                } else {
+                    collect_goal_steps_for_preflight(sub, base_idx, out);
+                }
+            }
+        }
+        _ => {
+            *base_idx += 1;
+        }
+    }
+}
+
+async fn verify_preflight_cast_caps(
+    client: &mut impl GhostClient,
+    checks: &[PreflightCastCheck],
+    snap: &SafetySnapshot,
+    atlas: Option<&ghost_world::Atlas>,
+    fallback_modules: Option<&Value>,
+) -> Option<CastCapPreflightRefusal> {
+    if checks.is_empty() || snap.capacitor_capacity <= 0.0 || !snap.capacitor_capacity.is_finite() {
+        return None;
+    }
+    let ship_pos = snap.position?;
+
+    // Resolve leap speed once on demand if at least one check lands in overheating sunlight.
+    let mut leap_resolved = false;
+    let mut resolved_leap_mps: Option<f64> = None;
+
+    for check in checks {
+        let cast_dist_m = norm(sub(check.target_pos, check.from_pos));
+        if !cast_dist_m.is_finite() || cast_dist_m < ghost_world::cast::HOP_MIN_M {
+            continue;
+        }
+        let has_calibrated_star = atlas
+            .and_then(|a| a.system(check.solar_system_id))
+            .and_then(|sys| sys.calibrated_suns())
+            .is_some();
+        if !has_calibrated_star {
+            continue;
+        }
+        let probe_at_actual_target = check.solar_system_id == snap.solar_system_id
+            && norm(sub(check.from_pos, ship_pos)) <= 1_000.0;
+
+        let quote_args = if probe_at_actual_target {
+            json!({
+                "target_id": 0,
+                "distance": cast_dist_m,
+                "x": check.target_pos[0],
+                "y": check.target_pos[1],
+                "z": check.target_pos[2],
+            })
+        } else {
+            json!({
+                "target_id": 0,
+                "distance": cast_dist_m,
+            })
+        };
+        let Ok(quote) = client.call("get_cast_quote", quote_args).await else {
+            continue;
+        };
+        // Do not gate on `quote["castable"] == true`: live Ghost Protocol sets `castable: false`
+        // whenever walled/shielded, fuel_short (before a refuel step), settling, or on cooldown
+        // while still returning valid `landing_spread` and `reaches`. Skip split candidates using
+        // the same reach and landing-quality check (`evaluate_cast_quote_quality`) as `exec/cast`.
+        if let Some(parsed) = ghost_world::cast::parse_cast_quote(&quote) {
+            if parsed.min_reach_m.is_some_and(|r| r < cast_dist_m) {
+                continue;
+            }
+            if matches!(
+                ghost_world::cast::evaluate_cast_quote_quality(&parsed, 0.95),
+                Some(
+                    ghost_world::cast::CastQuoteVerdict::LowArrivalRisk { .. }
+                        | ghost_world::cast::CastQuoteVerdict::MissRisk { caustics: false, .. }
+                )
+            ) {
+                continue;
+            }
+        } else if quote["arrival"].as_f64().is_some_and(|a| a < 0.95) {
+            continue;
+        }
+        let Some(spread_m) = quote["landing_spread"]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+        else {
+            continue;
+        };
+        let Some(dest_k) = atlas
+            .and_then(|a| a.worst_case_sunlit_k(check.solar_system_id, check.target_pos, spread_m))
+            .filter(|k| k.is_finite())
+        else {
+            continue;
+        };
+        if dest_k < snap.overheat_at_k {
+            continue;
+        }
+
+        if !leap_resolved {
+            leap_resolved = true;
+            resolved_leap_mps = crate::safety::resolve_cast_leap_speed_mps(client, snap)
+                .await
+                .or_else(|| {
+                    fallback_modules
+                        .map(|m| ghost_world::wire::parse_fitted_modules(m).estimated_leap_speed_mps)
+                        .filter(|&v| v.is_finite() && v > 0.0)
+                });
+        }
+        let mut ws = snap.to_world_state(&[]);
+        if let Some(leap_mps) = resolved_leap_mps {
+            ws.ship_params.leap_speed_mps = leap_mps;
+            ws.ship_params.has_online_leap = true;
+        }
+        let (nearest_cover, second_cover) =
+            crate::safety::atlas_cast_cover_distances(atlas, check.solar_system_id, check.target_pos);
+        let cover_base_m = second_cover.or(nearest_cover).unwrap_or(200_000.0);
+        let cover_dist_m = cover_base_m + spread_m.max(0.0);
+        let (leap_cap_mj, min_cap_mj) =
+            ghost_world::safety_filter::blind_arrival_cast_cap_needed_mj(&ws.ship_params, cover_dist_m);
+        if ws.cap_max_mj > 0.0 && ws.cap_max_mj < min_cap_mj {
+            // `exec/cast.rs` auto-splits high-spread hot casts (> HOT_CAP_SPLIT_MIN_SPREAD_M) up
+            // to `HOT_CAP_SPLIT_MAX_DEPTH` when zero-spread certification fits. Refuse only if
+            // even the shortest reachable final split leg still falls short of `cap_max_mj`.
+            let (_, zero_spread_min_cap_mj) =
+                ghost_world::safety_filter::blind_arrival_cast_cap_needed_mj(
+                    &ws.ship_params,
+                    cover_base_m,
+                );
+            if ws.cap_max_mj >= zero_spread_min_cap_mj
+                && spread_m > crate::exec::cast::HOT_CAP_SPLIT_MIN_SPREAD_M
+            {
+                let shortest_leg_m = (cast_dist_m
+                    * crate::exec::cast::hot_cap_split_min_final_fraction())
+                .max(ghost_world::cast::HOP_MIN_M);
+                if shortest_leg_m + 1.0 < cast_dist_m
+                    && let Ok(split_quote) = client
+                        .call(
+                            "get_cast_quote",
+                            json!({"target_id": 0, "distance": shortest_leg_m}),
+                        )
+                        .await
+                    && let Some(split_spread_m) = split_quote["landing_spread"]
+                        .as_f64()
+                        .filter(|v| v.is_finite() && *v >= 0.0 && *v + 1.0 < spread_m)
+                {
+                    let (_, split_min_cap_mj) =
+                        ghost_world::safety_filter::blind_arrival_cast_cap_needed_mj(
+                            &ws.ship_params,
+                            cover_base_m + split_spread_m,
+                        );
+                    if ws.cap_max_mj >= split_min_cap_mj {
+                        continue;
+                    }
+                }
+            }
+            return Some(CastCapPreflightRefusal {
+                step_idx: check.step_idx,
+                message: format!(
+                    "step {} ({}): blind-arrival cast cap shortfall cannot pass even at full capacitor: {:.0} km worst-case shade Leap (spread {:.0} km) needs {:.1} MJ (Leap {:.1} MJ + reserve), but ship capacitor holds {:.1} MJ",
+                    check.step_idx + 1,
+                    check.step_label,
+                    cover_dist_m / 1_000.0,
+                    spread_m / 1_000.0,
+                    min_cap_mj,
+                    leap_cap_mj,
+                    ws.cap_max_mj,
+                ),
+            });
+        }
+    }
+    None
+}
+
+pub(crate) async fn check_cast_cap_for_goal(
+    client: &mut impl GhostClient,
+    goal: &crate::arbiter::GoalKind,
+    snap: &SafetySnapshot,
+    atlas: Option<&ghost_world::Atlas>,
+    fallback_modules: Option<&Value>,
+) -> Option<CastCapPreflightRefusal> {
+    let mut steps = Vec::new();
+    let mut idx = 0usize;
+    collect_goal_steps_for_preflight(goal, &mut idx, &mut steps);
+    let checks = collect_preflight_cast_checks(steps, snap, atlas);
+    verify_preflight_cast_caps(client, &checks, snap, atlas, fallback_modules).await
+}
+
+pub(crate) async fn check_cast_cap_for_steps(
+    client: &mut impl GhostClient,
+    steps: &[MergedStep],
+    snap: &SafetySnapshot,
+    atlas: Option<&ghost_world::Atlas>,
+) -> Option<CastCapPreflightRefusal> {
+    let checks = collect_preflight_cast_checks(
+        steps.iter().enumerate().map(|(i, ms)| (i, &ms.step)),
+        snap,
+        atlas,
+    );
+    verify_preflight_cast_caps(client, &checks, snap, atlas, None).await
+}
+
 pub(crate) async fn check_cast_equipment_for_goal(
     client: &mut impl GhostClient,
     goal: &crate::arbiter::GoalKind,
@@ -1013,7 +1444,11 @@ pub(crate) async fn check_cast_equipment_for_goal(
     fallback_cargo: Option<&Value>,
 ) -> Result<()> {
     let needs = collect_cast_needs_from_goal(goal, snap, fuel, atlas);
-    verify_cast_needs(client, &needs, snap, fallback_modules, fallback_cargo).await
+    verify_cast_needs(client, &needs, snap, fallback_modules, fallback_cargo).await?;
+    if let Some(refusal) = check_cast_cap_for_goal(client, goal, snap, atlas, fallback_modules).await {
+        bail!("{}", refusal.message);
+    }
+    Ok(())
 }
 
 pub(crate) async fn check_cast_equipment_for_steps(
@@ -1024,7 +1459,11 @@ pub(crate) async fn check_cast_equipment_for_steps(
     atlas: Option<&ghost_world::Atlas>,
 ) -> Result<()> {
     let needs = collect_cast_needs_from_steps(steps, snap, fuel, atlas);
-    verify_cast_needs(client, &needs, snap, None, None).await
+    verify_cast_needs(client, &needs, snap, None, None).await?;
+    if let Some(refusal) = check_cast_cap_for_steps(client, steps, snap, atlas).await {
+        bail!("{}", refusal.message);
+    }
+    Ok(())
 }
 
 
