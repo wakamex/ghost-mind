@@ -780,6 +780,30 @@ mod dock_tests {
         assert!(is_docking_module(&ports, &json!({"target_port": [9, 0]})));
         assert!(!is_docking_module(&ports, &json!({"target_port": [8, 2]})) && !is_docking_module(&ports, &json!({})));
 
+        // The connector that faces away from the ship's others comes first, one between them last, and every pair is
+        // still there. For a docking without a merge the game's order stays.
+        let at = |n: u64, facing: &str, position: [f64; 3]| {
+            json!({"port": [1, n], "mark": "ready", "facing": facing, "position": position})
+        };
+        let ship_ports = [
+            at(0, "y+", [0.0, 0.0, -9.0]),
+            at(1, "up", [0.0, 2.0, 0.0]),
+            at(2, "x-", [-14.0, 0.0, 0.0]),
+            at(3, "down", [2.0, -4.0, 9.0]),
+        ];
+        let ports = json!({"lanes": [
+            {"kind": "connect", "ship_ports": ship_ports, "target_ports": [port(8, 1, "ready"), port(8, 2, "ready")]},
+        ]});
+        let order = |connect: bool| -> Vec<u64> {
+            ready_pairs(&ports, connect).iter().map(|(ship_port, _)| ship_port[1].as_u64().unwrap()).collect()
+        };
+        assert_eq!(order(true), [2, 3, 1, 0, 2, 3, 1, 0]);
+        assert_eq!(order(false), [0, 0, 1, 1, 2, 2, 3, 3]);
+        let mut pairs = ready_pairs(&ports, true);
+        pairs.sort_by_key(|pair| format!("{pair:?}"));
+        pairs.dedup();
+        assert_eq!(pairs.len(), 8);
+
         let opts = RunOptions::default();
         for (lane, asked) in [("connect", 1), ("dock", 0)] {
             let dock = Dock { id: "assembly-1", place: PLACE, lane, ready: [1, 1], closes: |_| true, hold: vec![] };

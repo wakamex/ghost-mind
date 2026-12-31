@@ -13,7 +13,7 @@ use crate::resolve::{ball_id_json_value, object_ball_id, resolve_target_settling
 use crate::runner::RunOptions;
 use crate::step::{ModuleTarget, Target};
 use anyhow::{Context, Result, bail};
-use ghost_world::shapes::parse_id_string;
+use ghost_world::shapes::{Vec3, add, parse_id_string, scale};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1170,11 +1170,40 @@ fn joins_connectors(lane: &Value) -> bool {
     lane["kind"] == "connect"
 }
 
-/// The pairs of ports that are ready, those of a quay or a Docking Module first, or only connectors.
+fn place_of_port(port: &Value) -> Vec3 {
+    [0, 1, 2].map(|axis| port["position"][axis].as_f64().unwrap_or(0.0))
+}
+
+fn middle_of(ports: &[&Value]) -> Vec3 {
+    let sum = ports.iter().fold([0.0; 3], |sum, port| add(sum, place_of_port(port)));
+    scale(sum, 1.0 / ports.len().max(1) as f64)
+}
+
+/// How far a port lies from the middle of the ship's ports in the direction that it faces, in metres. What is merged
+/// at a port that faces away from the ship leaves the other connectors free; between other Sections it walls them in.
+fn outwardness(port: &Value, middle: Vec3) -> f64 {
+    let (axis, sign) = match port["facing"].as_str() {
+        Some("x+") => (0, 1.0),
+        Some("x-") => (0, -1.0),
+        Some("up") => (1, 1.0),
+        Some("down") => (1, -1.0),
+        Some("y+") => (2, 1.0),
+        Some("y-") => (2, -1.0),
+        _ => return 0.0,
+    };
+    sign * (place_of_port(port)[axis] - middle[axis])
+}
+
+/// The pairs of ports that are ready, those of a quay or a Docking Module first, or only connectors, the
+/// ship's most outward ones first.
 pub fn ready_pairs(ports: &Value, connect: bool) -> Vec<(Value, Value)> {
     let ready = |lane: &Value, side: &str| -> Vec<Value> {
-        let ports = lane[side].as_array().into_iter().flatten();
-        ports.filter(|port| port["mark"] == "ready").map(|port| port["port"].clone()).collect()
+        let mut ports: Vec<&Value> = lane[side].as_array().into_iter().flatten().collect();
+        if connect && side == "ship_ports" {
+            let middle = middle_of(&ports);
+            ports.sort_by(|a, b| outwardness(b, middle).total_cmp(&outwardness(a, middle)));
+        }
+        ports.into_iter().filter(|port| port["mark"] == "ready").map(|port| port["port"].clone()).collect()
     };
     let mut lanes: Vec<&Value> = ports["lanes"].as_array().into_iter().flatten().collect();
     lanes.retain(|lane| !connect || joins_connectors(lane));
