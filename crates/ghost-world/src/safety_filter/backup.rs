@@ -773,13 +773,13 @@ pub(super) fn project_after_commit(
                     return;
                 }
                 let capped_s = dur_s.min(3_600.0);
-                let chunks = (capped_s / 10.0).ceil().max(1.0) as usize;
+                let chunks = (capped_s / 2.0).ceil().max(1.0) as usize;
                 let dt = capped_s / (chunks as f64);
                 for _ in 0..chunks {
                     if !sim.alive {
                         break;
                     }
-                    if sim.heat_grace > 0.70 && sim.salve_immune_s < 5.0 && *salves_left > 0 {
+                    if sim.heat_grace >= 0.55 && sim.salve_immune_s <= dt && *salves_left > 0 {
                         *salves_left -= 1;
                         sim.salve_immune_s = cal.salve_immune_s;
                     }
@@ -894,7 +894,7 @@ pub(super) fn project_after_commit(
             } else {
                 (leg.total_flight_s + crawl_s).min(3_600.0)
             };
-            let chunks = (total_s / 10.0).ceil().max(1.0) as usize;
+            let chunks = (total_s / 2.0).ceil().max(1.0) as usize;
             let dt = total_s / (chunks as f64);
             for _ in 0..chunks {
                 if !arrival_sim.alive
@@ -902,7 +902,9 @@ pub(super) fn project_after_commit(
                 {
                     break;
                 }
-                if arrival_sim.heat_grace > 0.70 && arrival_sim.salve_immune_s < 5.0 && salves_left > 0
+                if arrival_sim.heat_grace >= 0.55
+                    && arrival_sim.salve_immune_s <= dt
+                    && salves_left > 0
                 {
                     salves_left -= 1;
                     arrival_sim.salve_immune_s = cal.salve_immune_s;
@@ -924,6 +926,18 @@ pub(super) fn project_after_commit(
                     && state.thermal_salves > 0
                     && !enumerate_backups(state, cal).iter().any(|plan| plan.outcome.survived_to_safe)
             };
+            // If already overheating in sunlight before casting into another sunlit zone, cool in
+            // nearby shade first when one is reachable (rather than arriving hot on salves).
+            if state.internal_k >= state.overheat_at_k
+                && state.heat_grace >= 0.50
+                && projected_dest_k >= state.overheat_at_k
+                && !stranded()
+            {
+                return Err(format!(
+                    "already overheating (grace {:.2}) before hot cast; cool in reachable shade first",
+                    state.heat_grace
+                ));
+            }
             if (!arrival_sim.alive
                 || (!state.heat_triggered && arrival_sim.peak_heat_grace >= 1.0 - cal.grace_margin)
                 || arrival_sim.peak_internal_k >= cal.critical_temp_ceiling_k)

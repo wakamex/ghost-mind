@@ -2403,3 +2403,85 @@ fn inter_system_laid_cast_with_galactic_spread_terminates_fast() {
         started.elapsed()
     );
 }
+
+#[test]
+fn salved_cast_into_hot_sun_renews_salves_without_gap_and_refuses_when_short() {
+    let cal = SafetyCalibration::default();
+    let mut ws = WorldState::default();
+    ws.external_k = 73.0;
+    ws.internal_k = 158.0;
+    ws.overheat_at_k = 500.0;
+    ws.cap_mj = 745.0;
+    ws.cap_max_mj = 745.0;
+    ws.fuel_kg = 1_200.0;
+    ws.ship_params.has_online_leap = true;
+    ws.ship_params.leap_speed_mps = 6_500.0;
+    ws.ship_params.cap_mj = 745.0;
+    ws.ship_params.cap_max_mj = 745.0;
+    ws.ship_params.cruise_speed_mps = 78.0;
+
+    let hot_cast = ProposedAction::CastCommit {
+        target_pos: Some([1.0e10, 0.0, 0.0]),
+        landing_spread_m: 500_000.0,
+        nearest_atlas_cover_m: Some(1_000.0),
+        second_atlas_cover_m: Some(19_000.0),
+        dest_external_k: 681.0,
+        dest_external_k_known: true,
+    };
+
+    // With 31 salves (and even with unknown atlas cover), salves renew cleanly without leaking
+    // unprotected heat between cycles.
+    ws.thermal_salves = 31;
+    assert!(
+        matches!(evaluate_safety_filter(&ws, &hot_cast, &cal), SafetyDecision::Allow { .. }),
+        "31-salve twin-booster ship casting into 681 K zone with 500 km spread must Allow"
+    );
+    let blind_cast = ProposedAction::CastCommit {
+        target_pos: Some([1.0e10, 0.0, 0.0]),
+        landing_spread_m: 500_000.0,
+        nearest_atlas_cover_m: None,
+        second_atlas_cover_m: None,
+        dest_external_k: 681.0,
+        dest_external_k_known: true,
+    };
+    assert!(
+        matches!(evaluate_safety_filter(&ws, &blind_cast, &cal), SafetyDecision::Allow { .. }),
+        "31-salve ship with blind 200 km + 500 km cover must still Allow"
+    );
+
+    // Zero salves on a long 681 K blind escape leg must still refuse.
+    ws.thermal_salves = 0;
+    let zero_dec = evaluate_safety_filter(&ws, &blind_cast, &cal);
+    assert!(
+        !matches!(zero_dec, SafetyDecision::Allow { .. }),
+        "0-salve ship casting into 681 K with 500 km spread must refuse: {zero_dec:?}"
+    );
+
+    // Insufficient salves (2 salves on a 2,000 km spread at 2,078 m/s) must still refuse.
+    let mut short_salves = ws.clone();
+    short_salves.ship_params.leap_speed_mps = 2_078.0;
+    short_salves.cap_mj = 3_000.0;
+    short_salves.cap_max_mj = 3_000.0;
+    short_salves.thermal_salves = 2;
+    let long_cast = ProposedAction::CastCommit {
+        target_pos: Some([1.0e10, 0.0, 0.0]),
+        landing_spread_m: 2_000_000.0,
+        nearest_atlas_cover_m: None,
+        second_atlas_cover_m: None,
+        dest_external_k: 681.0,
+        dest_external_k_known: true,
+    };
+    assert!(
+        !matches!(evaluate_safety_filter(&short_salves, &long_cast, &cal), SafetyDecision::Allow { .. }),
+        "2 salves must not certify a 1,000+ s sunlit escape leg"
+    );
+
+    // Insufficient capacitor must still refuse even with 31 salves.
+    let mut low_cap = ws.clone();
+    low_cap.thermal_salves = 31;
+    low_cap.cap_mj = 50.0;
+    assert!(
+        !matches!(evaluate_safety_filter(&low_cap, &hot_cast, &cal), SafetyDecision::Allow { .. }),
+        "50 MJ cap must refuse 500+ km sunlit blind-arrival escape"
+    );
+}

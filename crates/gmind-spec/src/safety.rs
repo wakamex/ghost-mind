@@ -1291,14 +1291,74 @@ impl SafetySnapshot {
         thermal_salves: u32,
         avoid_zones: &[AvoidZone],
     ) -> SafetyDecision {
+        self.certify_cast_with_context(
+            target_pos,
+            landing_spread_m,
+            dest_external_k,
+            dest_external_k_known,
+            thermal_salves,
+            avoid_zones,
+            None,
+            None,
+        )
+    }
+
+    /// Runs the shared `ghost_world::safety_filter` certifier on a proposed Cast commit,
+    /// supplying known atlas shade cover distances around `target_pos` and fitted
+    /// `leap_speed_mps` when available.
+    #[allow(clippy::too_many_arguments)]
+    pub fn certify_cast_with_context(
+        &self,
+        target_pos: Option<[f64; 3]>,
+        landing_spread_m: f64,
+        dest_external_k: f64,
+        dest_external_k_known: bool,
+        thermal_salves: u32,
+        avoid_zones: &[AvoidZone],
+        atlas: Option<&ghost_world::Atlas>,
+        leap_speed_mps: Option<f64>,
+    ) -> SafetyDecision {
         let mut ws = self.to_world_state(avoid_zones);
         ws.thermal_salves = thermal_salves;
+        if let Some(v) = leap_speed_mps.filter(|v| v.is_finite() && *v > 0.0) {
+            ws.ship_params.leap_speed_mps = v;
+            ws.ship_params.has_online_leap = true;
+        }
+        let (nearest_atlas_cover_m, second_atlas_cover_m) = target_pos
+            .and_then(|tp| atlas.and_then(|a| a.system(self.solar_system_id)).map(|sys| (tp, sys)))
+            .map(|(tp, sys)| {
+                let mut candidates: Vec<([f64; 3], f64)> = sys
+                    .safe_shades()
+                    .into_iter()
+                    .map(|pt| (pt, ghost_world::shapes::norm(ghost_world::shapes::sub(pt, tp))))
+                    .filter(|(_, d)| d.is_finite() && *d <= 200_000.0)
+                    .collect();
+                candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+                let mut kept: Vec<([f64; 3], f64)> = Vec::new();
+                for (pt, d) in candidates {
+                    if kept
+                        .iter()
+                        .all(|(kpt, _)| ghost_world::shapes::norm(ghost_world::shapes::sub(pt, *kpt)) >= 500.0)
+                    {
+                        kept.push((pt, d));
+                        if kept.len() == 2 {
+                            break;
+                        }
+                    }
+                }
+                let nearest = kept.first().map(|(_, d)| *d);
+                // Keep the 200 km blind fallback as second cover when only one local shade is known
+                // (so losing the lone rock still budgets 200 km + spread).
+                let second = kept.get(1).map(|(_, d)| *d).or_else(|| nearest.map(|_| 200_000.0));
+                (nearest, second)
+            })
+            .unwrap_or((None, None));
         let cal = SafetyCalibration::default();
         let action = ProposedAction::CastCommit {
             target_pos,
             landing_spread_m,
-            nearest_atlas_cover_m: None,
-            second_atlas_cover_m: None,
+            nearest_atlas_cover_m,
+            second_atlas_cover_m,
             dest_external_k,
             dest_external_k_known,
         };
@@ -3644,4 +3704,99 @@ pub fn danger_meanwhile_detail(
         .collect();
     let why = format!("the ship could not leave for {busy_s:.1} s, and {}", danger.reason());
     Some((why, blockers))
+}
+
+#[cfg(test)]
+mod certify_cast_context_tests {
+    use super::*;
+    use ghost_world::safety_filter::SafetyDecision;
+
+    #[test]
+    fn certify_cast_with_context_uses_atlas_shades_and_fitted_leap_speed() {
+        let snap = snapshot_from_values(
+            &json!({"in_space": true, "solar_system_id": 999, "position": [0.0, 0.0, 0.0], "speed": 0.0, "max_speed": 78.0}),
+            &json!({"external": 73.0, "internal": 158.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 260.0, "capacitor_capacity": 260.0, "fuel": 1200.0}),
+            &json!({"ships": []}),
+            &SafetyLimits::default(),
+        );
+        let target = [1.0e10, 0.0, 0.0];
+        let mut atlas = ghost_world::Atlas::default();
+        let shade = |x: f64| ghost_world::AtlasShade {
+            point: [x, 0.0, 0.0],
+            occluder_ball_id: String::new(),
+            occluder_type_name: String::new(),
+            external_k: 2.7,
+            verified_ms: 1_000,
+            notes: String::new(),
+        };
+        let sys = atlas.system_mut(999);
+        sys.record_verified_shade(shade(1.0e10 + 1_000.0));
+        // Nearby shade within 500 m of first shade should not mask the distinct second shade.
+        sys.shades.push(shade(1.0e10 + 1_100.0));
+        sys.record_verified_shade(shade(1.0e10 + 19_000.0));
+
+        // With 260 MJ cap and 500 km spread: without atlas cover + at 2,078 m/s default Leap,
+        // 700 km escape drains ~673 MJ > 260 MJ and fails cap shortfall. With atlas cover (19 km)
+        // and fitted 6,500 m/s Twin Boosters, 519 km escape drains ~160 MJ and certifies Allow.
+        let blind = snap.certify_cast(Some(target), 500_000.0, 681.0, true, 20, &[]);
+        assert!(
+            !matches!(blind, SafetyDecision::Allow { .. }),
+            "blind 2,078 m/s cast on 260 MJ cap should fail cap shortfall: {blind:?}"
+        );
+        let contextual = snap.certify_cast_with_context(
+            Some(target),
+            500_000.0,
+            681.0,
+            true,
+            20,
+            &[],
+            Some(&atlas),
+            Some(6_500.0),
+        );
+        assert!(
+            matches!(contextual, SafetyDecision::Allow { .. }),
+            "contextual cast with atlas shades and 6,500 m/s Twin Boosters must Allow: {contextual:?}"
+        );
+
+        // Distant atlas shades (> 200 km from landing target) must fall back to the 200 km blind
+        // estimate rather than demanding a 10,000,000 km or inter-system escape Leap:
+        // (1) only start shade known, (2) one shade at target + one at start, (3) inter-system target 3e16 m.
+        let full_cap_snap = snapshot_from_values(
+            &json!({"in_space": true, "solar_system_id": 999, "position": [0.0, 0.0, 0.0], "speed": 0.0, "max_speed": 78.0}),
+            &json!({"external": 2.7, "internal": 60.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 745.0, "capacitor_capacity": 745.0, "fuel": 1200.0}),
+            &json!({"ships": []}),
+            &SafetyLimits::default(),
+        );
+        for (label, places, dest_x) in [
+            ("only_start_shade", vec![0.0], 1.0e10),
+            ("one_at_target_one_at_start", vec![0.0, 1.0e10 + 1_000.0], 1.0e10),
+            ("inter_system_3e16", vec![1.0e10 + 1_000.0, 1.0e10 + 19_000.0], 3.0e16),
+        ] {
+            let mut distant_atlas = ghost_world::Atlas::default();
+            let dsys = distant_atlas.system_mut(999);
+            for x in places {
+                dsys.record_verified_shade(shade(x));
+            }
+            for salves in [5u32, 31] {
+                let dec = full_cap_snap.certify_cast_with_context(
+                    Some([dest_x, 0.0, 0.0]),
+                    20_000.0,
+                    681.0,
+                    true,
+                    salves,
+                    &[],
+                    Some(&distant_atlas),
+                    Some(6_500.0),
+                );
+                assert!(
+                    matches!(dec, SafetyDecision::Allow { .. }),
+                    "{label} ({salves} salves) must Allow instead of routing to distant atlas shade: {dec:?}"
+                );
+            }
+        }
+    }
 }

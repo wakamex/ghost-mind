@@ -309,7 +309,29 @@ async fn plan_cast(
         bail!("cast quote not acceptable for {label}: castable={}, arrival={arrival:.2}", quote["castable"]);
     }
     let salves = count_salves_in_cargo(client).await.unwrap_or(0);
-    ensure_certified("cast", snap.certify_cast(resolved_pos, spread, dest_k, dest_k_known, salves, &overlay.avoid_zones))?;
+    let fitted_leap_mps = if dest_k >= snap.overheat_at_k {
+        client
+            .call("list_modules", json!({}))
+            .await
+            .ok()
+            .map(|m| ghost_world::wire::parse_fitted_modules(&m).estimated_leap_speed_mps)
+            .filter(|&v| v > 0.0)
+    } else {
+        None
+    };
+    ensure_certified(
+        "cast",
+        snap.certify_cast_with_context(
+            resolved_pos,
+            spread,
+            dest_k,
+            dest_k_known,
+            salves,
+            &overlay.avoid_zones,
+            options.atlas.as_ref(),
+            fitted_leap_mps,
+        ),
+    )?;
     Ok(json!({
         "action": "cast",
         "destination": label,

@@ -887,9 +887,28 @@ async fn execute_cast_depth(
             _ => {}
         }
     }
+    let fitted_leap_mps = if dest_k >= snap.overheat_at_k {
+        client
+            .call("list_modules", json!({}))
+            .await
+            .ok()
+            .map(|m| ghost_world::wire::parse_fitted_modules(&m).estimated_leap_speed_mps)
+            .filter(|&v| v > 0.0)
+    } else {
+        None
+    };
     ensure_certified(
         "cast",
-        snap.certify_cast(arrival_pos, spread, dest_k, dest_k_known, salves, &options.overlay.avoid_zones),
+        snap.certify_cast_with_context(
+            arrival_pos,
+            spread,
+            dest_k,
+            dest_k_known,
+            salves,
+            &options.overlay.avoid_zones,
+            options.atlas.as_ref(),
+            fitted_leap_mps,
+        ),
     )?;
 
     let plot = match align_cast_plot(
@@ -1028,7 +1047,16 @@ async fn execute_cast_depth(
     dest_k_known = predicted_dest_k.is_some();
     if let Err(err) = ensure_certified(
         "cast_commit",
-        pre_commit.certify_cast(arrival_pos, spread, dest_k, dest_k_known, salves, &options.overlay.avoid_zones),
+        pre_commit.certify_cast_with_context(
+            arrival_pos,
+            spread,
+            dest_k,
+            dest_k_known,
+            salves,
+            &options.overlay.avoid_zones,
+            options.atlas.as_ref(),
+            fitted_leap_mps,
+        ),
     ) {
         let _ = client.call("cast_abort", json!({})).await;
         return Err(err);
