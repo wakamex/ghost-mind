@@ -391,6 +391,77 @@ mod beam_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn pickups_happen_while_beams_stay_lit_and_keep_beam_uptime_high() {
+        let lasers = [106, 201, 202, 203, 204];
+
+        // 1. Five lasers cutting while hold has room for 4 pieces: pieces are taken and arrive
+        //    aboard while all five beams stay lit, and hold_full stops the cut early with all five
+        //    beams turned off.
+        let mut live = asteroid(1_505.0);
+        live.fit_lasers(&lasers);
+        live.ore_room = 3.0;
+        let out = harvest(&mut live, &RunOptions::default(), 1, 60).await.unwrap();
+        assert_eq!(out["cuts"], 1);
+        assert_eq!(live.peak_concurrent_beams, 5);
+        assert_eq!(live.active_beams(), 0, "all five lasers must stop when hold fills mid-cut");
+        assert_eq!(live.aboard, 3.0);
+        assert!(
+            live.taken_while_lit.len() >= 3,
+            "expected >= 3 take orders while beams stayed lit, got {:?}",
+            live.taken_while_lit
+        );
+        assert_eq!(
+            live.reeled_while_lit.len(),
+            3,
+            "all 3 pieces must arrive aboard while beams stayed lit: {:?}",
+            live.reeled_while_lit
+        );
+        assert!(
+            out["hold_full"]
+                .as_str()
+                .is_some_and(|s| s.contains("NotEnoughCargoSpace")),
+            "expected mid-cut full-hold prompt, got {out}"
+        );
+        assert!(
+            live.cuts_s[0] < 50.0,
+            "cut should stop early when hold fills mid-cut: {:?}",
+            live.cuts_s
+        );
+
+        // 2. Two 35 s cuts at a rock (matching eris spar dxvb 1550): beams stay lit for most of
+        //    the time at the rock (> 65%, compared to 70/157 = 44.6% without live pickups).
+        let mut spar = asteroid(1_505.0);
+        let out = harvest(&mut spar, &RunOptions::default(), 2, 35).await.unwrap();
+        assert_eq!(out["cuts"], 2);
+        let lit_s: f64 = spar.cuts_s.iter().sum();
+        assert!(
+            lit_s / spar.time_s > 0.65,
+            "expected beam lit for > 65% of time at rock, got {lit_s:.1} / {:.1} s ({:.1}%)",
+            spar.time_s,
+            100.0 * lit_s / spar.time_s
+        );
+        assert!(
+            spar.reeled_while_lit.len() >= 4,
+            "expected pieces to finish reeling while beam stayed lit: {:?}",
+            spar.reeled_while_lit
+        );
+
+        // 3. Ship crossing the beam line still interrupts all five lasers even with live pickups on.
+        let mut crossing = asteroid(1_505.0);
+        crossing.fit_lasers(&lasers);
+        crossing.ore_room = 2.0;
+        crossing.raiders.push(("Silphid", [500_900.0, 900.0, 0.0], [0.0, -50.0, 0.0]));
+        let _ = harvest(&mut crossing, &RunOptions::default(), 1, 35).await.unwrap();
+        assert!(
+            crossing.beam_spared_m > 130.0,
+            "Silphid came within {:.0} m of lit beam",
+            crossing.beam_spared_m
+        );
+        assert_eq!(crossing.active_beams(), 0);
+        assert!(!crossing.taken_while_lit.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_rock_is_used_up_only_when_no_aim_hits_it() {
         for (gone, left) in [
             (([0.0; 3], 200.0), "a ring"),

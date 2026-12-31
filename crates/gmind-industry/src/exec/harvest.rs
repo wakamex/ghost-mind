@@ -11,7 +11,7 @@ pub use gmind_nav::exec::scan::{check_scan_within, start_scan};
 pub use gmind_spec::run_options::RocksSeen;
 
 use crate::exec::ExecContext;
-use crate::exec::beam::{Rock, cut_many};
+use crate::exec::beam::{LivePickup, Rock, cut_many_with_pickup};
 use crate::exec::escape::break_off;
 use crate::exec::gate::{check_signals, check_step_snapshot, verify_snapshot};
 use crate::exec::flight::{break_cloak, is_cloak_refusal};
@@ -1286,9 +1286,26 @@ pub async fn execute_harvest(
         } else {
             None
         };
+        let missed_before: HashSet<String> = missed.keys().cloned().collect();
         let length = Duration::from_secs(cut_duration);
         ctx.limits.flee_raiders = ctx.options.limits.flee_raiders;
-        let cut = on_heap(|| cut_many(client, &laser_ids, &ball_id, rock, length, &snap, ctx)).await?;
+        let mut live_pickup = LivePickup {
+            yields: &effective_yields,
+            missed: &mut missed,
+        };
+        let cut = on_heap(|| {
+            cut_many_with_pickup(
+                client,
+                &laser_ids,
+                &ball_id,
+                rock,
+                length,
+                &snap,
+                Some(&mut live_pickup),
+                ctx,
+            )
+        })
+        .await?;
         if cut.used_up {
             rocks_seen.forget(&ball_id);
             used_up.extend(rock);
@@ -1315,19 +1332,25 @@ pub async fn execute_harvest(
                         && ghost_world::chemistry::is_known_regolith(name)
                 })
         };
-        let missed_before: HashSet<String> = missed.keys().cloned().collect();
-        let mut picked = if !effective_yields.is_empty() {
-            pick_up(client, is_wanted_piece, &mut missed, ctx).await?
+        let mut post_pieces = 0usize;
+        if let Some(why) = cut.hold_full {
+            hold_full = Some(why);
         } else {
-            pick_up(client, is_other_ore_piece, &mut missed, ctx).await?
-        };
-        if !effective_yields.is_empty() && picked.hold_full.is_none() {
-            let extra = pick_up(client, is_other_ore_piece, &mut missed, ctx).await?;
-            picked.pieces += extra.pieces;
-            picked.hold_full = extra.hold_full;
+            let mut picked = if !effective_yields.is_empty() {
+                pick_up(client, is_wanted_piece, &mut missed, ctx).await?
+            } else {
+                pick_up(client, is_other_ore_piece, &mut missed, ctx).await?
+            };
+            if !effective_yields.is_empty() && picked.hold_full.is_none() {
+                let extra = pick_up(client, is_other_ore_piece, &mut missed, ctx).await?;
+                picked.pieces += extra.pieces;
+                picked.hold_full = extra.hold_full;
+            }
+            post_pieces = picked.pieces;
+            hold_full = picked.hold_full;
         }
-        haul.pieces_taken += picked.pieces;
-        hold_full = picked.hold_full;
+        let cut_pieces = cut.pieces_taken + post_pieces;
+        haul.pieces_taken += cut_pieces;
         let after_cut = client.call("list_cargo", json!({})).await.ok();
         if let Some(cargo) = &after_cut {
             let mut cut_vol_m3 = 0.0_f64;
@@ -1413,7 +1436,8 @@ pub async fn execute_harvest(
                     "beam_hit": cut.hit,
                     "waited_s": cut.waited_s,
                     "used_up": cut.used_up,
-                    "pieces_taken": picked.pieces,
+                    "pieces_taken": cut_pieces,
+                    "pieces_taken_while_cutting": cut.pieces_taken,
                     "pieces_missed": cut_missed,
                     "hold_full": hold_full,
                 }),
@@ -1425,10 +1449,10 @@ pub async fn execute_harvest(
                 .map(|cargo| cargo_yield_worth(cargo, &effective_yields))
                 .unwrap_or(before)
         } else {
-            before + picked.pieces as f64
+            before + cut_pieces as f64
         };
         gained = (now_worth - before).max(0.0);
-        if is_debris(&target_obj) || picked.pieces == 0 {
+        if is_debris(&target_obj) || cut_pieces == 0 {
             haul.spent.insert(ball_id.clone());
         }
         if gained <= 0.0 {
@@ -1469,7 +1493,7 @@ pub async fn execute_harvest(
                     dropped_other_ore.push(name.clone());
                 }
             }
-            if picked.pieces == 0 || !other_dropped.is_empty() {
+            if cut_pieces == 0 || !other_dropped.is_empty() {
                 last_cut_why = Some(if !other_dropped.is_empty() {
                     format!(
                         "dropped other ore: {} (not in yields {})",

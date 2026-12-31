@@ -47,12 +47,25 @@ impl Patience {
         names: &[&str],
         wait: Duration,
     ) -> bool {
+        self.wait_event(client, names, wait).await.is_some()
+    }
+
+    /// Like [`wait`](Self::wait), returning `Some(event)` while patience remains and `None` once it runs out.
+    pub async fn wait_event(
+        &mut self,
+        client: &mut impl GhostClient,
+        names: &[&str],
+        wait: Duration,
+    ) -> Option<Option<serde_json::Value>> {
         let more = self.polls > 0 || !self.time.is_zero();
-        if more {
-            let waited = wait_for(client, names, wait).await;
-            self.spend(waited);
+        if !more {
+            return None;
         }
-        more
+        let started = Instant::now();
+        let event = client.wait_event(names, wait).await.ok().flatten();
+        let waited = if event.is_some() { started.elapsed().min(wait) } else { wait };
+        self.spend(waited);
+        Some(event)
     }
 
     /// The same for a caller that does the waiting itself.

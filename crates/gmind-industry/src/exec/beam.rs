@@ -5,19 +5,21 @@
 pub use gmind_spec::run_options::{Faces, Rock};
 
 use crate::exec::ExecContext;
+use crate::exec::dock::is_full_hold_error;
 use crate::exec::escape::{Interrupted, break_off};
 use crate::exec::gate::{check_signals, check_step_snapshot};
 use crate::exec::harvest::tell_parked_from_moving;
 use crate::exec::pace::{Patience, SOON, up_to, wait_for};
+use crate::resolve::count_cargo_qty;
 use crate::safety::{
     SafetySnapshot, certify_aim_mining_live, certify_start_mining_live,
     ensure_certified, near_the_beam,
 };
 use anyhow::{Context, Result, anyhow, bail};
-use ghost_world::shapes::{Vec3, add, norm, sub};
+use ghost_world::shapes::{Vec3, add, norm, parse_id_string, sub};
 use gmind_client::{GhostClient, MAX_BATCH_CALLS};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -39,6 +41,34 @@ const RETRY_COOLDOWN: Duration = Duration::from_secs(2);
 const RETRY_HEAT_OR_CAP: Duration = Duration::from_secs(5);
 /// Minimum capacitor fraction required before relighting dark extra lasers during a multi-laser cut.
 const MIN_RELIGHT_CAP_RATIO: f64 = 0.25;
+/// Maximum distance (m) for reeling loose ore while beams stay lit without moving the ship.
+const LIVE_TAKE_REACH_M: f64 = 2_400.0;
+/// Maximum time to wait on one in-flight `take` reel before treating it as stuck.
+const LIVE_REEL_TIMEOUT: Duration = Duration::from_secs(25);
+/// Grace period after a reeled piece leaves space for `list_cargo` to reflect the gained units.
+const LIVE_CARGO_SETTLE: Duration = Duration::from_secs(2);
+/// Poll intervals used when finishing an in-flight reel after the beams stop.
+const FINISH_REEL_LOOK: Duration = Duration::from_millis(500);
+const FINISH_REEL_LOOKS: usize = 50;
+const FINISH_SETTLE_LOOK: Duration = Duration::from_millis(250);
+const FINISH_SETTLE_LOOKS: usize = 6;
+
+/// Ore filter and missed-piece state shared between `harvest` and `beam::cut_many_with_pickup`
+/// so freed loose pieces within reach are reeled in while the mining beams stay lit.
+pub struct LivePickup<'a> {
+    pub yields: &'a BTreeMap<String, f64>,
+    pub missed: &'a mut BTreeMap<String, String>,
+}
+
+/// One in-flight `take` reel running while the beams stay lit (only one at a time so a second
+/// `take` never cancels the first).
+struct ActiveReel {
+    ball_id: String,
+    type_name: String,
+    before_qty: f64,
+    started: Instant,
+    gone_since: Option<Instant>,
+}
 
 /// How a cut went.
 #[derive(Debug, Default)]
@@ -55,6 +85,10 @@ pub struct Cut {
     pub blocked_by: Option<String>,
     /// How many distinct lasers lit at least once during this cut.
     pub lasers_fired: usize,
+    /// How many loose pieces came aboard during the cut (or when finishing its in-flight reel).
+    pub pieces_taken: usize,
+    /// Full-hold message if cargo filled during an in-cut pickup.
+    pub hold_full: Option<String>,
 }
 
 /// Summary of one `get_beam_state` poll across all currently lit lasers.
@@ -159,6 +193,22 @@ pub async fn cut_many(
     snap: &SafetySnapshot,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Cut> {
+    cut_many_with_pickup(client, lasers, ball_id, rock, length, snap, None, ctx).await
+}
+
+/// Like [`cut_many`], and when `pickup` is `Some`, reels in freed loose ore pieces within 2.4 km
+/// one at a time while the beams stay lit.
+#[allow(clippy::too_many_arguments)]
+pub async fn cut_many_with_pickup(
+    client: &mut impl GhostClient,
+    lasers: &[Value],
+    ball_id: &str,
+    rock: Option<Rock>,
+    length: Duration,
+    snap: &SafetySnapshot,
+    mut pickup: Option<&mut LivePickup<'_>>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Cut> {
     if lasers.is_empty() {
         bail!("no cutting laser selected");
     }
@@ -190,19 +240,30 @@ pub async fn cut_many(
         let start = certify_start_mining_live(client, &beam.snap, ball_id, beam.target(aim), zones).await;
         ensure_certified("harvest", start)?;
         match beam.turn_on(client, ctx).await {
-            Ok(true) => match beam.hold(client, length, ctx).await {
-                Ok(held) => {
-                    if let Err(err) = beam.stop_all_normal(client, ctx).await {
+            Ok(true) => {
+                let mut active_reel: Option<ActiveReel> = None;
+                match beam
+                    .hold(client, length, pickup.as_deref_mut(), &mut active_reel, ctx)
+                    .await
+                {
+                    Ok(held) => {
+                        if let Err(err) = beam.stop_all_normal(client, ctx).await {
+                            beam.stop_or_defer_for_escape(client, ctx, err.is::<Interrupted>()).await;
+                            return Err(err);
+                        }
+                        cut = held;
+                        if cut.hold_full.is_none()
+                            && let (Some(reel), Some(pick)) = (active_reel, pickup)
+                        {
+                            finish_active_reel(client, reel, pick, &mut cut, ctx).await?;
+                        }
+                    }
+                    Err(err) => {
                         beam.stop_or_defer_for_escape(client, ctx, err.is::<Interrupted>()).await;
                         return Err(err);
                     }
-                    cut = held;
                 }
-                Err(err) => {
-                    beam.stop_or_defer_for_escape(client, ctx, err.is::<Interrupted>()).await;
-                    return Err(err);
-                }
-            },
+            }
             Ok(false) => {
                 cut.used_up = true;
             }
@@ -219,6 +280,85 @@ pub async fn cut_many(
         lasers_fired,
         ..cut
     })
+}
+
+async fn handle_full_hold_prompt(client: &mut impl GhostClient, event: Option<&Value>) -> Option<String> {
+    let event = event?;
+    if event["event"].as_str() != Some("prompt_opened") {
+        return None;
+    }
+    let payload = &event["payload"];
+    let id = payload["prompt_id"].as_str().unwrap_or("");
+    if !is_full_hold_error(id) {
+        return None;
+    }
+    let text = payload["text"].as_str().unwrap_or("");
+    let _ = client.call("answer_prompt", json!({"prompt_id": id, "option": "ok"})).await;
+    Some(format!("{id}: {text}"))
+}
+
+/// Waits for an already-in-flight `take` reel to finish after the beams stop, without sending a
+/// second `take` that would cancel it.
+async fn finish_active_reel(
+    client: &mut impl GhostClient,
+    reel: ActiveReel,
+    pickup: &mut LivePickup<'_>,
+    cut: &mut Cut,
+    ctx: &mut ExecContext<'_>,
+) -> Result<()> {
+    let look = up_to(FINISH_REEL_LOOK, ctx.options.poll_interval);
+    let mut patience = Patience::new(FINISH_REEL_LOOKS, look);
+    let settle_look = up_to(FINISH_SETTLE_LOOK, ctx.options.poll_interval);
+    let mut gone_since: Option<Patience> =
+        reel.gone_since.map(|_| Patience::new(FINISH_SETTLE_LOOKS, settle_look));
+    loop {
+        let step = if gone_since.is_some() { settle_look } else { look };
+        let news = ctx
+            .watch(client, &["prompt_opened"], step, "finishing in-cut reel")
+            .await?;
+        if let Some(full) = handle_full_hold_prompt(client, news.as_ref()).await {
+            cut.hold_full = Some(full);
+            return Ok(());
+        }
+        let is_gone = if gone_since.is_some() {
+            true
+        } else {
+            match client.call("get_direction", json!({"ball_id": reel.ball_id})).await {
+                Ok(_) => false,
+                Err(err) if err.to_string().contains("No object") => true,
+                Err(err) => return Err(err),
+            }
+        };
+        let units = (count_cargo_qty(client, &reel.type_name).await? - reel.before_qty).max(0.0);
+        if is_gone {
+            if units > 0.0 {
+                cut.pieces_taken += 1;
+                return Ok(());
+            }
+            let settle = gone_since.get_or_insert_with(|| Patience::new(FINISH_SETTLE_LOOKS, settle_look));
+            if settle.lasts(settle_look) {
+                continue;
+            }
+            pickup.missed.insert(
+                reel.ball_id,
+                "it was gone, and the hold had gained nothing".to_owned(),
+            );
+            return Ok(());
+        }
+        if patience.lasts(look) {
+            continue;
+        }
+        if units > 0.0 {
+            cut.pieces_taken += 1;
+            pickup.missed.insert(
+                reel.ball_id,
+                "not enough cargo room for the rest of it".to_owned(),
+            );
+        } else {
+            pickup.missed.insert(reel.ball_id, "it did not come".to_owned());
+        }
+        return Ok(());
+    }
 }
 
 impl Beam<'_> {
@@ -323,6 +463,8 @@ impl Beam<'_> {
         &mut self,
         client: &mut impl GhostClient,
         length: Duration,
+        mut pickup: Option<&mut LivePickup<'_>>,
+        active_reel: &mut Option<ActiveReel>,
         ctx: &mut ExecContext<'_>,
     ) -> Result<Cut> {
         let options = ctx.options;
@@ -335,8 +477,16 @@ impl Beam<'_> {
         loop {
             let ends = length + searched + self.paused;
             let left = ends.saturating_sub(started.elapsed());
-            let events = ["beam_failed", "beam_hit_changed", "module_empty"];
-            if !patience.wait(client, &events, left.min(poll)).await || started.elapsed() >= ends {
+            let events = ["beam_failed", "beam_hit_changed", "module_empty", "prompt_opened"];
+            let Some(event) = patience.wait_event(client, &events, left.min(poll)).await else {
+                break;
+            };
+            if let Some(full) = handle_full_hold_prompt(client, event.as_ref()).await {
+                cut.hold_full = Some(full);
+                *active_reel = None;
+                break;
+            }
+            if started.elapsed() >= ends {
                 break;
             }
             let look = self.look(client, None, ctx).await?;
@@ -354,6 +504,11 @@ impl Beam<'_> {
             }
             if !look.all_miss {
                 cut.hit |= look.any_hitting;
+                if let Some(pick) = pickup.as_deref_mut()
+                    && !self.step_live_pickup(client, pick, active_reel, &mut cut).await?
+                {
+                    break;
+                }
                 continue;
             }
             // Among crumbs the search takes longer than the cutting.
@@ -371,6 +526,121 @@ impl Beam<'_> {
         cut.seconds = started.elapsed().saturating_sub(self.paused).as_secs_f64();
         cut.moves = self.moves;
         Ok(cut)
+    }
+
+    /// Advances one non-blocking pickup tick while the beams stay lit: tracks an in-flight `take`
+    /// reel without cancelling it, counts arrived pieces, and starts the next wanted loose piece
+    /// within 2.4 km. Returns `Ok(false)` if the hold filled and cutting should stop.
+    async fn step_live_pickup(
+        &self,
+        client: &mut impl GhostClient,
+        pickup: &mut LivePickup<'_>,
+        active_reel: &mut Option<ActiveReel>,
+        cut: &mut Cut,
+    ) -> Result<bool> {
+        let Ok(nearby) = client
+            .call("list_nearby", json!({"distance": LIVE_TAKE_REACH_M + 50.0, "skip_category_ids": [2]}))
+            .await
+        else {
+            return Ok(true);
+        };
+        let objects = nearby["objects"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+
+        if let Some(reel) = active_reel.as_mut() {
+            let still_outside = objects
+                .iter()
+                .any(|o| parse_id_string(&o["ball_id"]).as_deref() == Some(reel.ball_id.as_str()));
+            if still_outside {
+                if reel.started.elapsed() < LIVE_REEL_TIMEOUT {
+                    return Ok(true);
+                }
+                let qty = count_cargo_qty(client, &reel.type_name).await.unwrap_or(reel.before_qty);
+                let units = (qty - reel.before_qty).max(0.0);
+                if units > 0.0 {
+                    cut.pieces_taken += 1;
+                    pickup.missed.insert(
+                        reel.ball_id.clone(),
+                        "not enough cargo room for the rest of it".to_owned(),
+                    );
+                } else {
+                    pickup.missed.insert(reel.ball_id.clone(), "it did not come".to_owned());
+                }
+                *active_reel = None;
+            } else {
+                let qty = count_cargo_qty(client, &reel.type_name).await.unwrap_or(reel.before_qty);
+                let units = (qty - reel.before_qty).max(0.0);
+                if units > 0.0 {
+                    cut.pieces_taken += 1;
+                    *active_reel = None;
+                } else {
+                    let since = *reel.gone_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() < LIVE_CARGO_SETTLE {
+                        return Ok(true);
+                    }
+                    pickup.missed.insert(
+                        reel.ball_id.clone(),
+                        "it was gone, and the hold had gained nothing".to_owned(),
+                    );
+                    *active_reel = None;
+                }
+            }
+        }
+
+        if active_reel.is_none() {
+            let mut best: Option<(u8, f64, f64, String, String)> = None;
+            for object in objects {
+                let Some(id) = parse_id_string(&object["ball_id"]) else {
+                    continue;
+                };
+                if id == self.ball_id || pickup.missed.contains_key(&id) {
+                    continue;
+                }
+                let dist = object["distance"].as_f64().unwrap_or(f64::INFINITY);
+                if dist > LIVE_TAKE_REACH_M {
+                    continue;
+                }
+                let Some(name) = object["type_name"].as_str() else {
+                    continue;
+                };
+                let (rank, worth) = if let Some(&w) = pickup.yields.get(name) {
+                    (0u8, w)
+                } else if ghost_world::chemistry::is_known_regolith(name) {
+                    (1u8, 0.0)
+                } else {
+                    continue;
+                };
+                let better = best.as_ref().is_none_or(|cur| {
+                    rank < cur.0
+                        || (rank == cur.0 && (worth > cur.1 || (worth == cur.1 && dist < cur.2)))
+                });
+                if better {
+                    best = Some((rank, worth, dist, id, name.to_owned()));
+                }
+            }
+            if let Some((_, _, _, piece_id, type_name)) = best {
+                let before_qty = count_cargo_qty(client, &type_name).await.unwrap_or(0.0);
+                match client.call("take", json!({"ball_id": &piece_id})).await {
+                    Ok(_) => {
+                        *active_reel = Some(ActiveReel {
+                            ball_id: piece_id,
+                            type_name,
+                            before_qty,
+                            started: Instant::now(),
+                            gone_since: None,
+                        });
+                    }
+                    Err(err) => {
+                        let why = format!("{err:#}");
+                        if is_full_hold_error(&why) {
+                            cut.hold_full = Some(why);
+                            return Ok(false);
+                        }
+                        pickup.missed.insert(piece_id, why);
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Waits until no ship is near the line of the beam, which is off. False when one stays there.

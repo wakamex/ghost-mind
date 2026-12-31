@@ -859,6 +859,9 @@ pub struct LeapGame {
     /// The piece on the harpoon, and since when. Every one that was, in order.
     reel: Option<(String, f64)>,
     pub taken: Vec<String>,
+    /// Pieces taken while at least one mining beam was lit, and pieces that arrived in cargo while lit.
+    pub taken_while_lit: Vec<String>,
+    pub reeled_while_lit: Vec<String>,
     /// Units of ore aboard, and how many more fit in.
     pub aboard: f64,
     pub ore_room: f64,
@@ -1314,6 +1317,8 @@ impl LeapGame {
             broken_off: 0,
             reel: None,
             taken: Vec::new(),
+            taken_while_lit: Vec::new(),
+            reeled_while_lit: Vec::new(),
             aboard: 0.0,
             ore_room: f64::INFINITY,
             full_box: false,
@@ -2216,6 +2221,9 @@ impl LeapGame {
         piece.1 -= units;
         self.aboard += units;
         self.ore_room -= units;
+        if units > 0.0 && !self.beams.is_empty() {
+            self.reeled_while_lit.push(id.to_owned());
+        }
         if units <= 0.0 && id != THEIRS {
             self.full_box = true;
             self.events.push("prompt_opened");
@@ -3292,6 +3300,9 @@ impl LeapGame {
                     return Some(Err(anyhow!(GameError::new(-32000, "game_error", "too_far"))));
                 }
                 self.taken.push(id.to_owned());
+                if !self.beams.is_empty() {
+                    self.taken_while_lit.push(id.to_owned());
+                }
                 self.reel = Some((id.to_owned(), self.time_s));
                 json!({"issued": true})
             }
