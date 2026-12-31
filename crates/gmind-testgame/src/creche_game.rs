@@ -451,6 +451,8 @@ pub struct CrecheGame {
     pub short_flights: usize,
     /// How many of the next dockings the magnet lets go of again, so that the ship drifts off.
     pub lets_go: usize,
+    /// Whether a flight that is still on when the ship begins to dock cancels the docking as it ends.
+    pub flight_cancels_docking: bool,
     /// How long the magnet still pulls after the way in counts as captured.
     pub pulls_s: f64,
     /// Whether the game calls a flight to a port over as soon as that is in reach.
@@ -471,6 +473,8 @@ pub struct CrecheGame {
     docked: Option<(usize, f64)>,
     /// Whether the magnet lets go of the ship on this way in.
     slips: bool,
+    /// Whether a flight is on.
+    flies: bool,
     /// How the last way in ended.
     ended: Value,
     undocked_s: f64,
@@ -496,6 +500,7 @@ impl CrecheGame {
             taken: Vec::new(),
             short_flights: 0,
             lets_go: 0,
+            flight_cancels_docking: false,
             pulls_s: 0.0,
             stops_in_reach: false,
             extra_dock_lane: false,
@@ -507,6 +512,7 @@ impl CrecheGame {
             way_in: None,
             docked: None,
             slips: false,
+            flies: false,
             ended: Value::Null,
             undocked_s: f64::NEG_INFINITY,
         }
@@ -662,6 +668,11 @@ impl CrecheGame {
                 self.lets_go = self.lets_go.saturating_sub(1);
                 let closes = !self.slips && away_m <= CLOSES_FROM_M && (self.docks[dock].closes)(pair);
                 self.way_in = Some((dock, now_s, closes));
+                if std::mem::take(&mut self.flies) && self.flight_cancels_docking {
+                    self.way_in = None;
+                    self.ended = json!({"ended": true, "gap": 50.0, "state": "cancelled", "tilt_degrees": 2.0});
+                    return Ok(json!({"ball_id": args["ball_id"], "issued": true, "pending": true}));
+                }
                 if self.docks[dock].lane != "connect" {
                     self.ship.news.push((now_s + DOCKED_S, "dock_changed"));
                 }
@@ -737,6 +748,7 @@ impl GhostClient for CrecheGame {
 
     async fn call(&mut self, command: &str, mut arguments: Value) -> Result<Value> {
         self.settle();
+        self.flies = command == "fly_to" || self.flies && command != "stop";
         if command == "fly_to" {
             assert!(self.way_in.is_none(), "flew off in docking mode");
             if self.is_docked() {

@@ -921,6 +921,20 @@ mod dock_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_docking_that_the_flight_before_it_cancels_is_ordered_again_at_the_same_ports() {
+        // For a merge at the only free connector, and at a quay.
+        for (lane, connect) in [("connect", true), ("quay", false)] {
+            let mut game = ship_at_a_dock(100.0, Dock { lane, ..quay(|_| true) });
+            game.flight_cancels_docking = true;
+            let opts = RunOptions::default();
+            let docking = dock_at(&mut game, "dock-1", connect, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+            assert_eq!((docking, game.is_docked()), (Ok(()), true), "{lane}");
+            assert_eq!((game.asked.len(), game.ship.flown_from.len()), (2, 1), "{lane}: one flight, the same order twice");
+            assert_eq!(game.asked[0].1, game.asked[1].1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_ship_that_the_magnet_still_draws_in_is_waited_for() {
         let mut game = ship_at_a_dock(100.0, quay(|_| true));
         game.pulls_s = 3.0;

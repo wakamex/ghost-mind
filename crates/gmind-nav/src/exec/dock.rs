@@ -1321,12 +1321,12 @@ pub async fn dock_at(
                     "target_port": target_port,
                 });
                 asked += 1;
-                match client.call("dock", pair_order).await {
+                match client.call("dock", pair_order.clone()).await {
                     Ok(chosen) => {
                         let ended = if is_docking_module(&ports, &chosen) {
                             Ok(Err("the game chose a Docking Module, where nothing can be merged".into()))
                         } else {
-                            docking_ended(client, ctx).await
+                            docking_ended(client, pair_order, ctx).await
                         };
                         if let Ok(Ok(())) = ended {
                             return ended;
@@ -1386,11 +1386,11 @@ pub async fn dock_at(
             order["target_port"] = target_port;
         }
         asked += 1;
-        let ended = match client.call("dock", order).await {
+        let ended = match client.call("dock", order.clone()).await {
             Ok(chosen) if connect && is_docking_module(&ports, &chosen) => {
                 Ok(Err("the game chose a Docking Module, where nothing can be merged".into()))
             }
-            Ok(_) => docking_ended(client, ctx).await,
+            Ok(_) => docking_ended(client, order, ctx).await,
             Err(err) if again(&err.to_string()) => Ok(Err(err.to_string())),
             Err(err) => return Ok(Err(err.to_string())),
         };
@@ -1404,10 +1404,22 @@ pub async fn dock_at(
     Ok(docking)
 }
 
-async fn docking_ended(
-    client: &mut impl GhostClient,
-    ctx: &mut ExecContext<'_>,
-) -> Result<Docking> {
+/// Waits until the docking that `order` began has ended. The flight up to the port can still be on when the ship
+/// begins to dock, and as it ends it cancels the docking. The ports are not at fault then, so the same order goes out
+/// once more.
+async fn docking_ended(client: &mut impl GhostClient, order: Value, ctx: &mut ExecContext<'_>) -> Result<Docking> {
+    let docking = way_in_ended(client, ctx).await?;
+    if !docking.as_ref().is_err_and(|why| why.ends_with(": cancelled")) {
+        return Ok(docking);
+    }
+    let _ = client.call("cancel_docking", json!({})).await;
+    match client.call("dock", order).await {
+        Ok(_) => way_in_ended(client, ctx).await,
+        Err(err) => Ok(Err(err.to_string())),
+    }
+}
+
+async fn way_in_ended(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<Docking> {
     let poll = ctx.options.poll_interval;
     let mut patience = Patience::new(60, poll);
     while patience.wait(client, &["dock_changed"], DOCK_LOOK.min(poll)).await {
