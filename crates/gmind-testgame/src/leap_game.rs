@@ -691,6 +691,8 @@ pub struct LeapGame {
     /// `engaged_s + release_reply_s = PUSH_BESIDE_S`), or follows any custom `order_s` set by a test.
     pub release_reply_s: Option<f64>,
     pub capacitor_mj: f64,
+    /// Maximum capacitor capacity reported by `get_vitals` and used to clamp recharge (default 250 MJ).
+    pub capacitor_capacity_mj: f64,
     /// Capacitor drain while Leaping (MW); defaults to `DEFAULT_LEAP_CAP_DRAIN_MW` (2.0 MW) for 1 online Leap.
     pub leap_drain_mw: f64,
     /// What the generator gives, in MW.
@@ -1079,6 +1081,8 @@ pub struct LeapGame {
     wire: Wire,
     /// Whether the ship has no online Cast Vector Controller (`get_cast_quote` and `cast_plot` refuse).
     pub no_cast_drive: bool,
+    /// Optional distance-proportional landing spread (m per Gm of cast distance) reported by `get_cast_quote`.
+    pub spread_per_gm_m: Option<f64>,
     /// The clock at `time_s`.
     clock: Instant,
 }
@@ -1234,6 +1238,7 @@ impl LeapGame {
             release_at_s: None,
             release_reply_s: None,
             capacitor_mj: 250.0,
+            capacitor_capacity_mj: 250.0,
             leap_drain_mw: ghost_world::leap::DEFAULT_LEAP_CAP_DRAIN_MW,
             generator_mw: 16.6,
             held: false,
@@ -1465,6 +1470,7 @@ impl LeapGame {
             last_end: Value::Null,
             wire: Wire::default(),
             no_cast_drive: false,
+            spread_per_gm_m: None,
             clock: Instant::now(),
         }
     }
@@ -1864,7 +1870,7 @@ impl LeapGame {
             "arrival": 1.0 - breaks,
             "break_chance": (breaks > 0.0).then_some(breaks),
             "break_warning": breaks > 0.1,
-            "castable": true, "cooldown_s": 0.0, "landing_spread": self.landing_spread_m.unwrap_or(8.2),
+            "castable": true, "cooldown_s": 0.0, "landing_spread": self.spread_per_gm_m.map(|per_gm| per_gm * (distance_m / 1.0e9)).or(self.landing_spread_m).unwrap_or(8.2),
             "external_k": self.landing_k.or_else(|| self.shaded().then_some(3.0)),
             "distance": distance_m, "charge_s": charge_s(distance_m),
             "fuel_kg": CAST_FUEL_KG, "fuel_held_kg": self.fuel_kg, "fuel_short": false,
@@ -2245,7 +2251,7 @@ impl LeapGame {
                 }
             }
             if !self.leaping() {
-                self.capacitor_mj = (self.capacitor_mj + 2.0 * STEP_S).min(250.0);
+                self.capacitor_mj = (self.capacitor_mj + 2.0 * STEP_S).min(self.capacitor_capacity_mj);
             }
             if by_rules.is_none() {
                 let slows = sub(push, self.velocity);
@@ -3171,7 +3177,7 @@ impl LeapGame {
                 "fuel": (self.time_s >= self.fuel_unknown_s).then_some(self.fuel_kg),
                 "fuel_capacity": self.tank_kg,
                 "hull_damage": self.hull_damage(),
-                "capacitor": self.capacitor_mj, "capacitor_capacity": 250.0, "power_output": self.generator_mw
+                "capacitor": self.capacitor_mj, "capacitor_capacity": self.capacitor_capacity_mj, "power_output": self.generator_mw
             }),
             "get_temperature" if self.shaded() => {
                 json!({"external": self.shade_k, "internal": self.ship.internal_k, "overheat_at": 500.0})

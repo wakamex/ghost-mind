@@ -45,6 +45,7 @@ struct RecordedEntry {
 struct HullSnapshot {
     polls: HashMap<String, RecordedEntry>,
     latest_trip_heat_ship: Option<RecordedEntry>,
+    observed_leap_mps: Option<f64>,
     snapshot_seq: Option<u64>,
     snapshot_ts_ms: Option<u64>,
 }
@@ -91,6 +92,7 @@ fn is_not_older_than(candidate: &RecordedEntry, reference: &RecordedEntry) -> bo
 pub struct LogSnapshotClient {
     polls: HashMap<String, RecordedEntry>,
     latest_trip_heat_ship: Option<RecordedEntry>,
+    observed_leap_mps: Option<f64>,
     missing_rpcs: BTreeSet<String>,
     pub active_hull_id: Option<String>,
     pub snapshot_seq: Option<u64>,
@@ -135,6 +137,13 @@ impl LogSnapshotClient {
                     active_hull_key = Some(hull_key.clone());
                 }
                 let bucket = hulls.entry(hull_key).or_default();
+                if name == "get_ship_state"
+                    && let Some(ms) = rec["result"]["max_speed"]
+                        .as_f64()
+                        .filter(|v| v.is_finite() && *v > 500.0)
+                {
+                    bucket.observed_leap_mps = Some(ms);
+                }
                 bucket.polls.insert(
                     name.to_owned(),
                     RecordedEntry { value: rec["result"].clone(), seq, ts_ms },
@@ -237,6 +246,7 @@ impl LogSnapshotClient {
         Ok(Self {
             polls: active.polls,
             latest_trip_heat_ship: active.latest_trip_heat_ship,
+            observed_leap_mps: active.observed_leap_mps,
             missing_rpcs: BTreeSet::new(),
             active_hull_id: chosen_hull,
             snapshot_seq: active.snapshot_seq,
@@ -619,6 +629,9 @@ pub async fn plan_from_log(
     }
 
     let mut live_params = read_leap_ship_params(&mut client, &snap).await;
+    if let Some(obs_leap) = client.observed_leap_mps.filter(|&v| v > 500.0) {
+        live_params.leap_speed_mps = obs_leap;
+    }
     if !modules_known {
         // Never fabricate online Leap/boosters when list_modules is missing for the active hull.
         live_params.has_online_leap = false;
@@ -1127,6 +1140,85 @@ pub async fn plan_from_log(
                         Err(err) => {
                             notes.push(format!("trip_heat: {err}"));
                         }
+                    }
+                    let spread_m = client
+                        .poll("get_cast_quote")
+                        .and_then(|q| {
+                            let s = q["landing_spread"]
+                                .as_f64()
+                                .filter(|v| v.is_finite() && *v >= 0.0)?;
+                            let q_dist = q["distance"].as_f64().filter(|v| v.is_finite() && *v > 0.0);
+                            let dist_ok = match (q_dist, dist_m) {
+                                (Some(qd), Some(dm)) if dm > 0.0 => (qd - dm).abs() / dm <= 0.25,
+                                _ => true,
+                            };
+                            dist_ok.then_some(s)
+                        })
+                        .unwrap_or(0.0);
+                    let mut cert_snap = snap.clone();
+                    cert_snap.solar_system_id = cursor_sys;
+                    if ps.index > 1 && cert_snap.capacitor_capacity > cert_snap.capacitor {
+                        cert_snap.capacitor = cert_snap.capacitor_capacity;
+                    }
+                    let (cast_dec, _) = cert_snap.certify_cast_with_budget(
+                        resolved_pt,
+                        spread_m,
+                        ext_k,
+                        true,
+                        u32::try_from(salves_aboard).unwrap_or(u32::MAX),
+                        &options.overlay.avoid_zones,
+                        options.atlas.as_ref(),
+                        ship_params.has_online_leap.then_some(ship_params.leap_speed_mps),
+                        Some(DEFAULT_PER_CAST_FUEL_KG),
+                        options.effective_max_shell_injuries(),
+                    );
+                    if let ghost_world::safety_filter::SafetyDecision::RejectInfeasible {
+                        ref reason,
+                        ..
+                    }
+                    | ghost_world::safety_filter::SafetyDecision::PreemptForBackup {
+                        ref reason,
+                        ..
+                    } = cast_dec
+                        && reason.contains(
+                            ghost_world::safety_filter::BLIND_ARRIVAL_CAP_SHORTFALL_PREFIX,
+                        )
+                    {
+                        let (zero_dec, _) = cert_snap.certify_cast_with_budget(
+                            resolved_pt,
+                            0.0,
+                            ext_k,
+                            true,
+                            u32::try_from(salves_aboard).unwrap_or(u32::MAX),
+                            &options.overlay.avoid_zones,
+                            options.atlas.as_ref(),
+                            ship_params.has_online_leap.then_some(ship_params.leap_speed_mps),
+                            Some(DEFAULT_PER_CAST_FUEL_KG),
+                            options.effective_max_shell_injuries(),
+                        );
+                        let can_shrink = spread_m > 10_000.0
+                            && !matches!(
+                                &zero_dec,
+                                ghost_world::safety_filter::SafetyDecision::RejectInfeasible {
+                                    reason,
+                                    ..
+                                }
+                                | ghost_world::safety_filter::SafetyDecision::PreemptForBackup {
+                                    reason,
+                                    ..
+                                } if reason.contains(
+                                    ghost_world::safety_filter::BLIND_ARRIVAL_CAP_SHORTFALL_PREFIX,
+                                )
+                            );
+                        let full = ghost_world::safety_filter::format_blind_arrival_cap_remediation(
+                            reason,
+                            can_shrink,
+                        );
+                        let msg = format!("step {} ({label}): {full}", ps.index);
+                        if refusal.is_none() {
+                            refusal = Some(full);
+                        }
+                        issues.push(msg);
                     }
                 }
                 sum_salves_needed = sum_salves_needed.saturating_add(leg_salves);
@@ -2501,6 +2593,102 @@ mod tests {
         assert!(
             custom_rep.feasible,
             "mission fuel overrides (return_casts=0, reserve=50 kg) must allow 400 kg cast: {custom_rep:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_plan_catches_blind_arrival_cast_cap_shortfall_with_remediation() {
+        let mut atlas = Atlas::default();
+        let sys = atlas.system_mut(42);
+        sys.stars = vec![[0.0, 0.0, 0.0]];
+        sys.frostline_m = Some(1.6e11); // 600 K at 10 Gm
+
+        let make_log = |spread_m: f64| {
+            [
+                // Earlier Leap poll records calibrated 2,078 m/s speed on this 10 kt hull.
+                json!({"kind": "poll", "name": "get_ship_state", "asset_id": "hull-10kt", "seq": 1, "ts_ms": 1_700_000_000_000u64, "result": {
+                    "in_space": true, "ball_id": "hull-10kt", "solar_system_id": 42,
+                    "position": [2.6e10, 0.0, 0.0], "speed": 2_078.0, "max_speed": 2_078.0
+                }}),
+                json!({"kind": "poll", "name": "get_ship_state", "asset_id": "hull-10kt", "seq": 2, "ts_ms": 1_700_000_005_000u64, "result": {
+                    "in_space": true, "ball_id": "hull-10kt", "solar_system_id": 42,
+                    "position": [2.6e10, 0.0, 0.0], "speed": 0.0, "max_speed": 77.7
+                }}),
+                json!({"kind": "poll", "name": "get_temperature", "asset_id": "hull-10kt", "seq": 3, "ts_ms": 1_700_000_005_000u64, "result": {
+                    "external": 2.7, "internal": 40.0, "overheat_at": 500.0
+                }}),
+                json!({"kind": "poll", "name": "get_shell_status", "asset_id": "hull-10kt", "seq": 4, "ts_ms": 1_700_000_005_000u64, "result": {
+                    "shell_points": 0.0, "shell_points_cap": 100.0
+                }}),
+                json!({"kind": "poll", "name": "get_vitals", "asset_id": "hull-10kt", "seq": 5, "ts_ms": 1_700_000_005_000u64, "result": {
+                    "hull_hp": 5000.0, "hull_damage": 0.0, "capacitor": 497.0, "capacitor_capacity": 497.0, "fuel": 900.0
+                }}),
+                json!({"kind": "poll", "name": "list_modules", "asset_id": "hull-10kt", "seq": 6, "ts_ms": 1_700_000_005_000u64, "result": {
+                    "modules": [
+                        {"module_id": 102, "type_name": "Leap", "online": true},
+                        {"module_id": 103, "type_name": "Leap Booster", "online": true},
+                        {"module_id": 107, "type_name": "Torchlighter", "online": true},
+                        {"module_id": 108, "type_name": "Cast Torch", "online": true}
+                    ]
+                }}),
+                json!({"kind": "poll", "name": "list_cargo", "asset_id": "hull-10kt", "seq": 7, "ts_ms": 1_700_000_005_000u64, "result": {
+                    "items": [{"item_id": 1, "type_name": "Thermal Salve", "quantity": 30.0}]
+                }}),
+                json!({"kind": "poll", "name": "get_cast_quote", "asset_id": "hull-10kt", "seq": 8, "ts_ms": 1_700_000_005_000u64, "result": {
+                    "castable": true, "arrival": 1.0, "distance": 1.6e10, "landing_spread": spread_m, "fuel_kg": 165.0
+                }}),
+            ]
+            .into_iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+        };
+
+        let mission = mission_from_steps(
+            "hot_cast",
+            json!([{"do": "cast", "point": [1.0e10, 0.0, 0.0]}]),
+        );
+        let opts = RunOptions {
+            atlas: Some(atlas),
+            ..RunOptions::default()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let bad_log = dir.path().join("bad_spread.ndjson");
+        std::fs::write(&bad_log, make_log(487_000.0)).unwrap();
+        let ok_log = dir.path().join("ok_spread.ndjson");
+        std::fs::write(&ok_log, make_log(200_000.0)).unwrap();
+
+        // 1. 487 km spread -> 687 km blind arrival exceeds 497 MJ even at calibrated 2,078 m/s.
+        let bad_rep = plan_from_log(&bad_log, &mission, &opts)
+            .await
+            .unwrap();
+        assert!(!bad_rep.feasible, "487 km spread must be infeasible offline: {bad_rep:?}");
+        assert!(
+            bad_rep.issues.iter().any(|i| {
+                i.contains("blind-arrival cast cap shortfall") && i.contains("remediation:")
+            }),
+            "offline_plan must report blind-arrival shortfall with remediation: {:?}",
+            bad_rep.issues
+        );
+        assert!(
+            bad_rep.legs[0]
+                .trip_heat_refusal
+                .as_deref()
+                .is_some_and(|r| r.contains("blind-arrival cast cap shortfall")),
+            "{:?}",
+            bad_rep.legs[0]
+        );
+
+        // 2. 200 km spread -> 400 km blind arrival fails at 1,000 m/s heuristic but passes using
+        //    the calibrated 2,078 m/s Leap speed recorded in the ship log.
+        let ok_rep = plan_from_log(&ok_log, &mission, &opts)
+            .await
+            .unwrap();
+        assert!(
+            !ok_rep.issues.iter().any(|i| i.contains("blind-arrival cast cap shortfall")),
+            "200 km spread with calibrated 2,078 m/s must pass blind-arrival cap check: {:?}",
+            ok_rep.issues
         );
     }
 }

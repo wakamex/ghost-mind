@@ -30,7 +30,7 @@ use crate::resolve::{add, count_cargo_qty, norm, normalize_gate_name, parse_vec3
 use crate::runner::{POINT_GAP_M, RunOptions, on_heap};
 use crate::safety::{
     SafetyLimits, SafetySnapshot, count_with, ensure_certified,
-    read_safety_snapshot,
+    read_safety_snapshot, resolve_cast_leap_speed_mps,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use ghost_world::cast::{
@@ -39,7 +39,10 @@ use ghost_world::cast::{
     parse_cast_status,
 };
 use ghost_world::leap::{LeapShipParams, simulate_leap_leg};
-use ghost_world::safety_filter::{ChainState, EXTREME_HEAT_EXTERNAL_K, SafetyCalibration, WorldState};
+use ghost_world::safety_filter::{
+    BLIND_ARRIVAL_CAP_SHORTFALL_PREFIX, ChainState, EXTREME_HEAT_EXTERNAL_K, SafetyCalibration,
+    SafetyDecision, WorldState, format_blind_arrival_cap_remediation,
+};
 use ghost_world::shapes::{Vec3, cross, dot, normalize, parse_id_string};
 use ghost_world::wire::parse_abilities;
 use gmind_client::GhostClient;
@@ -936,12 +939,7 @@ async fn execute_cast_depth(
         }
     }
     let fitted_leap_mps = if dest_k >= snap.overheat_at_k {
-        client
-            .call("list_modules", json!({}))
-            .await
-            .ok()
-            .map(|m| ghost_world::wire::parse_fitted_modules(&m).estimated_leap_speed_mps)
-            .filter(|&v| v > 0.0)
+        resolve_cast_leap_speed_mps(client, &snap).await
     } else {
         None
     };
@@ -966,7 +964,7 @@ async fn execute_cast_depth(
             json!({
                 "source": "cast_commit",
                 "destination": label,
-                "reachable": matches!(cast_dec, ghost_world::safety_filter::SafetyDecision::Allow { .. }),
+                "reachable": matches!(cast_dec, SafetyDecision::Allow { .. }),
                 "peak_internal_k": cast_forecast.peak_internal_k.round(),
                 "peak_grace": (cast_forecast.peak_heat_grace * 100.0).round() / 100.0,
                 "initial_shell_points": (snap.shell_points * 10.0).round() / 10.0,
@@ -974,6 +972,74 @@ async fn execute_cast_depth(
                 "max_shell_injuries": options.max_shell_injuries,
                 "survives": cast_forecast.survives,
             }),
+        );
+    }
+    if let SafetyDecision::RejectInfeasible { ref reason, .. }
+    | SafetyDecision::PreemptForBackup { ref reason, .. } = cast_dec
+        && reason.contains(BLIND_ARRIVAL_CAP_SHORTFALL_PREFIX)
+    {
+        let (zero_spread_dec, _) = snap.certify_cast_with_budget(
+            arrival_pos,
+            0.0,
+            dest_k,
+            dest_k_known,
+            salves,
+            options.effective_avoid_zones(),
+            options.atlas.as_ref(),
+            fitted_leap_mps,
+            quote_fuel_kg,
+            options.effective_max_shell_injuries(),
+        );
+        let zero_spread_shortfall = matches!(
+            &zero_spread_dec,
+            SafetyDecision::RejectInfeasible { reason, .. }
+            | SafetyDecision::PreemptForBackup { reason, .. }
+                if reason.contains(BLIND_ARRIVAL_CAP_SHORTFALL_PREFIX)
+        );
+        let cap_split_max_depth = max_split_depth.max(2);
+        if !zero_spread_shortfall
+            && spread > 10_000.0
+            && split_depth < cap_split_max_depth
+            && let Some(to) = dest_pos.or(arrival_pos)
+        {
+            match on_heap(|| {
+                execute_split_hot_cap_hop(
+                    client,
+                    here,
+                    to,
+                    gate_to,
+                    target_id,
+                    &label,
+                    spread,
+                    quote_fuel_kg,
+                    quote["fuel_held_kg"].as_f64(),
+                    &snap,
+                    &thermal,
+                    salves,
+                    fitted_leap_mps,
+                    do_refuel,
+                    baseline_hull_damage,
+                    options,
+                    split_depth,
+                    going_home,
+                    cap_split_max_depth,
+                )
+            })
+            .await
+            {
+                Ok(done) => return Ok(done),
+                Err(split_err) if split_err.is::<Interrupted>() => return Err(split_err),
+                Err(split_err) => {
+                    bail!(
+                        "cast rejected by ghost-world safety certifier: {} ({split_err:#})",
+                        format_blind_arrival_cap_remediation(reason, true)
+                    );
+                }
+            }
+        }
+        bail!(
+            "cast rejected by ghost-world safety certifier: {}",
+            format_blind_arrival_cap_remediation(reason, !zero_spread_shortfall)
         );
     }
     ensure_certified("cast", cast_dec)?;
@@ -1934,6 +2000,208 @@ async fn execute_split_point_hop(
             anyhow::anyhow!(msg)
         }
     })?;
+    let legs = leg1["legs"].as_u64().unwrap_or(1) + leg2["legs"].as_u64().unwrap_or(1);
+    Ok(json!({
+        "destination": label,
+        "arrival": leg2["arrival"],
+        "landing_spread_m": leg2["landing_spread_m"],
+        "short_m": leg2["short_m"],
+        "split": true,
+        "dogleg": is_dogleg,
+        "legs": legs,
+    }))
+}
+
+/// Splits a high-spread hot cast that hit a blind-arrival capacitor shortfall into shorter hops
+/// whose smaller landing spread fits the ship's capacitor budget.
+#[allow(clippy::too_many_arguments)]
+async fn execute_split_hot_cap_hop(
+    client: &mut impl GhostClient,
+    here: Vec3,
+    to: Vec3,
+    final_gate_to: Option<&str>,
+    final_target_id: Option<u64>,
+    label: &str,
+    orig_spread_m: f64,
+    orig_fuel_kg: Option<f64>,
+    orig_held_fuel_kg: Option<f64>,
+    snap: &SafetySnapshot,
+    thermal: &crate::exec::gate::SystemStarThermal,
+    salves: u32,
+    fitted_leap_mps: Option<f64>,
+    do_refuel: bool,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+    split_depth: u8,
+    going_home: bool,
+    max_depth: u8,
+) -> Result<Value> {
+    let way = sub(to, here);
+    let dist = norm(way);
+    let line = normalize(way).context("cannot split zero-length cast")?;
+    let mid = add(here, scale(way, 0.5));
+
+    let mut candidates: Vec<(Vec3, bool)> = Vec::new();
+    for frac in [0.5, 1.0 / 3.0, 0.25] {
+        candidates.push((add(here, scale(way, frac)), false));
+    }
+    let perp = sub(mid, scale(line, dot(mid, line)));
+    if let Some(u) = (norm(perp) > norm(mid) * 1e-6)
+        .then(|| normalize(perp))
+        .flatten()
+        .or_else(|| square_to(line))
+    {
+        let v = cross(line, u);
+        let offset_m = (dist * 0.35).min(40.0e9);
+        if offset_m >= MULTIHOP_LEAP_MIN_M {
+            for side in [u, v, scale(v, -1.0), scale(u, -1.0)] {
+                candidates.push((add(mid, scale(side, offset_m)), true));
+            }
+        }
+    }
+
+    let mut chosen: Option<(Vec3, CastQuote, bool)> = None;
+    for (via, is_dogleg) in candidates {
+        let leg1_m = norm(sub(via, here));
+        let leg2_m = norm(sub(to, via));
+        if leg1_m < HOP_MIN_M || leg2_m >= dist {
+            continue;
+        }
+        if options.check_destination(snap.solar_system_id, via).is_err() {
+            continue;
+        }
+        let Ok(q) = probe_point_hop_quote(client, here, via, false).await else {
+            continue;
+        };
+        if !q.castable || q.arrival < 0.90 || q.landing_spread_m + 1.0 >= orig_spread_m {
+            continue;
+        }
+        let via_dest_k_opt = thermal
+            .worst_case_sunlit_k(via, q.landing_spread_m)
+            .or(q.temperature_k);
+        let (via_dest_k, via_dest_k_known) = match via_dest_k_opt {
+            Some(k) => (k, true),
+            None => (snap.external_k, false),
+        };
+        let (via_dec, _) = snap.certify_cast_with_budget(
+            Some(via),
+            q.landing_spread_m,
+            via_dest_k,
+            via_dest_k_known,
+            salves,
+            options.effective_avoid_zones(),
+            options.atlas.as_ref(),
+            fitted_leap_mps,
+            q.fuel_kg.or(orig_fuel_kg),
+            options.effective_max_shell_injuries(),
+        );
+        if matches!(via_dec, SafetyDecision::Allow { .. }) {
+            chosen = Some((via, q, is_dogleg));
+            break;
+        }
+    }
+
+    let Some((via, via_parsed, is_dogleg)) = chosen else {
+        bail!(
+            "no shorter cast hop shrank spread below {:.0} km into capacitor budget",
+            orig_spread_m / 1_000.0
+        );
+    };
+
+    let leg_fuel_kg = via_parsed.fuel_kg.or(orig_fuel_kg).unwrap_or(0.0);
+    let held_fuel_kg = via_parsed.fuel_held_kg.or(orig_held_fuel_kg).or(snap.fuel);
+    if !going_home {
+        ensure_fuel_for_two_legs(label, leg_fuel_kg, held_fuel_kg, options)?;
+        if leg_fuel_kg > 0.0 && (options.overlay.fuel.bingo_enforced() || options.has_fuel_override()) {
+            let return_casts = options.effective_return_casts(
+                snap.solar_system_id,
+                Some(to),
+                final_gate_to.is_some(),
+            );
+            let live_per_cast = if leg_fuel_kg > 10.0 {
+                leg_fuel_kg
+            } else {
+                options.overlay.fuel.effective_per_cast_kg()
+            };
+            ensure_fuel_for_return(
+                client,
+                label,
+                leg_fuel_kg * 2.0,
+                live_per_cast,
+                return_casts,
+                held_fuel_kg,
+                options,
+            )
+            .await?;
+        }
+    } else if let Some(held) = held_fuel_kg
+        && leg_fuel_kg > 0.0
+        && held < leg_fuel_kg * 2.0
+    {
+        bail!(
+            "2-leg fuel cost {:.0} kg exceeds held {:.0} kg",
+            leg_fuel_kg * 2.0,
+            held
+        );
+    }
+
+    options.log_decision(
+        "cast_split_waypoint",
+        json!({
+            "reason": "blind_arrival_cap_shortfall",
+            "via": via,
+            "dogleg": is_dogleg,
+            "orig_spread_m": orig_spread_m,
+            "via_spread_m": via_parsed.landing_spread_m,
+            "split_depth": split_depth,
+        }),
+    );
+
+    let leg1 = on_heap(|| {
+        execute_cast_depth(
+            client,
+            None,
+            Some(via),
+            None,
+            false,
+            baseline_hull_damage,
+            options,
+            split_depth + 1,
+            going_home,
+            Some(max_depth),
+        )
+    })
+    .await?;
+    let leg2 = on_heap(|| {
+        if final_gate_to.is_some() || final_target_id.is_some() {
+            execute_cast_depth(
+                client,
+                final_gate_to,
+                None,
+                final_target_id,
+                do_refuel,
+                baseline_hull_damage,
+                options,
+                split_depth + 1,
+                going_home,
+                Some(max_depth),
+            )
+        } else {
+            execute_cast_depth(
+                client,
+                None,
+                Some(to),
+                None,
+                do_refuel,
+                baseline_hull_damage,
+                options,
+                split_depth + 1,
+                going_home,
+                Some(max_depth),
+            )
+        }
+    })
+    .await?;
     let legs = leg1["legs"].as_u64().unwrap_or(1) + leg2["legs"].as_u64().unwrap_or(1);
     Ok(json!({
         "destination": label,

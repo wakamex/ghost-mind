@@ -456,12 +456,7 @@ async fn ready_to_lay(
                 .unwrap_or(0.0)
                 .max(0.0) as u32;
             let fitted_leap_mps = if dest_k >= from.overheat_at_k {
-                client
-                    .call("list_modules", json!({}))
-                    .await
-                    .ok()
-                    .map(|m| ghost_world::wire::parse_fitted_modules(&m).estimated_leap_speed_mps)
-                    .filter(|&v| v > 0.0)
+                crate::safety::resolve_cast_leap_speed_mps(client, from).await
             } else {
                 None
             };

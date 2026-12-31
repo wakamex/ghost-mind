@@ -366,6 +366,33 @@ impl LeapShipParams {
         (d_accel_cruise + d_brake).max(0.0)
     }
 
+    /// Extracts an explicit Leap speed (m/s) from `get_ship_stats` JSON when present (`"Leap Speed"`,
+    /// `"Maximum Leap Velocity"`, `"Leap Velocity"`, or `"Maximum Velocity"` > 500 m/s while Leaping).
+    pub fn leap_speed_from_ship_stats_json(stats: &Value) -> Option<f64> {
+        let mut explicit_leap = None;
+        let mut max_vel = None;
+        for sec in stats.get("sections")?.as_array()? {
+            for item in sec.get("stats").and_then(Value::as_array).into_iter().flatten() {
+                let label = item.get("label").and_then(Value::as_str).unwrap_or("");
+                let val = item.get("value").and_then(Value::as_f64).filter(|v| v.is_finite());
+                match label {
+                    "Leap Speed" | "Maximum Leap Velocity" | "Leap Velocity" => {
+                        if let Some(v) = val.filter(|&v| v > 500.0) {
+                            explicit_leap = Some(v);
+                        }
+                    }
+                    "Maximum Velocity" => {
+                        if let Some(v) = val.filter(|&v| v > 500.0) {
+                            max_vel = Some(v);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        explicit_leap.or(max_vel)
+    }
+
     /// Parses live `get_ship_stats` JSON (plus known `leap_speed_mps`, `has_online_leap`,
     /// and `online_boosters`) into `LeapShipParams`.
     pub fn from_ship_stats_json(
@@ -421,10 +448,8 @@ impl LeapShipParams {
         // Ignore sublight max_speed (e.g. 77.7 m/s when Leap is off) if passed as leap_speed_mps.
         let eff_leap = if leap_speed_mps > 500.0 {
             leap_speed_mps
-        } else if observed_vel > 500.0 {
-            observed_vel
         } else {
-            2_078.0
+            Self::leap_speed_from_ship_stats_json(stats).unwrap_or(2_078.0)
         };
 
         Some(Self {

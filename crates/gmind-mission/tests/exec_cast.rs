@@ -5086,4 +5086,80 @@ mod jump_tests {
             .expect("override mission with hold fuel and do_refuel=true must top up and land both split legs");
         assert_eq!(sc_refuel.casts(), 2);
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn high_spread_hot_cast_splits_on_cap_shortfall_and_refuses_when_minimal_spread_cannot_fit() {
+        const HERE: Vec3 = [2.0e10, 0.0, 0.0];
+        const DEST: Vec3 = [2.0e10, 1.6e10, 0.0]; // 16 Gm cast, all sunlit in 560..640 K
+
+        let mut atlas = ghost_world::Atlas::default();
+        {
+            let sys = atlas.system_mut(gmind_testgame::leap_game::SYS_A);
+            sys.stars.push([0.0, 0.0, 0.0]);
+            sys.frostline_m = Some(3.6e11);
+        }
+
+        // 1. 497 MJ ship at 2,078 m/s casting 16 Gm with 30.4375 km/Gm spread (~487 km direct ->
+        //    687 km blind arrival > 497 MJ; 8 Gm midpoint -> ~243.5 km spread -> 443.5 km < 497 MJ):
+        //    execute_cast auto-splits into 2 shorter hops and lands at DEST.
+        let mut game = LeapGame::new(HERE, DEST, 40.0);
+        game.set_leap_speed(2_078.0);
+        game.fit_cast_gear();
+        game.ship.internal_k = 40.0;
+        game.rock = Some(([1.9999e10, 0.0, 0.0], 1_000.0));
+        game.landing_k = Some(565.0);
+        game.capacitor_capacity_mj = 497.0;
+        game.capacitor_mj = 497.0;
+        game.fuel_kg = 900.0;
+        game.spread_per_gm_m = Some(30_437.5);
+        game.mock.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": 901, "type_name": "Thermal Salve", "quantity": 30.0}]}),
+        );
+        let opts = RunOptions {
+            atlas: Some(atlas.clone()),
+            ..RunOptions::default()
+        };
+        let out = gmind_nav::exec::cast::execute_cast(&mut game, None, Some(DEST), None, false, 0.0, &opts)
+            .await
+            .expect("high-spread hot cast must auto-split into shorter hops that fit 497 MJ cap");
+        assert_eq!(out["split"], json!(true), "{out}");
+        assert_eq!(out["legs"], json!(2), "{out}");
+        assert_eq!(
+            game.calls.get("cast_commit").copied().unwrap_or(0),
+            2,
+            "must commit 2 split hops instead of the infeasible 16 Gm cast"
+        );
+        assert!(norm(sub(game.position, DEST)) < 1_000.0);
+
+        // 2. Tiny 180 MJ cap cannot even cover 200 km zero-spread blind arrival (~222 MJ at 2,078 m/s):
+        //    must refuse cleanly without committing any cast and include actionable remediation.
+        let mut tiny = LeapGame::new(HERE, DEST, 40.0);
+        tiny.set_leap_speed(2_078.0);
+        tiny.fit_cast_gear();
+        tiny.ship.internal_k = 40.0;
+        tiny.rock = Some(([1.9999e10, 0.0, 0.0], 1_000.0));
+        tiny.landing_k = Some(565.0);
+        tiny.capacitor_capacity_mj = 180.0;
+        tiny.capacitor_mj = 180.0;
+        tiny.fuel_kg = 900.0;
+        tiny.spread_per_gm_m = Some(30_437.5);
+        tiny.mock.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": 901, "type_name": "Thermal Salve", "quantity": 30.0}]}),
+        );
+        let err = gmind_nav::exec::cast::execute_cast(&mut tiny, None, Some(DEST), None, false, 0.0, &opts)
+            .await
+            .expect_err("even minimal spread cannot fit 180 MJ cap");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("blind-arrival cast cap shortfall") && msg.contains("remediation:"),
+            "expected shortfall + remediation: {msg}"
+        );
+        assert_eq!(
+            tiny.calls.get("cast_commit").copied().unwrap_or(0),
+            0,
+            "must never commit a cast when even minimal spread cannot fit"
+        );
+    }
 }

@@ -1051,6 +1051,43 @@ pub fn cast_can_recover_after_injuries(
         && has_fuel_for_cast_out(bay_fuel_kg, cargo_fuel_kg, cast_fuel_needed_kg, dest_external_k)
 }
 
+/// Returns `(nearest_cover_m, second_cover_m)` for `target_pos` in `solar_system_id` from remembered
+/// safe atlas shades within 200 km (deduplicated at 500 m, keeping the 200 km blind fallback as
+/// second cover when only one shade is known).
+pub fn atlas_cast_cover_distances(
+    atlas: Option<&ghost_world::Atlas>,
+    solar_system_id: u64,
+    target_pos: [f64; 3],
+) -> (Option<f64>, Option<f64>) {
+    let Some(sys) = atlas.and_then(|a| a.system(solar_system_id)) else {
+        return (None, None);
+    };
+    let mut candidates: Vec<([f64; 3], f64)> = sys
+        .safe_shades()
+        .into_iter()
+        .map(|pt| (pt, ghost_world::shapes::norm(ghost_world::shapes::sub(pt, target_pos))))
+        .filter(|(_, d)| d.is_finite() && *d <= 200_000.0)
+        .collect();
+    candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut kept: Vec<([f64; 3], f64)> = Vec::new();
+    for (pt, d) in candidates {
+        if kept
+            .iter()
+            .all(|(kpt, _)| ghost_world::shapes::norm(ghost_world::shapes::sub(pt, *kpt)) >= 500.0)
+        {
+            kept.push((pt, d));
+            if kept.len() == 2 {
+                break;
+            }
+        }
+    }
+    let nearest = kept.first().map(|(_, d)| *d);
+    // Keep the 200 km blind fallback as second cover when only one local shade is known
+    // (so losing the lone rock still budgets 200 km + spread).
+    let second = kept.get(1).map(|(_, d)| *d).or_else(|| nearest.map(|_| 200_000.0));
+    (nearest, second)
+}
+
 impl SafetySnapshot {
     /// The ship of `ball_id` in this look, if the game listed it.
     pub fn listed(&self, ball_id: &str) -> Option<&NearbyShipSummary> {
@@ -1436,33 +1473,7 @@ impl SafetySnapshot {
             ws.ship_params.has_online_leap = true;
         }
         let (nearest_atlas_cover_m, second_atlas_cover_m) = target_pos
-            .and_then(|tp| atlas.and_then(|a| a.system(self.solar_system_id)).map(|sys| (tp, sys)))
-            .map(|(tp, sys)| {
-                let mut candidates: Vec<([f64; 3], f64)> = sys
-                    .safe_shades()
-                    .into_iter()
-                    .map(|pt| (pt, ghost_world::shapes::norm(ghost_world::shapes::sub(pt, tp))))
-                    .filter(|(_, d)| d.is_finite() && *d <= 200_000.0)
-                    .collect();
-                candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
-                let mut kept: Vec<([f64; 3], f64)> = Vec::new();
-                for (pt, d) in candidates {
-                    if kept
-                        .iter()
-                        .all(|(kpt, _)| ghost_world::shapes::norm(ghost_world::shapes::sub(pt, *kpt)) >= 500.0)
-                    {
-                        kept.push((pt, d));
-                        if kept.len() == 2 {
-                            break;
-                        }
-                    }
-                }
-                let nearest = kept.first().map(|(_, d)| *d);
-                // Keep the 200 km blind fallback as second cover when only one local shade is known
-                // (so losing the lone rock still budgets 200 km + spread).
-                let second = kept.get(1).map(|(_, d)| *d).or_else(|| nearest.map(|_| 200_000.0));
-                (nearest, second)
-            })
+            .map(|tp| atlas_cast_cover_distances(atlas, self.solar_system_id, tp))
             .unwrap_or((None, None));
         let cal = SafetyCalibration::default();
         let projected_dest_k = if !dest_external_k_known
@@ -2782,12 +2793,53 @@ pub async fn read_ship_thermal_model(
     ghost_world::thermal::ThermalModel::for_ship(prof.as_ref(), &burns, sunlit_external_k)
 }
 
-/// Has plans count with the mass and inertia of the ship's `stats`, and with how fast its last Leap was.
+/// Has plans count with the mass and inertia of the ship's `stats`, and with how fast its last
+/// Leap (or stats-reported Leap velocity) was.
 pub fn count_with(ship: &mut LeapShipParams, stats: Option<&Value>, leap_mps: Option<f64>) {
     if let Some(told) = stats.and_then(|stats| LeapShipParams::from_ship_stats_json(stats, 0.0, true, 1)) {
         (ship.mass_kg, ship.agility) = (told.mass_kg, told.agility);
     }
-    ship.leap_speed_mps = leap_mps.unwrap_or(ship.leap_speed_mps);
+    let stats_leap = stats.and_then(LeapShipParams::leap_speed_from_ship_stats_json);
+    ship.leap_speed_mps = leap_mps
+        .filter(|&v| v.is_finite() && v > 500.0)
+        .or(stats_leap)
+        .unwrap_or(ship.leap_speed_mps);
+}
+
+/// Resolves the ship's best known Leap speed (m/s) for cast blind-arrival certification, preferring:
+/// 1. calibrated observed Leap speed kept on this hull (`client.kept().leap`),
+/// 2. live Leap `max_speed` (> 500 m/s) on `snapshot`,
+/// 3. `get_ship_stats` reported Leap speed (`"Leap Speed"` / `"Maximum Velocity"` > 500 m/s),
+/// 4. `snapshot.leap_out_mps` (> 500 m/s),
+/// 5. fitted module booster estimate from `list_modules` (`read_leap_ship_params`).
+pub async fn resolve_cast_leap_speed_mps(
+    client: &mut impl GhostClient,
+    snapshot: &SafetySnapshot,
+) -> Option<f64> {
+    if let Some(calibrated) = client
+        .kept()
+        .and_then(|kept| kept.leap.clone())
+        .filter(|(id, v)| Some(id) == snapshot.ship_ball_id.as_ref() && v.is_finite() && *v > 500.0)
+        .map(|(_, v)| v)
+    {
+        return Some(calibrated);
+    }
+    if let Some(live_max) = snapshot.max_speed.filter(|&v| v.is_finite() && v > 500.0) {
+        return Some(live_max);
+    }
+    let stats = client.call("get_ship_stats", json!({})).await.ok();
+    if let Some(stats_leap) = stats.as_ref().and_then(LeapShipParams::leap_speed_from_ship_stats_json) {
+        return Some(stats_leap);
+    }
+    if let Some(leap_out) = snapshot.leap_out_mps.filter(|&v| v.is_finite() && v > 500.0) {
+        return Some(leap_out);
+    }
+    client
+        .call("list_modules", json!({}))
+        .await
+        .ok()
+        .map(|m| ghost_world::wire::parse_fitted_modules(&m).estimated_leap_speed_mps)
+        .filter(|&v| v.is_finite() && v > 0.0)
 }
 
 /// Reads the ship's live [`LeapShipParams`] (fitted Leap/boosters, ship stats, and last observed
@@ -4411,5 +4463,150 @@ mod certify_cast_context_tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn resolve_cast_leap_speed_uses_calibrated_or_stats_speed_over_one_booster_heuristic() {
+        let snap = snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "ship-10kt", "solar_system_id": 999, "position": [0.0, 0.0, 0.0], "speed": 0.0, "max_speed": 77.7}),
+            &json!({"external": 2.7, "internal": 60.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 5000.0, "hull_damage": 0.0, "capacitor": 497.0, "capacitor_capacity": 497.0, "fuel": 1200.0}),
+            &json!({"ships": []}),
+            &SafetyLimits::default(),
+        );
+        let one_booster_mods = json!({
+            "modules": [
+                {"module_id": 102, "type_name": "Leap", "online": true},
+                {"module_id": 103, "type_name": "Leap Booster", "online": true},
+                {"module_id": 107, "type_name": "Torchlighter", "online": true},
+                {"module_id": 108, "type_name": "Cast Torch", "online": true}
+            ]
+        });
+        let stats_2078 = json!({
+            "sections": [{
+                "name": "Propulsion",
+                "stats": [
+                    {"label": "Mass", "value": 10_000_000.0},
+                    {"label": "Inertia Modifier", "value": 2.1},
+                    {"label": "Maximum Velocity", "value": 77.7},
+                    {"label": "Leap Speed", "value": 2_078.0}
+                ]
+            }]
+        });
+
+        // 1. Without stats or calibrated Leap speed, 1 plain booster falls back to 1,000 m/s
+        //    and fails blind-arrival cap certification on a 200 km spread hot cast (400 km > 497 MJ).
+        let mut heuristic_client = gmind_client::MockClient::new();
+        heuristic_client.set_default("list_modules", one_booster_mods.clone());
+        let h_mps = resolve_cast_leap_speed_mps(&mut heuristic_client, &snap).await;
+        assert_eq!(h_mps, Some(1_000.0));
+        let (h_dec, _) = snap.certify_cast_with_budget(
+            Some([1.0e10, 0.0, 0.0]),
+            200_000.0,
+            600.0,
+            true,
+            20,
+            &[],
+            None,
+            h_mps,
+            Some(165.0),
+            0.0,
+        );
+        assert!(
+            !matches!(h_dec, SafetyDecision::Allow { .. }),
+            "1,000 m/s heuristic must fail 400 km blind arrival on 497 MJ cap: {h_dec:?}"
+        );
+
+        // 2. With get_ship_stats reporting 2,078 m/s on the 10 kt hull, resolve_cast_leap_speed_mps
+        //    returns 2,078 m/s and certify_cast_with_budget Allows the same 200 km spread cast.
+        let mut stats_client = gmind_client::MockClient::new();
+        stats_client.set_default("list_modules", one_booster_mods.clone());
+        stats_client.set_default("get_ship_stats", stats_2078);
+        let s_mps = resolve_cast_leap_speed_mps(&mut stats_client, &snap).await;
+        assert_eq!(s_mps, Some(2_078.0));
+        let (s_dec, _) = snap.certify_cast_with_budget(
+            Some([1.0e10, 0.0, 0.0]),
+            200_000.0,
+            600.0,
+            true,
+            20,
+            &[],
+            None,
+            s_mps,
+            Some(165.0),
+            0.0,
+        );
+        assert!(
+            matches!(s_dec, SafetyDecision::Allow { .. }),
+            "2,078 m/s stats Leap speed must Allow 400 km blind arrival on 497 MJ cap: {s_dec:?}"
+        );
+
+        // 3. With calibrated Kept.leap = 2,078 m/s on the same ship_ball_id, resolve_cast_leap_speed_mps
+        //    returns 2,078 m/s directly with zero extra RPCs.
+        struct KeptMock {
+            inner: gmind_client::MockClient,
+            kept: gmind_client::Kept,
+        }
+        impl gmind_client::GhostClient for KeptMock {
+            type Beside = gmind_client::MockClient;
+            async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+                self.inner.call(command, arguments).await
+            }
+            async fn beside(&self) -> Result<Self::Beside> {
+                self.inner.beside().await
+            }
+            fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+                Some(gmind_client::KeptGuard::Borrowed(&mut self.kept))
+            }
+            fn since_landing(&self) -> Option<std::time::Duration> {
+                None
+            }
+            fn holds_lease(&self) -> bool {
+                self.inner.holds_lease()
+            }
+            async fn try_claim(&mut self, holder: &str, ttl: u32) -> Result<Value> {
+                self.inner.try_claim(holder, ttl).await
+            }
+            async fn release(&mut self) -> Result<()> {
+                self.inner.release().await
+            }
+            async fn wait_event(
+                &mut self,
+                names: &[&str],
+                timeout: std::time::Duration,
+            ) -> Result<Option<Value>> {
+                self.inner.wait_event(names, timeout).await
+            }
+            fn recent_events(
+                &self,
+                name: &str,
+                within: std::time::Duration,
+            ) -> Option<Vec<Value>> {
+                self.inner.recent_events(name, within)
+            }
+            fn set_harmless(&self, ids: std::collections::HashSet<String>) {
+                self.inner.set_harmless(ids)
+            }
+            fn is_in_front(&self) -> Option<bool> {
+                self.inner.is_in_front()
+            }
+        }
+        let mut cal_inner = gmind_client::MockClient::new();
+        cal_inner.set_default("list_modules", one_booster_mods);
+        let mut cal_client = KeptMock {
+            inner: cal_inner,
+            kept: gmind_client::Kept {
+                leap: Some(("ship-10kt".to_owned(), 2_078.0)),
+                ..gmind_client::Kept::default()
+            },
+        };
+        let c_mps = resolve_cast_leap_speed_mps(&mut cal_client, &snap).await;
+        assert_eq!(c_mps, Some(2_078.0));
+        assert!(
+            cal_client.inner.history().is_empty(),
+            "calibrated Kept.leap must resolve with zero RPCs: {:?}",
+            cal_client.inner.history()
+        );
     }
 }

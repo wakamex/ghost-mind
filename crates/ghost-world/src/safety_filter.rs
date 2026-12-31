@@ -40,8 +40,9 @@ mod rollout;
 mod tests;
 
 pub use backup::{
-    CastCommitThermal, backup_end_point, enumerate_backups, evaluate_safety_filter,
-    forecast_cast_commit, should_resume_pending,
+    BLIND_ARRIVAL_CAP_SHORTFALL_PREFIX, CastCommitThermal, backup_end_point,
+    blind_arrival_cast_cap_needed_mj, enumerate_backups, evaluate_safety_filter,
+    forecast_cast_commit, format_blind_arrival_cap_remediation, should_resume_pending,
 };
 pub use chain::{ChainState, RiskEnvelope, SafetyContact, chain};
 pub use corridor::{

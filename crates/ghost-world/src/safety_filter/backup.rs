@@ -3,6 +3,34 @@ use super::*;
 /// Shade farther than this is no escape: a full capacitor lasts a Leap of a few hundred km.
 pub(super) const SHADE_SEARCH_M: f64 = 1.0e7;
 
+/// Prefix used by `ProposedAction::CastCommit` when blind-arrival shade Leap capacitor exceeds
+/// available capacitor charge.
+pub const BLIND_ARRIVAL_CAP_SHORTFALL_PREFIX: &str = "blind-arrival cast cap shortfall";
+
+/// Computes `(leap_cap_mj, min_cap_mj)` required by the blind-arrival cast capacitor certifier
+/// for a worst-case post-cast shade Leap of `cover_dist_m`.
+pub fn blind_arrival_cast_cap_needed_mj(
+    ship_params: &LeapShipParams,
+    cover_dist_m: f64,
+) -> (f64, f64) {
+    let leg = simulate_leap_leg(ship_params, cover_dist_m, 1_500.0, 0.8, false);
+    let escape_reserve = escape_leap_cap_reserve_mj(ship_params);
+    (leg.cap_used_mj, leg.cap_used_mj + escape_reserve * 0.5)
+}
+
+/// Appends actionable remediation to a blind-arrival cast capacitor shortfall refusal.
+pub fn format_blind_arrival_cap_remediation(reason: &str, can_shrink_by_split: bool) -> String {
+    if can_shrink_by_split {
+        format!(
+            "{reason}; remediation: split the cast into shorter hops to shrink landing spread, record a closer shade in atlas, or fit a faster Leap booster / larger capacitor"
+        )
+    } else {
+        format!(
+            "{reason}; remediation: even minimal spread exceeds capacitor budget for 200 km blind arrival; record a closer shade in atlas, fit a faster Leap booster or larger capacitor, or cast to a cooler destination"
+        )
+    }
+}
+
 /// Blind-arrival thermal rollout outcome for a proposed Cast commit.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CastCommitThermal {
@@ -956,12 +984,12 @@ pub(super) fn project_after_commit(
                 .or(*nearest_atlas_cover_m)
                 .unwrap_or(200_000.0)
                 + landing_spread_m.max(0.0);
-            let leg = simulate_leap_leg(&state.ship_params, cover_dist_m, 1_500.0, 0.8, false);
-            let escape_reserve = escape_leap_cap_reserve_mj(&state.ship_params);
-            let cap_after_escape = state.cap_mj - leg.cap_used_mj;
-            if projected_dest_k >= state.overheat_at_k && cap_after_escape < escape_reserve * 0.5 {
+            let (leap_cap_mj, min_cap_mj) =
+                blind_arrival_cast_cap_needed_mj(&state.ship_params, cover_dist_m);
+            let cap_after_escape = state.cap_mj - leap_cap_mj;
+            if projected_dest_k >= state.overheat_at_k && state.cap_mj < min_cap_mj {
                 return Err(format!(
-                    "blind-arrival cast cap shortfall: {:.0} km worst-case shade Leap (spread {:.0} km) leaves {:.1} MJ",
+                    "{BLIND_ARRIVAL_CAP_SHORTFALL_PREFIX}: {:.0} km worst-case shade Leap (spread {:.0} km) leaves {:.1} MJ",
                     cover_dist_m / 1_000.0,
                     landing_spread_m / 1_000.0,
                     cap_after_escape

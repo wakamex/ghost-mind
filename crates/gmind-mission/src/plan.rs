@@ -342,20 +342,29 @@ async fn plan_cast(
     }
     let salves = count_salves_in_cargo(client).await.unwrap_or(0);
     let fitted_leap_mps = if dest_k >= snap.overheat_at_k {
-        client
-            .call("list_modules", json!({}))
-            .await
-            .ok()
-            .map(|m| ghost_world::wire::parse_fitted_modules(&m).estimated_leap_speed_mps)
-            .filter(|&v| v > 0.0)
+        crate::safety::resolve_cast_leap_speed_mps(client, snap).await
     } else {
         None
     };
-    ensure_certified(
-        "cast",
-        snap.certify_cast_with_budget(
+    let (cast_dec, _) = snap.certify_cast_with_budget(
+        resolved_pos,
+        spread,
+        dest_k,
+        dest_k_known,
+        salves,
+        &overlay.avoid_zones,
+        options.atlas.as_ref(),
+        fitted_leap_mps,
+        quote["fuel_kg"].as_f64().filter(|v| v.is_finite() && *v > 0.0),
+        options.effective_max_shell_injuries(),
+    );
+    if let ghost_world::safety_filter::SafetyDecision::RejectInfeasible { ref reason, .. }
+    | ghost_world::safety_filter::SafetyDecision::PreemptForBackup { ref reason, .. } = cast_dec
+        && reason.contains(ghost_world::safety_filter::BLIND_ARRIVAL_CAP_SHORTFALL_PREFIX)
+    {
+        let (zero_dec, _) = snap.certify_cast_with_budget(
             resolved_pos,
-            spread,
+            0.0,
             dest_k,
             dest_k_known,
             salves,
@@ -364,9 +373,20 @@ async fn plan_cast(
             fitted_leap_mps,
             quote["fuel_kg"].as_f64().filter(|v| v.is_finite() && *v > 0.0),
             options.effective_max_shell_injuries(),
-        )
-        .0,
-    )?;
+        );
+        let can_shrink = spread > 10_000.0
+            && !matches!(
+                &zero_dec,
+                ghost_world::safety_filter::SafetyDecision::RejectInfeasible { reason, .. }
+                | ghost_world::safety_filter::SafetyDecision::PreemptForBackup { reason, .. }
+                    if reason.contains(ghost_world::safety_filter::BLIND_ARRIVAL_CAP_SHORTFALL_PREFIX)
+            );
+        bail!(
+            "cast rejected by ghost-world safety certifier for {label}: {}",
+            ghost_world::safety_filter::format_blind_arrival_cap_remediation(reason, can_shrink)
+        );
+    }
+    ensure_certified("cast", cast_dec)?;
     Ok(json!({
         "action": "cast",
         "destination": label,
@@ -2647,5 +2667,95 @@ mod tests {
             way_out_shade_radius_m: ghost_world::DEFAULT_WAY_OUT_SHADE_RADIUS_M,
         });
         assert_eq!(report.overall, ghost_world::CheckVerdict::Fine, "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn build_plan_refuses_blind_arrival_cast_cap_shortfall_with_remediation_and_uses_stats_leap_speed() {
+        let mut atlas = ghost_world::Atlas::default();
+        {
+            let sys = atlas.system_mut(42);
+            sys.stars.push([0.0, 0.0, 0.0]);
+            sys.frostline_m = Some(1.6e11); // 600 K at 10 Gm
+        }
+        let mission = alone(
+            r#"[
+                {"do": "cast", "point": [10000000000.0, 0.0, 0.0]},
+                {"do": "flight", "to": "shade"}
+            ]"#,
+        );
+        let make_client = |spread_m: f64| {
+            let mut c = MockClient::new();
+            c.set_default(
+                "get_ship_state",
+                json!({"in_space": true, "ball_id": "hull-10kt", "solar_system_id": 42, "position": [2.6e10, 0.0, 0.0], "speed": 0.0, "max_speed": 77.7}),
+            );
+            c.set_default(
+                "get_temperature",
+                json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+            );
+            c.set_default(
+                "get_shell_status",
+                json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            );
+            c.set_default(
+                "get_vitals",
+                json!({"hull_hp": 5000.0, "hull_damage": 0.0, "capacitor": 497.0, "capacitor_capacity": 497.0, "fuel": 900.0}),
+            );
+            c.set_default("list_ships", json!({"ships": []}));
+            c.set_default("list_nearby", json!({"objects": [{"ball_id": "rock-1", "category_name": "Asteroid", "type_name": "Asteroid", "distance": 2_000.0, "radius": 500.0}]}));
+            c.set_default("get_direction", json!({"direction": [1.0, 0.0, 0.0], "distance": 2_000.0}));
+            c.set_default(
+                "list_modules",
+                json!({"modules": [
+                    {"module_id": 102, "type_name": "Leap", "online": true},
+                    {"module_id": 103, "type_name": "Leap Booster", "online": true},
+                    {"module_id": 107, "type_name": "Torchlighter", "online": true},
+                    {"module_id": 108, "type_name": "Cast Torch", "online": true}
+                ]}),
+            );
+            c.set_default(
+                "get_ship_stats",
+                json!({"sections": [{"name": "Propulsion", "stats": [
+                    {"label": "Mass", "value": 10_000_000.0},
+                    {"label": "Inertia Modifier", "value": 2.1},
+                    {"label": "Maximum Velocity", "value": 77.7},
+                    {"label": "Leap Speed", "value": 2_078.0}
+                ]}]}),
+            );
+            c.set_default(
+                "list_cargo",
+                json!({"items": [{"item_id": 1, "type_name": "Thermal Salve", "quantity": 30.0}]}),
+            );
+            c.set_default(
+                "get_cast_quote",
+                json!({"castable": true, "arrival": 1.0, "landing_spread": spread_m, "fuel_kg": 165.0}),
+            );
+            c
+        };
+
+        let opts = RunOptions {
+            atlas: Some(atlas),
+            ..RunOptions::default()
+        };
+
+        // 1. 487 km spread -> 687 km worst-case shade Leap exceeds 497 MJ even at 2,078 m/s:
+        //    gmind plan refuses with blind-arrival shortfall and actionable remediation.
+        let mut bad = make_client(487_000.0);
+        let err = build_plan(&mut bad, &mission, &opts)
+            .await
+            .expect_err("487 km spread hot cast must fail build_plan");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("blind-arrival cast cap shortfall") && msg.contains("remediation:"),
+            "build_plan refusal must report shortfall + remediation: {msg}"
+        );
+
+        // 2. 200 km spread -> 400 km worst-case shade Leap fails at 1,000 m/s heuristic but
+        //    passes build_plan using the 2,078 m/s Leap Speed from get_ship_stats.
+        let mut ok = make_client(200_000.0);
+        let plan = build_plan(&mut ok, &mission, &opts)
+            .await
+            .expect("200 km spread hot cast must pass build_plan with 2,078 m/s stats speed");
+        assert_eq!(plan.steps.len(), 2);
     }
 }
