@@ -28,9 +28,11 @@ pub struct Sunlight {
     pub injuries: f64,
     pub peak_k: f64,
     /// Where the flight should end, how near is near enough, and the control file in which the ship asks its daemon to
-    /// stop once it rests there or its pilot is dead.
+    /// stop once it rests there and heat injures its pilot no more, or its pilot is dead.
     pub goal: Option<(Vec3, f64, PathBuf)>,
+    /// When the ship came to rest there, or its pilot died.
     pub ended_s: Option<f64>,
+    pub(crate) told_to_stop: bool,
 }
 
 impl Sunlight {
@@ -46,6 +48,7 @@ impl Sunlight {
             peak_k: internal_k,
             goal: None,
             ended_s: None,
+            told_to_stop: false,
         }
     }
 

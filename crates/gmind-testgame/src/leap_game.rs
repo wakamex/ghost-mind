@@ -1506,6 +1506,10 @@ impl LeapGame {
         let is_there = is_at_rest && norm(sub(*goal, position)) < *near_m;
         if sunlight.ended_s.is_none() && (is_there || sunlight.is_deadly()) {
             sunlight.ended_s = Some(self.time_s);
+        }
+        // Heat goes on injuring the pilot for a while in shade.
+        if sunlight.ended_s.is_some() && !sunlight.told_to_stop && (!sunlight.injures || sunlight.is_deadly()) {
+            sunlight.told_to_stop = true;
             gmind_spec::daemon_core::write_stop_request(control, "test").unwrap();
         }
     }
