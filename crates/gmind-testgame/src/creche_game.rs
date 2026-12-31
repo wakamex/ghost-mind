@@ -423,6 +423,9 @@ impl Outfit {
     }
 }
 
+/// Per-pair refusal hook for `CrecheGame::dock_refusal`.
+pub type DockRefusalFn = fn(Option<[u64; 2]>) -> Option<&'static str>;
+
 pub struct CrecheGame {
     pub ship: LeapGame,
     pub docks: Vec<Dock>,
@@ -437,6 +440,11 @@ pub struct CrecheGame {
     pub pulls_s: f64,
     /// Whether the game calls a flight to a port over as soon as that is in reach.
     pub stops_in_reach: bool,
+    /// Whether `list_dock_ports` also lists a free `"dock"` (Docking Module) lane, and an unnamed
+    /// `dock` order picks that Docking Module port.
+    pub extra_dock_lane: bool,
+    /// Optional per-pair refusal returned by `dock` before starting the approach.
+    pub dock_refusal: Option<DockRefusalFn>,
     /// Whether the large structure stands around the ship, and its type.
     pub inside: bool,
     pub hull_type: &'static str,
@@ -475,6 +483,8 @@ impl CrecheGame {
             lets_go: 0,
             pulls_s: 0.0,
             stops_in_reach: false,
+            extra_dock_lane: false,
+            dock_refusal: None,
             inside: true,
             hull_type: "Old Hull",
             outfit: None,
@@ -599,15 +609,34 @@ impl CrecheGame {
                     let offline = json!({"port": [section, 9], "mark": "offline", "facing": "down"});
                     ports.chain([offline]).collect()
                 };
-                json!({"ball_id": dock.id, "lanes": [{
+                let mut lanes = vec![json!({
                     "kind": dock.lane,
                     "ship_ports": side(json!(7), dock.ready[0]),
                     "target_ports": side(json!(dock.id), dock.ready[1])
-                }]})
+                })];
+                if self.extra_dock_lane {
+                    lanes.push(json!({
+                        "kind": "dock",
+                        "ship_ports": [{"port": [7, 99], "mark": "ready", "facing": "up"}],
+                        "target_ports": [{"port": [dock.id, 99], "mark": "ready", "facing": "up"}]
+                    }));
+                }
+                json!({"ball_id": dock.id, "lanes": lanes})
             }),
-            "dock" => self.within_reach(args).map(|dock| {
+            "dock" => self.within_reach(args).and_then(|dock| {
                 let pair = port("ship_port").zip(port("target_port")).map(|(a, b)| [a, b]);
                 self.asked.push((now_s, pair));
+                if let Some(msg) = self.dock_refusal.and_then(|f| f(pair)) {
+                    return Err(refused(msg));
+                }
+                if pair.is_none() && self.extra_dock_lane {
+                    return Ok(json!({
+                        "ball_id": args["ball_id"],
+                        "issued": true,
+                        "pending": true,
+                        "target_port": [self.docks[dock].id, 99]
+                    }));
+                }
                 let away_m = norm(sub(self.docks[dock].place, self.ship.position));
                 self.slips = self.lets_go > 0;
                 self.lets_go = self.lets_go.saturating_sub(1);
@@ -616,7 +645,7 @@ impl CrecheGame {
                 if self.docks[dock].lane != "connect" {
                     self.ship.news.push((now_s + DOCKED_S, "dock_changed"));
                 }
-                json!({"ball_id": args["ball_id"], "issued": true, "pending": true})
+                Ok(json!({"ball_id": args["ball_id"], "issued": true, "pending": true}))
             }),
             "cancel_docking" => {
                 let cancelled = self.way_in.is_some();

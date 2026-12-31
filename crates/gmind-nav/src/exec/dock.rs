@@ -1152,6 +1152,9 @@ pub async fn execute_refuel(
 pub const BESIDE_M: f64 = 70.0;
 /// How often to try a docking before giving it up.
 const DOCK_TRIES: usize = 4;
+/// Maximum immediate connector pair refusals (PortPairBlocked, Behind port, etc.) probed without
+/// re-flying on a single approach when `connect` is true.
+const MAX_IMMEDIATE_PAIR_PROBES: usize = 32;
 /// Refusals that another try can get around, with another pair of ports or from closer by.
 const DOCK_AGAIN: [&str; 6] = [
     "PortPairBlocked", "Behind port", "port_not_ready", "unknown_port", "too_far", "Get within",
@@ -1178,19 +1181,33 @@ pub fn ready_pairs(ports: &Value, connect: bool) -> Vec<(Value, Value)> {
     lanes.sort_by_key(|lane| ["quay", "dock"].iter().position(|kind| lane["kind"] == *kind).unwrap_or(2));
     let mut pairs = Vec::new();
     for lane in lanes {
-        for ship_port in ready(lane, "ship_ports") {
-            let target_ports = ready(lane, "target_ports");
-            pairs.extend(target_ports.into_iter().map(|port| (ship_port.clone(), port)));
+        let ship_ports = ready(lane, "ship_ports");
+        let target_ports = ready(lane, "target_ports");
+        if ship_ports.is_empty() || target_ports.is_empty() {
+            continue;
+        }
+        if connect {
+            // Interleave across ship and target connectors so consecutive tries switch ship
+            // connectors rather than exhausting every target connector on ship connector 0 first.
+            let t_len = target_ports.len();
+            for t_offset in 0..t_len {
+                for (s_idx, ship_port) in ship_ports.iter().enumerate() {
+                    let target_port = &target_ports[(s_idx + t_offset) % t_len];
+                    pairs.push((ship_port.clone(), target_port.clone()));
+                }
+            }
+        } else {
+            for ship_port in ship_ports {
+                pairs.extend(target_ports.iter().map(|port| (ship_port.clone(), port.clone())));
+            }
         }
     }
     pairs
 }
 
 /// The pair of ports to ask for when `asked` pairs did not work, or `None` for the game to choose.
-///
-/// The game may change its own choice while the ship flies in, and has then left it hanging in front
-/// of the port. So a pair that is the only one ready is asked for by name, which the game keeps to. Out
-/// of several, the game knows best which ones face each other, and the others are tried after its own.
+/// A single ready pair is asked for by name (so the game does not switch choice mid-way), and out
+/// of several the game chooses first before the remaining pairs are tried by name.
 pub fn ports_to_ask(mut pairs: Vec<(Value, Value)>, asked: usize) -> Option<(Value, Value)> {
     let nth = if pairs.len() == 1 { asked } else { asked.checked_sub(1)? };
     (nth < pairs.len()).then(|| pairs.swap_remove(nth))
@@ -1213,9 +1230,12 @@ pub async fn dock_at(
     ctx: &mut ExecContext<'_>,
 ) -> Result<Docking> {
     let again = |refusal: &str| DOCK_AGAIN.iter().any(|reason| refusal.contains(reason));
+    let distance_retry = |refusal: &str| refusal.contains("too_far") || refusal.contains("Get within");
     let ball = ball_id_json_value(ball_id);
     let (hull_damage, options) = (ctx.baseline_hull_damage, ctx.options);
     let mut asked = 0;
+    let mut tried_pairs: Vec<(Value, Value)> = Vec::new();
+    let mut pair_refusals: Vec<String> = Vec::new();
     let mut docking = Err(String::new());
     for _ in 0..DOCK_TRIES {
         // `dock` flies straight at the port.
@@ -1233,10 +1253,91 @@ pub async fn dock_at(
             ports => ports.unwrap_or_default(),
         };
         let pairs = ready_pairs(&ports, connect);
-        if connect && pairs.is_empty() && ports["lanes"].is_array() {
-            return Ok(Err("no connector is free on both sides".into()));
-        }
         let mut order = json!({"ball_id": ball});
+        if connect && ports["lanes"].is_array() {
+            let remaining_pairs: Vec<(Value, Value)> = pairs
+                .into_iter()
+                .filter(|pair| !tried_pairs.contains(pair))
+                .collect();
+            let mut remaining = remaining_pairs.into_iter().peekable();
+            if remaining.peek().is_none() {
+                if pair_refusals.is_empty() {
+                    return Ok(Err("no connector is free on both sides".into()));
+                }
+                return Ok(Err(pair_refusals.join("; ")));
+            }
+            // Immediate pair refusals (PortPairBlocked, Behind port, port_not_ready, unknown_port)
+            // return from the `dock` RPC before the ship moves, so advance to the next untried
+            // connector pair right away without re-flying or consuming a `DOCK_TRIES` slot.
+            let mut immediate_probes = 0usize;
+            let mut need_closer = false;
+            for (ship_port, target_port) in remaining.by_ref() {
+                let pair_order = json!({
+                    "ball_id": ball,
+                    "ship_port": ship_port,
+                    "target_port": target_port,
+                });
+                asked += 1;
+                match client.call("dock", pair_order).await {
+                    Ok(chosen) => {
+                        let ended = if is_docking_module(&ports, &chosen) {
+                            Ok(Err("the game chose a Docking Module, where nothing can be merged".into()))
+                        } else {
+                            docking_ended(client, ctx).await
+                        };
+                        if let Ok(Ok(())) = ended {
+                            return ended;
+                        }
+                        let _ = client.call("cancel_docking", json!({})).await;
+                        let why = ended?.unwrap_err();
+                        ctx.options.log_decision(
+                            "dock_pair_refused",
+                            json!({
+                                "ball_id": ball_id,
+                                "ship_port": ship_port,
+                                "target_port": target_port,
+                                "reason": why,
+                            }),
+                        );
+                        tried_pairs.push((ship_port, target_port));
+                        pair_refusals.push(why);
+                        docking = Err(pair_refusals.join("; "));
+                        break;
+                    }
+                    Err(err) => {
+                        let why = err.to_string();
+                        ctx.options.log_decision(
+                            "dock_pair_refused",
+                            json!({
+                                "ball_id": ball_id,
+                                "ship_port": ship_port,
+                                "target_port": target_port,
+                                "reason": why,
+                            }),
+                        );
+                        if distance_retry(&why) {
+                            docking = Err(why);
+                            need_closer = true;
+                            break;
+                        }
+                        tried_pairs.push((ship_port, target_port));
+                        pair_refusals.push(why.clone());
+                        docking = Err(pair_refusals.join("; "));
+                        if !again(&why) {
+                            return Ok(docking);
+                        }
+                        immediate_probes += 1;
+                        if immediate_probes >= MAX_IMMEDIATE_PAIR_PROBES {
+                            break;
+                        }
+                    }
+                }
+            }
+            if !need_closer && remaining.peek().is_none() {
+                break;
+            }
+            continue;
+        }
         if let Some((ship_port, target_port)) = ports_to_ask(pairs, asked) {
             order["ship_port"] = ship_port;
             order["target_port"] = target_port;

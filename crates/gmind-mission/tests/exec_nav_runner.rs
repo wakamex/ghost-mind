@@ -788,6 +788,99 @@ mod dock_tests {
             let docking = dock_at(&mut game, "assembly-1", true, &mut ctx).await.unwrap();
             assert_eq!((docking.is_ok(), game.is_docked(), game.asked.len()), (asked == 1, asked == 1, asked), "{lane}");
         }
+
+        // Case 1 (#99 proof): one ready connector pair that the game refuses + a free Docking
+        // Module: given up immediately after trying the named pair, returning that pair's own
+        // refusal (not "chose a Docking Module"), logging dock_pair_refused, and sending zero
+        // unnamed dock orders.
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("dock_refused.ndjson");
+        let sink = gmind_mission::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+        let log_opts = RunOptions { log: Some(sink.clone()), ..RunOptions::default() };
+        let dock_one = Dock { id: "assembly-1", place: PLACE, lane: "connect", ready: [1, 1], closes: |_| true, hold: vec![] };
+        let mut game_one = ship_at_a_dock(100.0, dock_one);
+        game_one.extra_dock_lane = true;
+        game_one.dock_refusal = Some(|_| Some("PortPairBlocked: connector face obstructed"));
+        let mut ctx_one = ExecContext::new(0.0, &log_opts);
+        let res_one = dock_at(&mut game_one, "assembly-1", true, &mut ctx_one).await.unwrap();
+        let err_one = res_one.expect_err("single refused connector pair must give up");
+        assert!(
+            err_one.contains("PortPairBlocked: connector face obstructed"),
+            "must report the named pair's own refusal: {err_one}"
+        );
+        assert!(
+            !err_one.contains("Docking Module"),
+            "must never fall back to unnamed Docking Module: {err_one}"
+        );
+        let asked_one: Vec<_> = game_one.asked.iter().map(|(_, p)| *p).collect();
+        assert_eq!(asked_one, vec![Some([0, 0])], "must try only the single named connector pair");
+        sink.flush();
+        let log_text = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            log_text.contains("\"name\":\"dock_pair_refused\"")
+                && log_text.contains("PortPairBlocked: connector face obstructed"),
+            "must log dock_pair_refused with pair refusal: {log_text}"
+        );
+
+        // Case 2 (#99 proof): two ready connector pairs + a free Docking Module, first refused:
+        // moves straight to the second named pair and docks without any unnamed dock order.
+        let dock_two = Dock { id: "assembly-1", place: PLACE, lane: "connect", ready: [1, 2], closes: |_| true, hold: vec![] };
+        let mut game_two = ship_at_a_dock(100.0, dock_two);
+        game_two.extra_dock_lane = true;
+        game_two.dock_refusal = Some(|pair| (pair == Some([0, 0])).then_some("PortPairBlocked: first pair blocked"));
+        let mut ctx_two = ExecContext::new(0.0, &opts);
+        let res_two = dock_at(&mut game_two, "assembly-1", true, &mut ctx_two).await.unwrap();
+        assert!(res_two.is_ok() && game_two.is_docked(), "must dock on second connector pair: {res_two:?}");
+        let asked_two: Vec<_> = game_two.asked.iter().map(|(_, p)| *p).collect();
+        assert_eq!(
+            asked_two,
+            vec![Some([0, 0]), Some([0, 1])],
+            "must try first named pair then second named pair, never unnamed"
+        );
+        // Immediate PortPairBlocked refusal does not trigger a second approach flight.
+        assert_eq!(game_two.ship.flown_from.len(), 1, "immediate pair refusal must not re-fly");
+
+        // Case 3 (#99 review): ready [2, 5] where only ship connector 1 fits (approach ends for
+        // ship connector 0): interleaved ready_pairs switches to ship connector 1 on try 2 instead
+        // of burning all 4 tries on ship connector 0.
+        let dock_second = Dock {
+            id: "assembly-1",
+            place: PLACE,
+            lane: "connect",
+            ready: [2, 5],
+            closes: |pair| pair.is_none_or(|p| p[0] == 1),
+            hold: vec![],
+        };
+        let mut game_second = ship_at_a_dock(100.0, dock_second);
+        game_second.extra_dock_lane = true;
+        let mut ctx_second = ExecContext::new(0.0, &opts);
+        let res_second = dock_at(&mut game_second, "assembly-1", true, &mut ctx_second).await.unwrap();
+        assert!(res_second.is_ok() && game_second.is_docked(), "must dock via second ship connector: {res_second:?}");
+        let asked_second: Vec<_> = game_second.asked.iter().map(|(_, p)| *p).collect();
+        assert_eq!(asked_second, vec![Some([0, 0]), Some([1, 1])]);
+
+        // Case 4 (#99 review): ready [2, 5] where 7 pairs immediately return PortPairBlocked before
+        // pair [1, 4] fits: probes through all 7 immediate refusals without extra flights or
+        // burning DOCK_TRIES, and docks on pair [1, 4].
+        let dock_many = Dock {
+            id: "assembly-1",
+            place: PLACE,
+            lane: "connect",
+            ready: [2, 5],
+            closes: |_| true,
+            hold: vec![],
+        };
+        let mut game_many = ship_at_a_dock(100.0, dock_many);
+        game_many.extra_dock_lane = true;
+        game_many.dock_refusal = Some(|pair| {
+            (pair != Some([1, 4])).then_some("PortPairBlocked: hulls would overlap")
+        });
+        let mut ctx_many = ExecContext::new(0.0, &opts);
+        let res_many = dock_at(&mut game_many, "assembly-1", true, &mut ctx_many).await.unwrap();
+        assert!(res_many.is_ok() && game_many.is_docked(), "must probe past 7 PortPairBlocked pairs: {res_many:?}");
+        assert_eq!(game_many.ship.flown_from.len(), 1, "must probe all immediate refusals in 1 flight");
+        assert_eq!(game_many.asked.len(), 8, "expected 7 refused pairs + 1 accepted pair: {:?}", game_many.asked);
+        assert!(game_many.asked.iter().all(|(_, p)| p.is_some()), "never send unnamed dock order");
     }
 
     fn quay(closes: fn(Option<[u64; 2]>) -> bool) -> Dock {
