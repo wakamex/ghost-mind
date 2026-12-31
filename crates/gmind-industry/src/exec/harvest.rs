@@ -11,7 +11,7 @@ pub use gmind_nav::exec::scan::{check_scan_within, start_scan};
 pub use gmind_spec::run_options::RocksSeen;
 
 use crate::exec::ExecContext;
-use crate::exec::beam::{Rock, cut};
+use crate::exec::beam::{Rock, cut_many};
 use crate::exec::escape::break_off;
 use crate::exec::gate::{check_signals, check_step_snapshot, verify_snapshot};
 use crate::exec::flight::{break_cloak, is_cloak_refusal};
@@ -146,14 +146,14 @@ async fn read_mining_fit_info(
     }
 }
 
-/// Selects an online Cutting Laser / mining module that has a loaded lens (preferring highest
-/// lens health) or a spare lens in cargo. When some online lasers are empty and another has a lens,
-/// logs `harvest_laser_skipped` and returns the lensed laser instead of failing the mission.
-/// Silently accepts a laser when `list_charges` is unsupported (empty/mock client).
-pub async fn select_mining_module_with_lens(
+/// Selects every online Cutting Laser / mining module that has a loaded lens (ordered by highest
+/// lens health first). When no laser has a loaded lens, falls back to lasers with a spare lens in
+/// cargo or mock/unsupported `list_charges` replies. Online lasers without a loaded lens are
+/// skipped with `harvest_laser_skipped` as long as at least one usable laser remains.
+pub async fn select_mining_modules_with_lens(
     client: &mut impl GhostClient,
     options: Option<&crate::runner::RunOptions>,
-) -> Result<ResolvedModule> {
+) -> Result<Vec<ResolvedModule>> {
     let all = resolve_mining_modules(client).await?;
     let has_online = all.iter().any(|m| m.online);
     let candidates: Vec<ResolvedModule> = if has_online {
@@ -193,31 +193,68 @@ pub async fn select_mining_module_with_lens(
         }
     }
 
+    // If at least one laser already has a loaded lens, skip unloaded lasers instead of trying to
+    // fire an empty laser alongside lensed ones.
+    if usable.iter().any(|(rank, _, _, _)| *rank == 0) {
+        let mut kept = Vec::with_capacity(usable.len());
+        for item in usable {
+            if item.0 == 1 {
+                skipped.push(item.3.module_id);
+            } else {
+                kept.push(item);
+            }
+        }
+        usable = kept;
+    }
+
     if usable.is_empty() {
         bail!("Cutting Laser has no loaded lens and no spare lens in cargo");
     }
 
     usable.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
-    let (rank, health, lens_name, chosen) = usable.remove(0);
+    let primary_rank = usable[0].0;
+    let primary_health = usable[0].1;
+    let primary_lens = usable[0].2.clone();
+    let chosen: Vec<ResolvedModule> = usable.into_iter().map(|(_, _, _, m)| m).collect();
     if !skipped.is_empty()
         && let Some(opts) = options
     {
+        let selected_ids: Vec<&Value> = chosen.iter().map(|m| &m.module_id).collect();
         opts.log_decision(
             "harvest_laser_skipped",
             json!({
                 "skipped_module_ids": skipped,
-                "selected_module_id": chosen.module_id,
-                "selected_lens": lens_name,
-                "selected_lens_health": if rank == 0 { Some(health) } else { None },
+                "selected_module_id": chosen[0].module_id,
+                "selected_module_ids": selected_ids,
+                "selected_lens": primary_lens,
+                "selected_lens_health": if primary_rank == 0 { Some(primary_health) } else { None },
             }),
         );
-        opts.say(&format!(
-            "harvest: {} online Cutting Laser(s) have no lens; mining with module {}",
-            skipped.len(),
-            chosen.module_id
-        ));
+        if chosen.len() == 1 {
+            opts.say(&format!(
+                "harvest: {} online Cutting Laser(s) have no lens; mining with module {}",
+                skipped.len(),
+                chosen[0].module_id
+            ));
+        } else {
+            opts.say(&format!(
+                "harvest: {} online Cutting Laser(s) have no lens; mining with {} laser(s)",
+                skipped.len(),
+                chosen.len()
+            ));
+        }
     }
     Ok(chosen)
+}
+
+/// Selects the highest-priority online Cutting Laser / mining module that has a loaded lens (or a
+/// spare lens in cargo). See [`select_mining_modules_with_lens`] to select all ready lasers.
+pub async fn select_mining_module_with_lens(
+    client: &mut impl GhostClient,
+    options: Option<&crate::runner::RunOptions>,
+) -> Result<ResolvedModule> {
+    let mut usable = select_mining_modules_with_lens(client, options).await?;
+    Ok(usable.remove(0))
 }
 
 /// Checks that the fitted Cutting Laser holds a loaded lens or has a spare available in cargo.
@@ -972,7 +1009,9 @@ pub async fn execute_harvest(
         }));
     }
 
-    let laser = select_mining_module_with_lens(client, Some(ctx.options)).await?;
+    let lasers = select_mining_modules_with_lens(client, Some(ctx.options)).await?;
+    let laser = &lasers[0];
+    let laser_ids: Vec<Value> = lasers.iter().map(|m| m.module_id.clone()).collect();
     let MiningFitInfo {
         laser_count,
         laser_module_types,
@@ -1249,7 +1288,7 @@ pub async fn execute_harvest(
         };
         let length = Duration::from_secs(cut_duration);
         ctx.limits.flee_raiders = ctx.options.limits.flee_raiders;
-        let cut = on_heap(|| cut(client, &laser.module_id, &ball_id, rock, length, &snap, ctx)).await?;
+        let cut = on_heap(|| cut_many(client, &laser_ids, &ball_id, rock, length, &snap, ctx)).await?;
         if cut.used_up {
             rocks_seen.forget(&ball_id);
             used_up.extend(rock);
@@ -1363,6 +1402,9 @@ pub async fn execute_harvest(
                     "total_kg": total_kg,
                     "total_units": total_units,
                     "laser_count": laser_count,
+                    "lasers_ready": laser_ids.len(),
+                    "lasers_fired": cut.lasers_fired,
+                    "laser_module_ids": &laser_ids,
                     "laser_module_types": laser_module_types,
                     "lens": lens_name,
                     "lens_health": lens_health,
@@ -1553,6 +1595,8 @@ pub async fn execute_harvest(
         "kind": params.kind,
         "target_ball_id": last_ball_id,
         "laser_module_id": laser.module_id,
+        "laser_module_ids": &laser_ids,
+        "lasers_ready": laser_ids.len(),
         "cuts": cuts,
         "pieces_taken": pieces_taken,
         "gained_stock": gained,

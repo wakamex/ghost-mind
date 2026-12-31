@@ -117,6 +117,149 @@ mod beam_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn five_online_lasers_light_together_on_solid_block_and_stop_on_finish() {
+        let lasers = [106, 201, 202, 203, 204];
+        let opts = RunOptions::default();
+        let mut game = asteroid(1_505.0);
+        game.fit_lasers(&lasers);
+        // Hollow centre forces all five beams to swing together onto one solid exposed block;
+        // the second cut then lights all five directly on that solid block.
+        game.gone = vec![([0.0; 3], 12.0)];
+
+        let out = harvest(&mut game, &opts, 2, 35).await.unwrap();
+        assert_eq!(out["cuts"], 2);
+        assert_eq!(out["lasers_ready"], 5);
+        assert_eq!(game.peak_concurrent_beams, 5, "all five lasers must cut together");
+        assert_eq!(game.active_beams(), 0, "all five lasers must stop on finish");
+
+        // All five lasers moved together to the same solid exposed block during cut 1.
+        let aimed_ids: HashSet<u64> = game.beams_aimed.iter().map(|(id, _, _)| *id).collect();
+        assert_eq!(aimed_ids, HashSet::from(lasers), "all five lasers must swing together onto solid rock");
+        let solid_aim = game.beams_aimed[0].2;
+        assert!(
+            game.beams_aimed.iter().all(|(_, _, aim)| norm(sub(*aim, solid_aim)) < 1e-6),
+            "all five lasers must share the same solid exposed block: {:?}",
+            game.beams_aimed
+        );
+
+        // Cut 1 lit all five at centre, cut 2 lit all five directly on the shared solid exposed block.
+        assert_eq!(game.beams_started.len(), 10, "expected 5 starts x 2 cuts: {:?}", game.beams_started);
+        let cut2_starts = &game.beams_started[5..10];
+        let cut2_ids: HashSet<u64> = cut2_starts.iter().map(|(id, _, _)| *id).collect();
+        assert_eq!(cut2_ids, HashSet::from(lasers));
+        assert!(
+            cut2_starts.iter().all(|(_, _, aim)| norm(sub(*aim, solid_aim)) < 1e-6),
+            "second cut must start all five lasers on the solid exposed block: {cut2_starts:?}"
+        );
+
+        // Every laser was stopped on both cuts (10 stops total).
+        assert_eq!(game.beams_stopped.len(), 10, "expected 5 stops x 2 cuts: {:?}", game.beams_stopped);
+        for id in lasers {
+            let stops = game.beams_stopped.iter().filter(|&&s| s == id).count();
+            assert_eq!(stops, 2, "laser {id} stopped {stops} times");
+        }
+        // Five beams cutting together deliver ~5x rock-seconds of cutting (~350 s across two 35 s cuts).
+        assert!(game.on_rock_s > 300.0, "expected 5x cutting time, got {:.1} s", game.on_rock_s);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn five_lasers_all_stop_on_escape_and_on_failure() {
+        let lasers = [106, 201, 202, 203, 204];
+
+        // 1. Escape on hull hit: LeapGame panics if any beam is still on when cast_plot runs.
+        let mut esc = asteroid(1_505.0);
+        esc.fit_cast_gear();
+        esc.fit_lasers(&lasers);
+        esc.hits = vec![(5.0, 30.0)];
+        let opts = RunOptions { signals: Some(esc.signals.clone()), ..RunOptions::default() };
+        let mission = parse_mission_str(
+            r#"[{"do": "harvest", "kind": "Silicate", "yields": {"Silicate Ore": 1}, "stock": 1000, "cut_s": 35}]"#,
+        )
+        .unwrap();
+        let err = Box::pin(gmind_mission::runner::run_mission(&mut esc, &mission, &opts))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("displaced by escape Hit"), "{err:#}");
+        assert_eq!(esc.peak_concurrent_beams, 5);
+        assert_eq!(esc.active_beams(), 0, "all five lasers must stop before escape");
+        assert_eq!(esc.beams_stopped.len(), 5, "all five lasers must receive stop_mining: {:?}", esc.beams_stopped);
+        assert_eq!(esc.casts.len(), 1);
+
+        // 2. Failure without escape (no cast drive, hull hit aborts step via Pipe 1 combat signal).
+        let mut fail = asteroid(1_505.0);
+        fail.fit_lasers(&lasers);
+        fail.no_cast_drive = true;
+        fail.hits = vec![(5.0, 30.0)];
+        let fail_opts = RunOptions { signals: Some(fail.signals.clone()), ..RunOptions::default() };
+        let err = harvest(&mut fail, &fail_opts, 1, 35).await.unwrap_err();
+        assert!(format!("{err:#}").contains("aborted while harvest"), "{err:#}");
+        assert_eq!(fail.peak_concurrent_beams, 5);
+        assert_eq!(fail.active_beams(), 0, "all five lasers must stop on failure");
+        assert_eq!(fail.beams_stopped.len(), 5, "all five lasers must receive stop_mining: {:?}", fail.beams_stopped);
+
+        // 3. Unexpected mid-cut RPC error inside cut_many still stops all five lit lasers.
+        let mut rpc_fail = MockClient::new();
+        gmind_testgame::seed_safe_space(&mut rpc_fail);
+        rpc_fail.set_default(
+            "get_temperature",
+            json!({"external": 50.0, "internal": 150.0, "overheat_at": 500.0}),
+        );
+        rpc_fail.set_default("list_abilities", json!({"modules": []}));
+        rpc_fail.set_default("start_mining", json!({"issued": true}));
+        rpc_fail.set_default("stop_mining", json!({"issued": true}));
+        rpc_fail.set_default("get_beam_state", json!({"firing": true, "hitting": true}));
+        let fast = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+        let mut ctx = ExecContext::new(0.0, &fast);
+        let snap = read_safety_snapshot(&mut rpc_fail, &fast.limits).await.unwrap();
+        // Force ctx.read(client) to fail during look() after all five lasers are lit.
+        rpc_fail.push_error(
+            "get_vitals",
+            gmind_client::GameError::new(-32000, "disconnected", "client lost"),
+        );
+        let ids: Vec<Value> = lasers.iter().map(|&id| json!(id)).collect();
+        let err = cut_many(&mut rpc_fail, &ids, "rock-1", None, Duration::from_secs(10), &snap, &mut ctx)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("client lost"), "{err:#}");
+        let stopped: HashSet<u64> = rpc_fail
+            .history()
+            .iter()
+            .filter(|c| c.command == "stop_mining")
+            .filter_map(|c| c.arguments["module_id"].as_u64())
+            .collect();
+        assert_eq!(stopped, HashSet::from(lasers), "all five lit lasers must stop after RPC error");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lensless_hot_or_refused_laser_does_not_stop_the_others() {
+        let lasers = [106, 201, 202, 203, 204];
+        let mut game = asteroid(1_505.0);
+        game.fit_lasers(&lasers);
+        // 201 has no lens (skipped at selection), 202 is too hot until t=10 s (relights mid-cut),
+        // 203 is refused on start_mining, while 106 and 204 are healthy from t=0.
+        game.lensless_lasers.insert(201);
+        game.laser_hot_until_s.insert(202, 10.0);
+        game.laser_start_errors.insert(203, ("game_error", "module blocked"));
+
+        let out = harvest(&mut game, &RunOptions::default(), 1, 35).await.unwrap();
+        assert_eq!(out["cuts"], 1);
+        assert_eq!(out["lasers_ready"], 4, "lensless laser 201 must be excluded at selection");
+        assert_eq!(game.active_beams(), 0, "all lit lasers must stop cleanly");
+
+        let started_ids: HashSet<u64> = game.beams_started.iter().map(|(id, _, _)| *id).collect();
+        assert!(!started_ids.contains(&201), "lensless laser must never start: {started_ids:?}");
+        assert!(!started_ids.contains(&203), "refused laser must not light: {started_ids:?}");
+        assert_eq!(
+            started_ids,
+            HashSet::from([106, 202, 204]),
+            "healthy lasers 106 & 204 must light and cooled laser 202 must relight mid-cut"
+        );
+        assert_eq!(game.peak_concurrent_beams, 3, "106, 204, and relit 202 must all run together");
+        let stopped_ids: HashSet<u64> = game.beams_stopped.iter().copied().collect();
+        assert_eq!(stopped_ids, HashSet::from([106, 202, 204]));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_rock_is_used_up_only_when_no_aim_hits_it() {
         for (gone, left) in [
             (([0.0; 3], 200.0), "a ring"),

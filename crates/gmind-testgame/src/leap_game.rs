@@ -59,7 +59,7 @@ use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
 use gmind_client::{GameError, GhostClient, Kept, MockClient};
 use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -834,6 +834,17 @@ pub struct LeapGame {
     /// Rock and aim of each cut, and the time and aim of each move of the beam.
     pub cut_at: Vec<(String, Vec3)>,
     pub aims: Vec<(f64, Vec3)>,
+    /// Per-laser start, aim, and stop history plus peak simultaneous lit beams.
+    pub beams_started: Vec<(u64, String, Vec3)>,
+    pub beams_aimed: Vec<(u64, f64, Vec3)>,
+    pub beams_stopped: Vec<u64>,
+    pub peak_concurrent_beams: usize,
+    /// Laser IDs with no lens loaded (`list_charges` returns null loaded and empty available).
+    pub lensless_lasers: HashSet<u64>,
+    /// Laser IDs whose `start_mining` fails with `(code, message)`.
+    pub laser_start_errors: BTreeMap<u64, (&'static str, &'static str)>,
+    /// Laser IDs that report `TooHot` on `start_mining` until `time_s` reaches the given timestamp.
+    pub laser_hot_until_s: BTreeMap<u64, f64>,
     /// How often the laser was told to fire while it cooled.
     pub fired_hot: usize,
     /// Loose pieces of ore, with their units and places, and how many a cut has broken off.
@@ -973,9 +984,12 @@ pub struct LeapGame {
     /// The system the last cast came to, and the one that the cast or jump under way goes to.
     came_to: u64,
     goes_to: u64,
-    beam: Option<Beam>,
-    /// When the last cut ended.
-    cut_s: f64,
+    /// Fitted online Cutting Laser module IDs (defaults to `[LASER_ID]`).
+    lasers: Vec<u64>,
+    /// Active mining beams keyed by laser module ID.
+    beams: BTreeMap<u64, Beam>,
+    /// When each laser's last cut ended.
+    cut_s: BTreeMap<u64, f64>,
     /// When the last scan started, and whether it is still under way.
     scan_since_s: f64,
     /// When the ships around were last read, and the longest time of a scan or a reel without that.
@@ -1049,21 +1063,23 @@ fn boosters_for_leap_speed(leap_mps: f64) -> Vec<(u64, &'static str)> {
 }
 
 /// The modules of the ship, which are all online.
-fn fitted_with_boosters(leap_mps: f64, more: &[(u64, &str)]) -> Vec<Value> {
+fn fitted_with_boosters(leap_mps: f64, lasers: &[u64], more: &[(u64, &str)]) -> Vec<Value> {
     let mut modules: Vec<(u64, &str)> = vec![(LEAP_ID, "Leap")];
     modules.extend(boosters_for_leap_speed(leap_mps));
     modules.extend([
         (SCANNER_ID, "Directional Scanner"),
         (110, "Gravity Sensor"),
-        (LASER_ID, "Cutting Laser"),
     ]);
+    for &id in lasers {
+        modules.push((id, "Cutting Laser"));
+    }
     let online = |(id, name)| json!({"module_id": id, "type_name": name, "online": true, "slot_online": true});
     modules.iter().chain(more).copied().map(online).collect()
 }
 
 /// The modules of the ship, which are all online.
 fn fitted(more: &[(u64, &str)]) -> Vec<Value> {
-    fitted_with_boosters(6_996.0, more)
+    fitted_with_boosters(6_996.0, &[LASER_ID], more)
 }
 
 fn abilities_for_leap_speed(leap_mps: f64) -> Value {
@@ -1263,6 +1279,13 @@ impl LeapGame {
             beam_spared_m: f64::INFINITY,
             cut_at: Vec::new(),
             aims: Vec::new(),
+            beams_started: Vec::new(),
+            beams_aimed: Vec::new(),
+            beams_stopped: Vec::new(),
+            peak_concurrent_beams: 0,
+            lensless_lasers: HashSet::new(),
+            laser_start_errors: BTreeMap::new(),
+            laser_hot_until_s: BTreeMap::new(),
             fired_hot: 0,
             ship,
             names: Vec::new(),
@@ -1357,8 +1380,9 @@ impl LeapGame {
             breaks_short_m: VecDeque::new(),
             came_to: SYS_A,
             goes_to: SYS_A,
-            beam: None,
-            cut_s: f64::NEG_INFINITY,
+            lasers: vec![LASER_ID],
+            beams: BTreeMap::new(),
+            cut_s: BTreeMap::new(),
             scan_since_s: f64::NEG_INFINITY,
             ships_read_s: 0.0,
             unread_s: 0.0,
@@ -1442,8 +1466,21 @@ impl LeapGame {
         self.mock.set_default("list_modules", json!({"modules": self.fitted()}));
     }
 
+    pub fn fit_lasers(&mut self, ids: &[u64]) {
+        self.lasers = ids.to_vec();
+        self.mock.set_default("list_modules", json!({"modules": self.fitted()}));
+    }
+
+    pub fn active_beams(&self) -> usize {
+        self.beams.len()
+    }
+
+    fn laser_is_cooling(&self, id: u64) -> bool {
+        self.cut_s.get(&id).is_some_and(|&t| self.time_s < t + LASER_COOLS_S)
+    }
+
     pub fn fitted(&self) -> Vec<Value> {
-        fitted_with_boosters(self.leap_mps, &self.gear)
+        fitted_with_boosters(self.leap_mps, &self.lasers, &self.gear)
     }
 
     pub fn leaping(&self) -> bool {
@@ -1811,9 +1848,8 @@ impl LeapGame {
         near.map(|(name, _)| name).collect()
     }
 
-    /// Whether the mining beam is on its rock, when it is on.
-    fn beam_hits(&self) -> Option<bool> {
-        let beam = self.beam?;
+    /// Whether a mining beam is on its rock.
+    fn beam_hits_for(&self, beam: Beam) -> Option<bool> {
         let (centre, radius) = beam.rock;
         let (from, to) = self.beam_misses_s;
         let sight = normalize(sub(centre, self.position)).unwrap();
@@ -1828,8 +1864,7 @@ impl LeapGame {
     }
 
     /// Notes how near to a ship the beam passes. One that hits nothing goes on to the end of its range.
-    fn see_who_is_spared(&mut self, hits: Option<bool>) {
-        let Some(beam) = self.beam else { return };
+    fn see_who_is_spared(&mut self, beam: Beam, hits: Option<bool>) {
         let to_aim = sub(add(beam.rock.0, beam.aim(self.time_s)), self.position);
         let reach_m = if hits == Some(true) { norm(to_aim) } else { self.wall_m.unwrap_or(BEAM_RANGE_M) };
         let end = add(self.position, scale(normalize(to_aim).unwrap(), reach_m));
@@ -1839,30 +1874,35 @@ impl LeapGame {
         assert!(self.beam_spared_m > HULL_M, "the beam touches a ship after {:.1} s", self.time_s);
     }
 
-    /// Lets the beam cut for one step.
+    /// Lets every active beam cut for one step.
     fn burn(&mut self) {
-        let hits = self.beam_hits();
-        self.see_who_is_spared(hits);
-        let Some(beam) = &mut self.beam else {
-            return;
-        };
-        if std::mem::replace(&mut beam.hit, hits) != hits {
-            self.events.push("beam_hit_changed");
+        let ids: Vec<u64> = self.beams.keys().copied().collect();
+        for id in ids {
+            let Some(&beam_snap) = self.beams.get(&id) else { continue };
+            let hits = self.beam_hits_for(beam_snap);
+            self.see_who_is_spared(beam_snap, hits);
+            let Some(beam) = self.beams.get_mut(&id) else { continue };
+            if std::mem::replace(&mut beam.hit, hits) != hits {
+                self.events.push("beam_hit_changed");
+            }
+            if hits != Some(true) {
+                continue;
+            }
+            beam.bored_s += STEP_S;
+            let bored_at = (beam.bored_s >= self.bore_s).then_some(beam.to);
+            if let Some(at) = bored_at
+                && !self.gone.iter().any(|(h, _)| norm(sub(*h, at)) < 1e-6)
+            {
+                self.gone.push((at, HOLE_M));
+            }
+            let pieces = |on_rock_s: f64| (on_rock_s / PIECE_S).floor();
+            if pieces(self.on_rock_s + STEP_S) > pieces(self.on_rock_s) {
+                self.broken_off += 1;
+                let place = add(self.position, [0.0, PIECE_OFF_M, 0.0]);
+                self.loose.push((format!("piece-{}", self.broken_off), 1.0, place));
+            }
+            self.on_rock_s += STEP_S;
         }
-        if hits != Some(true) {
-            return;
-        }
-        beam.bored_s += STEP_S;
-        if beam.bored_s >= self.bore_s {
-            self.gone.push((beam.to, HOLE_M));
-        }
-        let pieces = |on_rock_s: f64| (on_rock_s / PIECE_S).floor();
-        if pieces(self.on_rock_s + STEP_S) > pieces(self.on_rock_s) {
-            self.broken_off += 1;
-            let place = add(self.position, [0.0, PIECE_OFF_M, 0.0]);
-            self.loose.push((format!("piece-{}", self.broken_off), 1.0, place));
-        }
-        self.on_rock_s += STEP_S;
     }
 
     fn shows(&self, wreck: &(&'static str, &'static str, Vec3)) -> bool {
@@ -2405,7 +2445,7 @@ impl LeapGame {
             return Some(reply);
         }
         let leaves = matches!(command, "fly_to" | "activate_module" | "cast_plot");
-        assert!(!leaves || self.beam.is_none(), "{command} with the beam on");
+        assert!(!leaves || self.beams.is_empty(), "{command} with the beam on");
         let ship_speed = norm(self.velocity);
         let at = |axis: &str| args[axis].as_f64().unwrap();
         Some(Ok(match command {
@@ -3127,41 +3167,78 @@ impl LeapGame {
                 self.events.push("object_added");
                 json!({"issued": true})
             }
-            "list_abilities" if self.time_s < self.cut_s + LASER_COOLS_S => json!({
-                "ship_powered": true,
-                "modules": [{"module_id": LASER_ID, "name": "Cutting Laser", "online": true, "cooldown": true}]
-            }),
-            "start_mining" if self.time_s < self.cut_s + LASER_COOLS_S => {
-                self.fired_hot += 1;
-                let why = "No fitted module can mine right now: module 106 cooldown";
-                return Some(Err(anyhow!(GameError::new(-32000, "game_error", why))));
+            "list_charges"
+                if args["module_id"]
+                    .as_u64()
+                    .is_some_and(|id| self.lensless_lasers.contains(&id)) =>
+            {
+                json!({"loaded": null, "available": []})
+            }
+            "list_abilities" if self.lasers.iter().any(|&id| self.laser_is_cooling(id)) => {
+                let modules: Vec<Value> = self
+                    .lasers
+                    .iter()
+                    .copied()
+                    .filter(|&id| self.laser_is_cooling(id))
+                    .map(|id| json!({"module_id": id, "name": "Cutting Laser", "online": true, "cooldown": true}))
+                    .collect();
+                json!({"ship_powered": true, "modules": modules})
             }
             "start_mining" => {
-                assert_eq!(args["module_id"], json!(LASER_ID));
+                let laser_id = args["module_id"].as_u64().unwrap();
+                assert!(
+                    self.lasers.contains(&laser_id),
+                    "start_mining for unknown laser {laser_id} (fitted {:?})",
+                    self.lasers
+                );
+                if let Some(&(code, msg)) = self.laser_start_errors.get(&laser_id) {
+                    return Some(Err(anyhow!(GameError::new(-32000, code, msg))));
+                }
+                if self.laser_hot_until_s.get(&laser_id).is_some_and(|&until| self.time_s < until) {
+                    return Some(Err(anyhow!(GameError::new(-32000, "TooHot", "laser is too hot"))));
+                }
+                if self.laser_is_cooling(laser_id) {
+                    self.fired_hot += 1;
+                    let why = format!("No fitted module can mine right now: module {laser_id} cooldown");
+                    return Some(Err(anyhow!(GameError::new(-32000, "game_error", why))));
+                }
                 let aim = [at("x"), at("y"), at("z")];
                 let id = args["ball_id"].as_str().unwrap();
-                self.cut_at.push((id.into(), aim));
+                self.beams_started.push((laser_id, id.into(), aim));
+                if self.lasers.len() == 1 || laser_id == self.lasers[0] {
+                    self.cut_at.push((id.into(), aim));
+                }
                 let elsewhere = self.others.iter().find(|other| other.0 == id).map(|other| (other.1, other.2));
                 let rock = elsewhere.or(self.rock).expect("there is a rock to mine");
-                self.beam = Some(Beam {
-                    rock,
-                    since_s: self.time_s, from: aim, to: aim, moved_s: self.time_s, hit: None, bored_s: 0.0,
-                });
+                self.beams.insert(
+                    laser_id,
+                    Beam {
+                        rock,
+                        since_s: self.time_s, from: aim, to: aim, moved_s: self.time_s, hit: None, bored_s: 0.0,
+                    },
+                );
+                self.peak_concurrent_beams = self.peak_concurrent_beams.max(self.beams.len());
                 json!({"issued": true})
             }
             "aim_mining" => {
+                let laser_id = args["module_id"].as_u64().unwrap_or(LASER_ID);
                 let aim = [at("x"), at("y"), at("z")];
-                let beam = self.beam.as_mut().expect("the beam is on when it is moved");
+                let beam = self.beams.get_mut(&laser_id).expect("the beam is on when it is moved");
                 (beam.from, beam.to, beam.moved_s, beam.bored_s) = (beam.to, aim, self.time_s, 0.0);
-                self.aims.push((self.time_s, aim));
+                self.beams_aimed.push((laser_id, self.time_s, aim));
+                if self.lasers.len() == 1 || laser_id == self.lasers[0] {
+                    self.aims.push((self.time_s, aim));
+                }
                 json!({"aimed": true})
             }
             "stop_mining" => {
-                let Some(beam) = self.beam.take() else {
+                let laser_id = args["module_id"].as_u64().unwrap_or(LASER_ID);
+                let Some(beam) = self.beams.remove(&laser_id) else {
                     return Some(Err(anyhow!(GameError::new(-32000, "not_firing", "The beam is not on"))));
                 };
+                self.beams_stopped.push(laser_id);
                 self.cuts_s.push(self.time_s - beam.since_s);
-                self.cut_s = self.time_s;
+                self.cut_s.insert(laser_id, self.time_s);
                 json!({"issued": true})
             }
             "get_beam_state" if self.other_ship.is_some() && self.ship.item_id != 1 => {
@@ -3170,13 +3247,15 @@ impl LeapGame {
                 return Some(Err(anyhow!(GameError::new(-32000, "game_error", why))));
             }
             "get_beam_state" => {
-                let rock_m = self.beam.map(|beam| norm(sub(beam.rock.0, self.position)));
-                let (hits, reach) = match self.beam_hits() {
+                let laser_id = args["module_id"].as_u64().unwrap_or(LASER_ID);
+                let beam = self.beams.get(&laser_id).copied();
+                let rock_m = beam.map(|beam| norm(sub(beam.rock.0, self.position)));
+                let (hits, reach) = match beam.and_then(|b| self.beam_hits_for(b)) {
                     Some(true) => (Some(true), rock_m),
                     Some(false) => (Some(self.wall_m.is_some()), self.wall_m.or(Some(BEAM_RANGE_M))),
                     None => (None, None),
                 };
-                json!({"firing": self.beam.is_some(), "hitting": hits, "reach": reach})
+                json!({"firing": beam.is_some(), "hitting": hits, "reach": reach})
             }
             "take" => {
                 let id = args["ball_id"].as_str().unwrap();
