@@ -310,6 +310,7 @@ pub async fn execute_acquire(
                     max_cuts: Some(3),
                     cut_s: Some(15),
                     max_rock_s: None,
+                    min_pieces_per_min: None,
                     search_range_m: Some(150_000.0),
                     require_clear_exit: None,
                 };

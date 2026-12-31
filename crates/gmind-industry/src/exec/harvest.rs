@@ -863,6 +863,9 @@ pub struct HarvestParams<'a> {
     pub max_cuts: Option<usize>,
     pub cut_s: Option<u64>,
     pub max_rock_s: Option<u64>,
+    /// Optional minimum pieces-per-minute yield required to stay on a rock.
+    /// When `None`, harvest never leaves a rock for low yield rate.
+    pub min_pieces_per_min: Option<f64>,
     pub search_range_m: Option<f64>,
     pub require_clear_exit: Option<&'a [Value]>,
 }
@@ -1067,6 +1070,7 @@ pub async fn execute_harvest(
     let mut last_rocks_by_type: BTreeMap<String, usize> = BTreeMap::new();
     let mut search_logged = false;
     let mut no_targets_left = false;
+    let mut rock_yield: BTreeMap<String, (usize, f64)> = BTreeMap::new();
 
     let poll = ctx.options.poll_interval;
     let mut empty_nearby_retries = 0u32;
@@ -1454,6 +1458,37 @@ pub async fn execute_harvest(
         gained = (now_worth - before).max(0.0);
         if is_debris(&target_obj) || cut_pieces == 0 {
             haul.spent.insert(ball_id.clone());
+        } else if let Some(min_rate) = params
+            .min_pieces_per_min
+            .filter(|rate| rate.is_finite() && *rate > 0.0)
+            && hold_full.is_none()
+            && !cut.used_up
+        {
+            const MIN_YIELD_SAMPLE_S: f64 = 60.0;
+            let entry = rock_yield.entry(ball_id.clone()).or_insert((0, 0.0));
+            entry.0 += cut_pieces;
+            entry.1 += cut.seconds.max(0.0);
+            if entry.1 >= MIN_YIELD_SAMPLE_S {
+                let rate_per_min = (entry.0 as f64) * 60.0 / entry.1;
+                if rate_per_min < min_rate {
+                    haul.spent.insert(ball_id.clone());
+                    let why = format!(
+                        "slow rock: {rate_per_min:.1} pieces/min < {min_rate:.1} ({} piece(s) in {:.0} s)",
+                        entry.0, entry.1
+                    );
+                    ctx.options.log_decision(
+                        "rock_left_slow",
+                        json!({
+                            "ball_id": ball_id,
+                            "pieces": entry.0,
+                            "cut_seconds": entry.1,
+                            "pieces_per_min": rate_per_min,
+                            "min_pieces_per_min": min_rate,
+                        }),
+                    );
+                    left_out.push(why);
+                }
+            }
         }
         if gained <= 0.0 {
             let mut other_dropped: Vec<String> = Vec::new();

@@ -1087,6 +1087,7 @@ async fn run_step(
             max_cuts,
             cut_s,
             max_rock_s,
+            min_pieces_per_min,
             search_range_m,
             require_clear_exit,
             ..
@@ -1100,6 +1101,7 @@ async fn run_step(
                 max_cuts: *max_cuts,
                 cut_s: *cut_s,
                 max_rock_s: *max_rock_s,
+                min_pieces_per_min: *min_pieces_per_min,
                 search_range_m: *search_range_m,
                 require_clear_exit: require_clear_exit.as_deref(),
             };

@@ -1025,6 +1025,8 @@ pub struct LeapGame {
     /// Seconds of cutting on rock per solid block broken when `rock_solid` is populated.
     pub block_s: f64,
     block_progress_s: f64,
+    /// Optional override for seconds of cutting per loose ore piece (defaults to `PIECE_S = 8.0`).
+    pub piece_s: Option<f64>,
     /// When the last scan started, and whether it is still under way.
     scan_since_s: f64,
     /// When the ships around were last read, and the longest time of a scan or a reel without that.
@@ -1434,6 +1436,7 @@ impl LeapGame {
             stopping_until_s: BTreeMap::new(),
             block_s: 4.0,
             block_progress_s: 0.0,
+            piece_s: None,
             scan_since_s: f64::NEG_INFINITY,
             ships_read_s: 0.0,
             unread_s: 0.0,
@@ -2005,7 +2008,8 @@ impl LeapGame {
                         *solid = solid.saturating_sub(1);
                     }
                 }
-                let pieces = |on_rock_s: f64| (on_rock_s / PIECE_S).floor();
+                let piece_s = self.piece_s.unwrap_or(PIECE_S);
+                let pieces = |on_rock_s: f64| (on_rock_s / piece_s).floor();
                 if pieces(self.on_rock_s + STEP_S) > pieces(self.on_rock_s) {
                     self.broken_off += 1;
                     let place = add(self.position, [0.0, PIECE_OFF_M, 0.0]);

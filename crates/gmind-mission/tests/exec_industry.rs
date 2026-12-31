@@ -46,6 +46,7 @@ mod beam_tests {
             max_cuts: Some(max_cuts),
             cut_s: Some(cut_s),
             max_rock_s: None,
+            min_pieces_per_min: None,
             search_range_m: None,
             require_clear_exit: None,
         };
@@ -619,6 +620,90 @@ mod beam_tests {
             5,
             "working neighbor fragment must not trigger a 20 s stall relight: starts={:?}",
             working_neighbor.beams_started
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn harvest_leaves_slow_rock_only_when_mission_sets_min_pieces_per_min() {
+        let yields = BTreeMap::from([("Silicate Ore".to_owned(), 1.0)]);
+        let run_case = |piece_s: Option<f64>, min_rate: Option<f64>| {
+            let yields = yields.clone();
+            async move {
+                let mut game = asteroid(1_505.0);
+                game.parts = vec![];
+                game.others = vec![("rock-2", [501_505.0, 2_300.0, 0.0], 300.0)];
+                game.piece_s = piece_s;
+                let opts = RunOptions::default();
+                let params = HarvestParams {
+                    target: None,
+                    kind: "Silicate",
+                    stock: Some(1_000.0),
+                    yields: &yields,
+                    max_cuts: Some(3),
+                    cut_s: Some(35),
+                    max_rock_s: None,
+                    min_pieces_per_min: min_rate,
+                    search_range_m: None,
+                    require_clear_exit: None,
+                };
+                let out = execute_harvest(&mut game, &params, &mut ExecContext::new(0.0, &opts))
+                    .await
+                    .unwrap();
+                let cut: Vec<String> = game.cut_at.iter().map(|(id, _)| id.clone()).collect();
+                (out, cut)
+            }
+        };
+
+        // 1. Slow rock (~1.7 pieces/min, 1 piece per 25 s) under mission-set 4.0 pieces/min stays
+        //    through the 60 s sample window (cuts 1-2, ~70 s) then leaves for rock-2 on cut 3.
+        let (out_slow, cut_slow) = run_case(Some(25.0), Some(4.0)).await;
+        assert_eq!(out_slow["cuts"], 3);
+        assert_eq!(
+            cut_slow,
+            ["rock-1", "rock-1", "rock-2"],
+            "rock yielding ~1.7 pieces/min must be left after 60 s when min_pieces_per_min is 4.0"
+        );
+
+        // 2. Productive rock (~4.3 pieces/min, 1 piece per 13.5 s: 2 pieces in cut 1, 3 in cut 2)
+        //    above mission-set 4.0 pieces/min is NOT left early after cut 1 or after 60 s.
+        let (out_fast, cut_fast) = run_case(Some(13.5), Some(4.0)).await;
+        assert_eq!(out_fast["cuts"], 3);
+        assert_eq!(
+            cut_fast,
+            ["rock-1", "rock-1", "rock-1"],
+            "rock yielding ~4.3 pieces/min must stay on rock-1 when min_pieces_per_min is 4.0"
+        );
+
+        // 3. Mission that sets no min_pieces_per_min never leaves a slow rock for yield rate.
+        let (out_unset, cut_unset) = run_case(Some(25.0), None).await;
+        assert_eq!(out_unset["cuts"], 3);
+        assert_eq!(
+            cut_unset,
+            ["rock-1", "rock-1", "rock-1"],
+            "mission without min_pieces_per_min must never leave rock-1 for low yield rate"
+        );
+
+        // 4. Mission JSON parses min_pieces_per_min and linter rejects non-positive rates.
+        let parsed = parse_mission_str(
+            r#"[{"do": "harvest", "kind": "Spar", "min_pieces_per_min": 4.0}]"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            &parsed[0].step,
+            Step::Harvest { min_pieces_per_min: Some(rate), .. } if (*rate - 4.0).abs() < 1e-9
+        ));
+        let bad = gmind_mission::mission::parse_mission_doc_str(
+            r#"{"format": 1, "name": "bad-rate", "steps": [{"do": "harvest", "kind": "Spar", "min_pieces_per_min": 0.0}]}"#,
+        )
+        .unwrap();
+        let report = gmind_mission::lint::lint_mission(
+            &bad,
+            gmind_mission::lint::LintOptions { strict: false },
+        );
+        assert!(
+            report.diagnostics.iter().any(|d| d.message.contains("min_pieces_per_min")),
+            "linter must reject min_pieces_per_min <= 0: {:?}",
+            report.diagnostics
         );
     }
 
@@ -4940,6 +5025,7 @@ mod harvest_tests {
                 max_cuts: Some(2),
                 cut_s: Some(2),
                 max_rock_s: Some(20),
+                min_pieces_per_min: None,
                 search_range_m: None,
                 require_clear_exit: None,
             },
@@ -4988,6 +5074,7 @@ mod harvest_tests {
                 max_cuts: Some(2),
                 cut_s: Some(2),
                 max_rock_s: Some(20),
+                min_pieces_per_min: None,
                 search_range_m: None,
                 require_clear_exit: None,
             },
@@ -5030,6 +5117,7 @@ mod harvest_tests {
             max_cuts: Some(max_cuts),
             cut_s: Some(37),
             max_rock_s: None,
+            min_pieces_per_min: None,
             search_range_m: None,
             require_clear_exit: None,
         };
@@ -5111,6 +5199,7 @@ mod harvest_tests {
                 max_cuts: Some(130),
                 cut_s: Some(1),
                 max_rock_s: None,
+                min_pieces_per_min: None,
                 search_range_m: Some(500.0),
                 require_clear_exit: None,
             },
@@ -5157,6 +5246,7 @@ mod harvest_tests {
                 max_cuts: Some(2),
                 cut_s: Some(20),
                 max_rock_s: Some(90),
+                min_pieces_per_min: None,
                 search_range_m: None,
                 require_clear_exit: None,
             };
@@ -5220,6 +5310,7 @@ mod harvest_tests {
             max_cuts: Some(1),
             cut_s: Some(10),
             max_rock_s: None,
+            min_pieces_per_min: None,
             search_range_m: None,
             require_clear_exit: None,
         };
@@ -5540,6 +5631,7 @@ mod harvest_tests {
                 max_cuts: Some(1),
                 cut_s: Some(2),
                 max_rock_s: Some(20),
+                min_pieces_per_min: None,
                 search_range_m: None,
                 require_clear_exit: None,
             },
@@ -5636,6 +5728,7 @@ mod harvest_tests {
                 max_cuts: Some(1),
                 cut_s: Some(2),
                 max_rock_s: Some(20),
+                min_pieces_per_min: None,
                 search_range_m: None,
                 require_clear_exit: None,
             },
@@ -5722,6 +5815,7 @@ mod harvest_tests {
                 max_cuts: Some(1),
                 cut_s: Some(2),
                 max_rock_s: Some(20),
+                min_pieces_per_min: None,
                 search_range_m: Some(150_000.0),
                 require_clear_exit: None,
             },
@@ -5788,6 +5882,7 @@ mod harvest_tests {
                 max_cuts: Some(1),
                 cut_s: Some(1),
                 max_rock_s: Some(10),
+                min_pieces_per_min: None,
                 search_range_m: None,
                 require_clear_exit: None,
             },
@@ -5844,6 +5939,7 @@ mod harvest_tests {
                 max_cuts: Some(1),
                 cut_s: Some(1),
                 max_rock_s: Some(10),
+                min_pieces_per_min: None,
                 search_range_m: None,
                 require_clear_exit: None,
             },
