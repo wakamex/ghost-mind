@@ -53,6 +53,7 @@ fn in_folder(tag: &str) -> (PathBuf, DaemonConfig) {
 
 
 mod arbiter;
+mod creche_routes;
 mod escape;
 mod fight;
 mod machines;
@@ -129,6 +130,17 @@ async fn watch_session_from(
     overlay_path: Option<std::path::PathBuf>,
     overlay: LocalOverlay,
 ) -> Result<(ArbiterState, Vec<Value>)> {
+    Box::pin(watch_session_with_detour(game, dir, max_ticks, overlay_path, overlay, None)).await
+}
+
+async fn watch_session_with_detour(
+    game: &mut LeapGame,
+    dir: &Path,
+    max_ticks: u64,
+    overlay_path: Option<std::path::PathBuf>,
+    overlay: LocalOverlay,
+    detour_hook: Option<crate::WaypointDetourHook>,
+) -> Result<(ArbiterState, Vec<Value>)> {
     let cfg = DaemonConfig {
         stack_file: dir.join("stack.toml"),
         control_file: dir.join("daemon.control.json"),
@@ -139,7 +151,7 @@ async fn watch_session_from(
         shields_path: None,
         auto_update_fetcher: None,
         hooks: std::fs::read_to_string(dir.join("hook")).iter().map(|hook| PluginHook::parse_spec(hook).unwrap()).collect(),
-        detour_hook: None,
+        detour_hook: detour_hook.clone(),
         render_off: !game.drawing.is_empty(),
         tick_interval: Duration::from_secs(1),
         max_ticks,
@@ -160,6 +172,7 @@ async fn watch_session_from(
         allow_raw_call: true,
         log: Some(sink.clone()),
         instance_id: std::fs::read_to_string(dir.join("client")).ok(),
+        detour_hook,
         ..RunOptions::by(overlay)
     };
     let (looked_dead, ended) = game

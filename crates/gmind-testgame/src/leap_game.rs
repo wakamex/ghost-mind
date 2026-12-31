@@ -46,6 +46,7 @@ use gmind_spec::industry_types::FORMS_S;
 use crate::gun_game::{Gun, Npc};
 use crate::hunter_game::GameHunter;
 use crate::sunlight::Sunlight;
+use crate::walls::WallWorld;
 use gmind_spec::run_options as laid_cast;
 use gmind_spec::fuel::{
     FIELD_FUEL_COMBUSTIBLE_KG_PER_RUN, FIELD_FUEL_OUTPUT_KG_PER_RUN, FIELD_FUEL_OXIDISER_PER_RUN,
@@ -993,6 +994,15 @@ pub struct LeapGame {
     pub blocked: usize,
     /// Whether a wall stands between two places. A flight into one ends there, also one that goes around.
     pub wall: fn(Vec3, Vec3) -> bool,
+    /// Optional 3D solid wall world checked continuously on every physics step and exposed via
+    /// `list_collision_objects`, `get_collision_shapes`, and `look_around`.
+    pub wall_world: Option<WallWorld>,
+    /// Number of continuous swept-hull wall collisions recorded against `wall_world`.
+    pub wall_hits: usize,
+    /// Recorded wall collisions: `(time_s, position, penetration_m)`.
+    pub wall_hit_locations: Vec<(f64, Vec3, f64)>,
+    /// Minimum surface clearance (m) observed from the ship centre to any `wall_world` slab.
+    pub min_wall_clearance_m: f64,
     /// Time from one reply of a batch to the next.
     pub reply_gap_s: f64,
     /// Speed below which the game calls a flight over that brakes into its end. The ship then goes on for up
@@ -1355,6 +1365,10 @@ impl LeapGame {
             blocked: 0,
             wanders: false,
             wall: |_, _| false,
+            wall_world: None,
+            wall_hits: 0,
+            wall_hit_locations: Vec::new(),
+            min_wall_clearance_m: f64::INFINITY,
             reply_gap_s: 0.0,
             arrives_mps: 0.0,
             hides: |_, _| false,
@@ -2073,7 +2087,27 @@ impl LeapGame {
                 let drag = add(slows, scale(across, self.across_drag - 1.0));
                 self.velocity = add(self.velocity, scale(drag, STEP_S / tau));
                 let next = add(self.position, scale(self.velocity, STEP_S));
-                if (self.wall)(self.position, next) {
+                let wall_pen = self
+                    .wall_world
+                    .as_ref()
+                    .and_then(|ww| {
+                        let c = ww.point_clearance_m(next);
+                        if c < self.min_wall_clearance_m {
+                            self.min_wall_clearance_m = c;
+                        }
+                        ww.segment_penetrates(self.position, next, HULL_M)
+                    });
+                if let Some(depth_m) = wall_pen {
+                    self.wall_hits += 1;
+                    if self.wall_hit_locations.len() < 16 {
+                        self.wall_hit_locations.push((self.time_s, next, depth_m));
+                    }
+                    if self.leaping() {
+                        self.released.push((self.time_s, self.position));
+                    }
+                    self.velocity = [0.0; 3];
+                    self.end_flight("blocked: wall collision");
+                } else if (self.wall)(self.position, next) {
                     assert!(!self.leaping(), "a Leap into the wall at {next:?}");
                     self.velocity = [0.0; 3];
                     if !(self.wanders && self.goes_around) {
@@ -2748,7 +2782,8 @@ impl LeapGame {
                 let hulls: Vec<_> = wrecks.chain(rock).chain(gate).chain(rubble).collect();
                 // What a beam touches from the start blinds the whole look.
                 let from_m = |(centre, radius): &(Vec3, f64)| norm(sub(*centre, self.position)) - radius;
-                let is_blind = hulls.iter().any(|(_, hull)| from_m(hull) < width_m);
+                let is_blind = hulls.iter().any(|(_, hull)| from_m(hull) < width_m)
+                    || self.wall_world.as_ref().is_some_and(|ww| ww.touches_at(self.position, width_m));
                 let first = |direction: Vec3, hulls: &[(&str, (Vec3, f64))]| {
                     let hits = hulls.iter().filter(|_| !is_blind).filter_map(|(id, (centre, radius))| {
                         let to = sub(*centre, self.position);
@@ -2757,11 +2792,27 @@ impl LeapGame {
                         let hit_m = (half > 0.0).then(|| level - half.sqrt()).filter(|m| *m > 0.0 && *m < reach_m)?;
                         Some((id.to_string(), hit_m))
                     });
-                    hits.min_by(|a, b| a.1.total_cmp(&b.1))
+                    let wall_hit = (!is_blind)
+                        .then(|| {
+                            self.wall_world.as_ref().and_then(|ww| {
+                                ww.raycast(self.position, direction, reach_m, width_m)
+                                    .map(|m| (ww.ball_id.clone(), m))
+                            })
+                        })
+                        .flatten();
+                    hits.chain(wall_hit).min_by(|a, b| a.1.total_cmp(&b.1))
                 };
                 let mut rows: Vec<Value> = looks.map(|(name, direction)| {
-                    let hit_m = first(direction, &hulls).map(|(_, hit_m)| hit_m);
-                    json!({"name": name, "direction": direction, "distance": hit_m, "type_name": hit_m.map(|_| "Rock")})
+                    let hit = first(direction, &hulls);
+                    let hit_m = hit.as_ref().map(|(_, m)| *m);
+                    let kind = hit.as_ref().map(|(id, _)| {
+                        if self.wall_world.as_ref().is_some_and(|ww| ww.ball_id == *id) {
+                            self.wall_world.as_ref().unwrap().type_name.as_str()
+                        } else {
+                            "Rock"
+                        }
+                    });
+                    json!({"name": name, "direction": direction, "distance": hit_m, "type_name": kind})
                 }).collect();
                 // A line of sight meets the other rocks too, and the object itself, and is clear where that comes first.
                 if let Some((id, ball)) = toward
@@ -2779,6 +2830,29 @@ impl LeapGame {
                     }));
                 }
                 json!({"looks": rows})
+            }
+            "list_collision_objects" if self.wall_world.is_some() => {
+                let ww = self.wall_world.as_ref().unwrap();
+                let mut objects = vec![ww.collision_object_json(self.position)];
+                if self.rock_hull.is_some_and(|(_, hull_m)| hull_m >= 2_000.0) {
+                    let ((centre, _), (off, hull_m)) = (self.rock.unwrap(), self.rock_hull.unwrap());
+                    let gap_m = norm(sub(add(centre, off), self.position)) - hull_m;
+                    objects.push(json!({"ball_id": "rock-1", "type_name": "Rock", "spheres": 1, "gap": gap_m, "radius": hull_m}));
+                }
+                json!({"count": objects.len(), "objects": objects})
+            }
+            "get_collision_shapes" if self.wall_world.is_some() => {
+                let ww = self.wall_world.as_ref().unwrap();
+                let req_id = args["ball_id"].as_str();
+                if req_id.is_none_or(|id| id == ww.ball_id) {
+                    ww.collision_shapes_json(self.position)
+                } else if self.rock_hull.is_some() && self.tells_hull && req_id == Some("rock-1") {
+                    let ((centre, _), (off, hull_m)) = (self.rock.unwrap(), self.rock_hull.unwrap());
+                    let [x, y, z] = sub(add(centre, off), self.position);
+                    json!({"objects": [{"ball_id": "rock-1", "type_name": "Rock", "spheres": [[x, y, z, hull_m]]}]})
+                } else {
+                    json!({"objects": []})
+                }
             }
             "list_collision_objects" if self.rock_hull.is_some_and(|(_, hull_m)| hull_m >= 2_000.0) => {
                 let ((centre, _), (off, hull_m)) = (self.rock.unwrap(), self.rock_hull.unwrap());

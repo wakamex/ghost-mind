@@ -174,6 +174,9 @@ const FLOWN_LEAPS_EVAL: gmind_testgame::eval_gate::EvalSpec<'static> =
         ],
         exclude_paths: &[
             "crates/gmind-mission/src/session/tests/arbiter.rs",
+            "crates/gmind-mission/src/session/tests/creche_routes.rs",
+            "crates/gmind-mission/src/session/tests/creche_routes.json",
+            "crates/gmind-mission/src/session/tests/creche_routes_baseline.json",
             "crates/gmind-mission/src/session/tests/escape.rs",
             "crates/gmind-mission/src/session/tests/fight.rs",
             "crates/gmind-mission/src/session/tests/machines.rs",

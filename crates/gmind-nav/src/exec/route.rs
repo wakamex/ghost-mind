@@ -2991,7 +2991,7 @@ mod tests {
             dir.path().display()
         );
         let command = vec!["sh".into(), "-c".into(), script];
-        let hook = WaypointDetourHook { command, timeout: Duration::from_secs(5) };
+        let hook = WaypointDetourHook::from_command(command, Duration::from_secs(5));
         let opts = RunOptions { detour_hook: Some(hook), ..RunOptions::default() };
         let queries = move || {
             let _kept = &dir;
@@ -3127,10 +3127,10 @@ mod tests {
             assert!(queries()[1].surroundings.is_some());
         }
         let command = "read q; case $q in *saved_site*) exit 1;; esac; echo '{\"kind\":\"shut\",\"reason\":\"looked\"}'";
-        let hook = WaypointDetourHook {
-            command: vec!["sh".into(), "-c".into(), command.into()],
-            timeout: Duration::from_secs(5),
-        };
+        let hook = WaypointDetourHook::from_command(
+            vec!["sh".into(), "-c".into(), command.into()],
+            Duration::from_secs(5),
+        );
         let opts = RunOptions { detour_hook: Some(hook), ..RunOptions::default() };
         let err = fly_route(&mut ship_in_the_hull(), END, 100.0, &mut ExecContext::new(0.0, &opts)).await.unwrap_err();
         assert!(err.to_string().contains("looked"), "{err:#}");
@@ -4343,10 +4343,10 @@ mod tests {
             r#"cd {} && q=$(cat) && case "$q" in *'"surroundings":{{'*) printf '%s\n' "$q" >> asked && sed -n "$(wc -l < asked | tr -d ' ')p" answers ;; *) exit 1 ;; esac"#,
             dir.path().display()
         );
-        let hook = WaypointDetourHook {
-            command: vec!["sh".into(), "-c".into(), script],
-            timeout: Duration::from_secs(5),
-        };
+        let hook = WaypointDetourHook::from_command(
+            vec!["sh".into(), "-c".into(), script],
+            Duration::from_secs(5),
+        );
         let mut opts = RunOptions { detour_hook: Some(hook), ..RunOptions::default() };
         opts.atlas = Some(atlas);
         opts.poll_interval = Duration::from_secs(1);

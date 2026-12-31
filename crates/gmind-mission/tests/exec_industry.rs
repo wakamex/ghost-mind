@@ -959,10 +959,10 @@ mod creche_tests {
             reply,
             clear
         );
-        let hook = gmind_mission::WaypointDetourHook {
-            command: vec!["sh".into(), "-c".into(), script],
-            timeout: Duration::from_secs(5),
-        };
+        let hook = gmind_mission::WaypointDetourHook::from_command(
+            vec!["sh".into(), "-c".into(), script],
+            Duration::from_secs(5),
+        );
         let opts = RunOptions {
             detour_hook: Some(hook),
             ..options()
@@ -1406,10 +1406,10 @@ mod creche_tests {
             dir.path().display(),
             reply,
         );
-        let hook = gmind_mission::WaypointDetourHook {
-            command: vec!["sh".into(), "-c".into(), script],
-            timeout: Duration::from_secs(5),
-        };
+        let hook = gmind_mission::WaypointDetourHook::from_command(
+            vec!["sh".into(), "-c".into(), script],
+            Duration::from_secs(5),
+        );
         let opts = RunOptions { detour_hook: Some(hook), ..options() };
         let mut ctx = ExecContext::new(0.0, &opts);
         let ways = find_ways(&mut game, &mut ctx).await.unwrap();
@@ -1832,10 +1832,10 @@ mod creche_tests {
         let past_pos = add(exit_pt, scale(exit_dir, 5_000.0));
         past_game.ship.position = past_pos;
         let reply = serde_json::to_string(&gmind_mission::DetourReply::Clear).unwrap();
-        let hook = gmind_mission::WaypointDetourHook {
-            command: vec!["sh".into(), "-c".into(), format!("printf '%s\\n' '{reply}'")],
-            timeout: Duration::from_secs(5),
-        };
+        let hook = gmind_mission::WaypointDetourHook::from_command(
+            vec!["sh".into(), "-c".into(), format!("printf '%s\\n' '{reply}'")],
+            Duration::from_secs(5),
+        );
         let opts2 = RunOptions { detour_hook: Some(hook), ..options() };
         let mut ctx2 = ExecContext::new(0.0, &opts2);
         let ways = find_ways(&mut past_game, &mut ctx2).await.unwrap();
@@ -1867,10 +1867,10 @@ mod creche_tests {
             turn_radii_m: None,
         })
         .unwrap();
-        let hook = gmind_mission::WaypointDetourHook {
-            command: vec!["sh".into(), "-c".into(), format!("printf '%s\\n' '{reply}'")],
-            timeout: Duration::from_secs(5),
-        };
+        let hook = gmind_mission::WaypointDetourHook::from_command(
+            vec!["sh".into(), "-c".into(), format!("printf '%s\\n' '{reply}'")],
+            Duration::from_secs(5),
+        );
         let opts = RunOptions { detour_hook: Some(hook), ..options() };
         let ways = Ways { out: vec![start, far_exit], ..Ways::default() };
         let mut ctx = ExecContext::new(0.0, &opts);
@@ -1951,10 +1951,10 @@ mod creche_tests {
         let _ = std::fs::remove_file(&file);
         let at = file.display();
         let script = format!("[ -e {at} ] && say='{then}' || say='{first}'; {{ cat; echo; }} >> {at}; echo \"$say\"");
-        let hook = gmind_mission::WaypointDetourHook {
-            command: vec!["sh".into(), "-c".into(), script],
-            timeout: Duration::from_secs(5),
-        };
+        let hook = gmind_mission::WaypointDetourHook::from_command(
+            vec!["sh".into(), "-c".into(), script],
+            Duration::from_secs(5),
+        );
         let asked = move || {
             let lines = std::fs::read_to_string(&file).unwrap();
             let _ = std::fs::remove_file(&file);

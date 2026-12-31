@@ -4,6 +4,7 @@
 //! 48 s. Above 500 K a grace of 90 s runs out, and comes back within 45 s below it. From the moment it is gone until all
 //! of it is back, the pilot's Shell takes an injury every 7.5 s.
 
+use ghost_world::shadow::ShadowScene;
 use ghost_world::shapes::{Vec3, norm, sub};
 use std::path::PathBuf;
 
@@ -21,6 +22,8 @@ pub struct Sunlight {
     pub frostline_m: f64,
     /// Balls of shade: centre and radius.
     pub shades: Vec<(Vec3, f64)>,
+    /// Optional 3D solid walls casting real solar shadows against the star at the origin.
+    pub wall_scene: Option<ShadowScene>,
     pub internal_k: f64,
     /// How much of the grace is used up, from 0 to 1.
     pub grace: f64,
@@ -41,6 +44,7 @@ impl Sunlight {
         Self {
             frostline_m: (sun_k / FROSTLINE_K).powi(2) * norm(place),
             shades: Vec::new(),
+            wall_scene: None,
             internal_k,
             grace: 0.0,
             injures: false,
@@ -53,6 +57,9 @@ impl Sunlight {
     }
 
     pub fn shaded(&self, place: Vec3) -> bool {
+        if self.wall_scene.as_ref().is_some_and(|scene| scene.is_point_shaded(place)) {
+            return true;
+        }
         // (the star is at the origin; what gives shade also gives it further out on the same line)
         self.shades.iter().any(|(centre, radius)| {
             let away = norm(*centre);

@@ -2513,10 +2513,10 @@ async fn sublight_shade_escape_inside_enclosing_structure_uses_detour_hook_and_b
         r#"line=$(cat); case "$line" in *'"to":[503000.0,'*|*'"to":[505000.0,'*) echo '{{"kind":"shut","reason":"interior wall"}}';; *) echo '{{"kind":"rock_path","waypoints":[[{},{},{}],[{},{},{}]],"turn_radii_m":[5.0,0.0]}}';; esac"#,
         bend[0], bend[1], bend[2], shade_open[0], shade_open[1], shade_open[2]
     );
-    let hook = WaypointDetourHook {
-        command: vec!["sh".into(), "-c".into(), hook_script],
-        timeout: Duration::from_secs(5),
-    };
+    let hook = WaypointDetourHook::from_command(
+        vec!["sh".into(), "-c".into(), hook_script],
+        Duration::from_secs(5),
+    );
 
     cfg.tick_interval = Duration::from_secs(1);
     cfg.max_ticks = 220;

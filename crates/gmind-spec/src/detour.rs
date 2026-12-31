@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::process::Stdio;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
@@ -76,6 +76,26 @@ pub enum DetourReply {
 /// startup and large rock-field octree queries.
 pub const DEFAULT_DETOUR_HOOK_TIMEOUT: Duration = Duration::from_millis(1_500);
 
+/// In-process detour handler for deterministic cross-platform tests and evals without subprocesses.
+type InProcessFn = dyn Fn(&DetourQuery) -> Result<DetourReply> + Send + Sync;
+
+#[derive(Clone)]
+struct InProcessDetour(Arc<InProcessFn>);
+
+impl std::fmt::Debug for InProcessDetour {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("InProcessDetour(..)")
+    }
+}
+
+impl PartialEq for InProcessDetour {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for InProcessDetour {}
+
 /// External local command implementing `DetourQuery` (stdin JSON) -> `DetourReply` (stdout JSON),
 /// enforced with a strict execution timeout (`DEFAULT_DETOUR_HOOK_TIMEOUT` = 1,500 ms).
 ///
@@ -84,6 +104,7 @@ pub const DEFAULT_DETOUR_HOOK_TIMEOUT: Duration = Duration::from_millis(1_500);
 pub struct WaypointDetourHook {
     pub command: Vec<String>,
     pub timeout: Duration,
+    in_process: Option<InProcessDetour>,
 }
 
 /// The argument by which a hook is asked to stay.
@@ -197,15 +218,26 @@ pub fn split_command_line(spec: &str) -> Result<Vec<String>> {
 }
 
 impl WaypointDetourHook {
+    pub fn from_command(command: Vec<String>, timeout: Duration) -> Self {
+        Self { command, timeout, in_process: None }
+    }
+
+    pub fn in_process(
+        handler: impl Fn(&DetourQuery) -> Result<DetourReply> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            command: Vec::new(),
+            timeout: DEFAULT_DETOUR_HOOK_TIMEOUT,
+            in_process: Some(InProcessDetour(Arc::new(handler))),
+        }
+    }
+
     pub fn parse_spec(spec: &str) -> Result<Self> {
         let command = split_command_line(spec)?;
         if command.is_empty() {
             bail!("detour hook command cannot be empty");
         }
-        Ok(Self {
-            command,
-            timeout: DEFAULT_DETOUR_HOOK_TIMEOUT,
-        })
+        Ok(Self::from_command(command, DEFAULT_DETOUR_HOOK_TIMEOUT))
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -217,6 +249,9 @@ impl WaypointDetourHook {
     /// the child process on timeout or drop (`kill_on_drop(true)`). Uses a real wall-clock waiter
     /// so paused-time Tokio tests do not prematurely time out real OS subprocesses.
     pub async fn query(&self, req: &DetourQuery) -> Result<DetourReply> {
+        if let Some(handler) = &self.in_process {
+            return (handler.0)(req);
+        }
         if self.command.is_empty() {
             return Ok(DetourReply::Clear);
         }
@@ -293,7 +328,10 @@ while read -r query; do
   case "$query" in *'"to":[13.0'*) exec sleep 10;; *'"to":[7.0'*) exit;; *'"to":[8.0'*) echo '{"error":"no shapes"}';; *) echo "{\"kind\":\"shut\",\"reason\":\"$n\"}";; esac
 done"#;
         std::fs::write(&file, script).unwrap();
-        let hook = WaypointDetourHook { command: vec!["/bin/sh".into(), file.display().to_string(), SERVE.into()], timeout: Duration::from_secs(5) };
+        let hook = WaypointDetourHook::from_command(
+            vec!["/bin/sh".into(), file.display().to_string(), SERVE.into()],
+            Duration::from_secs(5),
+        );
         async fn ask_with(hook: &WaypointDetourHook, to: f64) -> String {
             let query = DetourQuery { solar_system_id: 1, from: [0.0; 3], to: [to, 0.0, 0.0], ship_radius_m: 30.0, surroundings: None, saved_site: false, balls: Vec::new() };
             match hook.query(&query).await {
