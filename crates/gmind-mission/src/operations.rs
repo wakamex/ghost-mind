@@ -300,6 +300,27 @@ impl Operations {
         }
     }
 
+    /// Emits `step_completed` (and `mission_completed` when `done`) immediately after a step
+    /// finishes booking, without waiting for the next daemon tick.
+    pub fn complete_finished_step(
+        &mut self,
+        goal: &ActiveGoal,
+        before: usize,
+        done: bool,
+        world: &ArbiterWorld,
+    ) {
+        let Some(e) = self.active.get_mut(&goal.id) else { return };
+        let end = if done { goal.steps().len() } else { goal.steps_done() };
+        for index in before..end {
+            e.enter(index, &goal.steps()[index], world);
+            e.complete_step();
+        }
+        if done {
+            e.emit("mission_completed", json!({}));
+            self.active.remove(&goal.id);
+        }
+    }
+
     pub fn tick(&mut self, goal: &ActiveGoal, before: usize, told: &GoalTick, world: &ArbiterWorld) {
         let Some(e) = self.active.get_mut(&goal.id) else { return };
         let done = matches!(told, GoalTick::Done);

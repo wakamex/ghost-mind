@@ -2745,3 +2745,167 @@ async fn poll_after_dropped_unreadable_goal_returns_outcome_unknown_not_order_un
     tokio::join!(daemon, client_side);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(start_paused = true)]
+async fn script_of_20_list_modules_calls_ends_under_5s_with_safety_look_before_each_order() {
+    let (dir, config) = in_folder("script_20_calls_fast");
+    assert_eq!(config.tick_interval, Duration::from_secs(1));
+    let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+    let overlay = LocalOverlay::default();
+    let log_path = dir.join("watch.ndjson");
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+
+    let (mut game, _) = game_at_rest();
+    let source = r#"
+for i in range(20):
+    r = fly(call(command="list_modules"))
+    assert r.done, f"call {i} failed: {r.reason} {r.text}"
+"#;
+
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let daemon = async {
+        let options = RunOptions {
+            allow_raw_call: true,
+            log: Some(sink.clone()),
+            ..RunOptions::by(overlay.clone())
+        };
+        let signals = Arc::clone(&game.signals);
+        let stack = StackWatch::new(config.stack_file.clone());
+        let mut session =
+            Session::begin(&mut game, Some(&config), stack, &options, 0, signals, LeaseHeartbeat::new())
+                .await;
+        tokio::select! {
+            _ = session.run() => {}
+            _ = stop_rx => {}
+        }
+        session.state.save().unwrap();
+    };
+    let script_side = async {
+        // Let the daemon finish its cold startup tick and refill the rate-limit bucket, matching a
+        // live running daemon when `gmind run` starts a script.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let started_at = tokio::time::Instant::now();
+        // Use production default LocalDaemonTransport (200 ms poll_interval, not fast_transport).
+        let mut transport = LocalDaemonTransport::new(
+            ipc.clone(),
+            "scr-fast20".to_owned(),
+            ClaimMode::Normal,
+            routine_rights(),
+        );
+        let report = run_script(source, &ScriptRunConfig::default(), &mut transport)
+            .await
+            .unwrap();
+        let elapsed = started_at.elapsed();
+        let _ = stop_tx.send(());
+        (report, elapsed)
+    };
+    let (_, (report, elapsed)) = tokio::join!(daemon, script_side);
+    sink.flush();
+
+    assert!(report.completed, "script must complete: {report:?}");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "20 list_modules script calls must finish in under 5 s of game time, took {:.3} s",
+        elapsed.as_secs_f64()
+    );
+    // Safety look before each order must still be made (2 warm-up ticks + at least 20 order ticks,
+    // plus all 20 list_modules script calls).
+    for cmd in ["get_ship_state", "get_shell_status", "get_vitals", "list_ships"] {
+        let count = game.calls.get(cmd).copied().unwrap_or(0);
+        assert!(
+            count >= 22,
+            "expected at least 22 {cmd} calls (2 warm-up + 20 order safety looks), got {count}"
+        );
+    }
+    let list_modules = game.calls.get("list_modules").copied().unwrap_or(0);
+    assert!(
+        list_modules >= 21,
+        "expected 1 startup + 20 script list_modules calls, got {list_modules}"
+    );
+
+    // Verify step_completed fires immediately when each step finishes (20 of each, in strict
+    // action_succeeded -> step_completed order before the next action_started).
+    let ops: Vec<Value> = std::fs::read_to_string(&log_path)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|v| v["kind"] == "operation")
+        .collect();
+    let names: Vec<&str> = ops
+        .iter()
+        .filter_map(|v| v["name"].as_str())
+        .filter(|n| matches!(*n, "action_started" | "action_succeeded" | "step_completed"))
+        .collect();
+    let succeeded = names.iter().filter(|&&n| n == "action_succeeded").count();
+    let completed = names.iter().filter(|&&n| n == "step_completed").count();
+    assert_eq!((succeeded, completed), (20, 20), "expected 20 succeeded and 20 completed: {names:?}");
+    let (chunks, rem) = names.as_chunks::<3>();
+    assert!(rem.is_empty(), "expected complete 3-event triples: {names:?}");
+    for chunk in chunks {
+        assert_eq!(
+            chunk,
+            &["action_started", "action_succeeded", "step_completed"],
+            "step_completed must follow action_succeeded immediately before next action_started: {names:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sustained_cold_40_script_calls_stay_within_game_rate_limit() {
+    // Adversarial probe: starting on a cold daemon (no warm-up sleep) and running 40 consecutive
+    // `list_modules` calls must pace within Ghost Protocol's 20 req/s / 40 burst limit (never
+    // tripping LeapGame's rate-limit panic) while finishing far faster than the old 1 Hz cadence.
+    let (dir, config) = in_folder("script_40_calls_cold");
+    assert_eq!(config.tick_interval, Duration::from_secs(1));
+    let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+    let overlay = LocalOverlay::default();
+    let (mut game, _) = game_at_rest();
+    let source = r#"
+for i in range(40):
+    r = fly(call(command="list_modules"))
+    assert r.done, f"call {i} failed: {r.reason} {r.text}"
+"#;
+
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let started_at = tokio::time::Instant::now();
+    let daemon = async {
+        let options = RunOptions { allow_raw_call: true, ..RunOptions::by(overlay.clone()) };
+        let signals = Arc::clone(&game.signals);
+        let stack = StackWatch::new(config.stack_file.clone());
+        let mut session =
+            Session::begin(&mut game, Some(&config), stack, &options, 0, signals, LeaseHeartbeat::new())
+                .await;
+        tokio::select! {
+            _ = session.run() => {}
+            _ = stop_rx => {}
+        }
+        session.state.save().unwrap();
+    };
+    let script_side = async {
+        let mut transport = LocalDaemonTransport::new(
+            ipc.clone(),
+            "scr-cold40".to_owned(),
+            ClaimMode::Normal,
+            routine_rights(),
+        );
+        let report = run_script(source, &ScriptRunConfig::default(), &mut transport)
+            .await
+            .unwrap();
+        let elapsed = started_at.elapsed();
+        let _ = stop_tx.send(());
+        (report, elapsed)
+    };
+    let (_, (report, elapsed)) = tokio::join!(daemon, script_side);
+    assert!(report.completed, "cold 40-call script must complete: {report:?}");
+    assert!(
+        elapsed < Duration::from_secs(16),
+        "cold 40 list_modules calls should pace cleanly well under 16 s (old 1 Hz took ~80 s), took {:.3} s",
+        elapsed.as_secs_f64()
+    );
+    for cmd in ["get_ship_state", "get_shell_status", "get_vitals", "list_ships", "list_modules"] {
+        let count = game.calls.get(cmd).copied().unwrap_or(0);
+        assert!(count >= 40, "expected at least 40 {cmd} calls across 40 orders, got {count}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

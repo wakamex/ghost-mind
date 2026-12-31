@@ -501,6 +501,7 @@ pub struct LiveTickExtras {
 pub struct StaggeredPollCache {
     tick: u64,
     batch_tick: u64,
+    subsecond_tick: bool,
     ship_item_id: Option<u64>,
     cached_system_id: Option<u64>,
     last_nearby_tick: Option<u64>,
@@ -530,6 +531,13 @@ pub struct StaggeredPollCache {
 impl StaggeredPollCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Marks whether the current `observe()` woke early (< 1 s since the last 1 Hz stagger tick)
+    /// so periodic 4 s / 5 s / 10 s / 20 s secondary polls stay on their wall-clock cadence while
+    /// cache misses and active-state polls still fire immediately.
+    pub fn set_subsecond_tick(&mut self, subsecond: bool) {
+        self.subsecond_tick = subsecond;
     }
 
     /// Returns the cached `list_modules` payload, if already fetched.
@@ -774,7 +782,9 @@ impl StaggeredPollCache {
     /// Advances the tick counter and decides whether `list_nearby` and/or `list_cargo` should be
     /// refreshed on this tick without firing both in the same tick.
     pub fn plan_refresh(&mut self, speed_mps: f64) -> (bool, bool) {
-        self.tick = self.tick.saturating_add(1);
+        if !self.subsecond_tick {
+            self.tick = self.tick.saturating_add(1);
+        }
         let nearby_period = if self.object_event_pending {
             3
         } else if speed_mps >= CRAFT_PARKED_SPEED_MPS {
@@ -838,7 +848,10 @@ impl StaggeredPollCache {
     }
 
     fn plan_secondary_batch_polls(&mut self) -> (bool, bool, bool, Option<Value>) {
-        self.batch_tick = self.batch_tick.saturating_add(1);
+        let periodic = !self.subsecond_tick;
+        if periodic {
+            self.batch_tick = self.batch_tick.saturating_add(1);
+        }
         let t = self.batch_tick;
         let docking_active = self
             .cached_dock_status
@@ -854,14 +867,14 @@ impl StaggeredPollCache {
             .as_ref()
             .is_some_and(|b| b["firing"] == true);
 
-        let poll_dock =
-            self.cached_dock_status.is_none() || docking_active || t.is_multiple_of(5);
+        let poll_dock = self.cached_dock_status.is_none()
+            || docking_active
+            || (periodic && t.is_multiple_of(5));
         let poll_flight = self.cached_flight_input.is_none()
-            || (flight_active && t.is_multiple_of(2))
-            || t % 4 == 1;
-        let poll_abilities = self.cached_abilities.is_none() || t % 5 == 2;
+            || (periodic && ((flight_active && t.is_multiple_of(2)) || t % 4 == 1));
+        let poll_abilities = self.cached_abilities.is_none() || (periodic && t % 5 == 2);
         let poll_beam = self.cached_beam_module_id.as_ref().and_then(|mid| {
-            let due = self.cached_beam_state.is_none() || beam_firing || t % 4 == 3;
+            let due = self.cached_beam_state.is_none() || beam_firing || (periodic && t % 4 == 3);
             due.then(|| mid.clone())
         });
         (poll_dock, poll_flight, poll_abilities, poll_beam)

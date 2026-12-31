@@ -938,6 +938,9 @@ struct Session<'a, G: GhostClient> {
 
     atlas: Atlas,
     polls: StaggeredPollCache,
+    last_stagger_at: Option<Instant>,
+    woke_early_for_script: bool,
+    script_wake_budget: ScriptWakeBudget,
     contacts: ContactTracker,
     lens_tracker: InFightLensTracker,
     sheet_tracker: CharacterSheetTracker,
@@ -2095,6 +2098,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
             script_ipc: daemon.map(|d| crate::script_ipc::ScriptIpcPaths::from_status_file(&d.status_file)),
             atlas: atlas.unwrap_or_default(),
             polls: StaggeredPollCache::new(),
+            last_stagger_at: None,
+            woke_early_for_script: false,
+            script_wake_budget: ScriptWakeBudget::new(),
             contacts: ContactTracker::default(),
             lens_tracker: InFightLensTracker::default(),
             sheet_tracker: CharacterSheetTracker::default(),
@@ -2706,6 +2712,228 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
     }
 
+    /// Services state-only script IPC requests (`Release`, `Heartbeat`, `Poll`) while waiting for
+    /// the next tick, answering them immediately with zero game RPCs.
+    fn service_state_only_script_ipc(&mut self) {
+        let Some(ipc) = self.script_ipc.clone() else {
+            return;
+        };
+        let envelopes = ipc.drain_state_only_requests();
+        if envelopes.is_empty() {
+            return;
+        }
+        let mut dirty = false;
+        for env in envelopes {
+            if let Ok((resp, changed)) = self.handle_state_only_script_request(env.request) {
+                dirty |= changed;
+                let _ = ipc.write_response(&env.req_id, &resp);
+            }
+        }
+        if dirty {
+            self.save();
+        }
+    }
+
+    /// Answers `Heartbeat`, `Release`, and `Poll` directly from in-memory daemon state (zero game
+    /// RPCs). Returns `Err(Box::new(request))` unchanged for variants that require a live `world`
+    /// snapshot.
+    fn handle_state_only_script_request(
+        &mut self,
+        request: crate::script_ipc::ScriptRequest,
+    ) -> Result<(crate::script_ipc::ScriptResponse, bool), Box<crate::script_ipc::ScriptRequest>> {
+        use crate::script_ipc::{
+            CLAIM_LAPSE_MS, OrderOutcome, ScriptClaim, ScriptRequest, ScriptResponse,
+            remember_evicted,
+        };
+        let current_ms = now_ms();
+        match request {
+            ScriptRequest::Heartbeat { script_id, claim_seq, sleep } => {
+                if self.state.evicted_scripts.contains(&script_id) {
+                    return Ok((
+                        ScriptResponse::Evicted {
+                            reason: "script claim was taken over".to_owned(),
+                        },
+                        false,
+                    ));
+                }
+                let mut record_sleep =
+                    |sid: &str, sleep_opt: Option<crate::script_ipc::ScriptSleepInfo>| {
+                        if let Some(info) = sleep_opt {
+                            let key = (sid.to_owned(), info.reason.clone(), info.until.clone());
+                            if self.active_script_sleep.as_ref() != Some(&key) {
+                                if let Some((prev_sid, prev_r, _)) = self.active_script_sleep.take()
+                                    && let Some(log) = &self.options.log
+                                {
+                                    let mut exit = json!({"scope": "script", "script_id": prev_sid});
+                                    if let Some(r) = prev_r {
+                                        exit["reason"] = json!(r);
+                                    }
+                                    log.write("operation", "wait_exited", exit);
+                                }
+                                if let Some(log) = &self.options.log {
+                                    let mut payload = json!({
+                                        "scope": "script",
+                                        "script_id": sid,
+                                        "expected_duration_ms": (info.max_s.max(0.0) * 1000.0).round() as u64,
+                                    });
+                                    if let Some(r) = info.reason.as_deref() {
+                                        payload["reason"] = json!(r);
+                                    }
+                                    if let Some(u) = info.until.as_deref() {
+                                        payload["until"] = json!(u);
+                                    }
+                                    log.write("operation", "wait_entered", payload);
+                                }
+                                self.active_script_sleep = Some(key);
+                            }
+                        } else if let Some((prev_sid, prev_r, _)) =
+                            self.active_script_sleep.take_if(|(s, _, _)| s == sid)
+                            && let Some(log) = &self.options.log
+                        {
+                            let mut exit = json!({"scope": "script", "script_id": prev_sid});
+                            if let Some(r) = prev_r {
+                                exit["reason"] = json!(r);
+                            }
+                            log.write("operation", "wait_exited", exit);
+                        }
+                    };
+                if let Some(claim) = &mut self.state.script_claim {
+                    if claim.script_id == script_id {
+                        claim.last_seen_ms = current_ms;
+                        let seq = claim.claim_seq;
+                        record_sleep(&script_id, sleep);
+                        return Ok((ScriptResponse::HeartbeatOk { claim_seq: Some(seq) }, true));
+                    }
+                    if !claim.is_lapsed(current_ms, CLAIM_LAPSE_MS) {
+                        if claim_seq.is_some() {
+                            remember_evicted(&mut self.state.evicted_scripts, script_id);
+                            return Ok((
+                                ScriptResponse::Evicted {
+                                    reason: "another script holds the ship".to_owned(),
+                                },
+                                true,
+                            ));
+                        }
+                        return Ok((ScriptResponse::HeartbeatOk { claim_seq: None }, false));
+                    }
+                }
+                if let Some(prev_seq) = claim_seq {
+                    if prev_seq == self.state.claim_epoch {
+                        record_sleep(&script_id, sleep);
+                        self.state.script_claim = Some(ScriptClaim {
+                            script_id,
+                            claim_seq: prev_seq,
+                            last_seen_ms: current_ms,
+                            has_active_order: false,
+                        });
+                        return Ok((
+                            ScriptResponse::HeartbeatOk { claim_seq: Some(prev_seq) },
+                            true,
+                        ));
+                    }
+                    remember_evicted(&mut self.state.evicted_scripts, script_id);
+                    return Ok((
+                        ScriptResponse::Evicted {
+                            reason: "another holder flew the ship while claim was lapsed".to_owned(),
+                        },
+                        true,
+                    ));
+                }
+                Ok((ScriptResponse::HeartbeatOk { claim_seq: None }, false))
+            }
+            ScriptRequest::Release { script_id, claim_seq } => {
+                if let Some((prev_sid, prev_r, _)) =
+                    self.active_script_sleep.take_if(|(sid, _, _)| sid == &script_id)
+                    && let Some(log) = &self.options.log
+                {
+                    let mut exit = json!({"scope": "script", "script_id": prev_sid});
+                    if let Some(r) = prev_r {
+                        exit["reason"] = json!(r);
+                    }
+                    log.write("operation", "wait_exited", exit);
+                }
+                let mut changed = false;
+                if let Some(claim) = &self.state.script_claim
+                    && claim.script_id == script_id
+                    && claim_seq.is_none_or(|seq| seq == claim.claim_seq)
+                {
+                    self.state.script_claim = None;
+                    changed = true;
+                }
+                Ok((ScriptResponse::Released, changed))
+            }
+            ScriptRequest::Poll { script_id, claim_seq, order_id } => {
+                if let Some(outcome) = self.state.order_outcomes.get(&order_id).cloned() {
+                    let seq = self
+                        .state
+                        .script_claim
+                        .as_ref()
+                        .filter(|c| c.script_id == script_id)
+                        .map(|c| c.claim_seq)
+                        .or(claim_seq);
+                    return Ok((ScriptResponse::Outcome { outcome, claim_seq: seq }, false));
+                }
+                if let Some(goal) = self
+                    .state
+                    .goals
+                    .iter()
+                    .find(|g| g.order_id.as_deref() == Some(order_id.as_str()))
+                {
+                    let step = goal.steps_done();
+                    let reason = goal.cancelling.then(|| "cast_goes_on".to_owned());
+                    let mut changed = false;
+                    let mut seq = claim_seq;
+                    if let Some(claim) = &mut self.state.script_claim
+                        && claim.script_id == script_id
+                    {
+                        claim.last_seen_ms = current_ms;
+                        seq = Some(claim.claim_seq);
+                        changed = true;
+                    }
+                    return Ok((
+                        ScriptResponse::Pending { order_id, step, claim_seq: seq, reason },
+                        changed,
+                    ));
+                }
+                if self.state.pruned_order_ids.contains(&order_id) {
+                    return Ok((
+                        ScriptResponse::Outcome {
+                            outcome: OrderOutcome::refused(
+                                order_id,
+                                "order_pruned",
+                                "order was previously recorded and its outcome was pruned past retention cap",
+                                -1,
+                            ),
+                            claim_seq: None,
+                        },
+                        false,
+                    ));
+                }
+                if self.state.evicted_scripts.contains(&script_id) {
+                    return Ok((
+                        ScriptResponse::Evicted {
+                            reason: "script claim was evicted".to_owned(),
+                        },
+                        false,
+                    ));
+                }
+                Ok((
+                    ScriptResponse::Outcome {
+                        outcome: OrderOutcome::refused(
+                            order_id,
+                            "order_unknown",
+                            "daemon has never seen this order_id",
+                            -1,
+                        ),
+                        claim_seq: None,
+                    },
+                    false,
+                ))
+            }
+            other => Err(Box::new(other)),
+        }
+    }
+
     /// Drops an in-flight `under_way` task if its goal was removed from `self.state.goals`
     /// (for example by `--replace`, owner stack takeover, or share revocation).
     fn cancel_removed_under_way(&mut self) {
@@ -2725,12 +2953,19 @@ impl<'a, G: GhostClient> Session<'a, G> {
         request: crate::script_ipc::ScriptRequest,
         world: &ArbiterWorld,
     ) -> (crate::script_ipc::ScriptResponse, bool) {
+        let request = match self.handle_state_only_script_request(request) {
+            Ok(answered) => return answered,
+            Err(request) => *request,
+        };
         use crate::script_ipc::{
             CLAIM_LAPSE_MS, ClaimMode, OrderOutcome, ScriptClaim, ScriptRequest, ScriptResponse,
             record_outcome_tracked, remember_evicted,
         };
         let current_ms = now_ms();
         match request {
+            ScriptRequest::Heartbeat { .. }
+            | ScriptRequest::Release { .. }
+            | ScriptRequest::Poll { .. } => unreachable!("handled by handle_state_only_script_request"),
             ScriptRequest::See { what } => {
                 let resp = self.answer_script_see(&what, world).await;
                 (resp, false)
@@ -2789,117 +3024,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
                             outcome,
                         );
                     }
-                }
-                (ScriptResponse::Released, changed)
-            }
-            ScriptRequest::Heartbeat { script_id, claim_seq, sleep } => {
-                if self.state.evicted_scripts.contains(&script_id) {
-                    return (
-                        ScriptResponse::Evicted {
-                            reason: "script claim was taken over".to_owned(),
-                        },
-                        false,
-                    );
-                }
-                let mut record_sleep = |sid: &str, sleep_opt: Option<crate::script_ipc::ScriptSleepInfo>| {
-                    if let Some(info) = sleep_opt {
-                        let key = (sid.to_owned(), info.reason.clone(), info.until.clone());
-                        if self.active_script_sleep.as_ref() != Some(&key) {
-                            if let Some((prev_sid, prev_r, _)) = self.active_script_sleep.take()
-                                && let Some(log) = &self.options.log
-                            {
-                                let mut exit = json!({"scope": "script", "script_id": prev_sid});
-                                if let Some(r) = prev_r {
-                                    exit["reason"] = json!(r);
-                                }
-                                log.write("operation", "wait_exited", exit);
-                            }
-                            if let Some(log) = &self.options.log {
-                                let mut payload = json!({
-                                    "scope": "script",
-                                    "script_id": sid,
-                                    "expected_duration_ms": (info.max_s.max(0.0) * 1000.0).round() as u64,
-                                });
-                                if let Some(r) = info.reason.as_deref() {
-                                    payload["reason"] = json!(r);
-                                }
-                                if let Some(u) = info.until.as_deref() {
-                                    payload["until"] = json!(u);
-                                }
-                                log.write("operation", "wait_entered", payload);
-                            }
-                            self.active_script_sleep = Some(key);
-                        }
-                    } else if let Some((prev_sid, prev_r, _)) =
-                        self.active_script_sleep.take_if(|(s, _, _)| s == sid)
-                        && let Some(log) = &self.options.log
-                    {
-                        let mut exit = json!({"scope": "script", "script_id": prev_sid});
-                        if let Some(r) = prev_r {
-                            exit["reason"] = json!(r);
-                        }
-                        log.write("operation", "wait_exited", exit);
-                    }
-                };
-                if let Some(claim) = &mut self.state.script_claim {
-                    if claim.script_id == script_id {
-                        claim.last_seen_ms = current_ms;
-                        let seq = claim.claim_seq;
-                        record_sleep(&script_id, sleep);
-                        return (ScriptResponse::HeartbeatOk { claim_seq: Some(seq) }, true);
-                    }
-                    if !claim.is_lapsed(current_ms, CLAIM_LAPSE_MS) {
-                        if claim_seq.is_some() {
-                            remember_evicted(&mut self.state.evicted_scripts, script_id);
-                            return (
-                                ScriptResponse::Evicted {
-                                    reason: "another script holds the ship".to_owned(),
-                                },
-                                true,
-                            );
-                        }
-                        return (ScriptResponse::HeartbeatOk { claim_seq: None }, false);
-                    }
-                }
-                if let Some(prev_seq) = claim_seq {
-                    if prev_seq == self.state.claim_epoch {
-                        record_sleep(&script_id, sleep);
-                        self.state.script_claim = Some(ScriptClaim {
-                            script_id,
-                            claim_seq: prev_seq,
-                            last_seen_ms: current_ms,
-                            has_active_order: false,
-                        });
-                        return (ScriptResponse::HeartbeatOk { claim_seq: Some(prev_seq) }, true);
-                    }
-                    remember_evicted(&mut self.state.evicted_scripts, script_id);
-                    return (
-                        ScriptResponse::Evicted {
-                            reason: "another holder flew the ship while claim was lapsed".to_owned(),
-                        },
-                        true,
-                    );
-                }
-                (ScriptResponse::HeartbeatOk { claim_seq: None }, false)
-            }
-            ScriptRequest::Release { script_id, claim_seq } => {
-                if let Some((prev_sid, prev_r, _)) =
-                    self.active_script_sleep.take_if(|(sid, _, _)| sid == &script_id)
-                    && let Some(log) = &self.options.log
-                {
-                    let mut exit = json!({"scope": "script", "script_id": prev_sid});
-                    if let Some(r) = prev_r {
-                        exit["reason"] = json!(r);
-                    }
-                    log.write("operation", "wait_exited", exit);
-                }
-                let mut changed = false;
-                if let Some(claim) = &self.state.script_claim
-                    && claim.script_id == script_id
-                    && claim_seq.is_none_or(|seq| seq == claim.claim_seq)
-                {
-                    self.state.script_claim = None;
-                    changed = true;
                 }
                 (ScriptResponse::Released, changed)
             }
@@ -3022,74 +3146,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     );
                 }
                 (ScriptResponse::Outcome { outcome, claim_seq: seq }, changed)
-            }
-            ScriptRequest::Poll { script_id, claim_seq, order_id } => {
-                if let Some(outcome) = self.state.order_outcomes.get(&order_id).cloned() {
-                    let seq = self
-                        .state
-                        .script_claim
-                        .as_ref()
-                        .filter(|c| c.script_id == script_id)
-                        .map(|c| c.claim_seq)
-                        .or(claim_seq);
-                    return (ScriptResponse::Outcome { outcome, claim_seq: seq }, false);
-                }
-                if let Some(goal) = self
-                    .state
-                    .goals
-                    .iter()
-                    .find(|g| g.order_id.as_deref() == Some(order_id.as_str()))
-                {
-                    let step = goal.steps_done();
-                    let reason = goal.cancelling.then(|| "cast_goes_on".to_owned());
-                    let mut changed = false;
-                    let mut seq = claim_seq;
-                    if let Some(claim) = &mut self.state.script_claim
-                        && claim.script_id == script_id
-                    {
-                        claim.last_seen_ms = current_ms;
-                        seq = Some(claim.claim_seq);
-                        changed = true;
-                    }
-                    return (
-                        ScriptResponse::Pending { order_id, step, claim_seq: seq, reason },
-                        changed,
-                    );
-                }
-                if self.state.pruned_order_ids.contains(&order_id) {
-                    return (
-                        ScriptResponse::Outcome {
-                            outcome: OrderOutcome::refused(
-                                order_id,
-                                "order_pruned",
-                                "order was previously recorded and its outcome was pruned past retention cap",
-                                -1,
-                            ),
-                            claim_seq: None,
-                        },
-                        false,
-                    );
-                }
-                if self.state.evicted_scripts.contains(&script_id) {
-                    return (
-                        ScriptResponse::Evicted {
-                            reason: "script claim was evicted".to_owned(),
-                        },
-                        false,
-                    );
-                }
-                (
-                    ScriptResponse::Outcome {
-                        outcome: OrderOutcome::refused(
-                            order_id,
-                            "order_unknown",
-                            "daemon has never seen this order_id",
-                            -1,
-                        ),
-                        claim_seq: None,
-                    },
-                    false,
-                )
             }
             ScriptRequest::Fly {
                 script_id,
@@ -4542,6 +4598,22 @@ impl<'a, G: GhostClient> Session<'a, G> {
             limits.in_fight = armed_order || (self.ship.in_duel && eff_when_attacked != WhenAttacked::Leave);
         }
         limits.breaks_off_from = self.state.breaks_off_from.clone();
+        let min_stagger = self.tick_interval.saturating_sub(Duration::from_millis(50));
+        let subsecond = std::mem::take(&mut self.woke_early_for_script)
+            && self.last_stagger_at.is_some_and(|at| at.elapsed() < min_stagger);
+        if !subsecond {
+            self.last_stagger_at = Some(Instant::now());
+        }
+        self.polls.set_subsecond_tick(subsecond);
+        let extra_observe_tokens = self.script_wake_budget.take_observe_extra();
+        let observe_cost = if self.ticks == 1 {
+            20.0
+        } else {
+            ScriptWakeBudget::BASE_OBSERVE_COST
+                + if subsecond { 0.0 } else { 1.0 }
+                + extra_observe_tokens
+        };
+        self.script_wake_budget.charge(observe_cost);
         let (mut snap, extras) = match read_live_tick_batch(self.client, &limits, &mut self.polls).await {
             Err(err) if is_system_loading(&err) => {
                 self.wait_for_system().await;
@@ -9278,9 +9350,41 @@ impl<'a, G: GhostClient> Session<'a, G> {
     async fn book(&mut self, order: &Order, world: &ArbiterWorld, ended: Result<Value>) {
         let Order { win, options, before, started_ms, action } = order;
         if let Some(action) = action { action.finish(&ended); }
-        // These can have taken the ship anywhere.
-        if matches!(win.command, ShipCommand::ExecuteStep { .. } | ShipCommand::EscapeCast) {
+        // These can have taken the ship anywhere; skip for read-only `list_*`/`get_*` raw calls
+        // and narrow to hold-only for in-ship fitting steps (which already call `forget_modules()`
+        // and never move the ship) so consecutive script calls keep unrelated poll caches intact.
+        let is_read_only_call = matches!(
+            &win.command,
+            ShipCommand::ExecuteStep { step, .. }
+                if matches!(
+                    step.as_ref(),
+                    Step::Call { command, .. }
+                        if command.starts_with("list_") || command.starts_with("get_")
+                )
+        );
+        let is_in_ship_fitting = matches!(
+            &win.command,
+            ShipCommand::ExecuteStep { step, .. }
+                if matches!(
+                    step.as_ref(),
+                    Step::Install { .. }
+                        | Step::InstallExterior { .. }
+                        | Step::Uninstall { .. }
+                        | Step::SetModuleOnline { .. }
+                        | Step::MergeSection { .. }
+                        | Step::DetachSection { .. }
+                )
+        );
+        if is_read_only_call {
+            self.script_wake_budget.charge(ScriptWakeBudget::BASE_ORDER_COST);
+        } else if is_in_ship_fitting {
+            self.polls.forget_hold();
+            self.script_wake_budget.charge(2.0);
+            self.script_wake_budget.note_cache_reset(6.0);
+        } else if matches!(win.command, ShipCommand::ExecuteStep { .. } | ShipCommand::EscapeCast) {
             self.polls.forget_surroundings();
+            self.script_wake_budget.charge(2.0);
+            self.script_wake_budget.note_cache_reset(4.0);
         }
         // If a cast-capable step ended with an error or its goal was removed/replaced while it
         // ran, verify via get_cast_status that no plotted or charging cast was left behind.
@@ -9905,6 +10009,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             }
             ShipCommand::ExecuteStep { .. } if found["stop_mission"] == true => {
                 mark_mission_completed(&mut self.state.goals, &win.goal_id);
+                self.finish_completed_step(&win.goal_id, world);
             }
             ShipCommand::ExecuteStep { step, .. } => {
                 if matches!(step.as_ref(), Step::BoardShip { .. }) {
@@ -9966,8 +10071,61 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     }
                 }
                 mark_one_shot_goal_completed(&mut self.state.goals, &win.goal_id);
+                self.finish_completed_step(&win.goal_id, world);
             }
             _ => {}
+        }
+    }
+
+    /// Advances a one-shot delegated step that just completed, emits `step_completed` (and
+    /// `mission_completed`), and retires the goal immediately so `OrderOutcome` is persisted
+    /// without waiting for the next daemon tick.
+    fn finish_completed_step(&mut self, goal_id: &str, world: &ArbiterWorld) {
+        let Some(idx) = self.state.goals.iter().position(|g| g.id == goal_id) else {
+            return;
+        };
+        // Only advance/retire script-owned goals immediately in `book_success`. Stack missions
+        // (`script_id.is_none()`) wait for the next tick's `reload_files()`, `escape`, and
+        // `ask_goals()` ordering so replaced stack files, break-off drops, and multi-goal priority
+        // ordering stay intact.
+        if self.state.goals[idx].script_id.is_none() || self.state.breaks_off_from.is_some() {
+            return;
+        }
+        let (before, after, done) = {
+            let goal = &mut self.state.goals[idx];
+            let before = goal.steps_done();
+            let done = match &mut goal.goal {
+                GoalKind::DelegatedStep { completed: true, .. } => true,
+                GoalKind::Sequence { steps, cursor } => {
+                    if matches!(
+                        steps.get(*cursor),
+                        Some(GoalKind::DelegatedStep { completed: true, .. })
+                    ) {
+                        *cursor += 1;
+                    }
+                    *cursor >= steps.len()
+                }
+                _ => false,
+            };
+            let after = if done { goal.steps().len() } else { goal.steps_done() };
+            (before, after, done)
+        };
+        if after == before && !done {
+            return;
+        }
+        if let Some(outcome) = &mut self.outcome {
+            let prev_len = outcome.steps.len();
+            outcome.complete_steps(&self.state.goals[idx], before, after);
+            for step_done in &outcome.steps[prev_len..] {
+                self.options
+                    .say(&format!("{}: {} is done.", step_done.mission, step_done.step));
+            }
+        }
+        self.operations
+            .complete_finished_step(&self.state.goals[idx], before, done, world);
+        if done {
+            let told = retire(&mut self.state, idx, &mut self.status, &self.options);
+            self.tell_hooks("stack_complete", &told);
         }
     }
 
@@ -10406,7 +10564,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// Waits for the next tick, or for an event that calls for one at once.
     /// Waits for the next tick, and while fight-back shoots at a ship, looks at it meanwhile on a connection of its own.
     async fn wait_until(&mut self, tick_ends: Instant) {
-        let leap = self.ship.leap.take();
+        let mut leap = self.ship.leap.take();
         let flees = leap.as_ref().is_some_and(LeapUnderWay::flees);
         let fights = self.options.fight_track.watched().is_some();
         if !fights {
@@ -10415,18 +10573,51 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.fight_link = self.client.beside().await.ok();
         }
         self.take_helm(leap.is_some()).await;
-        let fight = self.fight_link.as_mut().map(|link| (&*self.options.fight_track, link));
-        let helm = self.fight_helm.as_mut().map(|(_, helm, link)| (helm, link));
-        let look = wait_for_tick(
-            tick_ends,
-            leap,
-            fight,
-            helm,
-            &self.signals,
-            self.client,
-            &self.options,
-        )
-        .await;
+        let earliest_script_wake = self
+            .script_wake_budget
+            .earliest_for_next_order()
+            .min(tick_ends);
+        let look = loop {
+            let fight = self.fight_link.as_mut().map(|link| (&*self.options.fight_track, link));
+            let helm = self.fight_helm.as_mut().map(|(_, helm, link)| (helm, link));
+            let claim_holder = self.state.script_claim.as_ref().map(|c| c.script_id.as_str());
+            let script_wake = self
+                .script_ipc
+                .as_ref()
+                .map(|ipc| (ipc, claim_holder, earliest_script_wake));
+            let look = wait_for_tick(
+                tick_ends,
+                leap,
+                fight,
+                helm,
+                &self.signals,
+                script_wake,
+                self.client,
+                &self.options,
+            )
+            .await;
+            if look.state_only_ipc {
+                leap = look.ongoing;
+                self.service_state_only_script_ipc();
+                let new_holder = self.state.script_claim.as_ref().map(|c| c.script_id.as_str());
+                let actionable_ready = self.script_ipc.as_ref().is_some_and(|ipc| {
+                    Instant::now() >= earliest_script_wake && ipc.peek_wake(new_holder).0
+                });
+                if actionable_ready || Instant::now() >= tick_ends {
+                    break LeapLook {
+                        ongoing: leap,
+                        refused: false,
+                        blocked: false,
+                        permanent_refusal: false,
+                        state_only_ipc: false,
+                        script_order_wake: actionable_ready && Instant::now() < tick_ends,
+                    };
+                }
+                continue;
+            }
+            break look;
+        };
+        self.woke_early_for_script = look.script_order_wake;
         self.ship.leap = look.ongoing;
         if look.permanent_refusal {
             self.ship.fitted.leap_id = None;
@@ -10524,31 +10715,131 @@ fn roll() -> f64 {
 /// meanwhile, and the wait ends when it is over. While fight-back watches a ship, it looks at it as well, on a
 /// connection of its own, and the `helm` of a fight by a strategy steers by each look and gives its orders on another. It
 /// lets go of its Leap in time for a gun that may fire at the next tick.
+/// How often `wait_for_tick` checks the script IPC spool so new script orders and state-only
+/// requests wake the daemon without waiting out the full 1 s tick.
+const SCRIPT_IPC_POLL: Duration = Duration::from_millis(25);
+
+/// Conservative request-token estimator for early script wakeups against Ghost Protocol's
+/// ~20 req/s sustained / 40 burst per-connection rate limit. Lets short bursts wake immediately
+/// while burst headroom exists, then paces sustained bursts at <= 19.5 req/s so long script runs
+/// never overrun the bridge rate limit.
+struct ScriptWakeBudget {
+    room: f64,
+    at: Instant,
+    next_observe_extra: f64,
+}
+
+impl ScriptWakeBudget {
+    const BURST: f64 = 38.0;
+    const REFILL_PER_S: f64 = 19.5;
+    /// Core 4-call `read_live_tick_batch` bills `calls.len() + 1 = 5` tokens on Ghost Protocol.
+    const BASE_OBSERVE_COST: f64 = 5.0;
+    const BASE_ORDER_COST: f64 = 1.0;
+
+    fn new() -> Self {
+        Self { room: Self::BURST, at: Instant::now(), next_observe_extra: 0.0 }
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let dt = now.saturating_duration_since(self.at).as_secs_f64();
+        self.room = (self.room + dt * Self::REFILL_PER_S).min(Self::BURST);
+        self.at = now;
+    }
+
+    fn charge(&mut self, tokens: f64) {
+        let now = Instant::now();
+        self.refill(now);
+        self.room -= tokens;
+    }
+
+    fn note_cache_reset(&mut self, extra_tokens: f64) {
+        self.next_observe_extra = self.next_observe_extra.max(extra_tokens);
+    }
+
+    fn take_observe_extra(&mut self) -> f64 {
+        std::mem::take(&mut self.next_observe_extra)
+    }
+
+    fn earliest_for_next_order(&mut self) -> Instant {
+        let now = Instant::now();
+        self.refill(now);
+        let need = Self::BASE_OBSERVE_COST + Self::BASE_ORDER_COST + self.next_observe_extra;
+        if self.room >= need {
+            now
+        } else {
+            now + Duration::from_secs_f64((need - self.room) / Self::REFILL_PER_S)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn wait_for_tick(
     tick_ends: Instant,
     mut leap_leg: Option<LeapUnderWay>,
     mut fight: Option<(&FightTrack, &mut impl GhostClient)>,
     mut helm: Option<(&mut Helm, &mut impl GhostClient)>,
     signals: &EventSignals,
+    script_wake: Option<(&crate::script_ipc::ScriptIpcPaths, Option<&str>, Instant)>,
     client: &mut impl GhostClient,
     options: &RunOptions,
 ) -> LeapLook {
     // Whether the target was within the guns' reach at the last look, which holds back the Leaps for them.
     let mut in_reach = true;
+    let check_script_wake = || -> (bool, bool) {
+        let Some((ipc, holder, earliest)) = script_wake else {
+            return (false, false);
+        };
+        let (actionable, state_only) = ipc.peek_wake(holder);
+        (actionable && Instant::now() >= earliest, state_only)
+    };
     loop {
+        let (actionable_wake, state_only_wake) = check_script_wake();
+        if actionable_wake || state_only_wake {
+            return LeapLook {
+                ongoing: leap_leg,
+                refused: false,
+                blocked: false,
+                permanent_refusal: false,
+                state_only_ipc: !actionable_wake,
+                script_order_wake: actionable_wake && Instant::now() < tick_ends,
+            };
+        }
         let steers = helm.is_some();
         let fight_due = fight.as_ref().and_then(|(track, _)| track.next_look(steers));
         let leap_due = leap_leg.as_ref().map(|leap| leap.due);
         let holds_from = tick_ends - HOLDS_BEFORE_TICK;
         let holds_due = helm.as_ref().filter(|(helm, _)| helm.leaps() && holds_from > Instant::now()).map(|_| holds_from);
-        let due = [fight_due, leap_due, holds_due].into_iter().flatten().fold(tick_ends, Instant::min);
-        let woken = signals.wait_or_timeout(due - Instant::now()).await;
+        let ipc_due = script_wake.map(|(_, _, earliest)| {
+            let now = Instant::now();
+            let poll_at = now + SCRIPT_IPC_POLL;
+            if now < earliest { poll_at.min(earliest) } else { poll_at }
+        });
+        let due = [fight_due, leap_due, holds_due, ipc_due]
+            .into_iter()
+            .flatten()
+            .fold(tick_ends, Instant::min);
+        let woken = signals
+            .wait_or_timeout(due.saturating_duration_since(Instant::now()))
+            .await;
         if woken || Instant::now() >= tick_ends {
             return LeapLook {
                 ongoing: leap_leg,
                 refused: false,
                 blocked: false,
                 permanent_refusal: false,
+                state_only_ipc: false,
+                script_order_wake: false,
+            };
+        }
+        let (actionable_wake, state_only_wake) = check_script_wake();
+        if actionable_wake || state_only_wake {
+            return LeapLook {
+                ongoing: leap_leg,
+                refused: false,
+                blocked: false,
+                permanent_refusal: false,
+                state_only_ipc: !actionable_wake,
+                script_order_wake: actionable_wake && Instant::now() < tick_ends,
             };
         }
         let is_due = |due: Option<Instant>| due.is_some_and(|due| due <= Instant::now());
@@ -10598,6 +10889,11 @@ struct LeapLook {
     blocked: bool,
     /// True when the refusal cannot clear on its own (e.g. `LeapNeedsBooster` / `no_booster`).
     permanent_refusal: bool,
+    /// True when `wait_for_tick` returned early only to answer state-only script IPC (`Release`,
+    /// `Heartbeat`, `Poll`) with zero game RPCs before continuing the tick wait.
+    state_only_ipc: bool,
+    /// True when `wait_for_tick` ended early for an actionable script order before `tick_ends`.
+    script_order_wake: bool,
 }
 
 fn is_permanent_leap_refusal(err: &anyhow::Error) -> bool {
@@ -10636,6 +10932,8 @@ impl LeapUnderWay {
                 refused: false,
                 blocked: false,
                 permanent_refusal: false,
+                state_only_ipc: false,
+                script_order_wake: false,
             };
         }
         let state = self.leg.look(client).await;
@@ -10648,6 +10946,8 @@ impl LeapUnderWay {
                     refused: false,
                     blocked: false,
                     permanent_refusal: false,
+                    state_only_ipc: false,
+                    script_order_wake: false,
                 }
             }
             ended => {
@@ -10667,7 +10967,14 @@ impl LeapUnderWay {
                 let refused = ended.is_ok() && self.flees() && !self.leg.engaged();
                 let blocked = ended.is_ok() && self.flees() && self.leg.blocked();
                 self.leg.release(client).await;
-                LeapLook { ongoing: None, refused, blocked, permanent_refusal }
+                LeapLook {
+                    ongoing: None,
+                    refused,
+                    blocked,
+                    permanent_refusal,
+                    state_only_ipc: false,
+                    script_order_wake: false,
+                }
             }
         }
     }

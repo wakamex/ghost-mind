@@ -63,16 +63,16 @@ async fn the_wait_for_the_next_tick_ends_with_an_event_or_with_the_leap() {
     signals.ingest(&json!({"event": "came_to_rest", "payload": {}}), None);
     let no_fight = || None::<(&FightTrack, &mut MockClient)>;
     let no_helm = || None::<(&mut Helm, &mut MockClient)>;
-    let leap = wait_for_tick(started + tick, leap, no_fight(), no_helm(), &signals, &mut client, &options).await.ongoing;
+    let leap = wait_for_tick(started + tick, leap, no_fight(), no_helm(), &signals, None, &mut client, &options).await.ongoing;
     assert!(leap.is_some() && started.elapsed().is_zero(), "the event did not end the wait");
 
     // The game refuses the Leap at the first look.
     client.push_error("activate_module", GameError::new(-32000, "client", "no capacitor"));
-    let leap = wait_for_tick(started + tick, leap, no_fight(), no_helm(), &signals, &mut client, &options).await.ongoing;
+    let leap = wait_for_tick(started + tick, leap, no_fight(), no_helm(), &signals, None, &mut client, &options).await.ongoing;
     assert!(leap.is_none());
     assert_eq!((looks(&client), started.elapsed()), (1, tick / 2), "the next tick is late");
 
-    let leap = wait_for_tick(started + tick, None, no_fight(), no_helm(), &signals, &mut client, &options).await.ongoing;
+    let leap = wait_for_tick(started + tick, None, no_fight(), no_helm(), &signals, None, &mut client, &options).await.ongoing;
     assert!(leap.is_none());
     assert_eq!(started.elapsed(), tick);
 }

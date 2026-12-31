@@ -707,16 +707,21 @@ pub(crate) struct Outcome {
 }
 
 impl Outcome {
-    /// Asks a goal for its orders, and keeps what those of its steps that are done have found.
-    pub fn tick(&mut self, goal: &mut ActiveGoal, world: &ArbiterWorld) -> GoalTick {
-        let before = goal.steps_done();
-        let told = goal.tick(world);
-        let now = if told == GoalTick::Done { goal.steps().len() } else { goal.steps_done() };
+    /// Records completed step outcomes for `goal.steps()[before..now]`.
+    pub fn complete_steps(&mut self, goal: &ActiveGoal, before: usize, now: usize) {
         for step in &goal.steps()[before..now] {
             let detail = self.found.remove(&goal.id).unwrap_or_default();
             let (mission, step, status) = (goal.id.clone(), step.name().into(), "ok".into());
             self.steps.push(StepOutcome { mission, index: self.steps.len(), step, status, detail });
         }
+    }
+
+    /// Asks a goal for its orders, and keeps what those of its steps that are done have found.
+    pub fn tick(&mut self, goal: &mut ActiveGoal, world: &ArbiterWorld) -> GoalTick {
+        let before = goal.steps_done();
+        let told = goal.tick(world);
+        let now = if told == GoalTick::Done { goal.steps().len() } else { goal.steps_done() };
+        self.complete_steps(goal, before, now);
         told
     }
 

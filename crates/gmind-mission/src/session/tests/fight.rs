@@ -193,6 +193,7 @@ async fn fight_helm_keeps_its_leap_on_at_45_mj_after_a_shot() {
             Some((&options.fight_track, &mut look_link)),
             Some((&mut helm, &mut orders_link)),
             &signals,
+            None,
             &mut client,
             &options,
         )

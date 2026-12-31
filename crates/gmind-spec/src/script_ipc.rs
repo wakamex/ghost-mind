@@ -624,15 +624,79 @@ impl ScriptIpcPaths {
         }
     }
 
-    /// True when at least one `.json` request file is waiting in the requests directory.
-    pub fn has_pending_requests(&self) -> bool {
-        let Ok(mut entries) = std::fs::read_dir(&self.requests) else {
-            return false;
+    /// Peeks pending `.json` request files in `requests/` and returns `(has_actionable_order,
+    /// has_state_only)`:
+    /// - `has_actionable_order`: true when a new actionable `Fly` (not a `ClaimMode::Next` retry
+    ///   blocked behind another script's active claim), `CancelOrder`, or `EvictPrefix` should wake
+    ///   the daemon's main observe loop early.
+    /// - `has_state_only`: true when a `Release`, `Heartbeat`, or `Poll` request can be answered
+    ///   immediately from in-memory daemon state with zero game RPCs.
+    pub fn peek_wake(&self, claim_holder: Option<&str>) -> (bool, bool) {
+        let Ok(entries) = std::fs::read_dir(&self.requests) else {
+            return (false, false);
         };
-        entries.any(|e| {
-            e.ok()
-                .is_some_and(|e| e.path().extension().is_some_and(|ext| ext == "json"))
-        })
+        let (mut actionable, mut state_only) = (false, false);
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.extension().is_some_and(|ext| ext == "json") {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(env) = serde_json::from_str::<IpcEnvelope>(&raw) else {
+                continue;
+            };
+            match env.request {
+                ScriptRequest::Fly { script_id, mode, .. } => {
+                    if !(mode == ClaimMode::Next && claim_holder.is_some_and(|h| h != script_id)) {
+                        actionable = true;
+                    }
+                }
+                ScriptRequest::CancelOrder { .. } | ScriptRequest::EvictPrefix { .. } => {
+                    actionable = true;
+                }
+                ScriptRequest::Release { .. }
+                | ScriptRequest::Heartbeat { .. }
+                | ScriptRequest::Poll { .. } => {
+                    state_only = true;
+                }
+                ScriptRequest::See { .. } => {}
+            }
+            if actionable && state_only {
+                break;
+            }
+        }
+        (actionable, state_only)
+    }
+
+    /// Reads and drains only state-only requests (`Release`, `Heartbeat`, `Poll`) that can be
+    /// answered from in-memory daemon state with zero game RPCs while waiting between ticks.
+    pub fn drain_state_only_requests(&self) -> Vec<IpcEnvelope> {
+        let Ok(entries) = std::fs::read_dir(&self.requests) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(raw) = std::fs::read_to_string(&path)
+                && let Ok(env) = serde_json::from_str::<IpcEnvelope>(&raw)
+                && matches!(
+                    env.request,
+                    ScriptRequest::Release { .. }
+                        | ScriptRequest::Heartbeat { .. }
+                        | ScriptRequest::Poll { .. }
+                )
+            {
+                let _ = std::fs::remove_file(&path);
+                out.push(env);
+            }
+        }
+        out.sort_by_key(|e| e.sent_ms);
+        out
     }
 
     /// Fast read-only check of `<daemon_dir>/daemon_state.json` for a `Poll` request.

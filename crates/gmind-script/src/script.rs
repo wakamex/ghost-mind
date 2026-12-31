@@ -182,12 +182,31 @@ impl ScriptTransport for LocalDaemonTransport {
         }
 
         // Poll until the daemon records a terminal outcome (survives daemon restarts/swaps and
-        // multi-minute steps inside `carry_out` without tripping IPC timeouts).
+        // multi-minute steps inside `carry_out` without tripping IPC timeouts). Fast commands
+        // often finish in the same daemon tick that wrote `Accepted`, so check `daemon_state.json`
+        // once immediately and poll at 25 ms for the first 2 s before backing off to `poll_interval`.
+        let fast_poll = Duration::from_millis(25).min(self.poll_interval);
+        let fast_until = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut first_poll = true;
         loop {
-            // Bounded poll interval for order outcome; avoids waking daemon game-observe ticks early.
-            #[allow(clippy::disallowed_methods)]
-            tokio::time::sleep(self.poll_interval).await;
-            let resp = if let Some(peeked) = self.ipc.peek_poll_state(&self.script_id, order_id) {
+            if !first_poll {
+                let sleep_for = if tokio::time::Instant::now() < fast_until {
+                    fast_poll
+                } else {
+                    self.poll_interval
+                };
+                #[allow(clippy::disallowed_methods)]
+                tokio::time::sleep(sleep_for).await;
+            }
+            let peeked = self.ipc.peek_poll_state(&self.script_id, order_id);
+            let resp = if first_poll {
+                first_poll = false;
+                if let Some(resp @ ScriptResponse::Outcome { .. }) = peeked {
+                    resp
+                } else {
+                    continue;
+                }
+            } else if let Some(peeked) = peeked {
                 peeked
             } else {
                 let req_id = self.next_req_id();
