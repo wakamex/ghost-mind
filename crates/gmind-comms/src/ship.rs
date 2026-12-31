@@ -980,6 +980,30 @@ pub async fn show_ship(
     every: Duration,
     tell: impl Fn(&str, Option<&str>),
 ) {
+    show_ship_inner(config, roster, log, every, false, tell).await;
+}
+
+/// Like [`show_ship`], for a read-only `gmind daemon shadow` observer: streams the ship's log to
+/// every active share viewer while advertising `fly: null` in `meta/share` so peers and fleet
+/// views see the ship without treating it as accepting flight orders.
+pub async fn show_ship_read_only(
+    config: PathBuf,
+    roster: PathBuf,
+    log: PathBuf,
+    every: Duration,
+    tell: impl Fn(&str, Option<&str>),
+) {
+    show_ship_inner(config, roster, log, every, true, tell).await;
+}
+
+async fn show_ship_inner(
+    config: PathBuf,
+    roster: PathBuf,
+    log: PathBuf,
+    every: Duration,
+    read_only: bool,
+    tell: impl Fn(&str, Option<&str>),
+) {
     let (mut lines, mut ship, mut sender) = (LogLines::from_now_on(&log), Ship::default(), Sender::default());
     let mut told: HashMap<String, Option<String>> = HashMap::new();
     let poll_every = every.min(Duration::from_secs(1));
@@ -1019,7 +1043,13 @@ pub async fn show_ship(
             let cfg = CommsConfig::load(&config)?;
             let raw_roster = load_roster(&roster)?;
             let people = crate::tribe::people(&cfg, &roster)?.roster;
-            Ok((viewers(&cfg, &raw_roster, &people), cfg))
+            let mut list = viewers(&cfg, &raw_roster, &people);
+            if read_only {
+                for viewer in &mut list {
+                    viewer.fly = None;
+                }
+            }
+            Ok((list, cfg))
         };
         let went = match known() {
             Ok((viewers, cfg)) => sender.send(&cfg, &viewers, &ship, every * LIST_WAITS).await,
@@ -2137,5 +2167,215 @@ mod tests {
             .expect("NOW report must deliver decision/mission_paused");
         assert_eq!(paused_line["payload"]["order_id"], "ord-131-a");
         assert_eq!(paused_line["payload"]["reason"], "paused");
+    }
+
+    #[tokio::test]
+    async fn shadow_session_shares_log_read_only_without_lease_or_accepting_orders() {
+        use gmind_client::MockClient;
+        use gmind_mission::telemetry::{LogSink, LoggingClient};
+        use gmind_mission::{EventSignals, LocalOverlay, ShadowConfig, run_shadow_session};
+
+        let dir = tempfile::tempdir().unwrap();
+        let notes = Notes::default();
+        let (_relay, url) = relay(|| LocalRelayBuilder::default().write_policy(notes.clone())).await;
+        let alice = Member::new(dir.path(), "alice", &[&url]).await;
+        let bob = Member::new(dir.path(), "bob", &[&url]).await;
+        let carol = Member::new(dir.path(), "carol", &[&url]).await;
+        alice.knows(&[("bob", &bob), ("carol", &carol)]);
+        bob.knows(&[("Alice", &alice)]);
+        carol.knows(&[("Alice", &alice)]);
+        bob.publishes(&[], &[]).await;
+        carol.publishes(&[], &[]).await;
+
+        // Bob has a log-only share; Carol also has the right to fly in [[shares]].
+        share_ship(&alice.config, &alice.roster, "bob", 1, None).unwrap();
+        share_ship(&alice.config, &alice.roster, "carol", 1, Some(vec![Right::OtherShips])).unwrap();
+
+        let make_shadow_client = || {
+            let mut raw = MockClient::new();
+            raw.set_holds_lease(false);
+            // Fails immediately if shadow ever calls claim_lease or any mutating/flight command.
+            raw.set_strict_lease_check(true);
+            raw.set_default(
+                "get_ship_state",
+                json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 1, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+            );
+            // Sunlit + hot + hostile nearby to prove shadow never triggers escape or flight.
+            raw.set_default(
+                "get_temperature",
+                json!({"external": 680.0, "internal": 495.0, "overheat_at": 500.0}),
+            );
+            raw.set_default("get_shell_status", json!({"shell_points": 5.0, "shell_points_cap": 100.0}));
+            raw.set_default(
+                "get_vitals",
+                json!({"hull_hp": 2000.0, "hull_damage": 120.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+            );
+            raw.set_default(
+                "list_ships",
+                json!({"ships": [{"ball_id": "p-hostile", "npc": false, "pilot_id": 99, "pilot_name": "ScoutAnon", "distance": 9_000.0, "speed": 600.0}]}),
+            );
+            raw.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+            raw.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+            raw.set_default("get_cast_status", json!({"plotted": false}));
+            raw.set_default("list_abilities", json!({"ship_powered": true, "abilities": []}));
+            raw.set_default("list_overview", json!({"objects": []}));
+            raw.set_default("list_nearby", json!({"objects": []}));
+            raw.set_default("get_direction", json!({"direction": [0.0, 1.0, 0.0], "centre_distance": 9_000.0, "distance": 9_000.0}));
+            raw.set_default("get_collision_shapes", json!({"shapes": []}));
+            raw.set_default("list_cargo", json!({"items": [{"type_name": "Ice", "quantity": 10}]}));
+            raw.set_default("list_modules", json!({"modules": []}));
+            raw.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+            raw
+        };
+
+        // 1. Without sharing on (e.g. a shadow run testing a new version), nothing is published.
+        let unshared_log = dir.path().join("unshared_shadow.ndjson");
+        let unshared_sink = LogSink::spawn(&unshared_log, "gmind-shadow").unwrap();
+        let mut unshared_logged = LoggingClient::new(make_shadow_client(), unshared_sink.clone());
+        let unshared_cfg = ShadowConfig {
+            atlas_path: None,
+            overlay_path: None,
+            tick_interval: Duration::ZERO,
+            max_ticks: 2,
+            max_duration: None,
+            control_file: None,
+            character_id: Some(12345),
+            character_name: Some("ShadowShip".into()),
+            subscribed_events: vec!["game_message".into()],
+        };
+        run_shadow_session(
+            &mut unshared_logged,
+            &unshared_sink,
+            EventSignals::new(),
+            &unshared_cfg,
+            &LocalOverlay::default(),
+        )
+        .await
+        .unwrap();
+        unshared_sink.flush();
+        let notes_before_share = notes.0.lock().unwrap().len();
+        assert_eq!(
+            notes_before_share, 0,
+            "shadow run without sharing enabled must publish nothing to relays"
+        );
+
+        // 2. With sharing on (`show_ship_read_only`), Bob and Carol both receive the ship log,
+        //    fleet view sees Alice's shadow telemetry with `fly: None`, and an order sent by Carol
+        //    (despite her flight right in [[shares]]) is never accepted and shadow never leases,
+        //    flies, or escapes.
+        let bob_watcher = watches(&bob);
+        let carol_watcher = watches(&carol);
+        let shared_log = alice.config.with_file_name("shadow.ndjson");
+        let shared_sink = LogSink::spawn(&shared_log, "gmind-shadow").unwrap();
+        let shown_to = Arc::new(Mutex::new(Vec::<String>::new()));
+        let shown_ref = Arc::clone(&shown_to);
+        let show_task = tokio::spawn(show_ship_read_only(
+            alice.config.clone(),
+            alice.roster.clone(),
+            shared_log.clone(),
+            EVERY,
+            move |who: &str, why: Option<&str>| {
+                if why.is_none() {
+                    shown_ref.lock().unwrap().push(who.to_owned());
+                }
+            },
+        ));
+        tokio::task::yield_now().await;
+
+        // Carol (who has the right to fly in [[shares]]) sends a flight order to Alice's relay.
+        let order_ev = seal(
+            &carol.keys(),
+            &alice.keys().public_key(),
+            ORDER,
+            &json!({"at_ms": 1_800_000_000_000u64, "order": {"fly": "[{\"do\":\"shade\"}]"}}).to_string(),
+        )
+        .unwrap();
+        let carol_client = connect_client(&carol.keys(), std::slice::from_ref(&url)).await.unwrap();
+        carol_client.send_event(&order_ev).await.unwrap();
+        carol_client.disconnect().await;
+
+        // Run shadow session under hot + hostile combat telemetry; verify it never escapes or mutates.
+        let signals = EventSignals::new();
+        let mut shared_logged = LoggingClient::new(make_shadow_client(), shared_sink.clone());
+        let shared_cfg = ShadowConfig {
+            atlas_path: None,
+            overlay_path: None,
+            tick_interval: Duration::ZERO,
+            max_ticks: 3,
+            max_duration: None,
+            control_file: None,
+            character_id: Some(12345),
+            character_name: Some("ShadowShip".into()),
+            subscribed_events: vec!["game_message".into()],
+        };
+        let rep = run_shadow_session(
+            &mut shared_logged,
+            &shared_sink,
+            signals,
+            &shared_cfg,
+            &LocalOverlay::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rep.ticks, 3);
+        shared_sink.flush();
+
+        // Confirm zero mutating/lease/flight commands were ever issued.
+        let called: Vec<String> = shared_logged
+            .inner()
+            .history()
+            .iter()
+            .map(|c| c.command.clone())
+            .collect();
+        for forbidden in ["claim_lease", "fly_to", "stop", "cast_plot", "cast_execute", "activate_module"] {
+            assert!(
+                !called.iter().any(|c| c == forbidden),
+                "shadow must never call {forbidden}: {called:?}"
+            );
+        }
+        assert!(
+            !alice.config.with_file_name("stack.toml").exists(),
+            "shadow must never create or write stack.toml for incoming orders"
+        );
+
+        let bob_seen = CommsConfig::load(&bob.config)
+            .unwrap()
+            .inbox_path
+            .with_file_name("ships")
+            .join("Alice.ndjson");
+        let carol_seen = CommsConfig::load(&carol.config)
+            .unwrap()
+            .inbox_path
+            .with_file_name("ships")
+            .join("Alice.ndjson");
+        until("bob and carol receive shadow log", || {
+            let ready = |p: &Path| {
+                std::fs::read_to_string(p).is_ok_and(|raw| {
+                    raw.contains("\"mode\":\"shadow\"")
+                        && raw.contains("\"name\":\"get_ship_state\"")
+                        && raw.contains("\"name\":\"list_cargo\"")
+                })
+            };
+            ready(&bob_seen) && ready(&carol_seen)
+        })
+        .await;
+
+        // Fleet view helpers read Alice's shadow log cleanly and report read-only (`fly: None`)
+        // even for Carol who holds flight rights in [[shares]].
+        let bob_access = latest_ship_access(&bob_seen).unwrap().expect("bob ship access");
+        let carol_access = latest_ship_access(&carol_seen).unwrap().expect("carol ship access");
+        assert_eq!(bob_access.fly, None);
+        assert_eq!(
+            carol_access.fly, None,
+            "shadow read-only sharing must advertise fly: None even to a peer with flight rights"
+        );
+        assert!(
+            notes.0.lock().unwrap().len() > notes_before_share,
+            "sharing on must publish ship reports (unshared published {notes_before_share} prior notes)"
+        );
+
+        show_task.abort();
+        bob_watcher.abort();
+        carol_watcher.abort();
     }
 }

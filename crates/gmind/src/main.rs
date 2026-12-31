@@ -1522,6 +1522,9 @@ enum DaemonCommand {
         /// Optional control file watched for clean `gmind daemon stop`.
         #[arg(long)]
         control: Option<PathBuf>,
+        /// Share the shadow log with active tribe/peer log shares (read-only: never takes a lease or accepts orders).
+        #[arg(long)]
+        share: bool,
         /// Output final shadow summary as JSON.
         #[arg(long)]
         json: bool,
@@ -2037,6 +2040,7 @@ async fn rt_dispatch(
                     overlay,
                     duration,
                     control,
+                    share,
                     json: as_json,
                 },
         } => {
@@ -2049,6 +2053,7 @@ async fn rt_dispatch(
                 overlay,
                 duration,
                 control,
+                share,
                 as_json,
             )
             .await

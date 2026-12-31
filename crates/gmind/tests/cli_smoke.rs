@@ -904,6 +904,7 @@ fn atlas_and_daemon_cli_helpers_work_offline() {
     let shadow_text = String::from_utf8_lossy(&shadow_help.stdout);
     assert!(shadow_text.contains("--log"));
     assert!(shadow_text.contains("--overlay"));
+    assert!(shadow_text.contains("--share"));
 
     let events_help = Command::new(gmind_bin())
         .args(["events", "--help"])

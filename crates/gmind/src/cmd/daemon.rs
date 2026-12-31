@@ -420,8 +420,14 @@ pub(crate) async fn cmd_daemon_shadow(
     overlay_path: Option<PathBuf>,
     duration_s: Option<u64>,
     control: Option<PathBuf>,
+    share: bool,
     as_json: bool,
 ) -> Result<()> {
+    #[cfg(not(feature = "comms"))]
+    if share {
+        anyhow::bail!("--share requires a gmind binary built with the comms feature");
+    }
+
     let resolved_overlay_path = overlay_path.or_else(|| default_overlay_path().ok());
     let overlay = match resolved_overlay_path.as_deref() {
         Some(p) if p.exists() => load_overlay_from(p)?,
@@ -440,12 +446,35 @@ pub(crate) async fn cmd_daemon_shadow(
         .await
         .context("subscribing shadow Pipe 1 to game events")?;
 
-
     // Pipe 2: dedicated read-only staggered 1 Hz poller (no writer lease).
     let (_inst2, poll_client) = connect_authenticated(program, character, pid)
         .await
         .context("connecting shadow Pipe 2 (polls)")?;
     let mut logged = LoggingClient::new(poll_client, sink.clone());
+
+    #[cfg(feature = "comms")]
+    let share_task = if share {
+        let (comms_cfg, roster) = comms_files(None, None)?;
+        let share_sink = sink.clone();
+        let tell = move |who: &str, failed: Option<&str>| {
+            share_sink.write("decision", "ship_shown", json!({"to": who, "error": failed}));
+            match failed {
+                None => eprintln!("shadow shows the ship to {who}"),
+                Some(why) => eprintln!("shadow cannot show the ship to {who}: {why}"),
+            }
+        };
+        let task = tokio::spawn(gmind_comms::show_ship_read_only(
+            comms_cfg,
+            roster,
+            log_path.to_owned(),
+            gmind_comms::REPORT_EVERY,
+            tell,
+        ));
+        tokio::task::yield_now().await;
+        Some(task)
+    } else {
+        None
+    };
 
     let cfg = ShadowConfig {
         atlas_path: atlas.or_else(|| default_atlas_path().ok()),
@@ -462,6 +491,10 @@ pub(crate) async fn cmd_daemon_shadow(
     let report = run_shadow_session(&mut logged, &sink, signals, &cfg, &overlay).await;
     event_task.abort();
     sink.flush();
+    #[cfg(feature = "comms")]
+    if let Some(task) = share_task {
+        task.abort();
+    }
     let rep = report?;
 
     if as_json {
