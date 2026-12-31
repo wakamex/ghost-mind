@@ -627,11 +627,12 @@ mod beam_tests {
             let out = harvest(&mut game, &RunOptions::default(), 1, 35).await.unwrap();
             assert_eq!((&out["cuts"], game.cut_at.len(), game.aims.len()), (&json!(1), 2, 0), "{name}");
             assert!(game.beam_spared_m > 130.0, "{name} was {:.0} m from the beam", game.beam_spared_m);
-            // It gets as long on the rock as without the ship, and waits hardly longer than for it.
+            // It gets as long on the rock as without the ship, and waits hardly longer than for it
+            // (an in-flight live pickup reel can finish during the crossing pause, saving a few seconds).
             assert!((34.0..36.0).contains(&game.on_rock_s), "{name}: {} s on rock", game.on_rock_s);
             assert!((12.0..14.8).contains(&game.cuts_s[0]), "{name}: {:?}", game.cuts_s);
             let waited_s = game.time_s - alone_s;
-            assert!((9.0..16.0).contains(&waited_s), "{name}: {waited_s:.1} s");
+            assert!((6.0..16.0).contains(&waited_s), "{name}: {waited_s:.1} s");
         }
     }
 

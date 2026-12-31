@@ -477,8 +477,9 @@ impl Beam<'_> {
         loop {
             let ends = length + searched + self.paused;
             let left = ends.saturating_sub(started.elapsed());
+            let tick_wait = if poll.is_zero() { Duration::ZERO } else { ctx.look_due().min(poll) };
             let events = ["beam_failed", "beam_hit_changed", "module_empty", "prompt_opened"];
-            let Some(event) = patience.wait_event(client, &events, left.min(poll)).await else {
+            let Some(event) = patience.wait_event(client, &events, left.min(tick_wait)).await else {
                 break;
             };
             if let Some(full) = handle_full_hold_prompt(client, event.as_ref()).await {
