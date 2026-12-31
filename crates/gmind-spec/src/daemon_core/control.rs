@@ -886,7 +886,10 @@ pub fn daemon_status_lock_held(status_file: &Path) -> Option<bool> {
         return None;
     }
     match ghost_world::try_lock_exclusive_file(&lock_path) {
-        Ok(Some(_guard)) => Some(false),
+        Ok(Some(guard)) => {
+            let _ = guard.unlock();
+            Some(false)
+        }
         Ok(None) => Some(true),
         Err(_) => None,
     }
@@ -945,6 +948,9 @@ impl DaemonInstanceLock {
 impl Drop for DaemonInstanceLock {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.info_path);
+        // Explicitly unlock the open file description before closing the fd so a sibling
+        // thread mid-fork cannot transiently hold the advisory flock past drop.
+        let _ = self._file.unlock();
     }
 }
 

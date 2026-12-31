@@ -1692,8 +1692,8 @@ async fn beside_script_ipc_answers_see_ship_and_heartbeat_and_thermal_pause_resu
     // 1. service_beside_script_ipc answers See("ship"), Heartbeat, Poll, Release, CancelOrder,
     //    and Fly while a step or escape is active, leaving live-RPC requests like See("hold") for
     //    the main arbiter tick.
-    let dir = std::env::temp_dir().join(format!("gmind-beside-ipc-{}", now_ms()));
-    let ipc = ScriptIpcPaths::from_daemon_dir(&dir);
+    let dir = tempfile::tempdir().unwrap();
+    let ipc = ScriptIpcPaths::from_daemon_dir(dir.path());
     ipc.ensure_dirs().unwrap();
     let mut state = ArbiterState {
         claim_epoch: 4,
@@ -1778,7 +1778,7 @@ async fn beside_script_ipc_answers_see_ship_and_heartbeat_and_thermal_pause_resu
         ipc.request_path("r-see-hold").exists(),
         "live-RPC See(hold) must stay queued for main arbiter tick"
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(dir);
 
     // 2. Thermal safety preemptions (reached warning margin) under auto_escape do NOT fail a goal
     //    after MAX_GOAL_CONSECUTIVE_FAILURES when the ship makes >= 500 m progress between pauses,

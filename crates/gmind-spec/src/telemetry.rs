@@ -286,9 +286,34 @@ impl LogSink {
 
     /// For offline callers and tests. Never wait for the writer during flight or reconnect.
     pub fn flush(&self) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        let mut msg = WriterMsg::Flush(ack_tx);
+        loop {
+            match self.tx.try_send(msg) {
+                Ok(()) => break,
+                Err(mpsc::error::TrySendError::Full(returned)) => {
+                    if std::time::Instant::now() >= deadline {
+                        return;
+                    }
+                    msg = returned;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => return,
+            }
+        }
+        if let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+            let _ = ack_rx.recv_timeout(left);
+        }
+    }
+
+    /// Best-effort bounded flush for reconnect paths: returns immediately if the writer queue is
+    /// full and waits at most `limit` for the writer thread so a slow or hung disk cannot stall
+    /// reconnecting to a ship in flight.
+    pub fn flush_within(&self, limit: Duration) {
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
         if self.tx.try_send(WriterMsg::Flush(ack_tx)).is_ok() {
-            let _ = ack_rx.recv_timeout(Duration::from_secs(2));
+            let _ = ack_rx.recv_timeout(limit);
         }
     }
 

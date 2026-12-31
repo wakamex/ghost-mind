@@ -1126,11 +1126,12 @@ pub fn parse_death_timestamp_utc_s(raw: &str) -> Option<i64> {
 mod ascend_tests {
     use super::*;
 
-    fn sink_in(tag: &str) -> (PathBuf, LogSink) {
-        let dir = std::env::temp_dir().join(format!("gmind-ascend-{tag}-{}", now_ms()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("watch.ndjson");
+    fn sink_in(tag: &str) -> (tempfile::TempDir, LogSink) {
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("gmind-ascend-{tag}-"))
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("watch.ndjson");
         let sink = LogSink::spawn(&path, "test").unwrap();
         (dir, sink)
     }
@@ -1199,7 +1200,7 @@ mod ascend_tests {
         sink.flush();
         drop(sink);
 
-        let recs = read_records(&dir);
+        let recs = read_records(dir.path());
         assert!(recs.iter().all(|r| r["name"] != "ship_lost"), "must not emit ship_lost on Ascend: {recs:?}");
         assert!(recs.iter().all(|r| r["name"] != "death_screen"), "must not emit death_screen on Ascend: {recs:?}");
         assert!(
@@ -1210,7 +1211,6 @@ mod ascend_tests {
         assert_eq!(ascended["payload"]["ship_item_id"], json!(42_000_001));
         assert_eq!(ascended["payload"]["stale_died_at"], json!("24-12-2026 19:57:10"));
         assert!(recs.iter().any(|r| r["name"] == "skills_event" && r["payload"]["event_type"] == "ascend"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1222,8 +1222,7 @@ mod ascend_tests {
         assert!(!s1.has_pending_loss());
         sink1.flush();
         drop(sink1);
-        assert!(read_records(&dir1).iter().any(|r| r["name"] == "ship_lost"));
-        let _ = std::fs::remove_dir_all(&dir1);
+        assert!(read_records(dir1.path()).iter().any(|r| r["name"] == "ship_lost"));
 
         // 2. ascend_offered=true + fresh died_at (30 s old) -> flushes real ship_lost + death_screen.
         let (dir2, sink2) = sink_in("fresh");
@@ -1240,11 +1239,10 @@ mod ascend_tests {
         assert!(!s2.has_pending_loss());
         sink2.flush();
         drop(sink2);
-        let recs2 = read_records(&dir2);
+        let recs2 = read_records(dir2.path());
         assert!(recs2.iter().any(|r| r["name"] == "ship_lost"));
         assert!(recs2.iter().any(|r| r["name"] == "death_screen"));
         assert!(recs2.iter().all(|r| r["name"] != "pilot_ascended"));
-        let _ = std::fs::remove_dir_all(&dir2);
 
         // 3. ascend_offered=true + active hull_low -> logged immediately without deferring.
         let (dir3, sink3) = sink_in("combat");
@@ -1255,8 +1253,7 @@ mod ascend_tests {
         assert!(!s3.has_pending_loss());
         sink3.flush();
         drop(sink3);
-        assert!(read_records(&dir3).iter().any(|r| r["name"] == "ship_lost"));
-        let _ = std::fs::remove_dir_all(&dir3);
+        assert!(read_records(dir3.path()).iter().any(|r| r["name"] == "ship_lost"));
 
         // 4. Uncertain death_screen (missing died_at) -> fails safe and flushes ship_lost.
         let (dir4, sink4) = sink_in("uncertain");
@@ -1271,10 +1268,9 @@ mod ascend_tests {
         ));
         sink4.flush();
         drop(sink4);
-        let recs4 = read_records(&dir4);
+        let recs4 = read_records(dir4.path());
         assert!(recs4.iter().any(|r| r["name"] == "ship_lost"));
         assert!(recs4.iter().all(|r| r["name"] != "pilot_ascended"));
-        let _ = std::fs::remove_dir_all(&dir4);
 
         // 5. Disconnect / shutdown flush -> emits pending ship_lost.
         let (dir5, sink5) = sink_in("flush");
@@ -1285,8 +1281,7 @@ mod ascend_tests {
         assert!(!s5.has_pending_loss());
         sink5.flush();
         drop(sink5);
-        assert!(read_records(&dir5).iter().any(|r| r["name"] == "ship_lost"));
-        let _ = std::fs::remove_dir_all(&dir5);
+        assert!(read_records(dir5.path()).iter().any(|r| r["name"] == "ship_lost"));
 
         // 6. attacked_by arriving while ship_lost is pending flushes ship_lost immediately, and
         //    attacked_by before ship_lost prevents deferring at all.
@@ -1299,11 +1294,10 @@ mod ascend_tests {
         assert!(!s6.has_pending_loss(), "combat arriving mid-pending must flush immediately");
         sink6.flush();
         drop(sink6);
-        assert!(read_records(&dir6).iter().any(|r| r["name"] == "ship_lost"));
-        let _ = std::fs::remove_dir_all(&dir6);
+        assert!(read_records(dir6.path()).iter().any(|r| r["name"] == "ship_lost"));
 
         // 7. Passive Look::Skills handler populates ascend_offered on EventSignals.
-        let (dir7, sink7) = sink_in("passive_skills");
+        let (_dir7, sink7) = sink_in("passive_skills");
         let s7 = EventSignals::new();
         let mut tracker = CharacterSheetTracker::default();
         crate::telemetry::observe_skills_sheet(
@@ -1314,7 +1308,6 @@ mod ascend_tests {
         );
         s7.ingest(&json!({"event": "ship_lost", "payload": {"ship_item_id": 7}}), Some(&sink7));
         assert!(s7.has_pending_loss(), "passive Look::Skills must wire ascend_offered");
-        let _ = std::fs::remove_dir_all(&dir7);
     }
 }
 

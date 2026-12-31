@@ -87,6 +87,33 @@ fn bad_log_path_does_not_fail_piloting() {
 }
 
 #[test]
+fn flush_within_returns_promptly_when_writer_is_stalled_or_queue_is_full() {
+    // 1. Stalled writer (nobody reads rx): flush_within stops at its limit instead of waiting 15 s.
+    let (stalled, _rx_stalled) = paused_writer(256);
+    stalled.write("decision", "daemon_disconnected", json!({}));
+    let t0 = std::time::Instant::now();
+    stalled.flush_within(Duration::from_millis(50));
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "flush_within waited {:?} on stalled writer",
+        t0.elapsed()
+    );
+
+    // 2. Full queue with stalled writer: flush_within returns immediately without spinning.
+    let (full, _rx_full) = paused_writer(4);
+    for _ in 0..8 {
+        full.write("decision", "mode", json!({}));
+    }
+    let t1 = std::time::Instant::now();
+    full.flush_within(Duration::from_secs(5));
+    assert!(
+        t1.elapsed() < Duration::from_millis(200),
+        "flush_within blocked {:?} on full queue",
+        t1.elapsed()
+    );
+}
+
+#[test]
 fn heartbeat_separates_controller_writer_connection_and_lease() {
     let (log, mut rx) = paused_writer(256);
     log.connected("pilot");

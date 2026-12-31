@@ -4440,10 +4440,13 @@ pub(crate) mod tests {
     use gmind_client::MockClient;
 
     pub(crate) fn temp_dir(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "gmind_arbiter_{tag}_{}_{}",
+            "gmind_arbiter_{tag}_{}_{}_{}",
             std::process::id(),
-            now_ms()
+            now_ms(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

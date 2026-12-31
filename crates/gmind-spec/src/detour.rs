@@ -290,24 +290,27 @@ mod serve_tests {
 n=0
 while read -r query; do
   n=$((n+1))
-  case "$query" in *'"to":[13.0'*) sleep 5;; *'"to":[7.0'*) exit;; *'"to":[8.0'*) echo '{"error":"no shapes"}';; *) echo "{\"kind\":\"shut\",\"reason\":\"$n\"}";; esac
+  case "$query" in *'"to":[13.0'*) exec sleep 10;; *'"to":[7.0'*) exit;; *'"to":[8.0'*) echo '{"error":"no shapes"}';; *) echo "{\"kind\":\"shut\",\"reason\":\"$n\"}";; esac
 done"#;
         std::fs::write(&file, script).unwrap();
-        let hook = WaypointDetourHook { command: vec!["/bin/sh".into(), file.display().to_string(), SERVE.into()], timeout: Duration::from_millis(500) };
-        let ask = async |to: f64| {
+        let hook = WaypointDetourHook { command: vec!["/bin/sh".into(), file.display().to_string(), SERVE.into()], timeout: Duration::from_secs(5) };
+        async fn ask_with(hook: &WaypointDetourHook, to: f64) -> String {
             let query = DetourQuery { solar_system_id: 1, from: [0.0; 3], to: [to, 0.0, 0.0], ship_radius_m: 30.0, surroundings: None, saved_site: false, balls: Vec::new() };
             match hook.query(&query).await {
                 Ok(DetourReply::Shut { reason: Some(reason) }) => reason,
                 other => format!("{:#}", other.unwrap_err()),
             }
-        };
+        }
+        let ask = |to: f64| ask_with(&hook, to);
         assert_eq!([ask(1.0).await, ask(1.0).await], ["1", "2"]);
         assert!(ask(8.0).await.contains("no shapes"));
         assert_eq!(ask(1.0).await, "4");
-        assert!(ask(13.0).await.contains("timed out"));
+        let short_timeout = hook.clone().with_timeout(Duration::from_millis(400));
+        assert!(ask_with(&short_timeout, 13.0).await.contains("timed out"));
         assert_eq!([ask(1.0).await, ask(7.0).await, ask(1.0).await], ["1", "once", "1"]);
         WAITING_HOOKS.lock().unwrap().get_mut(&hook.command).unwrap().version = None;
         assert_eq!([ask(1.0).await, ask(1.0).await], ["1", "2"]);
+        WAITING_HOOKS.lock().unwrap().remove(&hook.command);
     }
 
 }

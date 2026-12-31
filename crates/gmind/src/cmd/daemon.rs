@@ -872,14 +872,14 @@ pub(crate) async fn cmd_daemon_run(
             });
             if let Some(payload) = session_state.update(state_payload, tokio::time::Instant::now()) {
                 sink.write("decision", "session_state", payload);
-                sink.flush();
+                sink.flush_within(std::time::Duration::from_secs(2));
             }
         }
         if is_connected {
             let payload = json!({"error": format!("{err:#}"), "wait_s": wait.as_secs()});
             if let Some(ref sink) = sink {
                 sink.write("decision", "daemon_disconnected", payload.clone());
-                sink.flush();
+                sink.flush_within(std::time::Duration::from_secs(2));
             }
             for hook in &cfg.hooks {
                 let _ = hook.invoke("reconnect", &payload);

@@ -36,7 +36,14 @@ async fn begin<'a>(game: &'a mut LeapGame, config: &'a DaemonConfig, overlay: &L
 }
 
 fn in_folder(tag: &str) -> (PathBuf, DaemonConfig) {
-    let dir = std::env::temp_dir().join(format!("gmind_session_{tag}_{}_{}", std::process::id(), now_ms()));
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "gmind_session_{tag}_{}_{}_{}",
+        std::process::id(),
+        now_ms(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let mut config = DaemonConfig::with_defaults(dir.join("stack.toml")).unwrap();
     (config.control_file, config.status_file) = (dir.join("control.json"), dir.join("status.json"));
