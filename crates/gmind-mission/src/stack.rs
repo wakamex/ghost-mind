@@ -430,6 +430,7 @@ pub(crate) fn step_resources(step: &Step) -> Vec<ResourceClaim> {
         | Step::Backtrack { .. }
         | Step::GoHome { .. }
         | Step::CrecheExit { .. }
+        | Step::CrecheBay {}
         | Step::WreckRound { .. }
         | Step::KiteDrill { .. }
         | Step::Weave { .. }

@@ -3254,6 +3254,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                             Step::Route { .. }
                                 | Step::Travel { .. }
                                 | Step::CrecheExit { .. }
+                                | Step::CrecheBay {}
                                 | Step::Dock { .. }
                                 | Step::MergeSection { .. }
                                 | Step::DetachSection { .. }

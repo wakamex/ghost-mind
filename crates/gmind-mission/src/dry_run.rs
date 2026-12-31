@@ -589,6 +589,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
                 "refuel": refuel.unwrap_or(true),
             })
         }
+        Step::CrecheBay {} => json!({"action": "creche_bay"}),
         Step::Extract {
             want,
             seconds,

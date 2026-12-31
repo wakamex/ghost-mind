@@ -292,6 +292,116 @@ pub async fn execute_creche_exit(
     }
 }
 
+/// Executes `Step::CrecheBay`: powers on, undocks if docked, and flies from the creche respawn
+/// pocket along the known `way_in` until at least one Keeper Assembly is in sight, then stops
+/// there without docking, merging, looting, or leaving.
+pub async fn execute_creche_bay(
+    client: &mut impl GhostClient,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    note_step(ctx, "creche_bay", "enter", Value::Null, "Starting creche bay approach.");
+    ensure_ship_powered(client, ctx).await?;
+    if docked(client).await {
+        note_step(ctx, "creche_bay", "undock", Value::Null, "Undocking from the berth.");
+        undock(client, ctx.options).await?;
+    }
+    let visible = keeper_assemblies_in_sight(client).await?;
+    if let Some(first) = visible.first().cloned() {
+        note_step(
+            ctx,
+            "creche_bay",
+            "arrived",
+            json!({
+                "assembly": &first,
+                "assemblies": &visible,
+                "already_in_sight": true,
+                "waypoints_flown": 0,
+            }),
+            "A Keeper Assembly is already in sight.",
+        );
+        return Ok(json!({
+            "assembly": first,
+            "assemblies": visible,
+            "already_in_sight": true,
+            "waypoints_flown": 0,
+        }));
+    }
+    let ways = find_ways(client, ctx).await?;
+    let known = match &ways.unknown {
+        Some(why) => format!("The ship goes by what the tutorial marks, because {why}."),
+        None if ways.into.is_empty() => "No creche stands around the ship.".into(),
+        None => "The way in to the bay of this creche is known.".into(),
+    };
+    note_step(
+        ctx,
+        "creche_bay",
+        "start",
+        json!({
+            "way_in": ways.into,
+            "unknown": ways.unknown,
+        }),
+        &known,
+    );
+    if ways.into.is_empty() {
+        if let Some(why) = &ways.unknown {
+            bail!("no Keeper Assembly in sight and no way in is known: {why}");
+        }
+        bail!("no Keeper Assembly in sight and no enclosing creche stands around the ship");
+    }
+    let mut way_in = Way::new(&ways.into, &ways);
+    let started = Instant::now();
+    let mut waypoints_flown = 0usize;
+    loop {
+        if started.elapsed() >= OUTFIT_TIMEOUT {
+            bail!(
+                "timed out after {} s flying way_in with no Keeper Assembly in sight",
+                started.elapsed().as_secs()
+            );
+        }
+        ctx.options.log_decision(
+            "creche_bay",
+            json!({
+                "stage": "way_in",
+                "detail": {
+                    "next_waypoint": way_in.next.unwrap_or(0),
+                    "waypoints_flown": waypoints_flown,
+                }
+            }),
+        );
+        if !way_in.go_on(client, ctx).await? {
+            break;
+        }
+        waypoints_flown += 1;
+        let visible = keeper_assemblies_in_sight(client).await?;
+        if let Some(first) = visible.first().cloned() {
+            note_step(
+                ctx,
+                "creche_bay",
+                "arrived",
+                json!({
+                    "assembly": &first,
+                    "assemblies": &visible,
+                    "already_in_sight": false,
+                    "waypoints_flown": waypoints_flown,
+                    "unknown": &ways.unknown,
+                }),
+                "Reached the bay with a Keeper Assembly in sight.",
+            );
+            return Ok(json!({
+                "assembly": first,
+                "assemblies": visible,
+                "already_in_sight": false,
+                "waypoints_flown": waypoints_flown,
+                "unknown": ways.unknown,
+            }));
+        }
+    }
+    let unknown: String = ways.unknown.iter().map(|why| format!("; {why}")).collect();
+    bail!(
+        "no Keeper Assembly in sight after flying {waypoints_flown} way_in waypoint(s){unknown}"
+    )
+}
+
 /// Powers on a freshly respawned hull and verifies that capacitor capacity comes up above 0 MJ
 /// (retrying `set_ship_power` and bringing offline generator/command modules online if needed).
 pub async fn ensure_ship_powered(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<()> {
@@ -423,9 +533,13 @@ pub async fn execute_route_outside(
 
 /// Tells how far the step has come: the log in full, because the loop keeps no result of a step that fails, and whoever
 /// watches in a `line`.
-fn note(ctx: &ExecContext<'_>, stage: &str, detail: Value, line: &str) {
-    ctx.options.log_decision("creche_exit", json!({"stage": stage, "detail": detail}));
+fn note_step(ctx: &ExecContext<'_>, step: &str, stage: &str, detail: Value, line: &str) {
+    ctx.options.log_decision(step, json!({"stage": stage, "detail": detail}));
     ctx.options.say(line);
+}
+
+fn note(ctx: &ExecContext<'_>, stage: &str, detail: Value, line: &str) {
+    note_step(ctx, "creche_exit", stage, detail, line);
 }
 
 /// The points of a [`CrechePlan`] in the creche around the ship.
@@ -916,6 +1030,15 @@ async fn outfit(
     }
 }
 
+async fn keeper_assemblies_in_sight(client: &mut impl GhostClient) -> Result<Vec<String>> {
+    let assemblies = nearby(client, "Assembly", SIGHT_M).await?;
+    Ok(assemblies
+        .iter()
+        .filter(|object| object["owner_name"] == "Keeper")
+        .filter_map(ball_id)
+        .collect())
+}
+
 /// The nearest of the Keeper's Assemblies that has not been tried. Decks hide them, so the ship flies on
 /// by the points of the way in until it sees one.
 async fn next_assembly(
@@ -927,9 +1050,11 @@ async fn next_assembly(
     ctx: &mut ExecContext<'_>,
 ) -> Result<Option<String>> {
     loop {
-        let assemblies = nearby(client, "Assembly", SIGHT_M).await?;
-        let of_keeper = assemblies.iter().filter(|object| object["owner_name"] == "Keeper");
-        if let Some(next) = of_keeper.filter_map(ball_id).find(|id| !tried.contains(id)) {
+        if let Some(next) = keeper_assemblies_in_sight(client)
+            .await?
+            .into_iter()
+            .find(|id| !tried.contains(id))
+        {
             return Ok(Some(next));
         }
         if started.elapsed() >= deadline {

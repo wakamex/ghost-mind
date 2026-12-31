@@ -755,6 +755,9 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         refuel: Option<bool>,
     },
+    /// Power on, undock if needed, and fly from a creche respawn pocket along the known `way_in`
+    /// until at least one Keeper Assembly is in sight, then stop there without docking or leaving.
+    CrecheBay {},
     Recharge {
         #[schemars(extend("exclusiveMinimum" = 0))]
         to: f64,
@@ -1332,6 +1335,9 @@ impl Step {
             }
             Step::CrecheExit { .. } => {
                 StepSpec { indoors: true, ..base("creche_exit", OBS_NAV_CARGO_SHIP, HullMotion) }
+            }
+            Step::CrecheBay {} => {
+                StepSpec { indoors: true, ..base("creche_bay", OBS_NAV_SHIP, HullMotion) }
             }
             Step::Recharge { .. } => StepSpec { background: true, ..base("recharge", OBS, HullMotion) },
             Step::TakeNearby { .. } => base("take_nearby", OBS_NAV_CARGO_SHIP, CargoTransfer),
@@ -2123,6 +2129,12 @@ pub const STEP_DOCS: &[StepDoc] = &[
         summary: "Outfit from Keeper Assemblies and containers (all reachable with take_all: true), fit Leap(s) and boosters, refuel (unless refuel: false), and fly out (or leave under sublight if no Leap is found unless require_leap: true)",
     },
     StepDoc {
+        kind: "creche_bay",
+        executable: true,
+        fields: "",
+        summary: "Power on, undock if needed, and fly from the creche respawn pocket along the known way in until a Keeper Assembly is in sight, then stop there without docking or leaving",
+    },
+    StepDoc {
         kind: "acquire",
         executable: true,
         fields: "item, count?, fit?, loot?, room?, max_rounds?",
@@ -2427,7 +2439,7 @@ mod tests {
             {"do": "look", "range_m": 500000},
             {"do": "inspect", "command": "get_merge_preview"},
             {"do": "cast_quote", "system": 30000001, "lanterns": 3}, {"do": "look"},
-                {"do": "backtrack"}, {"do": "creche_exit"}, {"do": "extract"}, {"do": "call", "command": "stop"},
+                {"do": "backtrack"}, {"do": "creche_exit"}, {"do": "creche_bay"}, {"do": "extract"}, {"do": "call", "command": "stop"},
                 {"do": "acquire", "item": "Control Frame"},
                 {"do": "harvest", "kind": "Grist", "stock": 1, "yields": {"Floe": 1}}, {"do": "leap_bursts"},
                 {"do": "kite_drill", "unarmed": true, "ship": "Bench"},
@@ -2578,6 +2590,7 @@ mod tests {
             json!({"do": "cast_quote", "system": 30000001, "lanterns": 3}),
             json!({"do": "backtrack"}),
             json!({"do": "creche_exit"}),
+            json!({"do": "creche_bay"}),
             json!({"do": "recharge", "to": 100.0}),
             json!({"do": "take_nearby", "type": "Ore"}),
             json!({"do": "loot_nearby"}),

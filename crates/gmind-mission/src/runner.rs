@@ -1185,6 +1185,10 @@ async fn execute_step_inner(
             })
             .await?
         }
+        Step::CrecheBay {} => {
+            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            on_heap(|| crate::exec::creche::execute_creche_bay(client, &mut ctx)).await?
+        }
         Step::Extract {
             want,
             seconds,

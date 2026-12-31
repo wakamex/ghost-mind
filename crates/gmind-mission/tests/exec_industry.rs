@@ -1819,6 +1819,156 @@ mod creche_tests {
             norm(sub(game.ship.position, start))
         );
     }
+
+    /// Builds a rotated, shifted Creche 01 game backed by the built-in `known_way("Creche 01")`
+    /// plan (no overlay coordinates required).
+    fn creche_01_game(respawn_local: Vec3, finds: Vec<Find>) -> CrecheGame {
+        let plan = known_way("Creche 01").expect("built-in Creche 01 plan");
+        let docks: Vec<Dock> = finds
+            .iter()
+            .map(|f| Dock {
+                id: f.id,
+                place: f.place,
+                lane: "connect",
+                ready: [1, 1],
+                closes: |_| true,
+                hold: Vec::new(),
+            })
+            .collect();
+        let mut ship = LeapGame::new(there(respawn_local), there(plan.way_in[0]), 0.0);
+        ship.fuel_kg = 491.0;
+        let mut outfit = Outfit::new(finds);
+        outfit.hull = (0..360)
+            .map(|n| there([15.0 * f64::from(n), 40.0, 10.0]))
+            .collect();
+        for box_ref in &plan.hull {
+            outfit.hull[box_ref.number] = there(box_ref.centre);
+        }
+        let mut game = CrecheGame::new(ship, docks).with_outfit(outfit);
+        game.hull_type = "Creche 01";
+        game.stops_in_reach = true;
+        game
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn creche_bay_reaches_keeper_assembly_from_three_respawn_places_without_docking_or_leaving() {
+        let plan = known_way("Creche 01").expect("built-in Creche 01 plan");
+        let bay_near = [-5_900.0, 120.0, 320.0];
+        let bay_far = [-6_200.0, 240.0, 340.0];
+        let steps = parse_mission_str(r#"[{"do": "creche_bay"}]"#).unwrap();
+        let opts = RunOptions::by(LocalOverlay::default());
+
+        let respawn_cases: [(&str, Vec3, bool); 3] = [
+            ("starting_pocket", [50.0, -650.0, 70.0], false),
+            ("mid_corridor_pocket", [-1_420.0, -410.0, 160.0], false),
+            ("walled_off_first_waypoint", [-600.0, -100.0, 100.0], true),
+        ];
+
+        for (label, respawn_local, block_first_wp) in respawn_cases {
+            let finds = vec![
+                assembly("stranger-hull", "Unknown", [-1_500.0, -150.0, 140.0], vec![]),
+                assembly("keeper-near", "Keeper", bay_near, vec![("Leap", 1)]),
+                assembly("keeper-far", "Keeper", bay_far, vec![("Leap Booster", 2)]),
+                Find {
+                    id: "bay-container",
+                    owner: "Unknown",
+                    place: there([-5_700.0, 0.0, 310.0]),
+                    cargo: vec![("Leap", 1)],
+                    outside: vec![],
+                },
+            ];
+            let mut game = creche_01_game(respawn_local, finds);
+            if block_first_wp {
+                // Deck plane at local y = -350 (remember there([x,y,z]) = [500000+z, x, y]):
+                // respawn (-100) and way_in[1..=3] (-252, -20, -46) sit above the deck, while
+                // nearest waypoint way_in[0] (-534) sits 184 m below it, so fly_on(way_in[0])
+                // halts at the deck (> MISSED_M) and Way::go_on advances cleanly to way_in[1].
+                game.ship.wall = |[_, _, from_y], [_, _, to_y]| (from_y > -350.0) != (to_y > -350.0);
+            }
+
+            let out = Box::pin(run_mission(&mut game, &steps, &opts))
+                .await
+                .unwrap_or_else(|e| panic!("{label}: creche_bay failed: {e:#}"));
+            assert_eq!(out.steps.len(), 1, "{label}: expected 1 step result");
+            let detail = &out.steps[0].detail;
+            assert_eq!(detail["assembly"], "keeper-near", "{label}: {detail}");
+            assert_eq!(
+                detail["assemblies"],
+                json!(["keeper-near", "keeper-far"]),
+                "{label}: {detail}"
+            );
+            assert_eq!(detail["already_in_sight"], false, "{label}: {detail}");
+            assert!(
+                detail["waypoints_flown"].as_u64().unwrap_or(0) >= 1,
+                "{label}: expected at least one way_in leg flown: {detail}"
+            );
+            let dist_to_keeper = norm(sub(game.ship.position, there(bay_near)));
+            assert!(
+                dist_to_keeper <= 3_000.0,
+                "{label}: must stop with Keeper Assembly in sight, got {dist_to_keeper:.0} m"
+            );
+            let dist_to_exit = norm(sub(game.ship.position, there(*plan.way_out.last().unwrap())));
+            assert!(
+                dist_to_exit > 5_000.0,
+                "{label}: must stop in the bay without flying way_out (exit dist {dist_to_exit:.0} m)"
+            );
+            assert!(!game.is_docked(), "{label}: must not dock");
+            let outfit = game.outfit.as_ref().unwrap();
+            assert!(outfit.merged.is_empty(), "{label}: must not merge with any Assembly");
+            assert!(outfit.looted.is_empty(), "{label}: must not loot any container");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn creche_bay_returns_immediately_when_keeper_assembly_is_already_in_sight() {
+        let bay_near = [-5_900.0, 120.0, 320.0];
+        let mut game = creche_01_game(
+            [-5_500.0, -40.0, 315.0],
+            vec![assembly("keeper-near", "Keeper", bay_near, vec![])],
+        );
+        let steps = parse_mission_str(r#"[{"do": "creche_bay"}]"#).unwrap();
+        let out = Box::pin(run_mission(&mut game, &steps, &RunOptions::by(LocalOverlay::default())))
+            .await
+            .unwrap();
+        assert_eq!(out.steps.len(), 1);
+        let detail = &out.steps[0].detail;
+        assert_eq!(detail["assembly"], "keeper-near");
+        assert_eq!(detail["assemblies"], json!(["keeper-near"]));
+        assert_eq!(detail["already_in_sight"], true);
+        assert_eq!(detail["waypoints_flown"], 0);
+        assert!(game.ship.flown_from.is_empty(), "must not fly when Keeper is already in sight");
+        assert!(game.outfit.as_ref().unwrap().merged.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn creche_bay_fails_clearly_when_unknown_or_no_keeper_assembly_in_sight() {
+        let steps = parse_mission_str(r#"[{"do": "creche_bay"}]"#).unwrap();
+        let opts = RunOptions::by(LocalOverlay::default());
+
+        // Known Creche 01 with only a non-Keeper Assembly: flies way_in and reports no Keeper.
+        let mut empty_bay = creche_01_game(
+            [50.0, -650.0, 70.0],
+            vec![assembly("stranger-hull", "Unknown", [-5_900.0, 120.0, 320.0], vec![])],
+        );
+        let err = Box::pin(run_mission(&mut empty_bay, &steps, &opts))
+            .await
+            .expect_err("must fail when no Keeper Assembly is in sight after way_in");
+        assert!(
+            format!("{err:#}").contains("no Keeper Assembly in sight after flying"),
+            "{err:#}"
+        );
+
+        // Unknown creche hull with no tutorial marker: fails cleanly without flying.
+        let mut unknown = creche_01_game([50.0, -650.0, 70.0], vec![]);
+        unknown.hull_type = "Mystery Creche 99";
+        let err = Box::pin(run_mission(&mut unknown, &steps, &opts))
+            .await
+            .expect_err("must fail when creche hull is unknown and has no marker");
+        assert!(
+            format!("{err:#}").contains("no Keeper Assembly in sight and no way in is known"),
+            "{err:#}"
+        );
+    }
 }
 
 mod fit_tests {
