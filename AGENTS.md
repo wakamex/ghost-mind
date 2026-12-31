@@ -14,7 +14,7 @@ Solve real, observed requirements with the smallest clean change that works.
 
 ## Verification
 
-Run the full workspace tests, 3-OS clippy (`-D warnings`), and bundled mission strict lint before every commit. The public-hygiene test in `crates/gmind/tests/cli_smoke.rs` runs automatically with `cargo test --workspace`.
+Do not run workspace tests, clippy, or bundled mission lint locally on the main host before committing. Commit the change, then use `cq submit` or `cq xt` to run Linux/Windows clippy, build, and mission strict lint checks (or `cq xt test` when targeted remote tests are needed) on `3600xt`. GitHub Actions runs the full workspace tests (including the public-hygiene test in `crates/gmind/tests/cli_smoke.rs`) and cross-platform builds.
 
 ## Edge builds and bug-fix pushes
 
