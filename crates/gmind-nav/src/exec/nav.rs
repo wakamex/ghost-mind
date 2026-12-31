@@ -2010,11 +2010,32 @@ async fn travel_styled_inner(
                             escape_cap_reserve_mj: Some(ws.ship_params.cap_max_mj * 0.08),
                         };
                         let mut plan = plan_flight(&req);
-                        if !plan.direct_safe
+                        let direct_sublight_within_reach = plan.direct_safe
+                            && plan.hops.first().is_some_and(|h| {
+                                !h.uses_leap && h.distance_m <= gmind_spec::solids::REACH_M
+                            });
+                        if (!plan.direct_safe || direct_sublight_within_reach)
                             && let Some(scene) =
                                 shadows_around(client, snap.solar_system_id, start_in_shade, ctx.options).await
                         {
-                            plan = plan_flight(&FlightPlanRequest { shadows: Some(&scene), ..req });
+                            let run_m = (dist - gap_m.max(0.0)).max(0.0);
+                            let stop_at = if gap_m > 0.0 && dist > 1e-6 {
+                                add(here, scale(sub(destination, here), run_m / dist))
+                            } else {
+                                destination
+                            };
+                            if !plan.direct_safe
+                                || !scene.is_way_open(
+                                    here,
+                                    stop_at,
+                                    ghost_world::shadow::SHIP_REACH_M,
+                                )
+                            {
+                                plan = plan_flight(&FlightPlanRequest {
+                                    shadows: Some(&scene),
+                                    ..req
+                                });
+                            }
                         }
                         ctx.options.log_decision(
                             "flight_plan",

@@ -15,7 +15,7 @@ use crate::resolve::{parse_vec3, place_told};
 use crate::safety::SafetySnapshot;
 use anyhow::{Context, Result, bail};
 use ghost_world::safety_filter::point_to_segment_distance;
-use ghost_world::shadow::{SHIP_REACH_M, ShadowScene};
+use ghost_world::shadow::{SHIP_REACH_M, ShadowScene, WayClearance};
 use ghost_world::shapes::{Hull, Vec3, add, dot, norm, normalize, scale, sub};
 use gmind_client::{GhostClient, MAX_BATCH_CALLS, rate_limit_wait};
 use serde_json::{Value, json};
@@ -59,6 +59,8 @@ const END_M: f64 = 40.0;
 const SHADE_STEP_M: f64 = 50.0;
 /// How much of a way is searched: the game lists the solid things this far around the ship.
 const SHADE_WITHIN_M: f64 = gmind_spec::solids::REACH_M;
+/// Conservative sunlit length (m) when a blocked straight way has no clear passage within reach.
+const SHUT_WAY_SUNLIT_M: f64 = 100_000.0;
 /// Farther than this from a point, a wall may stand in front of the next one.
 pub const MISSED_M: f64 = 75.0;
 const BACK_OFF_M: f64 = 250.0;
@@ -1546,6 +1548,8 @@ pub enum Way<'a> {
 }
 
 /// How much of a way of `dist_m` lies in the sun. All of it, when that cannot be told.
+/// For a straight way crossed by solid matter, returns the length of the way round its nearest
+/// edge (all sunlit), since the game steers the ship round on a side that nobody knows.
 async fn sunlit_part_m(
     client: &mut impl GhostClient,
     way: Way<'_>,
@@ -1564,8 +1568,17 @@ async fn sunlit_part_m(
     match way {
         Way::Laid(corners) => sunlit_m(corners, is_shaded),
         Way::Straight(from, to) => {
-            let sunlit_m = sunlit_m(&[from, to], is_shaded);
-            if sunlit_m < dist_m && scene.is_way_open(from, to, SHIP_REACH_M) { sunlit_m } else { dist_m }
+            let full_m = norm(sub(to, from));
+            let end = if dist_m < full_m && full_m > 1e-6 {
+                add(from, scale(sub(to, from), dist_m / full_m))
+            } else {
+                to
+            };
+            match scene.way_clearance(from, end, SHIP_REACH_M) {
+                WayClearance::Open => sunlit_m(&[from, end], is_shaded).min(dist_m),
+                WayClearance::Around(around_m) => around_m.max(dist_m),
+                WayClearance::Shut => dist_m.max(SHUT_WAY_SUNLIT_M),
+            }
         }
         Way::Unknown => dist_m,
     }
@@ -1906,7 +1919,7 @@ pub async fn check_sunlit_flight_heat_over(
             max_speed.max(speed).max(25.0),
         )
     };
-    if dist_m / cruise_mps.max(25.0) < 5.0 {
+    if dest.is_none() && dist_m / cruise_mps.max(25.0) < 5.0 {
         return Ok(());
     }
     let dest_is_known_shade =
@@ -1959,8 +1972,21 @@ pub async fn check_sunlit_flight_heat_over(
             sunlit_k_env,
         )
     };
+    if heat_immune
+        || overheat_at_k <= 0.0
+        || thermal.sunlit_external_k + thermal.flight_offset_k < overheat_at_k
+    {
+        return Ok(());
+    }
+    let way = dest.map_or(Way::Unknown, |dest| Way::Straight(here, dest));
+    let sunlit_m = match way {
+        Way::Unknown => dist_m,
+        Way::Straight(_, _) | Way::Laid(_) => {
+            sunlit_part_m(client, way, dist_m, solar_system_id, started_in_shade, ctx.options).await
+        }
+    };
     if evaluate_sublight_heat_exposure_with_model(
-        dist_m,
+        sunlit_m,
         internal_k,
         &thermal,
         overheat_at_k,
@@ -1975,8 +2001,6 @@ pub async fn check_sunlit_flight_heat_over(
         return Ok(());
     }
     let salves = crate::safety::count_salves_quick(client).await;
-    let way = dest.map_or(Way::Unknown, |dest| Way::Straight(here, dest));
-    let sunlit_m = sunlit_part_m(client, way, dist_m, solar_system_id, started_in_shade, ctx.options).await;
     let Some(mut refusal) = evaluate_sublight_heat_exposure_with_model(
         sunlit_m,
         internal_k,
@@ -2286,7 +2310,7 @@ pub async fn check_sun_edge_infeasible_opts(
             && heat.peak_internal_k < cal.critical_temp_ceiling_k
     };
     let mut proj_no_salve = forecast(remaining_m);
-    if !is_fine(&proj_no_salve) {
+    if matches!(way, Way::Straight(_, _)) || !is_fine(&proj_no_salve) {
         remaining_m = sunlit_part_m(client, way, remaining_m, snap.solar_system_id, false, options).await;
         proj_no_salve = forecast(remaining_m);
     }
@@ -3594,7 +3618,10 @@ mod tests {
     #[tokio::test]
     async fn a_straight_way_through_a_wall_gets_no_shade_from_it() {
         // The wall stands sunward between the ship and a goal in the sun, and the game leads the ship round its edge.
-        for (wide_m, internal_k, far_m) in [(10_000, 400.0, 5_000.0), (20_000, 80.0, 9_500.0)] {
+        for (wide_m, internal_k, far_m, min_around_m) in [
+            (10_000, 400.0, 5_000.0, 11_000.0),
+            (20_000, 80.0, 9_500.0, 21_500.0),
+        ] {
             let half = wide_m / 2;
             let (mut client, opts) = beside_a_wall(json!([[-4_000, 0, 0], [50, 0, 0], [0, half, 0], [0, 0, half]]));
             client.set_default("get_ship_state", ship_at_far(0.0, 61.0));
@@ -3604,10 +3631,125 @@ mod tests {
             ctx.read(&mut client).await.unwrap();
             check_short_sunlit_flight_heat(&mut client, here, end, "through the wall", &mut ctx).await.unwrap_err();
             let straight = sunlit_part_m(&mut client, Way::Straight(here, end), far_m, 1, true, &opts).await;
-            assert_eq!(straight, far_m);
+            assert!(
+                straight >= min_around_m,
+                "straight way through {wide_m} m wall must count the way round its edge (>= {min_around_m} m), got {straight} m"
+            );
             // By the line itself the first 4 km are dark.
             let by_the_line = sunlit_part_m(&mut client, Way::Laid(&[here, end]), far_m, 1, true, &opts).await;
             assert!((far_m - 4_050.0..=far_m - 3_850.0).contains(&by_the_line), "{by_the_line} m");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_short_straight_way_through_a_wide_wall_refuses_while_laid_corners_and_small_rocks_go() {
+        // Proof case for #65: 20 km wall, 1 km behind and 3 km before it (4 km straight line),
+        // starting at 400 K in 666 K sun. On the 4 km straight distance alone a 400 K ship looks
+        // safe, but the way round the nearest edge is ~20.6 km and must be refused.
+        let (mut client, opts) = beside_a_wall(json!([[-1_000, 0, 0], [50, 0, 0], [0, 10_000, 0], [0, 0, 10_000]]));
+        client.set_default("get_ship_state", ship_at_far(0.0, 61.0));
+        client.set_default("get_temperature", json!({"external": 3.0, "internal": 400.0, "overheat_at": 500.0}));
+        let (here, end) = ([FAR_M, 0.0, 0.0], [FAR_M - 4_000.0, 0.0, 0.0]);
+        let mut ctx = ExecContext::new(0.0, &opts);
+        ctx.read(&mut client).await.unwrap();
+        let err = check_short_sunlit_flight_heat(&mut client, here, end, "through wide wall", &mut ctx)
+            .await
+            .expect_err("4 km straight flight across a 20 km wall from 400 K must be refused");
+        assert!(err.to_string().contains("too_hot:"), "{err}");
+        let straight = sunlit_part_m(&mut client, Way::Straight(here, end), 4_000.0, 1, true, &opts).await;
+        assert!(
+            (20_400.0..=21_200.0).contains(&straight),
+            "expected ~20.6 km round the 20 km wall, got {straight:.1} m"
+        );
+
+        // Flights whose corners the detour hook laid stay judged leg-by-leg on their sunlit part:
+        // going 10.1 km behind the wall (10 km shaded, 100 m sunlit) and then 4 km past its edge
+        // (4 km sunlit) counts ~4.1 km sunlit, which is safe from 400 K unlike the 20.6 km detour.
+        let laid = [here, [FAR_M, 10_100.0, 0.0], [FAR_M - 4_000.0, 10_100.0, 0.0]];
+        let laid_sunlit = sunlit_part_m(&mut client, Way::Laid(&laid), 14_100.0, 1, true, &opts).await;
+        assert!(
+            (3_950.0..=4_250.0).contains(&laid_sunlit),
+            "laid corners behind the wall must keep shade credit on the shaded leg, got {laid_sunlit:.1} m"
+        );
+        assert!(
+            evaluate_sublight_heat_exposure(laid_sunlit, 400.0, 666.0, 500.0, 0.0, false, false, 61.0, 0).is_none(),
+            "4.1 km sunlit laid-corner route must remain feasible from 400 K"
+        );
+
+        // A small 200 m rock crossing a 2 km flight adds ~100 m and stays allowed from 400 K.
+        let (mut rock_client, rock_opts) = beside_a_wall(json!([[-1_000, 0, 0], [50, 0, 0], [0, 1, 0], [0, 0, 1]]));
+        rock_client.set_default(
+            "get_collision_shapes",
+            json!({"objects": [{"ball_id": "7", "type_name": "Asteroid", "spheres": [[-1_000.0, 0.0, 0.0, 200.0]], "boxes": [], "faces": []}]}),
+        );
+        rock_client.set_default("get_ship_state", ship_at_far(0.0, 61.0));
+        rock_client.set_default("get_temperature", json!({"external": 3.0, "internal": 400.0, "overheat_at": 500.0}));
+        let mut rock_ctx = ExecContext::new(0.0, &rock_opts);
+        rock_ctx.read(&mut rock_client).await.unwrap();
+        check_short_sunlit_flight_heat(
+            &mut rock_client,
+            here,
+            [FAR_M - 2_000.0, 0.0, 0.0],
+            "past small rock",
+            &mut rock_ctx,
+        )
+        .await
+        .expect("2 km flight past a 200 m rock must remain allowed");
+    }
+
+    #[tokio::test]
+    async fn short_flights_away_from_close_wall_or_rock_are_not_refused_as_shut() {
+        let mut seed = 5_u64;
+        let mut next_f64 = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as f64) / ((1_u64 << 31) as f64)
+        };
+        for round in [false, true] {
+            for off in [8.0, 10.0] {
+                let (mut client, opts) =
+                    beside_a_wall(json!([[-50.0 - off, 0, 0], [50, 0, 0], [0, 5_000, 0], [0, 0, 5_000]]));
+                if round {
+                    client.set_default(
+                        "get_collision_shapes",
+                        json!({"objects": [{"ball_id": "7", "type_name": "Asteroid", "spheres": [[-300.0 - off, 0.0, 0.0, 300.0]], "boxes": [], "faces": []}]}),
+                    );
+                }
+                client.set_default("get_ship_state", ship_at_far(0.0, 61.0));
+                client.set_default(
+                    "get_temperature",
+                    json!({"external": 3.0, "internal": 100.0, "overheat_at": 500.0}),
+                );
+                let here = [FAR_M, 0.0, 0.0];
+                let mut ctx = ExecContext::new(0.0, &opts);
+                ctx.read(&mut client).await.unwrap();
+
+                let mut targets = vec![[146.0, -86.0, -92.0]];
+                for _ in 0..40 {
+                    let up = 0.1 + 0.9 * next_f64();
+                    let turn = std::f64::consts::TAU * next_f64();
+                    let far = 100.0 + 900.0 * next_f64();
+                    let flat = (1.0 - up * up).sqrt();
+                    targets.push([up * far, flat * turn.cos() * far, flat * turn.sin() * far]);
+                }
+                for rel in targets {
+                    let end = [FAR_M + rel[0], rel[1], rel[2]];
+                    let far = norm(rel);
+                    let sunlit = sunlit_part_m(&mut client, Way::Straight(here, end), far, 1, true, &opts).await;
+                    assert!(
+                        sunlit <= far + 1.0,
+                        "{} at {off} m off: departure {rel:?} must not count as Shut ({sunlit:.0} m vs {far:.0} m)",
+                        if round { "rock" } else { "wall" }
+                    );
+                    check_short_sunlit_flight_heat(&mut client, here, end, "a hop", &mut ctx)
+                        .await
+                        .unwrap_or_else(|e| {
+                            panic!(
+                                "{} at {off} m off: cold ship departure {rel:?} was refused: {e}",
+                                if round { "rock" } else { "wall" }
+                            )
+                        });
+                }
+            }
         }
     }
 

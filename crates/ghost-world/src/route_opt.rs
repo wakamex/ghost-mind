@@ -28,7 +28,7 @@ use crate::leap::{
 use crate::safety_filter::{
     BACKUP_LEAP_MIN_DISTANCE_M, DEFAULT_COVER_RADIUS_M, SafetyCalibration,
 };
-use crate::shadow::{SHIP_REACH_M, ShadowScene};
+use crate::shadow::{SHIP_REACH_M, ShadowScene, WayClearance};
 use crate::shapes::{Vec3, add, norm, scale, sub};
 use crate::thermal::{
     HEAT_GRACE_DRAIN_S, HEAT_GRACE_FILL_S, HeatOffsetMode, LEAP_INTO_RESIDUAL_TAIL_M,
@@ -41,6 +41,8 @@ use crate::thermal::{
 const HIGH_TEMP_GRACE_STEP_K: f64 = 660.0;
 /// Longer flights on engines count as sunlit all along: solid things are known this far around the ship.
 const SHADE_WITHIN_M: f64 = 20_000.0;
+/// Conservative sunlit length (m) when a blocked straight leg has no clear passage within reach.
+const SHUT_WAY_SUNLIT_M: f64 = 100_000.0;
 /// How closely a flight is searched for shade.
 const SHADE_STEP_M: f64 = 50.0;
 
@@ -750,22 +752,21 @@ impl PartialOrd for OpenEntry {
     }
 }
 
-/// A flight on engines cut into steps, each sunlit when either end of it is. `None` when something solid stands
-/// in the way: the game then leads the ship round it on a side that nobody knows.
-fn shaded_legs(
+/// A flight on engines along an already-verified open straight segment `from -> stop_at` cut into
+/// steps, each sunlit when either end of it is.
+fn shaded_legs_open(
     scene: &ShadowScene,
     from: Vec3,
-    to: Vec3,
-    gap_m: f64,
+    stop_at: Vec3,
+    run_m: f64,
     cruise_mps: f64,
     sunlit_k: f64,
 ) -> Option<Vec<TripHeatLeg>> {
-    let run_m = (vec_dist(from, to) - gap_m.max(0.0)).max(0.0);
-    if run_m <= 0.0 || !scene.is_way_open(from, to, SHIP_REACH_M) {
+    if run_m <= 0.0 {
         return None;
     }
     let steps = (run_m / SHADE_STEP_M).ceil() as usize;
-    let along = scale(sub(to, from), run_m / vec_dist(from, to) / steps as f64);
+    let along = scale(sub(stop_at, from), 1.0 / steps as f64);
     let is_dark: Vec<bool> = (0..=steps).map(|i| scene.is_point_shaded(add(from, scale(along, i as f64)))).collect();
     let leg = |ends: &[bool]| TripHeatLeg {
         external_k: Some(if ends[0] && ends[1] { SHADOW_TEMP_K } else { sunlit_k }),
@@ -809,7 +810,7 @@ fn build_edge(
         ) >= phys.overheat_at_k;
     let uses_leap = can_leap && (d >= MIN_LEAP_DISTANCE_M || hot_short_leap);
 
-    let (legs, kin, cap_used_mj) = if uses_leap {
+    let (legs, kin, cap_used_mj, edge_d) = if uses_leap {
         let legs = point_flight_heat_legs(
             req.ship,
             d,
@@ -823,26 +824,77 @@ fn build_edge(
         let leap_d = (d - tail_m).max(0.0);
         let kin = simulate_leap_leg(req.ship, leap_d, 0.0, 0.2, false);
         let cap_used = kin.cap_used_mj;
-        (legs, Some(kin), cap_used)
+        (legs, Some(kin), cap_used, d)
     } else {
-        let legs = point_flight_heat_legs(
-            req.ship,
-            d,
-            gap_m,
-            Some(phys.sunlit_external_k),
-            false,
-            0.0,
-            None,
-        );
-        // Looking for shade takes time, so a leg that a cold ship can fly in the sun does without.
-        let cold = RouteState::new(0.0, phys.shade_eq_k, 0.0, phys.cap_max_mj);
-        let is_fine_in_the_sun =
-            || from != req.start && phys.fly_heat_legs(cold, &legs, 0.0, 0.0, 0, dest_in_shade, false).is_some();
-        let shaded = req
-            .shadows
-            .filter(|_| d <= SHADE_WITHIN_M && !is_fine_in_the_sun())
-            .and_then(|scene| shaded_legs(scene, from, to, gap_m, cruise, phys.sunlit_external_k));
-        (shaded.unwrap_or(legs), None, 0.0)
+        let mut edge_d = d;
+        let legs = if let Some(scene) = req.shadows.filter(|_| d <= SHADE_WITHIN_M) {
+            let run_m = (d - gap_m.max(0.0)).max(0.0);
+            let stop_at = if gap_m > 0.0 && d > 1e-6 {
+                add(from, scale(sub(to, from), run_m / d))
+            } else {
+                to
+            };
+            match scene.way_clearance(from, stop_at, SHIP_REACH_M) {
+                WayClearance::Open => {
+                    let sunlit_legs = point_flight_heat_legs(
+                        req.ship,
+                        d,
+                        gap_m,
+                        Some(phys.sunlit_external_k),
+                        false,
+                        0.0,
+                        None,
+                    );
+                    // Looking for shade takes time, so an open leg that a cold ship can fly in the sun does without.
+                    let cold = RouteState::new(0.0, phys.shade_eq_k, 0.0, phys.cap_max_mj);
+                    let is_fine_in_the_sun = from != req.start
+                        && phys
+                            .fly_heat_legs(cold, &sunlit_legs, 0.0, 0.0, 0, dest_in_shade, false)
+                            .is_some();
+                    if is_fine_in_the_sun {
+                        sunlit_legs
+                    } else {
+                        shaded_legs_open(scene, from, stop_at, run_m, cruise, phys.sunlit_external_k)
+                            .unwrap_or(sunlit_legs)
+                    }
+                }
+                WayClearance::Around(around_m) => {
+                    edge_d = (around_m + gap_m.max(0.0)).max(d);
+                    point_flight_heat_legs(
+                        req.ship,
+                        edge_d,
+                        gap_m,
+                        Some(phys.sunlit_external_k),
+                        false,
+                        0.0,
+                        None,
+                    )
+                }
+                WayClearance::Shut => {
+                    edge_d = d.max(SHUT_WAY_SUNLIT_M);
+                    point_flight_heat_legs(
+                        req.ship,
+                        edge_d,
+                        gap_m,
+                        Some(phys.sunlit_external_k),
+                        false,
+                        0.0,
+                        None,
+                    )
+                }
+            }
+        } else {
+            point_flight_heat_legs(
+                req.ship,
+                d,
+                gap_m,
+                Some(phys.sunlit_external_k),
+                false,
+                0.0,
+                None,
+            )
+        };
+        (legs, None, 0.0, edge_d)
     };
 
     let flight_s: f64 = legs.iter().map(|l| l.seconds.max(0.0)).sum();
@@ -851,7 +903,7 @@ fn build_edge(
     EdgeInfo {
         to: to_idx,
         uses_leap,
-        distance_m: d,
+        distance_m: edge_d,
         flight_s,
         cap_used_mj,
         req_cap_after_mj,
@@ -1084,16 +1136,18 @@ pub fn plan_flight(req: &FlightPlanRequest<'_>) -> FlightPlan {
         simulate_direct_unbounded(&phys, initial_state, &direct_edge, req.goal_in_shade);
 
     // O(1) direct 0-salve 0-dwell fast path: by 3D triangle inequality plus per-hop overhead, if
-    // the direct edge is feasible immediately with 0 salves and 0 dwell, no multi-hop path is faster.
-    if let Some((arr_st, peak_k, peak_g)) = phys.fly_heat_legs(
-        initial_state,
-        &direct_edge.legs,
-        direct_edge.cap_used_mj,
-        direct_edge.req_cap_after_mj,
-        0,
-        req.goal_in_shade,
-        true,
-    ) {
+    // an unblocked direct edge is feasible immediately with 0 salves and 0 dwell, no multi-hop path is faster.
+    if (direct_edge.distance_m <= direct_d + 1.0 || req.candidate_shades.is_empty())
+        && let Some((arr_st, peak_k, peak_g)) = phys.fly_heat_legs(
+            initial_state,
+            &direct_edge.legs,
+            direct_edge.cap_used_mj,
+            direct_edge.req_cap_after_mj,
+            0,
+            req.goal_in_shade,
+            true,
+        )
+    {
         let new_inj = (arr_st.shell_injuries - initial_state.shell_injuries).max(0.0);
         let survives = peak_k < phys.critical_temp_ceiling_k
             && phys.initial_shell_points + new_inj < phys.shell_points_cap;
@@ -1101,7 +1155,7 @@ pub fn plan_flight(req: &FlightPlanRequest<'_>) -> FlightPlan {
         let reason = format!(
             "direct {mode} to {} ({:.1} km, {:.0} s, peak {:.0} K, grace {:.2}, {:.1} injuries, 0 salves)",
             req.goal_label,
-            direct_d * 0.001,
+            direct_edge.distance_m * 0.001,
             direct_edge.flight_s,
             peak_k,
             peak_g,
@@ -1120,7 +1174,7 @@ pub fn plan_flight(req: &FlightPlanRequest<'_>) -> FlightPlan {
                 destination_label: req.goal_label.to_owned(),
                 is_cooling_stop: false,
                 uses_leap: direct_edge.uses_leap,
-                distance_m: direct_d,
+                distance_m: direct_edge.distance_m,
                 flight_s: direct_edge.flight_s,
                 start_internal_k: initial_state.temp_k,
                 peak_internal_k: peak_k,
@@ -1134,7 +1188,7 @@ pub fn plan_flight(req: &FlightPlanRequest<'_>) -> FlightPlan {
                 dwell_target_cap_mj: 0.0,
                 kinematics: direct_edge.kin,
             }],
-            total_distance_m: direct_d,
+            total_distance_m: direct_edge.distance_m,
             total_flight_s: direct_edge.flight_s,
             total_cooldown_s: 0.0,
             total_salves_needed: 0,
@@ -2070,6 +2124,74 @@ mod tests {
     fn a_flight_through_a_wall_gets_no_shade_from_it() {
         // By the line the first 8 km are dark, but they lead through the wall.
         assert!(!plan_by_the_wall([0.0, 100.0, 0.0], [-1_500.0, 12_100.0, 0.0]).reachable);
+    }
+
+    #[test]
+    fn a_short_flight_through_a_wide_wall_counts_the_way_round_its_edge() {
+        // 20 km wide wall, ship 1 km behind it at 400 K, goal 3 km before it (4 km straight).
+        let wall = crate::shapes::OrientedBox {
+            center: [-1_000.0, 0.0, 0.0],
+            axes: [[50.0, 0.0, 0.0], [0.0, 10_000.0, 0.0], [0.0, 0.0, 10_000.0]],
+        };
+        let hull = crate::shapes::Hull {
+            type_name: "Creche 01".into(),
+            boxes: vec![wall],
+            ..Default::default()
+        };
+        let scene = ShadowScene::build([0.0; 3], &[([-1.0e11, 0.0, 0.0], 1.0e11)], &[hull]);
+        let thermal = ThermalModel { sunlit_external_k: 666.0, ..ThermalModel::default() };
+        let ship = LeapShipParams {
+            cruise_speed_mps: 61.0,
+            has_online_leap: false,
+            online_boosters: 0,
+            ..starter_ship()
+        };
+        let req = FlightPlanRequest {
+            start: [0.0, 0.0, 0.0],
+            goal: [-4_000.0, 0.0, 0.0],
+            goal_label: "across wide wall",
+            goal_in_shade: false,
+            start_in_shade: true,
+            candidate_shades: &[],
+            shadows: Some(&scene),
+            ship: &ship,
+            thermal: &thermal,
+            initial_internal_k: 400.0,
+            initial_grace: 0.0,
+            initial_heat_triggered: false,
+            initial_shell_points: 0.0,
+            shell_points_cap: 100.0,
+            overheat_at_k: 500.0,
+            max_total_salves: 0,
+            max_peak_grace: SAFE_PEAK_GRACE,
+            max_shell_injuries: 0.0,
+            desired_gap_m: 0.0,
+            allow_leap: false,
+            min_leap_m: BACKUP_LEAP_MIN_DISTANCE_M,
+            escape_cap_reserve_mj: Some(0.0),
+        };
+        let plan = plan_flight(&req);
+        assert!(
+            !plan.reachable,
+            "4 km straight flight across a 20 km wall must be refused when the way round is ~20.6 km: {plan:?}"
+        );
+
+        // By contrast, a small 200 m rock in a 2 km flight adds ~100 m and stays reachable.
+        let rock_hull = crate::shapes::Hull {
+            type_name: "Asteroid".into(),
+            spheres: vec![crate::shapes::Sphere { center: [-1_000.0, 0.0, 0.0], radius: 200.0 }],
+            ..Default::default()
+        };
+        let rock_scene = ShadowScene::build([0.0; 3], &[([-1.0e11, 0.0, 0.0], 1.0e11)], &[rock_hull]);
+        let rock_plan = plan_flight(&FlightPlanRequest {
+            goal: [-2_000.0, 0.0, 0.0],
+            shadows: Some(&rock_scene),
+            ..req
+        });
+        assert!(
+            rock_plan.reachable && rock_plan.direct_safe,
+            "2 km flight past a 200 m rock must remain reachable: {rock_plan:?}"
+        );
     }
 
     #[test]
