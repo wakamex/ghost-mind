@@ -37,7 +37,7 @@ Group by execution, then step and action where supplied. Keep simultaneous missi
 | --- | --- |
 | `mission_accepted`, `mission_queued` | A validated goal joined the live session. The acceptance payload includes priority, template digest, step count and starting cursor. Rejected files do not produce executions. |
 | `mission_started` | The first step was entered. Ship contention can leave a goal queued. |
-| `mission_paused`, `mission_resumed`, `mission_preempted_by_safety` | An interruption suspends work. Safety emits the preemption cause as well as the pause. A surviving goal may continue. |
+| `mission_paused`, `mission_resumed`, `mission_preempted_by_safety` | Two distinct records share the `mission_paused` name. Under `kind: "operation"`, an interruption such as `thermal_recovery` or `safety_intervention` suspends a running mission while a surviving goal may continue. Under `kind: "decision"`, a coordinator switch pause emits `mission_paused` with `reason: "paused"`, `order_id`, 0-based resume `step`, and `detail` (`to_job`, `stopped_at`, `safe_action`) once the ship is secured (or securing times out). Coordinators watching for switch completion should filter by `kind == "decision"`, `reason == "paused"`, and `order_id`. |
 | `mission_blocked`, `mission_unblocked` | A missing prerequisite or competing order prevents progress, then releases the hold. |
 | `mission_restored`, `mission_restarted` | A persisted goal is loaded with its prior ID, or old state lacked one and receives a new ID. Restore reasserts the cursor. Upsert a repeated step ID. |
 | `mission_completed`, `mission_failed`, `mission_cancelled` | Terminal success, abandonment after failure, or removal/operator cancellation. Stopping a daemon with saved work suspends that work. |

@@ -941,6 +941,9 @@ struct Session<'a, G: GhostClient> {
     step_waits: bool,
     /// Why the ship is to find shade.
     seek_shade: Option<String>,
+    /// Set when a `P1:park` escape cast fails during switch-pause securing so securing does not
+    /// spin retrying refused casts without known shade.
+    switch_park_cast_failed: bool,
     /// Cross-platform atomic-file IPC spool for separate `gmind run` script processes.
     script_ipc: Option<crate::script_ipc::ScriptIpcPaths>,
 
@@ -2143,6 +2146,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             under_way: Rc::default(),
             step_waits: false,
             seek_shade: None,
+            switch_park_cast_failed: false,
             script_ipc: daemon.map(|d| crate::script_ipc::ScriptIpcPaths::from_status_file(&d.status_file)),
             atlas: atlas.unwrap_or_default(),
             polls: StaggeredPollCache::new(),
@@ -3220,9 +3224,35 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.save();
     }
 
-    /// Secures the ship (if needed) and finalizes a coordinator switch pause on `goal_id` only
-    /// once the ship is safely parked and not overheating.
+    /// True when the ship is already safe to pause here or has a verified way to get safe from
+    /// here (shaded, cool sun below `overheat_at_k`, known rest shade, or available escape cast).
+    /// A between-steps boundary in overheating sunlight with neither known shade nor cast
+    /// capability is not a safe stopping point; letting the next step run lets the mission fly
+    /// out of the sun itself.
+    fn can_be_safe_for_pause(&self, world: &ArbiterWorld) -> bool {
+        if self.is_ship_safe_for_pause(world, false) {
+            return true;
+        }
+        let snap = &world.snap;
+        if snap.is_shaded(self.options.limits.sunlit_k) {
+            return true;
+        }
+        if world.place_to_rest(&self.options.limits).is_some() {
+            return true;
+        }
+        if snap.overheat_at_k > 0.0 && snap.external_k < snap.overheat_at_k {
+            return true;
+        }
+        !self.switch_park_cast_failed && world.can_cast_away()
+    }
+
+    /// Secures the ship (if needed) with a bounded time/stall limit and finalizes a coordinator
+    /// switch pause on `goal_id` once safe or when securing cannot be reached.
     async fn begin_or_finish_switch_pause(&mut self, goal_id: &str, world: &ArbiterWorld) {
+        const SWITCH_SECURE_MAX_MS: u64 = 90_000;
+        const SWITCH_SECURE_STALL_MS: u64 = 15_000;
+        const SWITCH_SECURE_HOT_MAX_MS: u64 = 25_000;
+
         let Some(goal) = self.state.goals.iter().find(|g| g.id == goal_id) else {
             return;
         };
@@ -3234,15 +3264,83 @@ impl<'a, G: GhostClient> Session<'a, G> {
         };
         let lowered_shield = goal_lowered_shield(goal);
         let already_securing = sw.safe_action.is_some();
+        let shield_down = self
+            .polls
+            .cached_abilities()
+            .is_some_and(|ab| shield::has_shield(ab) && !shield::is_up(ab));
+        let wants_shield_raise = (lowered_shield || self.options.overlay.shield_at_rest) && shield_down;
+
         if self.is_ship_safe_for_pause(world, already_securing) {
-            let action = sw
+            let mut action = sw
                 .safe_action
                 .clone()
                 .unwrap_or_else(|| "already_safe".to_owned());
+            if wants_shield_raise {
+                self.set_raise_shield(format!("coordinator switch pause ({stopped_at})"));
+                if action == "already_safe" {
+                    action = "raise_shield".to_owned();
+                }
+            }
+            self.switch_park_cast_failed = false;
             self.finalize_switch_pause(goal_id, &stopped_at, &action);
             return;
         }
+
+        let clock_ms = self.check_in.clock_ms();
+        let shade_dist_m = world
+            .place_to_rest(&self.options.limits)
+            .zip(world.snap.position)
+            .map(|(shade, here)| norm(sub(shade, here)));
+        let shade_dm = shade_dist_m.map(|m| (m * 10.0).round() as i64);
+
+        let (elapsed_ms, stall_ms) = if let Some(goal) =
+            self.state.goals.iter_mut().find(|g| g.id == goal_id)
+            && let Some(sw) = goal.pending_switch.as_mut()
+        {
+            let since = *sw.securing_since_ms.get_or_insert(clock_ms);
+            let prog_ms = match (shade_dm, sw.securing_best_shade_dm) {
+                (Some(cur), Some(best)) if cur + 300 <= best => {
+                    sw.securing_best_shade_dm = Some(cur);
+                    sw.securing_progress_ms = Some(clock_ms);
+                    clock_ms
+                }
+                (Some(cur), None) => {
+                    sw.securing_best_shade_dm = Some(cur);
+                    sw.securing_progress_ms = Some(clock_ms);
+                    clock_ms
+                }
+                _ => *sw.securing_progress_ms.get_or_insert(since),
+            };
+            (clock_ms.saturating_sub(since), clock_ms.saturating_sub(prog_ms))
+        } else {
+            return;
+        };
+
+        let in_overheat_sun =
+            world.snap.overheat_at_k > 0.0 && world.snap.external_k >= world.snap.overheat_at_k;
+        let cast_blocked = self.switch_park_cast_failed && shade_dist_m.is_none();
+        let shade_stalled = shade_dist_m.is_some() && stall_ms >= SWITCH_SECURE_STALL_MS;
+        let hot_unsecured = in_overheat_sun
+            && elapsed_ms >= SWITCH_SECURE_HOT_MAX_MS
+            && (shade_dist_m.is_none() || stall_ms >= 10_000);
+        let timed_out = elapsed_ms >= SWITCH_SECURE_MAX_MS;
+
+        if cast_blocked || shade_stalled || hot_unsecured || timed_out {
+            self.seek_shade = None;
+            self.escape.leave_sunlight = false;
+            self.switch_park_cast_failed = false;
+            if world.snap.in_space && !world.ws.docked && world.snap.speed >= 0.5 {
+                let _ = self.client.call("stop", json!({})).await;
+            }
+            if wants_shield_raise {
+                self.set_raise_shield(format!("coordinator switch pause ({stopped_at})"));
+            }
+            self.finalize_switch_pause(goal_id, &stopped_at, "not_reached");
+            return;
+        }
+
         if !already_securing {
+            self.switch_park_cast_failed = false;
             let action = self
                 .get_ship_safe(
                     world,
@@ -3270,9 +3368,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
     }
 
     /// Advances any active coordinator switch requests: pauses cleanly at a script-marked
-    /// `safe_point()`, between steps, or when `switch_wait_s` expires, never interrupting a Leap
-    /// or cast, and emitting `mission_paused` only once the ship is safely parked and not
-    /// overheating. Yields to active escapes and owner takeovers.
+    /// `safe_point()`, between steps (when the ship is safe or can get safe there), or when
+    /// `switch_wait_s` expires, never interrupting a Leap or cast, and emitting `mission_paused`
+    /// once the ship is safely parked and not overheating (or securing times out / stalls).
+    /// Yields to active escapes and owner takeovers.
     async fn watch_switch_pause(&mut self, tick: &Tick) {
         if self.escape.active || self.state.owner_held || self.ship.flown_by_hand {
             return;
@@ -3292,6 +3391,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if in_leap_or_cast {
             return;
         }
+        let boundary_can_be_safe = self.can_be_safe_for_pause(&tick.world);
+        let mut defer_boundaries: Vec<(String, usize)> = Vec::new();
         let candidates: Vec<(String, String)> = self
             .state
             .goals
@@ -3307,13 +3408,18 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 if sw.script_safe_point {
                     return Some((g.id.clone(), "safe_point".to_owned()));
                 }
-                if g.completed_steps_count() > sw.at_step
+                let at_step_boundary = g.completed_steps_count() > sw.at_step
                     || matches!(
                         current_step(&g.goal),
                         Some(GoalKind::DelegatedStep { in_flight: false, completed: false, .. })
-                    )
-                {
-                    return Some((g.id.clone(), "between_steps".to_owned()));
+                    );
+                if at_step_boundary {
+                    if boundary_can_be_safe {
+                        return Some((g.id.clone(), "between_steps".to_owned()));
+                    }
+                    if g.completed_steps_count() > sw.at_step {
+                        defer_boundaries.push((g.id.clone(), g.completed_steps_count()));
+                    }
                 }
                 if current_ms >= sw.until_ms {
                     return Some((g.id.clone(), "limit".to_owned()));
@@ -3321,6 +3427,16 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 None
             })
             .collect();
+        if !defer_boundaries.is_empty() {
+            for (gid, step_idx) in defer_boundaries {
+                if let Some(goal) = self.state.goals.iter_mut().find(|g| g.id == gid)
+                    && let Some(sw) = goal.pending_switch.as_mut()
+                {
+                    sw.at_step = step_idx;
+                }
+            }
+            self.save();
+        }
         for (gid, stopped_at) in candidates {
             if let Some(goal) = self.state.goals.iter_mut().find(|g| g.id == gid)
                 && let Some(sw) = goal.pending_switch.as_mut()
@@ -12242,6 +12358,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
             return;
         }
         if is_own(&win.goal_id) {
+            if win.goal_id == PARKING && matches!(win.command, ShipCommand::EscapeCast) {
+                self.switch_park_cast_failed = true;
+            }
             if win.goal_id == CHISTA_OFFLINE {
                 self.options.log_decision(
                     "chista_offline_refused",

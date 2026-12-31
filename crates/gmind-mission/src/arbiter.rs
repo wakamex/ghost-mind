@@ -325,7 +325,7 @@ impl ArbiterWorld {
     }
 
     /// Whether a cast could take the ship away.
-    fn can_cast_away(&self) -> bool {
+    pub(crate) fn can_cast_away(&self) -> bool {
         can_cast_away(&self.ws, self.has_cast_gear) && !self.is_held_still()
     }
 
@@ -525,6 +525,15 @@ pub struct PendingSwitch {
     /// Safe action chosen to secure the ship before finalizing the pause.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub safe_action: Option<String>,
+    /// Clock timestamp (ms) when securing the ship for pause began, bounding wait duration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub securing_since_ms: Option<u64>,
+    /// Best distance (in decimeters) reached toward rest shade during pause securing.
+    #[serde(default, skip_serializing)]
+    pub securing_best_shade_dm: Option<i64>,
+    /// Last clock timestamp (ms) when securing made closing progress toward rest shade.
+    #[serde(default, skip_serializing)]
+    pub securing_progress_ms: Option<u64>,
 }
 
 /// Result of recording a script-marked `safe_point()` check against active goals.
@@ -671,8 +680,8 @@ impl ActiveGoal {
     }
 
     /// True when an active coordinator switch request should prevent launching any further step
-    /// (already securing the ship, script marked a safe point, crossed a step boundary, or waiting
-    /// between steps before a delegated step starts).
+    /// (already securing the ship, script marked a safe point, or crossed a step boundary awaiting
+    /// `watch_switch_pause` safety evaluation).
     pub(crate) fn should_block_for_switch(&self) -> bool {
         let Some(sw) = &self.pending_switch else {
             return false;
@@ -680,16 +689,9 @@ impl ActiveGoal {
         if self.completed_steps_count() >= self.steps().len() {
             return false;
         }
-        if sw.stopped_at.is_some()
+        sw.stopped_at.is_some()
             || sw.script_safe_point
             || self.completed_steps_count() > sw.at_step
-        {
-            return true;
-        }
-        matches!(
-            current_step(&self.goal),
-            Some(GoalKind::DelegatedStep { in_flight: false, completed: false, .. })
-        )
     }
 
     /// True when this goal's current step can plot or commit a cast.
@@ -3241,6 +3243,9 @@ impl ArbiterState {
             script_safe_point: false,
             stopped_at: None,
             safe_action: None,
+            securing_since_ms: None,
+            securing_best_shade_dm: None,
+            securing_progress_ms: None,
         });
         Some((until_ms, true))
     }

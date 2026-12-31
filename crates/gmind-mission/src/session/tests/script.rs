@@ -6590,3 +6590,269 @@ async fn coordinator_switch_via_checkin_safe_point_and_limit_and_never_mid_cast(
     assert_eq!(paused3.len(), 0, "neither mid-cast, owner takeover, nor finished last step may emit mission_paused: {paused3:?}");
     let _ = std::fs::remove_dir_all(&dir3);
 }
+
+#[tokio::test(start_paused = true)]
+async fn coordinator_switch_skips_unsafe_sun_boundary_bounds_securing_against_wall_and_raises_shield() {
+    // Regression tests from scripts' review of #131:
+    // (a) 600 K sun (and 520 K), no known shade, no cast drive: boundary after step 0 is NOT a
+    //     safe stopping point, so step 1 runs and flies the ship into shade with 0 injuries and
+    //     completes cleanly as Done (never hanging 1,800 s retrying refused casts).
+    // (a2) Same 600 K no-shade no-cast-drive ship when switch_wait_s limit expires (wait_s = 3 s):
+    //      securing hits cast refusal / bounded timeout and ends promptly as paused with
+    //      safe_action = "not_reached" and 0 injuries so the next job can take the ship out.
+    // (b) 420 K cool sun (and 600 K hot sun with no cast drive), known shade blocked behind a wall
+    //     with Leap refused: securing stalls against the wall, hits the bounded securing timeout,
+    //     clears seek_shade, stops, and ends as paused with safe_action = "not_reached" and 0
+    //     injuries instead of hanging 1,800 s.
+    // (c) Mission that lowered its Displacement Shield and pauses parked in shade raises the
+    //     shield (safe_action = "raise_shield", raise_shield queued) instead of leaving it down.
+    async fn run_case(
+        name: &str,
+        sun_k: f64,
+        known_shade: bool,
+        wall: bool,
+        no_cast_drive: bool,
+        wait_s: f64,
+        end_y: f64,
+    ) -> (OrderOutcome, f64, bool, f64) {
+        let (dir, mut config) = in_folder(&format!("switch_safe_{name}"));
+        let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+        let log_path = dir.join("ship.ndjson");
+        let here = [1.5e10, 0.0, 0.0];
+        let shade = [1.5e10, if wall { 2_700.0 } else { 3_000.0 }, 0.0];
+        let mut game = LeapGame::new(here, shade, 40.0);
+        game.sun_k = sun_k;
+        let mut sun = gmind_testgame::Sunlight::of(sun_k, here, 320.0);
+        sun.shades = vec![(shade, 700.0)];
+        game.ship.internal_k = 320.0;
+        let mut atlas = ghost_world::Atlas::default();
+        let sys = atlas.system_mut(game.system_id());
+        sys.record_stars(&[[0.0; 3]], 1_000);
+        sys.frostline_m = Some(sun.frostline_m);
+        if known_shade {
+            sys.record_verified_shade(ghost_world::AtlasShade {
+                point: shade,
+                occluder_ball_id: "rock-shade".into(),
+                occluder_type_name: "Asteroid".into(),
+                external_k: 2.7,
+                verified_ms: 1_700_000_000_000,
+                notes: "test shade".into(),
+            });
+        }
+        let atlas_path = dir.join("atlas.json");
+        atlas.save(&atlas_path).unwrap();
+        config.atlas_path = Some(atlas_path);
+        game.sunlight = Some(sun);
+        if wall {
+            game.wall = |_, to| to[1] > 1_500.0;
+            game.wanders = true;
+            game.goes_around = true;
+            game.refuses = &["activate_module"];
+        }
+        if no_cast_drive {
+            game.no_cast_drive = true;
+        }
+        game.may_wait_s = f64::INFINITY;
+        let signals = Arc::clone(&game.signals);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let log_sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+        let daemon_log = log_sink.clone();
+        let steps = parse_mission_str(&format!(
+            r#"[{{"do": "flight", "to": "point", "point": [15000000000.0, 600.0, 0.0]}}, {{"do": "flight", "to": "point", "point": [15000000000.0, {end_y}, 0.0]}}]"#
+        ))
+        .unwrap();
+        let sid = format!("remote:npub1coord:{name}");
+        let oid = format!("remote:npub1coord:{name}#1");
+        let daemon = async {
+            let mut options = RunOptions::by(LocalOverlay::default());
+            options.log = Some(daemon_log);
+            options.atlas = Some(atlas);
+            let stack = StackWatch::new(config.stack_file.clone());
+            let mut session = Session::begin(
+                &mut game,
+                Some(&config),
+                stack,
+                &options,
+                0,
+                signals,
+                LeaseHeartbeat::new(),
+            )
+            .await;
+            tokio::select! {
+                _ = session.run() => {}
+                _ = stop_rx => {}
+            }
+        };
+        let client = async {
+            let fly = ScriptRequest::Fly {
+                script_id: sid.clone(),
+                claim_seq: None,
+                order_id: oid.clone(),
+                steps,
+                requires: Default::default(),
+                when_attacked: None,
+                max_death_chance: None,
+                avoid_zones: vec![],
+                override_escape: false,
+                fuel_reserve_kg: None,
+                return_casts: None,
+                max_shell_injuries: None,
+                on_stranger: None,
+                on_escape: None,
+                check_in_every_s: None,
+                stuck_after_check_ins: None,
+                switch_wait_s: Some(wait_s),
+                allow_rights: routine_rights(),
+                mode: ClaimMode::Normal,
+            };
+            let acc = ipc.round_trip("f", fly, Duration::from_secs(5)).await.unwrap();
+            let ScriptResponse::Accepted { claim_seq: Some(seq), .. } = acc else {
+                panic!("{name}: expected Accepted, got {acc:?}");
+            };
+            let start = Instant::now();
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let sw = ipc
+                .round_trip(
+                    "s",
+                    ScriptRequest::SwitchOrder {
+                        script_id: sid.clone(),
+                        claim_seq: Some(seq),
+                        order_id: oid.clone(),
+                        to_job: Some("job-x".into()),
+                        reason: None,
+                    },
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(sw, ScriptResponse::Switching { .. }), "{name}: {sw:?}");
+            let mut n = 0u64;
+            let out = loop {
+                n += 1;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                match ipc
+                    .round_trip(
+                        &format!("p{n}"),
+                        ScriptRequest::Poll {
+                            script_id: sid.clone(),
+                            claim_seq: Some(seq),
+                            order_id: oid.clone(),
+                        },
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    .unwrap()
+                {
+                    ScriptResponse::Outcome { outcome, .. } => break outcome,
+                    ScriptResponse::Pending { .. } => {
+                        assert!(
+                            start.elapsed() < Duration::from_secs(300),
+                            "{name}: hung > 300 s waiting for switch outcome"
+                        );
+                    }
+                    other => panic!("{name}: unexpected poll {other:?}"),
+                }
+            };
+            let elapsed_s = start.elapsed().as_secs_f64();
+            let _ = stop_tx.send(());
+            (out, elapsed_s)
+        };
+        let ((out, elapsed_s), ()) = tokio::join!(client, daemon);
+        let sl = game.sunlight.as_ref().unwrap();
+        let injuries = sl.injuries;
+        let in_shade = sl.shaded(game.position);
+        let _ = std::fs::remove_dir_all(&dir);
+        (out, elapsed_s, in_shade, injuries)
+    }
+
+    // (a) 600 K and 520 K sun, no known shade, no cast drive -> skips unsafe between-steps
+    //     boundary so step 1 flies out of the sun into shade with 0 injuries and finishes Done.
+    for (tag, sun_k) in [("hot_dry_unknown", 600.0), ("warm_dry_unknown", 520.0)] {
+        let (out, elapsed_s, in_shade, injuries) =
+            run_case(tag, sun_k, false, false, true, 300.0, 3_000.0).await;
+        assert!(out.done, "{tag}: must let step 1 escape sun and finish Done: {out:?}");
+        assert!(in_shade, "{tag}: must reach shade");
+        assert!(injuries < 1.0, "{tag}: expected 0 injuries, got {injuries}");
+        assert!(elapsed_s < 120.0, "{tag}: finished too slowly ({elapsed_s:.1} s)");
+    }
+
+    // (a2) 600 K sun, no known shade, no cast drive, short limit (wait_s = 3 s) -> securing fails
+    //      cast / hits bounded timeout and ends promptly as paused with safe_action="not_reached".
+    {
+        let (out, elapsed_s, _in_shade, injuries) =
+            run_case("hot_dry_limit", 600.0, false, false, true, 3.0, 3_000.0).await;
+        assert_eq!(out.reason, "paused", "{out:?}");
+        assert_eq!(out.detail.as_ref().unwrap()["stopped_at"], json!("limit"));
+        assert_eq!(out.detail.as_ref().unwrap()["safe_action"], json!("not_reached"));
+        assert!(injuries < 1.0, "hot_dry_limit must break out before injuries: {injuries}");
+        assert!(elapsed_s < 60.0, "hot_dry_limit took too long: {elapsed_s:.1} s");
+    }
+
+    // (b) 420 K cool sun and (c) 600 K hot sun (no cast drive), known shade blocked behind a wall,
+    //     Leap refused -> securing detects wall stall and finishes promptly as paused with
+    //     safe_action="not_reached" and 0 injuries (never hanging 1,800 s).
+    for (tag, sun_k, dry) in [("cool_wall", 420.0, false), ("hot_dry_wall", 600.0, true)] {
+        let (out, elapsed_s, _in_shade, injuries) =
+            run_case(tag, sun_k, true, true, dry, 300.0, 900.0).await;
+        assert_eq!(out.reason, "paused", "{tag}: {out:?}");
+        assert_eq!(out.detail.as_ref().unwrap()["safe_action"], json!("not_reached"), "{tag}: {out:?}");
+        assert!(injuries < 1.0, "{tag}: expected 0 injuries, got {injuries}");
+        assert!(elapsed_s < 120.0, "{tag}: securing hung too long ({elapsed_s:.1} s)");
+    }
+
+    // (shield) Mission that lowered its Displacement Shield and pauses already parked in shade
+    //          queues raise_shield and records safe_action="raise_shield".
+    let (dir_sh, config_sh) = in_folder("switch_raise_shield");
+    let shade = [100_000.0, 2_000.0, 0.0];
+    let mut game_sh = LeapGame::new(shade, [shade[0], shade[1] + 500.0, 0.0], 40.0);
+    game_sh.shield = Some(Shield::down());
+    let options_sh = RunOptions::by(LocalOverlay::default());
+    let signals_sh = Arc::clone(&game_sh.signals);
+    let stack_sh = StackWatch::new(config_sh.stack_file.clone());
+    let mut s = Session::begin(
+        &mut game_sh,
+        Some(&config_sh),
+        stack_sh,
+        &options_sh,
+        0,
+        signals_sh,
+        LeaseHeartbeat::new(),
+    )
+    .await;
+    let _ = s.step_once().await;
+    let shield_steps = parse_mission_str(
+        r#"[{"do": "shield", "up": false}, {"do": "flight", "to": "point", "point": [100000.0, 2500.0, 0.0]}]"#,
+    )
+    .unwrap();
+    let mut goal_sh =
+        crate::arbiter::mission_to_active_goal("ord-sh", 2, "sha-sh", &shield_steps).unwrap();
+    goal_sh.script_id = Some("remote:npub1coord:sh".into());
+    goal_sh.order_id = Some("ord-sh".into());
+    // Step 0 (shield down) already completed; paused at boundary before step 1 in shade.
+    if let crate::arbiter::GoalKind::Sequence { ref mut cursor, .. } = goal_sh.goal {
+        *cursor = 1;
+    }
+    s.state.goals.push(goal_sh);
+    let t0 = s.check_in.clock_ms();
+    assert!(s.state.request_switch_for_goal("ord-sh", Some("job-x".into()), None, t0).is_some());
+    let _ = s.step_once().await;
+    let sh_out = s
+        .state
+        .order_outcomes
+        .get("ord-sh")
+        .expect("expected paused outcome")
+        .clone();
+    let queued_raise = s.state.raise_shield.is_some();
+    drop(s);
+    assert_eq!(sh_out.reason, "paused", "{sh_out:?}");
+    assert_eq!(
+        sh_out.detail.as_ref().unwrap()["safe_action"],
+        json!("raise_shield"),
+        "parked-in-shade pause after shield-down step must raise shield: {sh_out:?}"
+    );
+    assert!(
+        queued_raise || game_sh.is_shielded(),
+        "shield must be raised (or queued to raise) when pausing a mission that lowered it"
+    );
+    let _ = std::fs::remove_dir_all(&dir_sh);
+}
