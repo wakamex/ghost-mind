@@ -164,24 +164,68 @@ fn losses(before: &[Outcome], now: &[Outcome]) -> Vec<String> {
     losses
 }
 
+const FLOWN_LEAPS_EVAL: gmind_testgame::eval_gate::EvalSpec<'static> =
+    gmind_testgame::eval_gate::EvalSpec {
+        name: "flown_leaps",
+        root_crates: &["gmind-nav", "gmind-testgame"],
+        extra_paths: &[
+            "crates/gmind-mission/Cargo.toml",
+            "crates/gmind-mission/src/",
+        ],
+        exclude_paths: &[
+            "crates/gmind-mission/src/session/tests/arbiter.rs",
+            "crates/gmind-mission/src/session/tests/escape.rs",
+            "crates/gmind-mission/src/session/tests/fight.rs",
+            "crates/gmind-mission/src/session/tests/machines.rs",
+            "crates/gmind-mission/src/session/tests/rounds.rs",
+            "crates/gmind-mission/src/session/tests/runs.rs",
+            "crates/gmind-mission/src/session/tests/script.rs",
+            "crates/gmind-mission/src/spec_tests/",
+            "crates/gmind-mission/src/daemon/tests.rs",
+            "crates/gmind-mission/src/wire_replay.rs",
+        ],
+        force_env_vars: &["GMIND_ACCEPT_ROUTES"],
+    };
+
 #[test]
 fn every_leap_a_ship_has_flown_can_still_be_flown() {
-    let leaps: Vec<FlownLeap> = serde_json::from_str(include_str!("flown_leaps.json")).unwrap();
-    let flown = fly_all(&leaps);
-    let reached: Vec<f64> = flown.iter().filter_map(|outcome| outcome.trip_s).collect();
-    let injuries: f64 = flown.iter().map(|outcome| outcome.injuries).sum();
-    println!("{} of {} reached in {:.0} s, {injuries:.0} injuries", reached.len(), leaps.len(), reached.iter().sum::<f64>());
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("gmind-mission lives under crates/gmind-mission");
+    gmind_testgame::eval_gate::run_or_skip(&FLOWN_LEAPS_EVAL, workspace_root, || {
+        let leaps: Vec<FlownLeap> = serde_json::from_str(include_str!("flown_leaps.json")).unwrap();
+        let flown = fly_all(&leaps);
+        let reached: Vec<f64> = flown.iter().filter_map(|outcome| outcome.trip_s).collect();
+        let injuries: f64 = flown.iter().map(|outcome| outcome.injuries).sum();
+        println!(
+            "{} of {} reached in {:.0} s, {injuries:.0} injuries",
+            reached.len(),
+            leaps.len(),
+            reached.iter().sum::<f64>()
+        );
 
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/session/tests/flown_leaps_baseline.json");
-    if std::env::var_os("GMIND_ACCEPT_ROUTES").is_some() {
-        let lines: Vec<String> = flown.iter().map(|outcome| serde_json::to_string(outcome).unwrap()).collect();
-        std::fs::write(&path, format!("[\n{}\n]\n", lines.join(",\n"))).unwrap();
-        return;
-    }
-    let baseline: Vec<Outcome> = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    assert_eq!(baseline.len(), flown.len());
-    let losses = losses(&baseline, &flown);
-    assert!(losses.is_empty(), "{} losses against the baseline:\n{}", losses.len(), losses.join("\n"));
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/session/tests/flown_leaps_baseline.json");
+        if std::env::var_os("GMIND_ACCEPT_ROUTES").is_some() {
+            let lines: Vec<String> = flown
+                .iter()
+                .map(|outcome| serde_json::to_string(outcome).unwrap())
+                .collect();
+            std::fs::write(&path, format!("[\n{}\n]\n", lines.join(",\n"))).unwrap();
+            return;
+        }
+        let baseline: Vec<Outcome> =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(baseline.len(), flown.len());
+        let losses = losses(&baseline, &flown);
+        assert!(
+            losses.is_empty(),
+            "{} losses against the baseline:\n{}",
+            losses.len(),
+            losses.join("\n")
+        );
+    });
 }
 
 #[test]

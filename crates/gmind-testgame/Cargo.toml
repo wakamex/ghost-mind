@@ -14,3 +14,4 @@ gmind-spec = { path = "../gmind-spec", features = ["test-clock"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+toml.workspace = true

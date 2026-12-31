@@ -3,6 +3,7 @@
 #![allow(clippy::disallowed_methods)]
 
 pub mod creche_game;
+pub mod eval_gate;
 pub mod gun_game;
 pub mod hunter_game;
 pub mod leap_game;
