@@ -2589,13 +2589,12 @@ async fn fly_straight_leg(
     }
 }
 
-/// Moves a ship that is stuck at a wall to where it has the most room.
-/// Keeps `ctx.cached_surroundings` warm across retries (translated by ship motion in
-/// `surroundings_inner`) so re-planning does not pay a fresh rate-limited collision sweep.
-async fn back_off(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<()> {
-    let ship = client.call("get_ship_state", json!({})).await?;
-    let here = parse_vec3(&ship["position"]).context("ship position unavailable")?;
-    let radius_m = ship["radius"].as_f64().unwrap_or(30.0);
+/// Scans all directions with a thin and a hull-width `look_around` sweep, returning the
+/// shortest obstacle distance seen across all directions and the clearest `(direction, free_m)`.
+async fn scan_open_room(
+    client: &mut impl GhostClient,
+    radius_m: f64,
+) -> Result<(f64, Option<(Vec3, f64)>)> {
     let mut room: BTreeMap<String, (Vec3, f64)> = BTreeMap::new();
     // A wide look misses what is closer than its width, and a thin one what the hull would graze.
     for width in [0.0, radius_m.clamp(8.0, 20.0)] {
@@ -2609,7 +2608,56 @@ async fn back_off(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> R
             seen.1 = seen.1.min(free_m);
         }
     }
+    let min_free = room.values().map(|(_, d)| *d).fold(f64::INFINITY, f64::min);
     let most = room.into_values().max_by(|a, b| a.1.total_cmp(&b.1));
+    Ok((min_free, most))
+}
+
+/// Outcome of trying to back away from a touched structure.
+pub(crate) struct BackOffOutcome {
+    /// Best clear backoff point found via `look_around` when a direction has at least 30 m free.
+    pub(crate) clear_point: Option<Vec3>,
+    /// Actual distance moved during the straight backoff flight.
+    pub(crate) moved_m: f64,
+}
+
+/// When an obstacle is within `touch_m` in any `look_around` direction, flies straight into the
+/// clearest open direction up to `max_step_m`. Returns `Ok(None)` if no obstacle is within `touch_m`.
+pub(crate) async fn back_off_if_touching(
+    client: &mut impl GhostClient,
+    touch_m: f64,
+    max_step_m: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Option<BackOffOutcome>> {
+    let ship = client.call("get_ship_state", json!({})).await?;
+    let here = parse_vec3(&ship["position"]).context("ship position unavailable")?;
+    let radius_m = ship["radius"].as_f64().unwrap_or(30.0);
+    let (min_free, most) = scan_open_room(client, radius_m).await?;
+    if min_free > touch_m {
+        return Ok(None);
+    }
+    let Some((direction, free_m)) = most.filter(|(_, d)| *d >= 30.0) else {
+        return Ok(Some(BackOffOutcome { clear_point: None, moved_m: 0.0 }));
+    };
+    let open = add(here, scale(direction, (free_m / 2.0).min(max_step_m)));
+    let _ = fly_straight(client, open, END_M, ctx).await;
+    let after = client
+        .call("get_ship_state", json!({}))
+        .await
+        .ok()
+        .and_then(|s| parse_vec3(&s["position"]))
+        .unwrap_or(here);
+    Ok(Some(BackOffOutcome { clear_point: Some(open), moved_m: norm(sub(after, here)) }))
+}
+
+/// Moves a ship that is stuck at a wall to where it has the most room.
+/// Keeps `ctx.cached_surroundings` warm across retries (translated by ship motion in
+/// `surroundings_inner`) so re-planning does not pay a fresh rate-limited collision sweep.
+async fn back_off(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<()> {
+    let ship = client.call("get_ship_state", json!({})).await?;
+    let here = parse_vec3(&ship["position"]).context("ship position unavailable")?;
+    let radius_m = ship["radius"].as_f64().unwrap_or(30.0);
+    let (_, most) = scan_open_room(client, radius_m).await?;
     let (direction, free_m) = most.context("look_around shows no direction")?;
     let open = add(here, scale(direction, (free_m / 2.0).min(BACK_OFF_M)));
     fly_straight(client, open, END_M, ctx).await.map(drop)

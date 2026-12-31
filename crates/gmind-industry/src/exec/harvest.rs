@@ -1013,6 +1013,7 @@ pub async fn execute_harvest(
     let mut hold_full: Option<String> = None;
     let mut used_up: Vec<Rock> = Vec::new();
     let mut left_out: Vec<String> = Vec::new();
+    let mut skipped_unreachable: BTreeSet<String> = BTreeSet::new();
     let rocks_seen = &ctx.options.rocks_seen;
     let mut last_cut_why: Option<String> = None;
     let mut dropped_other_ore: Vec<String> = Vec::new();
@@ -1059,12 +1060,14 @@ pub async fn execute_harvest(
         if let Some((system, here)) = place {
             rocks_seen.keep(system, here, &nearby, &haul.spent);
         }
+        let mut skip_now = haul.spent.clone();
+        skip_now.extend(skipped_unreachable.iter().cloned());
         let mut overview: Option<Value> = None;
         let mut pick = find_harvest_target(
             &nearby,
             params.kind,
             explicit_ball_id.as_deref(),
-            &haul.spent,
+            &skip_now,
             search_range_m,
         );
         if pick.is_none()
@@ -1074,7 +1077,7 @@ pub async fn execute_harvest(
                 &ov,
                 params.kind,
                 explicit_ball_id.as_deref(),
-                &haul.spent,
+                &skip_now,
                 search_range_m,
             );
             overview = Some(ov);
@@ -1083,7 +1086,7 @@ pub async fn execute_harvest(
             && let Some((system, here)) = place
             && let known = rocks_seen.listing(system, here)
             && let Some(rock) =
-                find_harvest_target(&known, params.kind, explicit_ball_id.as_deref(), &haul.spent, search_range_m)
+                find_harvest_target(&known, params.kind, explicit_ball_id.as_deref(), &skip_now, search_range_m)
             && let Some(ball_id) = parse_id_string(&rock["ball_id"])
             && let Some(from) = rocks_seen.forget(&ball_id)
         {
@@ -1101,7 +1104,7 @@ pub async fn execute_harvest(
                 client,
                 params.kind,
                 explicit_ball_id.as_deref(),
-                &haul.spent,
+                &skip_now,
                 search_range_m,
                 ctx,
             )
@@ -1218,7 +1221,7 @@ pub async fn execute_harvest(
                 sink.write("decision", "rock_left_out", json!({"ball_id": ball_id, "why": why}));
             }
             left_out.push(why);
-            haul.spent.insert(ball_id);
+            skipped_unreachable.insert(ball_id);
             continue;
         }
 
@@ -1478,6 +1481,27 @@ pub async fn execute_harvest(
         let left_out_note = left_out.last().map_or_else(String::new, |why| {
             format!("; {} left out, the last because {why}", left_out.len())
         });
+        let all_approach_blocked = used_up.is_empty()
+            && !left_out.is_empty()
+            && left_out.iter().all(|why| {
+                why.contains("blocked")
+                    || why.contains("something is in the way")
+                    || why.contains("no_way_round")
+                    || why.contains("flight ended short")
+                    || why.contains("travel ended")
+                    || why.contains("did not end in time")
+            });
+        if all_approach_blocked {
+            bail!(
+                "harvest of \"{}\" blocked within {:.0} km (saw {}{left_out_note}; scans={}, unresolved_sigs={}/{}{nearest_sig_note})",
+                params.kind,
+                search_range_m / 1_000.0,
+                seen_summary,
+                last_scan_summary.scans_run,
+                last_scan_summary.signatures_within_range,
+                last_scan_summary.signatures_seen,
+            );
+        }
         bail!(
             "no harvestable \"{}\" targets found within {:.0} km (saw {}{used_up_note}{left_out_note}; scans={}, unresolved_sigs={}/{}{nearest_sig_note})",
             params.kind,

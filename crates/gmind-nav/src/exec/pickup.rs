@@ -331,10 +331,11 @@ use crate::exec::gate::{check_signals, verify_snapshot};
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{go_beside, order_flight, safe_unit_toward, travel_near};
 use crate::exec::pace::{SOON, arrival_due};
+use crate::exec::route::back_off_if_touching;
 use crate::resolve::{add, scale};
 use crate::runner::on_heap;
 use crate::safety::{SafetySnapshot, read_safety_snapshot, verify_unknown_player_speeds};
-use anyhow::Context;
+use anyhow::{Context, bail};
 use ghost_world::shapes::{Sphere, Vec3};
 
 /// Tells parked players from moving ones, which takes two looks at ships whose speed the game does not
@@ -356,7 +357,8 @@ pub async fn tell_parked_from_moving(
 /// Flies toward `ball_id`, most of a long way by Leap, and waits until the ship is within `arrive_range_m`
 /// (or comes to rest), checking in-flight safety on every poll, so `start_mining` and
 /// `take` never fire prematurely from out of range. Goes to its safest side when players make the near one
-/// dangerous.
+/// dangerous. When guided flight ends blocked against a touched structure, backs straight into open space
+/// once and retries; if still blocked or short of `arrive_range_m`, fails with [`NoWay`].
 pub async fn approach_object_for_harvest(
     client: &mut impl GhostClient,
     ball_id: &str,
@@ -371,53 +373,89 @@ pub async fn approach_object_for_harvest(
         return Ok(());
     }
     travel_near(client, ball_id, fly_gap_m, ctx).await?;
-    wait_for_flight_unsuppressed(client, ctx.options).await;
-    let flight = json!({"ball_id": ball_id, "distance": fly_gap_m, "go_around": true});
-    order_flight(client, flight).await.context("fly_to harvest object failed")?;
 
-    let tau_s = coast_tau_s(client).await;
-    let poll = ctx.options.poll_interval;
-    let mut patience = Patience::new(ctx.options.max_flight_polls.max(1), poll);
-    let mut wait = SOON.min(poll);
-    loop {
-        check_signals(client, ctx.options, &ctx.limits, "harvest approach", true).await?;
-        if !patience.wait(client, &["came_to_rest", "collision"], wait).await {
-            let _ = client.call("stop", json!({})).await;
-            return Err(NoWay("the approach did not end in time".into()).into());
-        }
+    let mut backed_off = false;
+    let mut suggested_backoff: Option<Vec3> = None;
+    'approach: loop {
+        wait_for_flight_unsuppressed(client, ctx.options).await;
+        let flight = json!({"ball_id": ball_id, "distance": fly_gap_m, "go_around": true});
+        order_flight(client, flight).await.context("fly_to harvest object failed")?;
 
-        let mut snap = read_safety_snapshot(client, &ctx.limits).await?;
-        tell_parked_from_moving(client, &mut snap, ctx).await;
-        verify_snapshot(
-            client,
-            &snap,
-            ctx.baseline_hull_damage,
-            &ctx.limits,
-            ctx.options,
-            "aborted while approaching harvest target",
-        )
-        .await?;
+        let tau_s = coast_tau_s(client).await;
+        let poll = ctx.options.poll_interval;
+        let mut patience = Patience::new(ctx.options.max_flight_polls.max(1), poll);
+        let mut wait = SOON.min(poll);
+        let mut last_dist: Option<f64> = None;
+        loop {
+            check_signals(client, ctx.options, &ctx.limits, "harvest approach", true).await?;
+            if !patience.wait(client, &["came_to_rest", "collision"], wait).await {
+                let _ = client.call("stop", json!({})).await;
+                return Err(NoWay("the approach did not end in time".into()).into());
+            }
 
-        wait = poll;
-        if let Ok(dir) = client.call("get_direction", json!({"ball_id": ball_id})).await
-            && let Some(cur_dist) = dir["distance"]
-                .as_f64()
-                .or_else(|| dir["centre_distance"].as_f64())
-        {
-            if cur_dist <= arrive_range_m {
+            let mut snap = read_safety_snapshot(client, &ctx.limits).await?;
+            tell_parked_from_moving(client, &mut snap, ctx).await;
+            verify_snapshot(
+                client,
+                &snap,
+                ctx.baseline_hull_damage,
+                &ctx.limits,
+                ctx.options,
+                "aborted while approaching harvest target",
+            )
+            .await?;
+
+            wait = poll;
+            if let Ok(dir) = client.call("get_direction", json!({"ball_id": ball_id})).await
+                && let Some(cur_dist) = dir["distance"]
+                    .as_f64()
+                    .or_else(|| dir["centre_distance"].as_f64())
+            {
+                last_dist = Some(cur_dist);
+                if cur_dist <= arrive_range_m {
+                    return Ok(());
+                }
+                let (left_m, within_m) = (cur_dist - fly_gap_m, arrive_range_m - fly_gap_m);
+                wait = arrival_due(left_m, within_m, snap.speed, tau_s, poll);
+            }
+
+            let fi = client.call("get_flight_input", json!({})).await.ok();
+            let guided_done = fi.as_ref().is_some_and(|fi| fi["guided"]["flight"].is_null());
+            if guided_done && snap.speed <= 2.0 {
+                let end = fi
+                    .as_ref()
+                    .and_then(|fi| fi["guided"]["last_end"].as_str())
+                    .unwrap_or_default();
+                let is_blocked = end.contains("blocked") || end.contains("no_way_round");
+                if is_blocked && !backed_off {
+                    backed_off = true;
+                    if let Ok(Some(outcome)) =
+                        back_off_if_touching(client, 150.0, 120.0, ctx).await
+                    {
+                        suggested_backoff = outcome.clear_point;
+                        if outcome.moved_m >= 15.0 {
+                            continue 'approach;
+                        }
+                    }
+                }
+                if !end.is_empty() && !end.starts_with("arrived") {
+                    let msg = match suggested_backoff {
+                        Some([x, y, z]) => format!(
+                            "the flight ended short: {end} (clear backoff point [{x:.1}, {y:.1}, {z:.1}])"
+                        ),
+                        None => format!("the flight ended short: {end}"),
+                    };
+                    bail!(NoWay(msg));
+                }
+                if let Some(d) = last_dist
+                    && d > arrive_range_m
+                {
+                    bail!(NoWay(format!(
+                        "the flight ended short: blocked {d:.0} m from target (need <= {arrive_range_m:.0} m)"
+                    )));
+                }
                 return Ok(());
             }
-            let (left_m, within_m) = (cur_dist - fly_gap_m, arrive_range_m - fly_gap_m);
-            wait = arrival_due(left_m, within_m, snap.speed, tau_s, poll);
-        }
-
-        let guided_done = client
-            .call("get_flight_input", json!({}))
-            .await
-            .ok()
-            .is_some_and(|fi| fi["guided"]["flight"].is_null());
-        if guided_done && snap.speed <= 2.0 {
-            return Ok(());
         }
     }
 }

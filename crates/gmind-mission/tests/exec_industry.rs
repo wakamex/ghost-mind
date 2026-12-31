@@ -4120,6 +4120,66 @@ mod harvest_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn harvest_backs_off_touched_structure_or_fails_blocked_without_cutting_or_marking_spent() {
+        let here = [500_000.0, 0.0, 0.0];
+        let rock = [503_500.0, 0.0, 0.0];
+        // Structure surface is 8 m behind the ship along -x (center at -58 m, radius 50 m).
+        let touched_structure = ([499_942.0, 0.0, 0.0], 50.0);
+
+        // 1. Blocked against a touched structure 8 m away with open space available: backs off
+        //    straight into clear space, retries approach, reaches the rock, and cuts cleanly.
+        let mut freed = LeapGame::new(here, rock, 60.0);
+        (freed.rock, freed.sunny_k, freed.sun_k) = (Some((rock, 200.0)), 200.0, 22.7);
+        freed.rubble = vec![touched_structure];
+        freed.blocked = 1;
+        cut_one(&mut freed).await.expect("ship should back off from 8 m structure and cut rock");
+        assert_eq!(freed.cuts_s.len(), 1, "expected 1 cut after backing off");
+        assert!(
+            freed.flown_from.len() >= 3,
+            "expected blocked approach, straight backoff, and retry approach, got {}",
+            freed.flown_from.len()
+        );
+
+        // 2. Still blocked after backoff: never activates the mining laser, never marks the target
+        //    spent, reports way_blocked (not nothing_to_harvest), and names the clear backoff point.
+        let mut pinned = LeapGame::new(here, rock, 60.0);
+        (pinned.rock, pinned.sunny_k, pinned.sun_k) = (Some((rock, 200.0)), 200.0, 22.7);
+        pinned.rubble = vec![touched_structure];
+        pinned.blocked = usize::MAX;
+        let opts = RunOptions::default();
+        let err = cut_with(&mut pinned, &opts).await.unwrap_err().to_string();
+        assert_eq!(
+            gmind_spec::script_ipc::classify_reason(&err),
+            "way_blocked",
+            "blocked harvest approach must classify as way_blocked, got: {err}"
+        );
+        assert!(
+            err.contains("blocked: something is in the way"),
+            "expected blocked reason in error: {err}"
+        );
+        assert!(
+            err.contains("clear backoff point"),
+            "expected suggested backoff point in error: {err}"
+        );
+        assert!(
+            !err.contains("nothing left to cut"),
+            "blocked target must not be reported as nothing left to cut: {err}"
+        );
+        assert!(pinned.cuts_s.is_empty(), "mining beam must not activate when approach is blocked");
+        assert_eq!(
+            pinned.calls.get("start_mining").copied().unwrap_or(0),
+            0,
+            "start_mining must not be called when approach is blocked"
+        );
+        let haul = opts.progress.get::<gmind_industry::exec::harvest::Haul>();
+        assert!(
+            haul.spent.is_empty(),
+            "blocked target must not be marked spent: {:?}",
+            haul.spent
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_rock_beside_players_is_cut_from_its_safe_side() {
         let rock = [500_000.0, 0.0, 0.0];
         // Two strangers are too much danger within some 15 km. In the shade the ship would be 11 km from them.
