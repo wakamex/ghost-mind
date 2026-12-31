@@ -268,6 +268,7 @@ async fn interpreter_endless_loop_and_recursion_die_cleanly_while_daemon_finishe
             on_escape: None,
             check_in_every_s: None,
             stuck_after_check_ins: None,
+        switch_wait_s: None,
         allow_rights: routine_rights(),
         mode: ClaimMode::Normal,
     };
@@ -351,6 +352,7 @@ async fn lapsed_claim_reclaims_if_idle_and_ends_with_claim_lost_if_another_flew(
             on_escape: None,
             check_in_every_s: None,
             stuck_after_check_ins: None,
+        switch_wait_s: None,
         allow_rights: routine_rights(),
         mode: ClaimMode::Normal,
     };
@@ -601,6 +603,7 @@ impl ScriptTransport for FlakyCommsTransport {
             on_escape: opts.on_escape.clone().map(Box::new),
             check_in_every_s: opts.check_in_every_s,
             stuck_after_check_ins: opts.stuck_after_check_ins,
+            switch_wait_s: opts.switch_wait_s,
             allow_rights: self.inner.allow_rights.clone(),
             mode: self.inner.mode,
         };
@@ -1373,6 +1376,7 @@ async fn cancel_order_ends_active_and_background_orders_and_poll_distinguishes_u
             on_escape: None,
             check_in_every_s: None,
             stuck_after_check_ins: None,
+        switch_wait_s: None,
                     allow_rights: routine_rights(),
                     mode: ClaimMode::Normal,
                 },
@@ -1466,6 +1470,7 @@ async fn cancel_order_ends_active_and_background_orders_and_poll_distinguishes_u
             on_escape: None,
             check_in_every_s: None,
             stuck_after_check_ins: None,
+        switch_wait_s: None,
                     allow_rights: routine_rights(),
                     mode: ClaimMode::Normal,
                 },
@@ -1561,6 +1566,7 @@ async fn owner_takeover_sets_owner_held_visible_in_see_ship_until_explicit_hand_
             on_escape: None,
             check_in_every_s: None,
             stuck_after_check_ins: None,
+        switch_wait_s: None,
                     allow_rights: routine_rights(),
                     mode: ClaimMode::Normal,
                 },
@@ -1594,6 +1600,7 @@ async fn owner_takeover_sets_owner_held_visible_in_see_ship_until_explicit_hand_
             on_escape: None,
             check_in_every_s: None,
             stuck_after_check_ins: None,
+        switch_wait_s: None,
                     allow_rights: routine_rights(),
                     mode: ClaimMode::Normal,
                 },
@@ -1638,6 +1645,7 @@ async fn owner_takeover_sets_owner_held_visible_in_see_ship_until_explicit_hand_
             on_escape: None,
             check_in_every_s: None,
             stuck_after_check_ins: None,
+        switch_wait_s: None,
                     allow_rights: routine_rights(),
                     mode: ClaimMode::Normal,
                 },
@@ -1784,6 +1792,7 @@ async fn beside_script_ipc_answers_see_ship_and_heartbeat_and_thermal_pause_resu
             on_escape: None,
             check_in_every_s: None,
             stuck_after_check_ins: None,
+        switch_wait_s: None,
             allow_rights: vec![],
             mode: crate::script_ipc::ClaimMode::Normal,
         },
@@ -1957,6 +1966,7 @@ async fn script_learns_ship_lost_cancels_order_and_never_runs_on_respawned_hull(
             on_escape: None,
             check_in_every_s: None,
             stuck_after_check_ins: None,
+        switch_wait_s: None,
             allow_rights: vec![],
             mode: crate::script_ipc::ClaimMode::Normal,
         },
@@ -2169,6 +2179,7 @@ async fn cancel_order_aborts_plotted_cast_and_holds_pending_cast_goes_on_until_t
             on_escape: None,
             check_in_every_s: None,
             stuck_after_check_ins: None,
+        switch_wait_s: None,
                 allow_rights: vec![],
                 mode: crate::script_ipc::ClaimMode::Normal,
             },
@@ -2238,6 +2249,7 @@ async fn cancel_order_aborts_plotted_cast_and_holds_pending_cast_goes_on_until_t
             on_escape: None,
             check_in_every_s: None,
             stuck_after_check_ins: None,
+        switch_wait_s: None,
                 allow_rights: vec![],
                 mode: crate::script_ipc::ClaimMode::Normal,
             },
@@ -2496,6 +2508,7 @@ async fn fly_order_is_accepted_during_slow_non_goal_step_without_ipc_timeout() {
             on_escape: None,
             check_in_every_s: None,
             stuck_after_check_ins: None,
+        switch_wait_s: None,
                         allow_rights: vec![],
                         mode: ClaimMode::Normal,
                     },
@@ -2582,6 +2595,7 @@ async fn script_see_sections_and_call_trip_detail_preserve_json_payload() {
         on_escape: None,
         check_in_every_s: None,
         stuck_after_check_ins: None,
+        switch_wait_s: None,
         allow_rights: vec![],
         mode: ClaimMode::Normal,
     };
@@ -2640,6 +2654,7 @@ async fn session_fuel_gating_and_advisory_honor_mission_fuel_overrides() {
                 on_escape: None,
                 check_in_every_s: None,
                 stuck_after_check_ins: None,
+        switch_wait_s: None,
                 allow_rights: vec![],
                 mode: ClaimMode::Normal,
             },
@@ -2672,6 +2687,7 @@ async fn session_fuel_gating_and_advisory_honor_mission_fuel_overrides() {
             on_escape: None,
             check_in_every_s: None,
             stuck_after_check_ins: None,
+        switch_wait_s: None,
                 allow_rights: vec![],
                 mode: ClaimMode::Normal,
             },
@@ -2720,6 +2736,7 @@ async fn session_fuel_gating_and_advisory_honor_mission_fuel_overrides() {
                 on_escape: None,
                 check_in_every_s: None,
                 stuck_after_check_ins: None,
+        switch_wait_s: None,
                 allow_rights: vec![],
                 mode: ClaimMode::Normal,
             },
@@ -2763,6 +2780,7 @@ async fn session_fuel_gating_and_advisory_honor_mission_fuel_overrides() {
                 on_escape: None,
                 check_in_every_s: None,
                 stuck_after_check_ins: None,
+        switch_wait_s: None,
                 allow_rights: vec![],
                 mode: ClaimMode::Normal,
             },
@@ -4491,6 +4509,7 @@ async fn script_fly_max_shell_injuries_option_controls_injury_budget_without_ext
                 on_escape: None,
                 check_in_every_s: None,
                 stuck_after_check_ins: None,
+        switch_wait_s: None,
                 allow_rights: vec![],
                 mode: ClaimMode::Normal,
             },
@@ -4638,6 +4657,7 @@ async fn coordinator_check_in_ends_stuck_safely_and_continues_without_answer() {
             on_escape: None,
             check_in_every_s: None,
             stuck_after_check_ins: None,
+        switch_wait_s: None,
             allow_rights: routine_rights(),
             mode: ClaimMode::Normal,
         };
@@ -4777,6 +4797,7 @@ async fn coordinator_check_in_ends_stuck_safely_and_continues_without_answer() {
             on_escape: None,
             check_in_every_s: Some(3.0),
             stuck_after_check_ins: Some(2),
+            switch_wait_s: None,
             allow_rights: routine_rights(),
             mode: ClaimMode::Normal,
         };
@@ -4874,6 +4895,7 @@ async fn coordinator_check_in_ends_stuck_safely_and_continues_without_answer() {
             on_escape: None,
             check_in_every_s: Some(2.0),
             stuck_after_check_ins: Some(2),
+            switch_wait_s: None,
             allow_rights: routine_rights(),
             mode: ClaimMode::Normal,
         };
@@ -5146,6 +5168,7 @@ async fn coordinator_check_in_aborts_stalled_delegated_travel_inside_beside_and_
             on_escape: None,
             check_in_every_s: Some(15.0),
             stuck_after_check_ins: Some(3),
+            switch_wait_s: None,
             allow_rights: routine_rights(),
             mode: ClaimMode::Normal,
         };
@@ -5271,6 +5294,7 @@ async fn killed_script_after_failed_order_emits_goal_failed_on_lapse_takeover_an
         on_escape: None,
         check_in_every_s: None,
         stuck_after_check_ins: None,
+        switch_wait_s: None,
         allow_rights: routine_rights(),
         mode: ClaimMode::Normal,
     };
@@ -5439,6 +5463,7 @@ async fn killed_script_after_failed_order_emits_goal_failed_on_lapse_takeover_an
                 on_escape: None,
                 check_in_every_s: None,
                 stuck_after_check_ins: None,
+        switch_wait_s: None,
                 allow_rights: routine_rights(),
                 mode: ClaimMode::Replace,
             };
@@ -5595,6 +5620,7 @@ async fn pending_script_failure_survives_rejected_or_duplicate_fly() {
         on_escape: None,
         check_in_every_s: None,
         stuck_after_check_ins: None,
+        switch_wait_s: None,
         allow_rights: routine_rights(),
         mode,
     };
@@ -5745,4 +5771,822 @@ async fn the_log_says_at_its_start_that_the_ship_takes_a_flight() {
     let start = records.find(|record| record["name"] == "start").unwrap();
     assert_eq!(start["payload"]["flight_step"], true);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn coordinator_switch_pauses_between_steps_in_shade_and_resumes_remaining_steps() {
+    // End-to-end proof for cq #131:
+    // 1. 2-step mission starts step 0 (wait 5 s) while sunlit (420 K, below overheat_at 500 K).
+    // 2. Coordinator sends SwitchOrder with to_job="job-x" -> receives Switching { order_id, until_ms }.
+    //    Repeating SwitchOrder returns the exact same until_ms without extending the limit.
+    // 3. Step 0 finishes -> gmind does NOT start step 1, flies the sunlit ship physically into
+    //    atlas shade first, and ONLY ONCE parked & shaded emits 1 mission_paused (0 goal_failed)
+    //    and OrderOutcome { state: Failed, done: false, reason: "paused", step: 1,
+    //    detail: { to_job: "job-x", stopped_at: "between_steps", safe_action: "seek_shade" } }.
+    // 4. Higher-priority job X runs immediately and finishes as Done.
+    // 5. Coordinator sends the remaining slice [step 1..] as a new order -> completes cleanly as Done.
+    // 6. Unknown / finished SwitchOrder answers identically to CancelOrder.
+    let (dir, mut config) = in_folder("switch_between_steps_resume");
+    let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+    let log_path = dir.join("ship.ndjson");
+    let here = [100_000.0, 0.0, 0.0];
+    let shade = [100_000.0, 2_000.0, 0.0];
+    let mut game = LeapGame::new(here, shade, 40.0);
+    game.sun_k = 420.0;
+    let mut sun = gmind_testgame::Sunlight::of(420.0, here, 320.0);
+    sun.shades = vec![(shade, 700.0)];
+    let mut atlas = ghost_world::Atlas::default();
+    let sys = atlas.system_mut(game.system_id());
+    sys.record_stars(&[[0.0; 3]], 1_000);
+    sys.frostline_m = Some(sun.frostline_m);
+    sys.record_verified_shade(ghost_world::AtlasShade {
+        point: shade,
+        occluder_ball_id: "rock-shade".into(),
+        occluder_type_name: "Asteroid".into(),
+        external_k: 2.7,
+        verified_ms: 1_700_000_000_000,
+        notes: "test shade".into(),
+    });
+    let atlas_path = dir.join("atlas.json");
+    atlas.save(&atlas_path).unwrap();
+    config.atlas_path = Some(atlas_path);
+    game.sunlight = Some(sun);
+    let signals = Arc::clone(&game.signals);
+
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let log_sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+    let daemon_log = log_sink.clone();
+    let daemon = async {
+        let mut options = RunOptions::by(LocalOverlay::default());
+        options.log = Some(daemon_log);
+        options.atlas = Some(atlas);
+        let stack = StackWatch::new(config.stack_file.clone());
+        let mut session = Session::begin(
+            &mut game,
+            Some(&config),
+            stack,
+            &options,
+            0,
+            signals,
+            LeaseHeartbeat::new(),
+        )
+        .await;
+        tokio::select! {
+            _ = session.run() => {}
+            _ = stop_rx => {}
+        }
+        session.state.save().unwrap();
+        session.state
+    };
+
+    let all_steps = parse_mission_str(
+        r#"[
+            {"do": "flight", "to": "point", "point": [100000.0, 400.0, 0.0]},
+            {"do": "flight", "to": "point", "point": [100000.0, 2000.0, 0.0]}
+        ]"#,
+    )
+    .unwrap();
+    let sid = "remote:npub1coord:job-a";
+    let oid = "remote:npub1coord:job-a#1";
+
+    let client_side = async {
+        // Unknown order SwitchOrder answers order_unknown just like CancelOrder.
+        let unk = ipc
+            .round_trip(
+                "sw-unk",
+                ScriptRequest::SwitchOrder {
+                    script_id: sid.into(),
+                    claim_seq: None,
+                    order_id: "never-seen".into(),
+                    to_job: Some("job-x".into()),
+                    reason: None,
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let ScriptResponse::Outcome { outcome: unk_out, .. } = unk else {
+            panic!("expected Outcome for unknown SwitchOrder, got {unk:?}");
+        };
+        assert_eq!(unk_out.reason, "order_unknown");
+
+        // Launch 2-step mission.
+        let fly = ScriptRequest::Fly {
+            script_id: sid.into(),
+            claim_seq: None,
+            order_id: oid.into(),
+            steps: all_steps.clone(),
+            requires: Default::default(),
+            when_attacked: None,
+            max_death_chance: None,
+            avoid_zones: vec![],
+            override_escape: false,
+            fuel_reserve_kg: None,
+            return_casts: None,
+            max_shell_injuries: None,
+            on_stranger: None,
+            on_escape: None,
+            check_in_every_s: None,
+            stuck_after_check_ins: None,
+            switch_wait_s: Some(300.0),
+            allow_rights: routine_rights(),
+            mode: ClaimMode::Normal,
+        };
+        let acc = ipc.round_trip("sw-fly-a", fly, Duration::from_secs(5)).await.unwrap();
+        let ScriptResponse::Accepted { claim_seq: Some(seq), .. } = acc else {
+            panic!("expected Accepted, got {acc:?}");
+        };
+
+        // Wait 2 s so step 0 (400 m sunlit travel at 40 m/s = ~10 s virtual time) is actively
+        // running inside MachineWork::beside, then send SwitchOrder twice.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let sw1 = ipc
+            .round_trip(
+                "sw-req-1",
+                ScriptRequest::SwitchOrder {
+                    script_id: sid.into(),
+                    claim_seq: Some(seq),
+                    order_id: oid.into(),
+                    to_job: Some("job-x".into()),
+                    reason: Some("higher priority".into()),
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let ScriptResponse::Switching { order_id: sw_oid, until_ms: until1, .. } = sw1 else {
+            panic!("expected Switching, got {sw1:?}");
+        };
+        assert_eq!(sw_oid, oid);
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let sw2 = ipc
+            .round_trip(
+                "sw-req-2",
+                ScriptRequest::SwitchOrder {
+                    script_id: sid.into(),
+                    claim_seq: Some(seq),
+                    order_id: oid.into(),
+                    to_job: Some("job-x".into()),
+                    reason: Some("higher priority".into()),
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let ScriptResponse::Switching { until_ms: until2, .. } = sw2 else {
+            panic!("expected idempotent Switching, got {sw2:?}");
+        };
+        assert_eq!(until1, until2, "repeating SwitchOrder must not extend until_ms");
+
+        // Poll until paused outcome arrives (after step 0 finishes AND ship flies into shade).
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let mut polls = 0u64;
+        let paused = loop {
+            polls += 1;
+            match ipc
+                .round_trip(
+                    &format!("sw-poll-{polls}"),
+                    ScriptRequest::Poll {
+                        script_id: sid.into(),
+                        claim_seq: Some(seq),
+                        order_id: oid.into(),
+                    },
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap()
+            {
+                ScriptResponse::Outcome { outcome, .. } => break outcome,
+                ScriptResponse::Pending { .. } => {
+                    assert!(Instant::now() < deadline, "timed out waiting for paused outcome");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                other => panic!("unexpected poll response: {other:?}"),
+            }
+        };
+
+        // Repeating SwitchOrder after order ended returns the terminal Outcome like CancelOrder.
+        let sw_after = ipc
+            .round_trip(
+                "sw-after",
+                ScriptRequest::SwitchOrder {
+                    script_id: sid.into(),
+                    claim_seq: Some(seq),
+                    order_id: oid.into(),
+                    to_job: Some("job-x".into()),
+                    reason: None,
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(sw_after, ScriptResponse::Outcome { ref outcome, .. } if outcome.reason == "paused"),
+            "SwitchOrder on ended order must return stored Outcome: {sw_after:?}"
+        );
+
+        // Run higher-priority job X right away (shade step finishes immediately in virtual time).
+        let fly_x = ScriptRequest::Fly {
+            script_id: sid.into(),
+            claim_seq: Some(seq),
+            order_id: "remote:npub1coord:job-x#1".into(),
+            steps: parse_mission_str(r#"[{"do": "flight", "to": "shade"}]"#).unwrap(),
+            requires: Default::default(),
+            when_attacked: None,
+            max_death_chance: None,
+            avoid_zones: vec![],
+            override_escape: false,
+            fuel_reserve_kg: None,
+            return_casts: None,
+            max_shell_injuries: None,
+            on_stranger: None,
+            on_escape: None,
+            check_in_every_s: None,
+            stuck_after_check_ins: None,
+            switch_wait_s: None,
+            allow_rights: routine_rights(),
+            mode: ClaimMode::Normal,
+        };
+        let acc_x = ipc.round_trip("sw-fly-x", fly_x, Duration::from_secs(5)).await.unwrap();
+        assert!(matches!(acc_x, ScriptResponse::Accepted { .. }), "{acc_x:?}");
+        let mut x_polls = 0u64;
+        let job_x_out = loop {
+            x_polls += 1;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            match ipc
+                .round_trip(
+                    &format!("sw-poll-x-{x_polls}"),
+                    ScriptRequest::Poll {
+                        script_id: sid.into(),
+                        claim_seq: Some(seq),
+                        order_id: "remote:npub1coord:job-x#1".into(),
+                    },
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap()
+            {
+                ScriptResponse::Outcome { outcome, .. } => break outcome,
+                ScriptResponse::Pending { .. } => {}
+                other => panic!("unexpected job-x poll: {other:?}"),
+            }
+        };
+        assert!(job_x_out.done, "job X must complete cleanly: {job_x_out:?}");
+
+        // Resume remaining slice [paused.step..] as a fresh order (gmind keeps no resume state).
+        let resume_slice = all_steps[paused.step as usize..].to_vec();
+        assert_eq!(resume_slice.len(), 1);
+        let fly_resume = ScriptRequest::Fly {
+            script_id: sid.into(),
+            claim_seq: Some(seq),
+            order_id: "remote:npub1coord:job-a#2".into(),
+            steps: resume_slice,
+            requires: Default::default(),
+            when_attacked: None,
+            max_death_chance: None,
+            avoid_zones: vec![],
+            override_escape: false,
+            fuel_reserve_kg: None,
+            return_casts: None,
+            max_shell_injuries: None,
+            on_stranger: None,
+            on_escape: None,
+            check_in_every_s: None,
+            stuck_after_check_ins: None,
+            switch_wait_s: None,
+            allow_rights: routine_rights(),
+            mode: ClaimMode::Normal,
+        };
+        let acc_r = ipc.round_trip("sw-fly-resume", fly_resume, Duration::from_secs(5)).await.unwrap();
+        assert!(matches!(acc_r, ScriptResponse::Accepted { .. }), "{acc_r:?}");
+        let mut r_polls = 0u64;
+        let resume_out = loop {
+            r_polls += 1;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            match ipc
+                .round_trip(
+                    &format!("sw-poll-r-{r_polls}"),
+                    ScriptRequest::Poll {
+                        script_id: sid.into(),
+                        claim_seq: Some(seq),
+                        order_id: "remote:npub1coord:job-a#2".into(),
+                    },
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap()
+            {
+                ScriptResponse::Outcome { outcome, .. } => break outcome,
+                ScriptResponse::Pending { .. } => {}
+                other => panic!("unexpected resume poll: {other:?}"),
+            }
+        };
+        let _ = stop_tx.send(());
+        (paused, resume_out)
+    };
+
+    let (_state, (paused, resume_out)) = tokio::join!(daemon, client_side);
+    assert_eq!(paused.state, crate::script_ipc::OrderState::Failed);
+    assert!(!paused.done);
+    assert_eq!(paused.reason, "paused", "{paused:?}");
+    assert_eq!(paused.step, 1, "between-steps pause after step 0 must save step=1: {paused:?}");
+    let detail = paused.detail.as_ref().expect("paused outcome must carry detail");
+    assert_eq!(detail["to_job"], json!("job-x"));
+    assert_eq!(detail["stopped_at"], json!("between_steps"));
+    assert_eq!(detail["safe_action"], json!("seek_shade"));
+    assert!(resume_out.done, "resumed slice must finish cleanly: {resume_out:?}");
+    assert!(
+        game.sunlight.as_ref().is_some_and(|s| s.shaded(game.position))
+            || norm(sub(game.position, shade)) < 800.0,
+        "ship must physically reach shade before emitting mission_paused: pos={:?}",
+        game.position
+    );
+
+    log_sink.flush();
+    let raw = std::fs::read_to_string(&log_path).unwrap();
+    let paused_logs: Vec<Value> = raw
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|r| r["kind"] == "decision" && r["name"] == "mission_paused")
+        .collect();
+    let failed_logs: Vec<Value> = raw
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|r| r["kind"] == "decision" && r["name"] == "goal_failed")
+        .collect();
+    assert_eq!(paused_logs.len(), 1, "expected exactly 1 mission_paused: {paused_logs:?}");
+    assert_eq!(failed_logs.len(), 0, "switch pause must emit no goal_failed: {failed_logs:?}");
+    assert_eq!(paused_logs[0]["payload"]["reason"], json!("paused"));
+    assert_eq!(paused_logs[0]["payload"]["step"], json!(1));
+    assert_eq!(paused_logs[0]["payload"]["order_id"], json!(oid));
+    assert_eq!(paused_logs[0]["payload"]["detail"]["to_job"], json!("job-x"));
+    assert_eq!(paused_logs[0]["payload"]["detail"]["stopped_at"], json!("between_steps"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn coordinator_switch_via_checkin_safe_point_and_limit_and_never_mid_cast() {
+    // Part 1: CheckInReply::Switch + script-marked safe_point() pauses at stopped_at="safe_point".
+    // Also confirms Mission JSON parses switch_wait_s and rejects <= 0.
+    let parsed_doc = crate::mission::parse_mission_doc_str(
+        r#"{"format": 1, "switch_wait_s": 180.0, "steps": [{"do": "flight", "to": "shade"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(parsed_doc.switch_wait_s, Some(180.0));
+    assert!(
+        crate::mission::parse_mission_doc_str(
+            r#"{"format": 1, "switch_wait_s": 0.0, "steps": [{"do": "flight", "to": "shade"}]}"#,
+        )
+        .is_err()
+    );
+
+    let (dir, config) = in_folder("switch_checkin_safe_point");
+    let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+    let log_path = dir.join("ship.ndjson");
+    let shade = [100_000.0, 2_000.0, 0.0];
+    let mut game = LeapGame::new(shade, [shade[0], shade[1] + 500.0, 0.0], 40.0);
+    let signals = Arc::clone(&game.signals);
+    let responder = Arc::new(RecordingCheckInResponder::new(Ok(Some(
+        crate::script_ipc::CheckInReply::Switch {
+            to_job: Some("urgent-hauler".into()),
+            reason: Some("needed at gate".into()),
+        },
+    ))));
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let log_sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+    let daemon_log = log_sink.clone();
+    let daemon = async {
+        let mut options = RunOptions::by(LocalOverlay::default());
+        options.log = Some(daemon_log);
+        options.check_in = Some(responder);
+        let stack = StackWatch::new(config.stack_file.clone());
+        let mut session = Session::begin(
+            &mut game,
+            Some(&config),
+            stack,
+            &options,
+            0,
+            signals,
+            LeaseHeartbeat::new(),
+        )
+        .await;
+        tokio::select! {
+            _ = session.run() => {}
+            _ = stop_rx => {}
+        }
+    };
+    let sid = "remote:npub1coord:sp-job";
+    let oid = "remote:npub1coord:sp-job#1";
+    let client_side = async {
+        // Long wait step (600 s) with 10 s check-in cadence; CheckInReply::Switch fires at 10 s,
+        // then script marks safe_point() before the 300 s limit and pauses at stopped_at="safe_point".
+        let fly = ScriptRequest::Fly {
+            script_id: sid.into(),
+            claim_seq: None,
+            order_id: oid.into(),
+            steps: parse_mission_str(r#"[{"do": "wait", "seconds": 600, "reason": "long_wait", "until": "timer_elapsed"}]"#).unwrap(),
+            requires: Default::default(),
+            when_attacked: None,
+            max_death_chance: None,
+            avoid_zones: vec![],
+            override_escape: false,
+            fuel_reserve_kg: None,
+            return_casts: None,
+            max_shell_injuries: None,
+            on_stranger: None,
+            on_escape: None,
+            check_in_every_s: Some(10.0),
+            stuck_after_check_ins: Some(10),
+            switch_wait_s: Some(300.0),
+            allow_rights: routine_rights(),
+            mode: ClaimMode::Normal,
+        };
+        let acc = ipc.round_trip("sp-fly", fly, Duration::from_secs(5)).await.unwrap();
+        let ScriptResponse::Accepted { claim_seq: seq, .. } = acc else {
+            panic!("expected Accepted, got {acc:?}");
+        };
+        // Before check-in fires, safe_point() reports switch_requested=false.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let sp0 = ipc
+            .round_trip(
+                "sp-early",
+                ScriptRequest::SafePoint {
+                    script_id: sid.into(),
+                    claim_seq: seq,
+                    order_id: Some(oid.into()),
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(sp0, ScriptResponse::SafePointOk { switch_requested: false, .. }),
+            "{sp0:?}"
+        );
+
+        // Wait past the 10 s check-in so CheckInReply::Switch arms pending_switch, then call safe_point().
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        let sp1 = ipc
+            .round_trip(
+                "sp-trigger",
+                ScriptRequest::SafePoint {
+                    script_id: sid.into(),
+                    claim_seq: seq,
+                    order_id: Some(oid.into()),
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                sp1,
+                ScriptResponse::SafePointOk { switch_requested: true, ref to_job, .. }
+                    if to_job.as_deref() == Some("urgent-hauler")
+            ),
+            "{sp1:?}"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut sp_polls = 0u64;
+        let outcome = loop {
+            sp_polls += 1;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            match ipc
+                .round_trip(
+                    &format!("sp-poll-{sp_polls}"),
+                    ScriptRequest::Poll {
+                        script_id: sid.into(),
+                        claim_seq: seq,
+                        order_id: oid.into(),
+                    },
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap()
+            {
+                ScriptResponse::Outcome { outcome, .. } => break outcome,
+                ScriptResponse::Pending { .. } => {
+                    assert!(Instant::now() < deadline, "timed out waiting for safe_point pause");
+                }
+                other => panic!("unexpected poll: {other:?}"),
+            }
+        };
+        let _ = stop_tx.send(());
+        outcome
+    };
+    let ((), sp_outcome) = tokio::join!(daemon, client_side);
+    assert_eq!(sp_outcome.reason, "paused", "{sp_outcome:?}");
+    assert_eq!(sp_outcome.step, 0);
+    assert_eq!(sp_outcome.detail.as_ref().unwrap()["stopped_at"], json!("safe_point"));
+    assert_eq!(sp_outcome.detail.as_ref().unwrap()["to_job"], json!("urgent-hauler"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Part 2a: default switch_wait_s (None -> 300 s) expires on a long step (slow recharge) that
+    // never reaches a safe point, stops at stopped_at="limit", saves step=0, flies sunlit ship
+    // to shade, and emits 1 mission_paused (0 goal_failed).
+    // Part 2b: custom mission switch_wait_s (25 s) expires inside MachineWork::beside on a stalled
+    // delegated travel step, breaks out at stopped_at="limit", flies sunlit ship to shade, and
+    // emits 1 mission_paused (0 goal_failed).
+    for (tag, custom_wait_s, step_json, mid_wait_s, to_job) in [
+        (
+            "default_300s",
+            None,
+            r#"[{"do": "recharge", "to": 240.0}]"#,
+            150u64,
+            "job-priority",
+        ),
+        (
+            "custom_25s_beside",
+            Some(25.0),
+            r#"[{"do": "flight", "to": "point", "point": [100000.0, 200000.0, 0.0], "leap": false}]"#,
+            10u64,
+            "job-beside-limit",
+        ),
+    ] {
+        let (dir2, mut config2) = in_folder(&format!("switch_limit_{tag}"));
+        let ipc2 = ScriptIpcPaths::from_status_file(&config2.status_file);
+        let log_path2 = dir2.join("ship.ndjson");
+        let here2 = [100_000.0, 0.0, 0.0];
+        let shade2 = [100_000.0, 2_000.0, 0.0];
+        let mut inner2 = LeapGame::new(here2, shade2, 40.0);
+        inner2.sun_k = 420.0;
+        inner2.capacitor_mj = 100.0;
+        inner2.fuel_kg = 500.0;
+        let mut sun2 = gmind_testgame::Sunlight::of(420.0, here2, 320.0);
+        sun2.shades = vec![(shade2, 700.0)];
+        let mut atlas2 = ghost_world::Atlas::default();
+        let sys2 = atlas2.system_mut(inner2.system_id());
+        sys2.record_stars(&[[0.0; 3]], 1_000);
+        sys2.frostline_m = Some(sun2.frostline_m);
+        sys2.record_verified_shade(ghost_world::AtlasShade {
+            point: shade2,
+            occluder_ball_id: "rock-shade".into(),
+            occluder_type_name: "Asteroid".into(),
+            external_k: 2.7,
+            verified_ms: 1_700_000_000_000,
+            notes: "test shade".into(),
+        });
+        let atlas_path2 = dir2.join("atlas.json");
+        atlas2.save(&atlas_path2).unwrap();
+        config2.atlas_path = Some(atlas_path2);
+        inner2.sunlight = Some(sun2);
+        let signals2 = Arc::clone(&inner2.signals);
+        let stalled_dest = [100_000.0, 200_000.0, 0.0];
+        let mut game2 = StalledTravelClient {
+            inner: inner2,
+            stalled_dest,
+            stalled_flight: false,
+            slow_capacitor: custom_wait_s.is_none().then_some((100.0, Instant::now())),
+        };
+        let (stop_tx2, stop_rx2) = oneshot::channel::<()>();
+        let log_sink2 = crate::telemetry::LogSink::spawn(&log_path2, "test").unwrap();
+        let daemon_log2 = log_sink2.clone();
+        let daemon2 = async {
+            let mut options = RunOptions::by(LocalOverlay::default());
+            options.log = Some(daemon_log2);
+            options.atlas = Some(atlas2);
+            if custom_wait_s.is_some() {
+                // Keep stalled travel inside MachineWork::beside (~50 s across 8 legs) past the
+                // 25 s custom switch_wait_s so MachineWork::beside itself triggers stopped_at="limit".
+                options.poll_interval = Duration::from_secs(4);
+            }
+            let stack = StackWatch::new(config2.stack_file.clone());
+            let mut session = Session::begin(
+                &mut game2,
+                Some(&config2),
+                stack,
+                &options,
+                0,
+                signals2,
+                LeaseHeartbeat::new(),
+            )
+            .await;
+            tokio::select! {
+                _ = session.run() => {}
+                _ = stop_rx2 => {}
+            }
+        };
+        let sid2 = format!("remote:npub1coord:limit-{tag}");
+        let oid2 = format!("remote:npub1coord:limit-{tag}#1");
+        let client_side2 = async {
+            let fly = ScriptRequest::Fly {
+                script_id: sid2.clone(),
+                claim_seq: None,
+                order_id: oid2.clone(),
+                steps: parse_mission_str(step_json).unwrap(),
+                requires: Default::default(),
+                when_attacked: None,
+                max_death_chance: None,
+                avoid_zones: vec![],
+                override_escape: false,
+                fuel_reserve_kg: None,
+                return_casts: None,
+                max_shell_injuries: None,
+                on_stranger: None,
+                on_escape: None,
+                check_in_every_s: Some(600.0),
+                stuck_after_check_ins: Some(10),
+                switch_wait_s: custom_wait_s,
+                allow_rights: routine_rights(),
+                mode: ClaimMode::Normal,
+            };
+            let acc = ipc2.round_trip("lim-fly", fly, Duration::from_secs(5)).await.unwrap();
+            let ScriptResponse::Accepted { claim_seq: seq, .. } = acc else {
+                panic!("{tag}: expected Accepted, got {acc:?}");
+            };
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let sw = ipc2
+                .round_trip(
+                    "lim-sw",
+                    ScriptRequest::SwitchOrder {
+                        script_id: sid2.clone(),
+                        claim_seq: seq,
+                        order_id: oid2.clone(),
+                        to_job: Some(to_job.into()),
+                        reason: Some("limit test".into()),
+                    },
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(sw, ScriptResponse::Switching { .. }), "{tag}: {sw:?}");
+
+            // Mid-way before the limit, order must still be Pending.
+            tokio::time::sleep(Duration::from_secs(mid_wait_s)).await;
+            let mid_poll = ipc2
+                .round_trip(
+                    "lim-poll-mid",
+                    ScriptRequest::Poll {
+                        script_id: sid2.clone(),
+                        claim_seq: seq,
+                        order_id: oid2.clone(),
+                    },
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(mid_poll, ScriptResponse::Pending { .. }),
+                "{tag}: must not pause before limit: {mid_poll:?}"
+            );
+
+            // Advance past the limit + shade transit time; order must pause at stopped_at="limit".
+            let deadline = Instant::now() + Duration::from_secs(300);
+            let mut idx = 0u64;
+            let outcome = loop {
+                idx += 1;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                match ipc2
+                    .round_trip(
+                        &format!("lim-poll-{idx}"),
+                        ScriptRequest::Poll {
+                            script_id: sid2.clone(),
+                            claim_seq: seq,
+                            order_id: oid2.clone(),
+                        },
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    .unwrap()
+                {
+                    ScriptResponse::Outcome { outcome, .. } => break outcome,
+                    ScriptResponse::Pending { .. } => {
+                        assert!(Instant::now() < deadline, "{tag}: timed out waiting for limit pause");
+                    }
+                    other => panic!("{tag}: unexpected poll: {other:?}"),
+                }
+            };
+            let _ = stop_tx2.send(());
+            outcome
+        };
+        let ((), lim_outcome) = tokio::join!(daemon2, client_side2);
+        assert_eq!(lim_outcome.reason, "paused", "{tag}: {lim_outcome:?}");
+        assert_eq!(lim_outcome.step, 0, "{tag}: mid-step limit stop must keep step=0: {lim_outcome:?}");
+        assert_eq!(lim_outcome.detail.as_ref().unwrap()["stopped_at"], json!("limit"), "{tag}");
+        assert_eq!(lim_outcome.detail.as_ref().unwrap()["to_job"], json!(to_job), "{tag}");
+        assert!(
+            game2.inner.sunlight.as_ref().is_some_and(|s| s.shaded(game2.inner.position))
+                || norm(sub(game2.inner.position, shade2)) < 800.0,
+            "{tag}: ship must physically reach shade before limit pause completes: pos={:?}",
+            game2.inner.position
+        );
+        log_sink2.flush();
+        let raw2 = std::fs::read_to_string(&log_path2).unwrap();
+        let paused2: Vec<Value> = raw2
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|r| r["kind"] == "decision" && r["name"] == "mission_paused")
+            .collect();
+        let failed2: Vec<Value> = raw2
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|r| r["kind"] == "decision" && r["name"] == "goal_failed")
+            .collect();
+        assert_eq!(paused2.len(), 1, "{tag}: {paused2:?}");
+        assert_eq!(failed2.len(), 0, "{tag}: {failed2:?}");
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    // Part 3: (a) Never pauses mid-cast even past switch_wait_s limit; (b) if the last step
+    // finishes before pause, order ends as Done (not paused); (c) owner takeover during switch
+    // wait wins with owner_stopped instead of paused.
+    let (dir3, config3) = in_folder("switch_edge_guards");
+    let log_path3 = dir3.join("ship.ndjson");
+    let sink3 = crate::telemetry::LogSink::spawn(&log_path3, "test").unwrap();
+    let mut game3 = LeapGame::new(shade, [shade[0], shade[1] + 500.0, 0.0], 40.0);
+    let mut options3 = RunOptions::by(LocalOverlay::default());
+    options3.log = Some(sink3.clone());
+    let signals3 = Arc::clone(&game3.signals);
+    let stack3 = StackWatch::new(config3.stack_file.clone());
+    let mut s = Session::begin(
+        &mut game3,
+        Some(&config3),
+        stack3,
+        &options3,
+        0,
+        signals3,
+        LeaseHeartbeat::new(),
+    )
+    .await;
+
+    // 3a. Mid-cast guard: even after switch_wait_s expires, an active cast holds off pause.
+    let cast_steps = parse_mission_str(
+        r#"[{"do": "wait", "seconds": 60, "reason": "hold", "until": "timer_elapsed"}]"#,
+    )
+    .unwrap();
+    let mut goal_cast =
+        crate::arbiter::mission_to_active_goal("ord-cast", 2, "sha-cast", &cast_steps).unwrap();
+    goal_cast.script_id = Some("remote:npub1coord:s3".into());
+    goal_cast.order_id = Some("ord-cast".into());
+    goal_cast.background = false;
+    goal_cast.switch_wait_s = Some(1.0);
+    s.state.goals.push(goal_cast);
+    let now0 = s.check_in.clock_ms();
+    assert!(s.state.request_switch_for_goal("ord-cast", Some("job-x".into()), None, now0).is_some());
+    tokio::time::advance(Duration::from_secs(10)).await;
+    // Mark an active non-orphan cast in progress so watch_switch_pause must wait past until_ms.
+    s.check_orphan_cast = false;
+    s.cast_plotted = true;
+    let _ = s.step_once().await;
+    assert!(
+        s.state.goals.iter().any(|g| g.id == "ord-cast"),
+        "cast_plotted must prevent pausing even past switch_wait_s limit"
+    );
+    assert!(!s.state.order_outcomes.contains_key("ord-cast"));
+
+    // 3b. Owner takeover during switch wait wins with owner_stopped (not paused).
+    s.state.claim_epoch = 1;
+    s.state.script_claim = Some(crate::script_ipc::ScriptClaim {
+        script_id: "remote:npub1coord:s3".into(),
+        claim_seq: 1,
+        last_seen_ms: now_ms(),
+        has_active_order: true,
+    });
+    s.cast_plotted = false;
+    s.state.set_owner_held("flown_by_hand");
+    let _ = s.step_once().await;
+    let owner_out = s.state.order_outcomes.get("ord-cast").expect("expected owner_stopped outcome");
+    assert_eq!(owner_out.reason, "owner_stopped", "{owner_out:?}");
+
+    // 3c. Last step already completed before switch pause fires -> goal retires as Done, not paused.
+    s.state.clear_owner_held();
+    let done_steps = parse_mission_str(r#"[{"do": "flight", "to": "shade"}]"#).unwrap();
+    let mut goal_done =
+        crate::arbiter::mission_to_active_goal("ord-done", 2, "sha-done", &done_steps).unwrap();
+    goal_done.script_id = Some("remote:npub1coord:s4".into());
+    goal_done.order_id = Some("ord-done".into());
+    // Simulate last step already completed right before switch pause checks it.
+    match &mut goal_done.goal {
+        crate::arbiter::GoalKind::DelegatedStep { completed, .. } => {
+            *completed = true;
+        }
+        crate::arbiter::GoalKind::Sequence { steps, .. } => {
+            if let Some(crate::arbiter::GoalKind::DelegatedStep { completed, .. }) =
+                steps.first_mut()
+            {
+                *completed = true;
+            }
+        }
+        _ => {}
+    }
+    s.state.goals.push(goal_done);
+    let now1 = s.check_in.clock_ms();
+    let _ = s.state.request_switch_for_goal("ord-done", Some("job-y".into()), None, now1);
+    let _ = s.step_once().await;
+    let done_out = s.state.order_outcomes.get("ord-done").expect("expected Done outcome");
+    assert!(done_out.done, "last step completing before pause must end as Done: {done_out:?}");
+    assert_eq!(done_out.state, crate::script_ipc::OrderState::Done, "{done_out:?}");
+    assert_ne!(done_out.reason, "paused", "{done_out:?}");
+
+    sink3.flush();
+    let raw3 = std::fs::read_to_string(&log_path3).unwrap();
+    let paused3: Vec<Value> = raw3
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|r| r["kind"] == "decision" && r["name"] == "mission_paused")
+        .collect();
+    assert_eq!(paused3.len(), 0, "neither mid-cast, owner takeover, nor finished last step may emit mission_paused: {paused3:?}");
+    let _ = std::fs::remove_dir_all(&dir3);
 }

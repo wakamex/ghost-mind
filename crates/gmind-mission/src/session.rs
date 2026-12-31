@@ -2417,6 +2417,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
             .as_deref()
             .and_then(swap_request_full);
         let swap_pending_pre = self.auto_update_swapping_now() || swap_req_pre.is_some();
+        gmind_spec::run_options::on_heap(|| self.watch_check_in(&tick, is_parking)).await;
+        gmind_spec::run_options::on_heap(|| self.watch_switch_pause(&tick)).await;
         if !is_parking && !feral_fighting && !orphan_cast_active && !rejoin_holding && !swap_pending_pre {
             gmind_spec::run_options::on_heap(|| self.check_requirements(&tick.world)).await;
             self.ask_goals(&mut tick);
@@ -2424,7 +2426,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
         gmind_spec::run_options::on_heap(|| self.hold_place(&mut tick)).await;
         gmind_spec::run_options::on_heap(|| self.watch_immobile(&tick)).await;
         self.watch_step_mismatch(&tick, is_parking, feral_fighting);
-        Box::pin(self.watch_check_in(&tick, is_parking)).await;
         self.watch_shield(&mut tick);
         if !is_parking && !feral_fighting && !orphan_cast_active && !rejoin_holding && !swap_pending_pre {
             self.watch_chista(&mut tick);
@@ -3098,7 +3099,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// continues undisturbed when the coordinator does not answer.
     async fn watch_check_in(&mut self, tick: &Tick, is_parking: bool) {
         // 1. Reap any completed non-blocking check-in reply (no answer or error means carry on).
-        self.check_in.reap_in_flight(&self.options).await;
+        let clock_ms = self.check_in.clock_ms();
+        if let Some((gid, to_job, reason)) = self.check_in.reap_in_flight(&self.options).await
+            && self
+                .state
+                .request_switch_for_goal(&gid, to_job, reason, clock_ms)
+                .is_some_and(|(_, changed)| changed)
+        {
+            self.save();
+        }
 
         // 2. Evaluate due check-ins across active coordinator goals.
         let live_fw = self.options.log.as_ref().map(|log| log.flight_watch());
@@ -3120,6 +3129,207 @@ impl<'a, G: GhostClient> Session<'a, G> {
             for (gid, why) in pending {
                 Box::pin(self.end_goal_as_stuck(&gid, &why, &tick.world)).await;
             }
+        }
+    }
+
+    /// True when the ship is safely parked and not overheating so a paused mission can emit
+    /// `mission_paused` and hand off to the coordinator's next job.
+    fn is_ship_safe_for_pause(&self, world: &ArbiterWorld, already_securing: bool) -> bool {
+        let snap = &world.snap;
+        if !snap.in_space || world.ws.docked {
+            return true;
+        }
+        let parked = snap.speed < 5.0;
+        let shaded = snap.is_shaded(self.options.limits.sunlit_k);
+        let not_overheating = snap.heat_grace <= 0.0
+            && !snap.heat_triggered
+            && (snap.overheat_at_k <= 0.0 || snap.external_k < snap.overheat_at_k)
+            && (snap.overheat_at_k <= 0.0 || snap.internal_k < snap.overheat_at_k);
+        if parked && shaded && not_overheating {
+            return true;
+        }
+        // In a cool system with no known shade, do not wait forever once park/stop finished.
+        already_securing
+            && self.seek_shade.is_none()
+            && parked
+            && not_overheating
+            && world.place_to_rest(&self.options.limits).is_none()
+    }
+
+    /// Finalizes a coordinator switch pause for `goal_id` once the ship is verified safe:
+    /// removes the goal, records a `"paused"` `OrderOutcome` carrying the 0-based resume step and
+    /// structured `detail`, and emits one `mission_paused` decision (with no `goal_failed`).
+    fn finalize_switch_pause(&mut self, goal_id: &str, stopped_at: &str, safe_action: &str) {
+        use crate::script_ipc::{OrderOutcome, record_outcome_tracked};
+
+        let Some(pos) = self.state.goals.iter().position(|g| g.id == goal_id) else {
+            return;
+        };
+        let goal = self.state.goals.remove(pos);
+        let sw = goal.pending_switch.as_ref();
+        let to_job = sw.and_then(|s| s.to_job.clone());
+        let sw_reason = sw.and_then(|s| s.reason.clone());
+        self.check_in.tracker.remove(&goal.id);
+        self.cancel_removed_under_way();
+        self.failures.remove(&goal.id);
+        if let Some(sid) = goal.script_id.as_deref() {
+            self.state.pending_script_failures.remove(sid);
+            self.check_in.script_progress_left.remove(sid);
+            if !goal.background {
+                self.state.refresh_script_claim_after_order(sid);
+            }
+        }
+        let step = goal.completed_steps_count() as i64;
+        let detail = json!({
+            "to_job": to_job,
+            "stopped_at": stopped_at,
+            "safe_action": safe_action,
+        });
+        let mut text = match to_job.as_deref() {
+            Some(job) => format!("paused to switch to {job} ({stopped_at})"),
+            None => format!("paused for coordinator switch ({stopped_at})"),
+        };
+        if let Some(why) = sw_reason.as_deref().filter(|s| !s.is_empty()) {
+            text.push_str(": ");
+            text.push_str(why);
+        }
+        self.operations.cancel(&goal.id, &text);
+        if let Some(outcome) = &mut self.outcome {
+            outcome.give_up(&goal, &text);
+        }
+        if let Some(oid) = goal.order_id.as_deref() {
+            let outcome = OrderOutcome::paused(oid, text.clone(), step, Some(detail.clone()));
+            record_outcome_tracked(
+                &mut self.state.order_outcomes,
+                &mut self.state.pruned_order_ids,
+                outcome,
+            );
+        }
+        let payload = json!({
+            "goal_id": goal.id,
+            "order_id": goal.order_id,
+            "script_id": goal.script_id,
+            "reason": "paused",
+            "error": text,
+            "step": step,
+            "detail": detail,
+        });
+        self.status.last_event = Some(format!("mission_paused: {}", goal.id));
+        self.options.log_decision("mission_paused", payload.clone());
+        self.tell_hooks("mission_paused", &payload);
+        self.save();
+    }
+
+    /// Secures the ship (if needed) and finalizes a coordinator switch pause on `goal_id` only
+    /// once the ship is safely parked and not overheating.
+    async fn begin_or_finish_switch_pause(&mut self, goal_id: &str, world: &ArbiterWorld) {
+        let Some(goal) = self.state.goals.iter().find(|g| g.id == goal_id) else {
+            return;
+        };
+        let Some(sw) = goal.pending_switch.as_ref() else {
+            return;
+        };
+        let Some(stopped_at) = sw.stopped_at.clone() else {
+            return;
+        };
+        let lowered_shield = goal_lowered_shield(goal);
+        let already_securing = sw.safe_action.is_some();
+        if self.is_ship_safe_for_pause(world, already_securing) {
+            let action = sw
+                .safe_action
+                .clone()
+                .unwrap_or_else(|| "already_safe".to_owned());
+            self.finalize_switch_pause(goal_id, &stopped_at, &action);
+            return;
+        }
+        if !already_securing {
+            let action = self
+                .get_ship_safe(
+                    world,
+                    &format!("coordinator switch pause ({stopped_at})"),
+                    lowered_shield,
+                )
+                .await;
+            if let Some(goal) = self.state.goals.iter_mut().find(|g| g.id == goal_id)
+                && let Some(sw) = goal.pending_switch.as_mut()
+            {
+                sw.safe_action = Some(action.to_owned());
+            }
+            self.save();
+        } else if world.snap.in_space && !world.ws.docked {
+            let shaded = world.snap.is_shaded(self.options.limits.sunlit_k);
+            if shaded && world.snap.speed >= 5.0 {
+                let _ = self.client.call("stop", json!({})).await;
+            } else if !shaded
+                && self.seek_shade.is_none()
+                && world.place_to_rest(&self.options.limits).is_some()
+            {
+                self.seek_shade = Some(format!("coordinator switch pause ({stopped_at})"));
+            }
+        }
+    }
+
+    /// Advances any active coordinator switch requests: pauses cleanly at a script-marked
+    /// `safe_point()`, between steps, or when `switch_wait_s` expires, never interrupting a Leap
+    /// or cast, and emitting `mission_paused` only once the ship is safely parked and not
+    /// overheating. Yields to active escapes and owner takeovers.
+    async fn watch_switch_pause(&mut self, tick: &Tick) {
+        if self.escape.active || self.state.owner_held || self.ship.flown_by_hand {
+            return;
+        }
+        let current_ms = self.check_in.clock_ms();
+        let live_fw = self.options.log.as_ref().map(|log| log.flight_watch());
+        let in_leap_or_cast = self.ship.leap.is_some()
+            || self.cast_plotted
+            || self.state.own_cast_active
+            || tick.world.ws.cast_plotted
+            || live_fw.as_ref().is_some_and(|w| {
+                w.leap_active
+                    || w.cast_plotted
+                    || w.cast_under_way
+                    || w.cast_busy_until_ms > current_ms
+            });
+        if in_leap_or_cast {
+            return;
+        }
+        let candidates: Vec<(String, String)> = self
+            .state
+            .goals
+            .iter()
+            .filter_map(|g| {
+                if g.cancelling || g.completed_steps_count() >= g.steps().len() {
+                    return None;
+                }
+                let sw = g.pending_switch.as_ref()?;
+                if let Some(ref stopped_at) = sw.stopped_at {
+                    return Some((g.id.clone(), stopped_at.clone()));
+                }
+                if sw.script_safe_point {
+                    return Some((g.id.clone(), "safe_point".to_owned()));
+                }
+                if g.completed_steps_count() > sw.at_step
+                    || matches!(
+                        current_step(&g.goal),
+                        Some(GoalKind::DelegatedStep { in_flight: false, completed: false, .. })
+                    )
+                {
+                    return Some((g.id.clone(), "between_steps".to_owned()));
+                }
+                if current_ms >= sw.until_ms {
+                    return Some((g.id.clone(), "limit".to_owned()));
+                }
+                None
+            })
+            .collect();
+        for (gid, stopped_at) in candidates {
+            if let Some(goal) = self.state.goals.iter_mut().find(|g| g.id == gid)
+                && let Some(sw) = goal.pending_switch.as_mut()
+                && sw.stopped_at.is_none()
+            {
+                sw.stopped_at = Some(stopped_at);
+                self.save();
+            }
+            Box::pin(self.begin_or_finish_switch_pause(&gid, &tick.world)).await;
         }
     }
 
@@ -3495,6 +3705,62 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 }
                 (ScriptResponse::Outcome { outcome, claim_seq: seq }, changed)
             }
+            ScriptRequest::SwitchOrder {
+                script_id,
+                claim_seq,
+                order_id,
+                to_job,
+                reason,
+            } => {
+                let switch_ms = self.check_in.clock_ms();
+                self.state.request_switch_order(
+                    &script_id,
+                    claim_seq,
+                    &order_id,
+                    to_job,
+                    reason,
+                    switch_ms,
+                )
+            }
+            ScriptRequest::SafePoint { script_id, claim_seq, order_id } => {
+                if self.state.evicted_scripts.contains(&script_id) {
+                    return (
+                        ScriptResponse::Evicted {
+                            reason: "script claim was taken over".to_owned(),
+                        },
+                        false,
+                    );
+                }
+                let mut changed = false;
+                let mut resp_seq = claim_seq;
+                if let Some(claim) = &mut self.state.script_claim {
+                    if claim.script_id == script_id {
+                        claim.last_seen_ms = current_ms;
+                        resp_seq = Some(claim.claim_seq);
+                        changed = true;
+                    } else if !claim.is_lapsed(current_ms, CLAIM_LAPSE_MS) && claim_seq.is_some() {
+                        remember_evicted(&mut self.state.evicted_scripts, script_id);
+                        return (
+                            ScriptResponse::Evicted {
+                                reason: "another script holds the ship".to_owned(),
+                            },
+                            true,
+                        );
+                    }
+                }
+                let mark =
+                    self.state.mark_script_safe_point(&script_id, order_id.as_deref());
+                changed |= mark.changed;
+                (
+                    ScriptResponse::SafePointOk {
+                        switch_requested: mark.switch_requested,
+                        to_job: mark.to_job,
+                        reason: mark.reason,
+                        claim_seq: resp_seq,
+                    },
+                    changed,
+                )
+            }
             ScriptRequest::Fly {
                 script_id,
                 claim_seq,
@@ -3512,6 +3778,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 on_escape,
                 check_in_every_s,
                 stuck_after_check_ins,
+                switch_wait_s,
                 allow_rights,
                 mode,
             } => {
@@ -3617,7 +3884,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 if let Err(err) = crate::script_ipc::validate_check_in_settings(
                     check_in_every_s,
                     stuck_after_check_ins,
-                ) {
+                )
+                .and_then(|()| crate::script_ipc::validate_switch_wait_s(switch_wait_s))
+                {
                     let outcome = OrderOutcome::refused(&order_id, "invalid_step", format!("{err:#}"), 0);
                     record_outcome_tracked(
                         &mut self.state.order_outcomes,
@@ -3914,6 +4183,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 goal.on_escape = on_escape;
                 goal.check_in_every_s = check_in_every_s;
                 goal.stuck_after_check_ins = stuck_after_check_ins;
+                goal.switch_wait_s = switch_wait_s;
                 goal.allow_attack_player = allow_rights.contains(&crate::step::Right::AttackPlayer);
                 if self.options.log.is_some() {
                     goal.execution_id = Some(crate::telemetry::unique_id());
@@ -11600,6 +11870,23 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         .await;
                     return Err(anyhow::anyhow!("{stuck_reason}"));
                 }
+                let is_switch_pausing = self.state.goals.iter().any(|g| {
+                    g.id == win.goal_id
+                        && g.pending_switch
+                            .as_ref()
+                            .is_some_and(|sw| sw.stopped_at.is_some())
+                });
+                if is_switch_pausing {
+                    self.stop_own_flight().await;
+                    let mut pause_world = tick.world.clone();
+                    if let Ok(fresh_snap) =
+                        crate::safety::read_safety_snapshot(self.client, &self.options.limits).await
+                    {
+                        pause_world.snap = fresh_snap;
+                    }
+                    Box::pin(self.begin_or_finish_switch_pause(&win.goal_id, &pause_world)).await;
+                    return Err(anyhow::anyhow!("paused: stopping for coordinator switch"));
+                }
                 let is_cancelling = self
                     .state
                     .goals
@@ -11993,6 +12280,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
             .goals
             .iter()
             .any(|goal| goal.id == goal_id && goal.cancelling);
+        let is_switch_pausing = self.state.goals.iter().any(|goal| {
+            goal.id == goal_id
+                && goal
+                    .pending_switch
+                    .as_ref()
+                    .is_some_and(|sw| sw.stopped_at.is_some())
+        });
         let is_gone = is_removed || !self.state.goals.iter().any(|goal| goal.id == goal_id);
         let is_swap_cut = error.contains("daemon swap requested:");
         let immediate_swap = self
@@ -12003,6 +12297,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             .is_some_and(|(_, safe_only, _)| !safe_only);
         if is_gone
             || is_cancelling
+            || is_switch_pausing
             || is_feral_yield
             || is_swap_cut
             || immediate_swap

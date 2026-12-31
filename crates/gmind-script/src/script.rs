@@ -63,12 +63,24 @@ pub struct FlyOptions {
     pub on_escape: Option<PolicyFn>,
     pub check_in_every_s: Option<f64>,
     pub stuck_after_check_ins: Option<u32>,
+    pub switch_wait_s: Option<f64>,
 }
 
 /// Result of a heartbeat sent by a sleeping or active script.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeartbeatStatus {
     Alive,
+    Evicted(String),
+}
+
+/// Result of a script-marked `safe_point()` check against the daemon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SafePointStatus {
+    Continue,
+    SwitchRequested {
+        to_job: Option<String>,
+        reason: Option<String>,
+    },
     Evicted(String),
 }
 
@@ -98,6 +110,12 @@ pub trait ScriptTransport {
     }
     async fn progress(&mut self, _counts: BTreeMap<String, f64>) -> Result<HeartbeatStatus> {
         self.heartbeat().await
+    }
+    async fn safe_point(&mut self, _order_id: Option<&str>) -> Result<SafePointStatus> {
+        match self.heartbeat().await? {
+            HeartbeatStatus::Alive => Ok(SafePointStatus::Continue),
+            HeartbeatStatus::Evicted(why) => Ok(SafePointStatus::Evicted(why)),
+        }
     }
     async fn stuck(&mut self, reason: &str) -> Result<StuckOutcome> {
         let _ = self.release().await;
@@ -175,6 +193,7 @@ impl ScriptTransport for LocalDaemonTransport {
                 on_escape: opts.on_escape.clone().map(Box::new),
                 check_in_every_s: opts.check_in_every_s,
                 stuck_after_check_ins: opts.stuck_after_check_ins,
+                switch_wait_s: opts.switch_wait_s,
                 allow_rights: self.allow_rights.clone(),
                 mode: self.mode,
             };
@@ -330,6 +349,30 @@ impl ScriptTransport for LocalDaemonTransport {
             ScriptResponse::Evicted { reason } => Ok(HeartbeatStatus::Evicted(reason)),
             ScriptResponse::Error { text, .. } => bail!("{text}"),
             other => bail!("unexpected daemon response to progress: {other:?}"),
+        }
+    }
+
+    async fn safe_point(&mut self, order_id: Option<&str>) -> Result<SafePointStatus> {
+        let req_id = self.next_req_id();
+        let req = ScriptRequest::SafePoint {
+            script_id: self.script_id.clone(),
+            claim_seq: self.claim_seq,
+            order_id: order_id.map(str::to_owned),
+        };
+        match self.ipc.round_trip(&req_id, req, self.ipc_timeout).await? {
+            ScriptResponse::SafePointOk { switch_requested, to_job, reason, claim_seq } => {
+                if claim_seq.is_some() {
+                    self.claim_seq = claim_seq;
+                }
+                if switch_requested {
+                    Ok(SafePointStatus::SwitchRequested { to_job, reason })
+                } else {
+                    Ok(SafePointStatus::Continue)
+                }
+            }
+            ScriptResponse::Evicted { reason } => Ok(SafePointStatus::Evicted(reason)),
+            ScriptResponse::Error { text, .. } => bail!("{text}"),
+            other => bail!("unexpected daemon response to safe_point: {other:?}"),
         }
     }
 
@@ -521,6 +564,12 @@ def stuck(reason):
         raise ValueError(res["__gmind_error__"])
     return None
 
+def safe_point(order_id=None):
+    res = json.loads(_safe_point(json.dumps({"order_id": order_id})))
+    if isinstance(res, dict) and "__gmind_error__" in res:
+        raise ValueError(res["__gmind_error__"])
+    return bool(res.get("switch_requested", False))
+
 def sleep(seconds, reason=None, until=None):
     res = json.loads(_sleep(json.dumps({
         "seconds": seconds,
@@ -594,6 +643,7 @@ const HOST_FUNCTIONS: &[&str] = &[
     "_see",
     "_progress",
     "_stuck",
+    "_safe_point",
     "_sleep",
     "_args",
     "_check_step",
@@ -1170,6 +1220,27 @@ pub async fn run_script<T: ScriptTransport>(
                     }
                 },
             },
+            "_safe_point" => {
+                let order_id = serde_json::from_str::<Value>(&arg0)
+                    .ok()
+                    .and_then(|v| v["order_id"].as_str().map(str::to_owned));
+                match transport.safe_point(order_id.as_deref()).await {
+                    Ok(SafePointStatus::Continue) => {
+                        json!({"switch_requested": false}).to_string()
+                    }
+                    Ok(SafePointStatus::SwitchRequested { to_job, reason }) => json!({
+                        "switch_requested": true,
+                        "to_job": to_job,
+                        "reason": reason,
+                    })
+                    .to_string(),
+                    Ok(SafePointStatus::Evicted(why)) => {
+                        report.evicted_reason = Some(why);
+                        break;
+                    }
+                    Err(err) => json!({"__gmind_error__": format!("{err:#}")}).to_string(),
+                }
+            }
             "_sleep" => {
                 let (secs, sleep_info) = match parse_sleep_payload(&arg0) {
                     Ok(parsed) => parsed,
@@ -1397,11 +1468,19 @@ fn parse_fly_payload(
                 }
                 opts.stuck_after_check_ins = count;
             }
+            "switch_wait_s" => {
+                let secs: Option<f64> = serde_json::from_value(value.clone())
+                    .map_err(|e| ("invalid_step", format!("invalid switch_wait_s: {e}")))?;
+                if let Err(err) = gmind_spec::script_ipc::validate_switch_wait_s(secs) {
+                    return Err(("invalid_step", format!("{err:#}")));
+                }
+                opts.switch_wait_s = secs;
+            }
             other => {
                 return Err((
                     "invalid_step",
                     format!(
-                        "unknown fly() option `{other}`; valid options: requires, when_attacked, max_death_chance, avoid_zones, override_escape, fuel_reserve_kg, return_casts, max_shell_injuries, on_stranger, on_escape, check_in_every_s, stuck_after_check_ins"
+                        "unknown fly() option `{other}`; valid options: requires, when_attacked, max_death_chance, avoid_zones, override_escape, fuel_reserve_kg, return_casts, max_shell_injuries, on_stranger, on_escape, check_in_every_s, stuck_after_check_ins, switch_wait_s"
                     ),
                 ));
             }
@@ -1488,9 +1567,11 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
             on_escape,
             check_in_every_s,
             stuck_after_check_ins,
+            switch_wait_s,
         ) = match val {
             Value::Array(steps) => (
                 Value::Array(steps),
+                Value::Null,
                 Value::Null,
                 Value::Null,
                 Value::Null,
@@ -1532,6 +1613,7 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
                 let on_escape = map.remove("on_escape").unwrap_or(Value::Null);
                 let check_in_every_s = map.remove("check_in_every_s").unwrap_or(Value::Null);
                 let stuck_after_check_ins = map.remove("stuck_after_check_ins").unwrap_or(Value::Null);
+                let switch_wait_s = map.remove("switch_wait_s").unwrap_or(Value::Null);
                 (
                     steps,
                     requires,
@@ -1546,6 +1628,7 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
                     on_escape,
                     check_in_every_s,
                     stuck_after_check_ins,
+                    switch_wait_s,
                 )
             }
             _ => bail!("{} must be a JSON step list or object with `steps`", path.display()),
@@ -1566,6 +1649,7 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
             ("on_escape", on_escape),
             ("check_in_every_s", check_in_every_s),
             ("stuck_after_check_ins", stuck_after_check_ins),
+            ("switch_wait_s", switch_wait_s),
         ] {
             if !val.is_null() {
                 args.insert(key.to_owned(), val);
@@ -1758,6 +1842,8 @@ mod tests {
     struct StubTransport {
         ship: Value,
         flown: Vec<Vec<MissionStep>>,
+        fly_opts: Vec<FlyOptions>,
+        safe_point_replies: std::collections::VecDeque<SafePointStatus>,
     }
 
     impl ScriptTransport for StubTransport {
@@ -1765,9 +1851,10 @@ mod tests {
             &mut self,
             order_id: &str,
             steps: Vec<MissionStep>,
-            _opts: FlyOptions,
+            opts: FlyOptions,
         ) -> Result<OrderOutcome> {
             self.flown.push(steps);
+            self.fly_opts.push(opts);
             Ok(OrderOutcome::done(order_id, "", 0, None))
         }
 
@@ -1780,6 +1867,13 @@ mod tests {
 
         async fn heartbeat(&mut self) -> Result<HeartbeatStatus> {
             Ok(HeartbeatStatus::Alive)
+        }
+
+        async fn safe_point(&mut self, _order_id: Option<&str>) -> Result<SafePointStatus> {
+            Ok(self
+                .safe_point_replies
+                .pop_front()
+                .unwrap_or(SafePointStatus::Continue))
         }
 
         async fn release(&mut self) -> Result<()> {
@@ -1834,6 +1928,8 @@ for stop in sweep["stops"]:
         let mut transport = StubTransport {
             ship: json!({"solar_system_id": 100}),
             flown: Vec::new(),
+            fly_opts: Vec::new(),
+            safe_point_replies: Default::default(),
         };
         let rep = run_script(src, &cfg, &mut transport).await.unwrap();
         assert!(rep.completed, "script failed: {:?}", rep.error);
@@ -1953,6 +2049,8 @@ fly(wait(seconds=5, reason="never_reached", until="timer_elapsed"))
         let mut transport = StubTransport {
             ship: json!({"solar_system_id": 100}),
             flown: Vec::new(),
+            fly_opts: Vec::new(),
+            safe_point_replies: Default::default(),
         };
         let rep = run_script(src, &cfg, &mut transport).await.unwrap();
         assert!(!rep.completed);
@@ -1968,5 +2066,57 @@ fly(wait(seconds=5, reason="never_reached", until="timer_elapsed"))
             transport.flown.is_empty(),
             "steps after stuck() must never execute"
         );
+    }
+
+    #[tokio::test]
+    async fn script_safe_point_and_switch_wait_s_option() {
+        let src = r#"
+assert safe_point() is False
+t = fly(
+    wait(seconds=5, reason="hold_in_shade", until="timer_elapsed"),
+    switch_wait_s=90.0,
+)
+assert t.done
+assert safe_point() is True
+"#;
+        let cfg = ScriptRunConfig {
+            script_id: "safe-point-unit".into(),
+            ..Default::default()
+        };
+        let mut transport = StubTransport {
+            ship: json!({"solar_system_id": 100}),
+            flown: Vec::new(),
+            fly_opts: Vec::new(),
+            safe_point_replies: std::collections::VecDeque::from([
+                SafePointStatus::Continue,
+                SafePointStatus::SwitchRequested {
+                    to_job: Some("job-x".into()),
+                    reason: Some("higher priority".into()),
+                },
+            ]),
+        };
+        let rep = run_script(src, &cfg, &mut transport).await.unwrap();
+        assert!(rep.completed, "script failed: {:?}", rep.error);
+        assert_eq!(transport.fly_opts.len(), 1);
+        assert_eq!(transport.fly_opts[0].switch_wait_s, Some(90.0));
+
+        // Invalid switch_wait_s <= 0 must be refused cleanly.
+        let bad_src = r#"
+t = fly(
+    wait(seconds=5, reason="hold_in_shade", until="timer_elapsed"),
+    switch_wait_s=0.0,
+)
+assert not t.done
+assert t.reason == "invalid_step"
+"#;
+        let mut bad_transport = StubTransport {
+            ship: json!({"solar_system_id": 100}),
+            flown: Vec::new(),
+            fly_opts: Vec::new(),
+            safe_point_replies: Default::default(),
+        };
+        let bad_rep = run_script(bad_src, &cfg, &mut bad_transport).await.unwrap();
+        assert!(bad_rep.completed, "bad switch_wait_s script failed: {:?}", bad_rep.error);
+        assert!(bad_transport.flown.is_empty());
     }
 }

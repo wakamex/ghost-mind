@@ -26,6 +26,9 @@ pub const DEFAULT_CHECK_IN_EVERY_S: f64 = 120.0;
 /// Default number of consecutive check-ins with no progress (outside planned waits) before
 /// gmind brings the ship to a safe place and ends the mission as stuck.
 pub const DEFAULT_STUCK_AFTER_CHECK_INS: u32 = 3;
+/// Default maximum time (seconds) a mission has to reach its next safe stopping point after a
+/// coordinator switch is requested (5 minutes).
+pub const DEFAULT_SWITCH_WAIT_S: f64 = 300.0;
 /// Maximum stored terminal outcomes retained in `daemon_state.json` (oldest evicted beyond cap).
 pub const MAX_STORED_OUTCOMES: usize = 2_000;
 /// Maximum pruned `order_id` tombstones retained so polls can distinguish "daemon never had it"
@@ -86,6 +89,7 @@ pub const REASON_CODES: &[&str] = &[
     "claim_lost",
     "owner_stopped",
     "cancelled",
+    "paused",
     "stuck",
     "order_unknown",
     "order_pruned",
@@ -141,6 +145,9 @@ pub fn classify_reason(error: &str) -> &'static str {
     }
     if lower.contains("owner_stopped") || lower.contains("stopped by owner") || lower.contains("removed from stack manifest") {
         return "owner_stopped";
+    }
+    if lower == "paused" || lower.starts_with("paused:") || lower.starts_with("paused ") {
+        return "paused";
     }
     if lower == "stuck" || lower.starts_with("stuck:") || lower.contains("script_stuck") {
         return "stuck";
@@ -400,6 +407,24 @@ impl OrderOutcome {
             recorded_ms: now_ms(),
         }
     }
+
+    pub fn paused(
+        order_id: impl Into<String>,
+        text: impl Into<String>,
+        step: i64,
+        detail: Option<Value>,
+    ) -> Self {
+        Self {
+            order_id: order_id.into(),
+            state: OrderState::Failed,
+            done: false,
+            reason: "paused".to_owned(),
+            text: text.into(),
+            step,
+            detail,
+            recorded_ms: now_ms(),
+        }
+    }
 }
 
 /// Active ship hull claim held by one running script process.
@@ -460,6 +485,16 @@ pub fn validate_check_in_settings(
         && count == 0
     {
         bail!("stuck_after_check_ins must be >= 1, got 0");
+    }
+    Ok(())
+}
+
+/// Validates mission-level `switch_wait_s` override (finite and > 0.0).
+pub fn validate_switch_wait_s(switch_wait_s: Option<f64>) -> Result<()> {
+    if let Some(secs) = switch_wait_s
+        && (!secs.is_finite() || secs <= 0.0)
+    {
+        bail!("switch_wait_s must be finite and > 0.0, got {secs}");
     }
     Ok(())
 }
@@ -537,6 +572,8 @@ pub enum ScriptRequest {
         check_in_every_s: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stuck_after_check_ins: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        switch_wait_s: Option<f64>,
         #[serde(default)]
         allow_rights: Vec<Right>,
         #[serde(default)]
@@ -556,6 +593,28 @@ pub enum ScriptRequest {
         #[serde(default)]
         claim_seq: Option<u64>,
         order_id: String,
+    },
+    /// Coordinator request to pause `order_id` at its next safe stopping point (or once its
+    /// `switch_wait_s` limit expires, never mid-Leap or mid-cast) so the ship can switch to a
+    /// strictly higher-priority job.
+    SwitchOrder {
+        script_id: String,
+        #[serde(default)]
+        claim_seq: Option<u64>,
+        order_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_job: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Marks a script-chosen safe stopping point; if a coordinator switch is pending for this
+    /// script/order, gmind pauses at this safe point (once safe and not mid-Leap/cast).
+    SafePoint {
+        script_id: String,
+        #[serde(default)]
+        claim_seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        order_id: Option<String>,
     },
     Heartbeat {
         script_id: String,
@@ -620,6 +679,21 @@ pub enum ScriptResponse {
     },
     Outcome {
         outcome: OrderOutcome,
+        claim_seq: Option<u64>,
+    },
+    Switching {
+        order_id: String,
+        until_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claim_seq: Option<u64>,
+    },
+    SafePointOk {
+        switch_requested: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_job: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         claim_seq: Option<u64>,
     },
     HeartbeatOk {
@@ -758,6 +832,8 @@ impl ScriptIpcPaths {
                     }
                 }
                 ScriptRequest::CancelOrder { .. }
+                | ScriptRequest::SwitchOrder { .. }
+                | ScriptRequest::SafePoint { .. }
                 | ScriptRequest::Stuck { .. }
                 | ScriptRequest::EvictPrefix { .. } => {
                     actionable = true;
@@ -888,6 +964,8 @@ impl ScriptIpcPaths {
                 && let Ok(env) = serde_json::from_str::<IpcEnvelope>(&raw)
                 && match &env.request {
                     ScriptRequest::CancelOrder { .. }
+                    | ScriptRequest::SwitchOrder { .. }
+                    | ScriptRequest::SafePoint { .. }
                     | ScriptRequest::Heartbeat { .. }
                     | ScriptRequest::Progress { .. }
                     | ScriptRequest::Poll { .. }
@@ -977,5 +1055,60 @@ pub fn remember_evicted(evicted: &mut BTreeSet<String>, script_id: String) {
     while evicted.len() > MAX_STORED_OUTCOMES {
         let Some(first) = evicted.iter().next().cloned() else { break };
         evicted.remove(&first);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn switch_order_and_paused_outcome_wire_format_and_validation() {
+        let raw = r#"{"op": "switch_order", "script_id": "coord-1", "order_id": "ord-7", "to_job": "job-x", "reason": "higher priority"}"#;
+        let req: ScriptRequest = serde_json::from_str(raw).unwrap();
+        match req {
+            ScriptRequest::SwitchOrder { script_id, claim_seq, order_id, to_job, reason } => {
+                assert_eq!(script_id, "coord-1");
+                assert_eq!(claim_seq, None);
+                assert_eq!(order_id, "ord-7");
+                assert_eq!(to_job.as_deref(), Some("job-x"));
+                assert_eq!(reason.as_deref(), Some("higher priority"));
+            }
+            other => panic!("expected SwitchOrder, got {other:?}"),
+        }
+
+        let resp = ScriptResponse::Switching {
+            order_id: "ord-7".into(),
+            until_ms: 1_700_000_300_000,
+            claim_seq: None,
+        };
+        let encoded: Value = serde_json::to_value(&resp).unwrap();
+        assert_eq!(
+            encoded,
+            json!({"kind": "switching", "order_id": "ord-7", "until_ms": 1_700_000_300_000u64})
+        );
+
+        assert!(REASON_CODES.contains(&"paused"));
+        assert_eq!(classify_reason("paused to switch to job-x"), "paused");
+        let outcome = OrderOutcome::paused(
+            "ord-7",
+            "paused to switch to job-x (between_steps)",
+            1,
+            Some(json!({"to_job": "job-x", "stopped_at": "between_steps", "safe_action": "already_safe"})),
+        );
+        assert_eq!(outcome.state, OrderState::Failed);
+        assert!(!outcome.done);
+        assert_eq!(outcome.reason, "paused");
+        assert_eq!(outcome.step, 1);
+        assert_eq!(outcome.detail.as_ref().unwrap()["stopped_at"], json!("between_steps"));
+
+        assert!(validate_switch_wait_s(None).is_ok());
+        assert!(validate_switch_wait_s(Some(DEFAULT_SWITCH_WAIT_S)).is_ok());
+        assert!(validate_switch_wait_s(Some(0.5)).is_ok());
+        assert!(validate_switch_wait_s(Some(0.0)).is_err());
+        assert!(validate_switch_wait_s(Some(-10.0)).is_err());
+        assert!(validate_switch_wait_s(Some(f64::NAN)).is_err());
+        assert!(validate_switch_wait_s(Some(f64::INFINITY)).is_err());
     }
 }

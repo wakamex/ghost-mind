@@ -117,6 +117,7 @@ pub(crate) fn accept_script_fly_state(
     on_escape: Option<crate::policy_fn::PolicyFn>,
     check_in_every_s: Option<f64>,
     stuck_after_check_ins: Option<u32>,
+    switch_wait_s: Option<f64>,
     allow_rights: Vec<crate::step::Right>,
     mode: crate::script_ipc::ClaimMode,
 ) -> (crate::script_ipc::ScriptResponse, bool) {
@@ -206,6 +207,7 @@ pub(crate) fn accept_script_fly_state(
     }
     if let Err(err) =
         crate::script_ipc::validate_check_in_settings(check_in_every_s, stuck_after_check_ins)
+            .and_then(|()| crate::script_ipc::validate_switch_wait_s(switch_wait_s))
     {
         let outcome = OrderOutcome::refused(&order_id, "invalid_step", format!("{err:#}"), 0);
         record_outcome_tracked(&mut state.order_outcomes, &mut state.pruned_order_ids, outcome.clone());
@@ -425,6 +427,7 @@ pub(crate) fn accept_script_fly_state(
     goal.on_escape = on_escape;
     goal.check_in_every_s = check_in_every_s;
     goal.stuck_after_check_ins = stuck_after_check_ins;
+    goal.switch_wait_s = switch_wait_s;
     goal.allow_attack_player = allow_rights.contains(&crate::step::Right::AttackPlayer);
     if options.log.is_some() {
         goal.execution_id = Some(crate::telemetry::unique_id());
@@ -592,6 +595,7 @@ pub(crate) fn service_beside_script_ipc(
                 on_escape,
                 check_in_every_s,
                 stuck_after_check_ins,
+                switch_wait_s,
                 allow_rights,
                 mode,
             } => {
@@ -620,6 +624,7 @@ pub(crate) fn service_beside_script_ipc(
                     on_escape.map(|b| *b),
                     check_in_every_s,
                     stuck_after_check_ins,
+                    switch_wait_s,
                     allow_rights,
                     mode,
                 );
@@ -729,6 +734,70 @@ pub(crate) fn service_beside_script_ipc(
                     ScriptResponse::Outcome {
                         outcome: cancel_outcome,
                         claim_seq: seq,
+                    }
+                }
+            }
+            ScriptRequest::SwitchOrder {
+                script_id,
+                claim_seq,
+                order_id,
+                to_job,
+                reason,
+            } => {
+                let switch_ms = check_in
+                    .as_deref()
+                    .map(|c| c.clock_ms())
+                    .unwrap_or(current_ms);
+                let (resp, changed) = state.request_switch_order(
+                    &script_id,
+                    claim_seq,
+                    &order_id,
+                    to_job,
+                    reason,
+                    switch_ms,
+                );
+                if changed {
+                    dirty = true;
+                }
+                resp
+            }
+            ScriptRequest::SafePoint { script_id, claim_seq, order_id } => {
+                use crate::script_ipc::{CLAIM_LAPSE_MS, remember_evicted};
+                if state.evicted_scripts.contains(&script_id) {
+                    ScriptResponse::Evicted {
+                        reason: "script claim was taken over".to_owned(),
+                    }
+                } else {
+                    let mut resp_seq = claim_seq;
+                    if let Some(claim) = state.script_claim.as_mut() {
+                        if claim.script_id == script_id {
+                            claim.last_seen_ms = current_ms;
+                            resp_seq = Some(claim.claim_seq);
+                            dirty = true;
+                        } else if !claim.is_lapsed(current_ms, CLAIM_LAPSE_MS)
+                            && claim_seq.is_some()
+                        {
+                            remember_evicted(&mut state.evicted_scripts, script_id);
+                            dirty = true;
+                            let _ = ipc.write_response(
+                                &env.req_id,
+                                &ScriptResponse::Evicted {
+                                    reason: "another script holds the ship".to_owned(),
+                                },
+                            );
+                            continue;
+                        }
+                    }
+                    let mark =
+                        state.mark_script_safe_point(&script_id, order_id.as_deref());
+                    if mark.changed {
+                        dirty = true;
+                    }
+                    ScriptResponse::SafePointOk {
+                        switch_requested: mark.switch_requested,
+                        to_job: mark.to_job,
+                        reason: mark.reason,
+                        claim_seq: resp_seq,
                     }
                 }
             }
@@ -926,6 +995,32 @@ pub(crate) fn service_dead_ship_script_ipc(
                     claim_seq: None,
                 }
             }
+            ScriptRequest::SwitchOrder {
+                script_id,
+                claim_seq,
+                order_id,
+                to_job,
+                reason,
+            } => {
+                let (resp, changed) = state.request_switch_order(
+                    &script_id,
+                    claim_seq,
+                    &order_id,
+                    to_job,
+                    reason,
+                    now_ms(),
+                );
+                if changed {
+                    dirty = true;
+                }
+                resp
+            }
+            ScriptRequest::SafePoint { .. } => ScriptResponse::SafePointOk {
+                switch_requested: false,
+                to_job: None,
+                reason: None,
+                claim_seq: None,
+            },
             ScriptRequest::Fly { order_id, .. } => {
                 if let Some(outcome) = state.order_outcomes.get(&order_id).cloned() {
                     ScriptResponse::Outcome { outcome, claim_seq: None }
@@ -1183,7 +1278,14 @@ impl MachineWork<'_> {
                         }
                     }
                     // Timer 1: tick coordinator check-ins and stuck detection during delegated steps.
-                    check_in.reap_in_flight(options).await;
+                    let switch_clock_ms = check_in.clock_ms();
+                    if let Some((gid, to_job, reason)) = check_in.reap_in_flight(options).await
+                        && state
+                            .request_switch_for_goal(&gid, to_job, reason, switch_clock_ms)
+                            .is_some_and(|(_, changed)| changed)
+                    {
+                        let _ = state.save();
+                    }
                     check_in.evaluate_and_dispatch(
                         &state.goals,
                         &world,
@@ -1203,6 +1305,34 @@ impl MachineWork<'_> {
                                 || w.cast_busy_until_ms > now_clock
                         });
                     if !in_leap_or_cast && check_in.has_pending_stuck(flying) {
+                        if under_way.as_ref().is_some_and(|u| u.order.win.goal_id == flying) {
+                            under_way = None;
+                        }
+                        break None;
+                    }
+                    let switch_break = (!in_leap_or_cast && !state.owner_held)
+                        .then(|| {
+                            let goal = state.goals.iter().find(|g| g.id == flying)?;
+                            let sw = goal.pending_switch.as_ref()?;
+                            if let Some(ref stopped) = sw.stopped_at {
+                                Some(stopped.clone())
+                            } else if sw.script_safe_point {
+                                Some("safe_point".to_owned())
+                            } else if now_clock >= sw.until_ms {
+                                Some("limit".to_owned())
+                            } else {
+                                None
+                            }
+                        })
+                        .flatten();
+                    if let Some(stopped_at) = switch_break {
+                        if let Some(goal) = state.goals.iter_mut().find(|g| g.id == flying)
+                            && let Some(sw) = goal.pending_switch.as_mut()
+                            && sw.stopped_at.is_none()
+                        {
+                            sw.stopped_at = Some(stopped_at);
+                            let _ = state.save();
+                        }
                         if under_way.as_ref().is_some_and(|u| u.order.win.goal_id == flying) {
                             under_way = None;
                         }

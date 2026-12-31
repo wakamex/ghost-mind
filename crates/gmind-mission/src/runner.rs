@@ -206,6 +206,7 @@ fn goal_of(mission: &StackedMissionSummary, steps: &[MergedStep]) -> Option<Acti
         on_escape: mission.on_escape.clone(),
         check_in_every_s: mission.check_in_every_s,
         stuck_after_check_ins: mission.stuck_after_check_ins,
+        switch_wait_s: mission.switch_wait_s,
         ..goal
     })
 }

@@ -2198,6 +2198,7 @@ async fn automatic_update_installs_with_harmless_stranger_and_resumes_interrupte
             on_escape: None,
             check_in_every_s: None,
             stuck_after_check_ins: None,
+            switch_wait_s: None,
             allow_rights: Vec::new(),
             mode: ClaimMode::Normal,
         };

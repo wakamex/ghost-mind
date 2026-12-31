@@ -174,8 +174,9 @@ pub use safety::{
 pub use script::{
     DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_IPC_TIMEOUT, DEFAULT_MAX_MEMORY_BYTES,
     DEFAULT_MAX_RECURSION_DEPTH, DEFAULT_MAX_TURN_DURATION, DEFAULT_POLL_INTERVAL, FlyOptions,
-    HeartbeatStatus, LocalDaemonTransport, SEE_TOPICS, ScriptReport, ScriptRunConfig,
-    ScriptTransport, StuckOutcome, check_script_syntax, lint_script, load_script_or_json,
+    HeartbeatStatus, LocalDaemonTransport, SEE_TOPICS, SafePointStatus, ScriptReport,
+    ScriptRunConfig, ScriptTransport, StuckOutcome, check_script_syntax, lint_script,
+    load_script_or_json,
     run_script, validate_step_call,
 };
 pub use script_ipc::{

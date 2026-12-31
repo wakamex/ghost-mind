@@ -116,6 +116,16 @@ impl fmt::Display for Answer {
             ScriptResponse::Outcome { outcome, .. } => {
                 format!("script order \"{}\" {}", outcome.order_id, outcome.state.as_str())
             }
+            ScriptResponse::Switching { order_id, until_ms, .. } => {
+                format!("script order \"{order_id}\" switching until {until_ms}")
+            }
+            ScriptResponse::SafePointOk { switch_requested, .. } => {
+                if *switch_requested {
+                    "script safe point: switch requested".to_owned()
+                } else {
+                    "script safe point ok".to_owned()
+                }
+            }
             ScriptResponse::HeartbeatOk { .. } => "script heartbeat ok".to_owned(),
             ScriptResponse::ProgressOk { .. } => "script progress recorded".to_owned(),
             ScriptResponse::StuckAck { reason, safe_action } => {
@@ -1059,12 +1069,14 @@ pub fn validate_remote_script_request(req: &ScriptRequest) -> Result<()> {
             steps,
             check_in_every_s,
             stuck_after_check_ins,
+            switch_wait_s,
             ..
         } => {
             gmind_mission::script_ipc::validate_check_in_settings(
                 *check_in_every_s,
                 *stuck_after_check_ins,
             )?;
+            gmind_mission::script_ipc::validate_switch_wait_s(*switch_wait_s)?;
             lint_steps(steps.clone(), LintOptions { strict: true }).refuse_errors()?;
             Ok(())
         }
@@ -1092,6 +1104,8 @@ pub fn validate_remote_script_request(req: &ScriptRequest) -> Result<()> {
         }
         ScriptRequest::Poll { .. }
         | ScriptRequest::CancelOrder { .. }
+        | ScriptRequest::SwitchOrder { .. }
+        | ScriptRequest::SafePoint { .. }
         | ScriptRequest::Heartbeat { .. }
         | ScriptRequest::Release { .. } => Ok(()),
         ScriptRequest::EvictPrefix { .. } => {
@@ -1114,9 +1128,16 @@ fn namespace_script_request(prefix: &str, req: &mut ScriptRequest) {
     match req {
         ScriptRequest::Fly { script_id, order_id, .. }
         | ScriptRequest::Poll { script_id, order_id, .. }
-        | ScriptRequest::CancelOrder { script_id, order_id, .. } => {
+        | ScriptRequest::CancelOrder { script_id, order_id, .. }
+        | ScriptRequest::SwitchOrder { script_id, order_id, .. } => {
             *script_id = format!("{prefix}{script_id}");
             *order_id = format!("{prefix}{order_id}");
+        }
+        ScriptRequest::SafePoint { script_id, order_id, .. } => {
+            *script_id = format!("{prefix}{script_id}");
+            if let Some(oid) = order_id.as_mut() {
+                *oid = format!("{prefix}{oid}");
+            }
         }
         ScriptRequest::Heartbeat { script_id, .. }
         | ScriptRequest::Progress { script_id, .. }
@@ -1130,7 +1151,9 @@ fn namespace_script_request(prefix: &str, req: &mut ScriptRequest) {
 
 fn strip_prefix_from_response(prefix: &str, resp: &mut ScriptResponse) {
     match resp {
-        ScriptResponse::Accepted { order_id, .. } | ScriptResponse::Pending { order_id, .. } => {
+        ScriptResponse::Accepted { order_id, .. }
+        | ScriptResponse::Pending { order_id, .. }
+        | ScriptResponse::Switching { order_id, .. } => {
             if let Some(stripped) = order_id.strip_prefix(prefix) {
                 *order_id = stripped.to_owned();
             }
@@ -1303,6 +1326,7 @@ impl ScriptTransport for CommsScriptTransport {
                 on_escape: opts.on_escape.clone().map(Box::new),
                 check_in_every_s: opts.check_in_every_s,
                 stuck_after_check_ins: opts.stuck_after_check_ins,
+                switch_wait_s: opts.switch_wait_s,
                 allow_rights: self.allow_rights.clone(),
                 mode: self.mode,
             };
@@ -1430,6 +1454,32 @@ impl ScriptTransport for CommsScriptTransport {
             ScriptResponse::Evicted { reason } => Ok(HeartbeatStatus::Evicted(reason)),
             ScriptResponse::Error { text, .. } => bail!("{text}"),
             other => bail!("unexpected remote response to progress: {other:?}"),
+        }
+    }
+
+    async fn safe_point(
+        &mut self,
+        order_id: Option<&str>,
+    ) -> Result<gmind_mission::SafePointStatus> {
+        let req = ScriptRequest::SafePoint {
+            script_id: self.script_id.clone(),
+            claim_seq: self.claim_seq,
+            order_id: order_id.map(str::to_owned),
+        };
+        match self.round_trip(req).await? {
+            ScriptResponse::SafePointOk { switch_requested, to_job, reason, claim_seq } => {
+                if claim_seq.is_some() {
+                    self.claim_seq = claim_seq;
+                }
+                if switch_requested {
+                    Ok(gmind_mission::SafePointStatus::SwitchRequested { to_job, reason })
+                } else {
+                    Ok(gmind_mission::SafePointStatus::Continue)
+                }
+            }
+            ScriptResponse::Evicted { reason } => Ok(gmind_mission::SafePointStatus::Evicted(reason)),
+            ScriptResponse::Error { text, .. } => bail!("{text}"),
+            other => bail!("unexpected remote response to safe_point: {other:?}"),
         }
     }
 
@@ -2168,6 +2218,7 @@ mod tests {
             on_escape: None,
             check_in_every_s: None,
             stuck_after_check_ins: None,
+            switch_wait_s: None,
             // Even if caller claims AttackPlayer, owner Cockpit refuses because [[shares]] lacks it.
             allow_rights: vec![Right::AttackPlayer],
             mode: ClaimMode::Normal,
@@ -2197,6 +2248,7 @@ mod tests {
             on_escape: None,
             check_in_every_s: None,
             stuck_after_check_ins: None,
+            switch_wait_s: None,
             allow_rights: Vec::new(),
             mode: ClaimMode::Normal,
         };
@@ -2280,6 +2332,26 @@ mod tests {
                                 .or(claim_seq);
                             ScriptResponse::Outcome { outcome, claim_seq: seq }
                         }
+                        ScriptRequest::SwitchOrder { script_id, claim_seq, order_id, .. } => {
+                            let seq = state
+                                .script_claim
+                                .as_ref()
+                                .filter(|c| c.script_id == script_id)
+                                .map(|c| c.claim_seq)
+                                .or(claim_seq);
+                            if active_orders.get(&order_id).is_some_and(|owner| owner == &script_id) {
+                                ScriptResponse::Switching {
+                                    order_id,
+                                    until_ms: now_unix_ms() + 300_000,
+                                    claim_seq: seq,
+                                }
+                            } else {
+                                ScriptResponse::Outcome {
+                                    outcome: OrderOutcome::refused(&order_id, "order_unknown", "no order recorded with this id", -1),
+                                    claim_seq: seq,
+                                }
+                            }
+                        }
                         ScriptRequest::Release { script_id, .. } => {
                             if state.script_claim.as_ref().is_some_and(|c| c.script_id == script_id) {
                                 state.script_claim = None;
@@ -2324,6 +2396,7 @@ mod tests {
             on_escape: None,
             check_in_every_s: None,
             stuck_after_check_ins: None,
+            switch_wait_s: None,
             allow_rights: Vec::new(),
             mode: ClaimMode::Normal,
         };
@@ -2368,6 +2441,46 @@ mod tests {
         };
         assert_eq!(outcome.reason, "order_unknown");
         assert_eq!(outcome.order_id, "shared-name:1");
+
+        // Carol cannot switch Bob's order either (namespaced per npub -> order_unknown).
+        let carol_switch = Given {
+            at_ms: now_unix_ms() + 160,
+            order: Order::Script(ScriptRequest::SwitchOrder {
+                script_id: "shared-name".into(),
+                claim_seq: None,
+                order_id: "shared-name:1".into(),
+                to_job: Some("job-x".into()),
+                reason: Some("spoof".into()),
+            }),
+        };
+        let ev_switch = seal(&carol.keys(), &crew.alice.keys().public_key(), ORDER, &serde_json::to_string(&carol_switch).unwrap()).unwrap();
+        let carol_switch_ans = crew.cockpit.take(&cfg, &crew.alice.keys(), &ev_switch).await.unwrap();
+        let ScriptResponse::Outcome { outcome, .. } = carol_switch_ans.script_response.as_ref().unwrap() else {
+            panic!("Carol's SwitchOrder should get order_unknown, got {carol_switch_ans:?}");
+        };
+        assert_eq!(outcome.reason, "order_unknown");
+        assert_eq!(outcome.order_id, "shared-name:1");
+
+        // Bob can request a switch on his own order, getting Switching with the stripped order_id.
+        let bob_switch = crew
+            .gets(
+                Order::Script(ScriptRequest::SwitchOrder {
+                    script_id: "shared-name".into(),
+                    claim_seq: Some(bob_seq),
+                    order_id: "shared-name:1".into(),
+                    to_job: Some("job-x".into()),
+                    reason: Some("higher priority".into()),
+                }),
+                now_unix_ms() + 165,
+            )
+            .await
+            .unwrap();
+        let ScriptResponse::Switching { order_id, until_ms, claim_seq } = bob_switch.script_response.as_ref().unwrap() else {
+            panic!("Bob's SwitchOrder should return Switching, got {bob_switch:?}");
+        };
+        assert_eq!(order_id, "shared-name:1");
+        assert!(*until_ms > 0);
+        assert_eq!(*claim_seq, Some(bob_seq));
 
         // Bob can cancel his own order by id without dropping his claim.
         let bob_cancel = crew

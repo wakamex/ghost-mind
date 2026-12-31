@@ -96,6 +96,10 @@ pub struct Mission {
     /// before gmind brings the ship to a safe place and ends the mission as stuck (default 3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stuck_after_check_ins: Option<u32>,
+    /// Optional maximum time in seconds to reach the next safe stopping point after a coordinator
+    /// switch request (default 300 s = 5 minutes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch_wait_s: Option<f64>,
     #[serde(deserialize_with = "deserialize_steps")]
     #[schemars(with = "Vec<Step>")]
     pub steps: Vec<MissionStep>,
@@ -121,6 +125,7 @@ impl Mission {
             on_escape: None,
             check_in_every_s: None,
             stuck_after_check_ins: None,
+            switch_wait_s: None,
             steps,
         }
     }
@@ -272,6 +277,8 @@ fn parse_mission_doc(input: &str, is_kept: bool) -> Result<Mission> {
             check_in_every_s: Option<f64>,
             #[serde(default)]
             stuck_after_check_ins: Option<u32>,
+            #[serde(default)]
+            switch_wait_s: Option<f64>,
             steps: Vec<Value>,
         }
 
@@ -302,6 +309,7 @@ fn parse_mission_doc(input: &str, is_kept: bool) -> Result<Mission> {
             raw.check_in_every_s,
             raw.stuck_after_check_ins,
         )?;
+        crate::script_ipc::validate_switch_wait_s(raw.switch_wait_s)?;
         let steps = parse_mission_values(&raw.steps.into_iter().map(now).collect::<Vec<_>>())?;
         return Ok(Mission {
             format: raw.format,
@@ -320,6 +328,7 @@ fn parse_mission_doc(input: &str, is_kept: bool) -> Result<Mission> {
             on_escape: raw.on_escape,
             check_in_every_s: raw.check_in_every_s,
             stuck_after_check_ins: raw.stuck_after_check_ins,
+            switch_wait_s: raw.switch_wait_s,
             steps,
         });
     }

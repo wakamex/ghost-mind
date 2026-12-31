@@ -501,6 +501,41 @@ impl GoalKind {
     }
 }
 
+/// Active coordinator switch request attached to an [`ActiveGoal`] so the mission pauses cleanly
+/// at its next script-marked safe point, between steps, or when its `switch_wait_s` limit expires
+/// (never mid-Leap or mid-cast).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingSwitch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_job: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub requested_ms: u64,
+    pub until_ms: u64,
+    /// `goal.steps_done()` when the switch request arrived, used to detect crossing a step boundary.
+    #[serde(default)]
+    pub at_step: usize,
+    /// True once the owning script explicitly called `safe_point()`.
+    #[serde(default)]
+    pub script_safe_point: bool,
+    /// Trigger that initiated pausing (`"safe_point"`, `"between_steps"`, or `"limit"`), set once
+    /// gmind starts waiting for the ship to reach a safe parked state before emitting `mission_paused`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_at: Option<String>,
+    /// Safe action chosen to secure the ship before finalizing the pause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safe_action: Option<String>,
+}
+
+/// Result of recording a script-marked `safe_point()` check against active goals.
+#[derive(Debug, Default)]
+pub(crate) struct SafePointMark {
+    pub switch_requested: bool,
+    pub to_job: Option<String>,
+    pub reason: Option<String>,
+    pub changed: bool,
+}
+
 /// One prioritized active goal tracked by the arbiter.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActiveGoal {
@@ -569,6 +604,13 @@ pub struct ActiveGoal {
     /// Optional number of consecutive flat check-ins before ending the mission as stuck (default 3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stuck_after_check_ins: Option<u32>,
+    /// Optional maximum seconds to reach the next safe stopping point after a coordinator switch
+    /// request (default 300 s = 5 minutes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch_wait_s: Option<f64>,
+    /// Active coordinator switch request waiting for a safe stopping point or switch-wait limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_switch: Option<PendingSwitch>,
     /// True when this goal holds permission to engage players (`Right::AttackPlayer`, plus
     /// `Right::Fire` for remote co-pilots, or an owner-authored local stack mission). Governs
     /// whether `on_stranger`/`on_escape` may execute `PolicyDecision::Fight`.
@@ -595,11 +637,59 @@ impl ActiveGoal {
         if self.cancelling {
             return GoalTick::Blocked("cancelling while cast continues".into());
         }
+        // If the final step already finished before a switch pause took effect, let the goal
+        // retire cleanly as Done rather than pausing an already-completed order.
+        if self.completed_steps_count() < self.steps().len() && self.should_block_for_switch() {
+            return GoalTick::Blocked("pausing for coordinator switch".into());
+        }
         if !self.requires.is_empty() {
             return GoalTick::Blocked("what it requires of the ship is not checked yet".into());
         }
         let arbiter_prio = self.priority.saturating_add(1).max(2);
-        tick_goal_kind(&self.id, arbiter_prio, &mut self.goal, world)
+        tick_goal_kind_inner(
+            &self.id,
+            arbiter_prio,
+            &mut self.goal,
+            world,
+            self.pending_switch.is_some(),
+        )
+    }
+
+    /// Number of steps completed so far, counting a `DelegatedStep` whose `completed` flag has
+    /// already been set before the next `tick_goal_kind` advances the sequence cursor.
+    pub(crate) fn completed_steps_count(&self) -> usize {
+        let base = self.steps_done();
+        let current_done = matches!(
+            current_step(&self.goal),
+            Some(GoalKind::DelegatedStep { completed: true, .. })
+        );
+        if current_done {
+            (base + 1).min(self.steps().len())
+        } else {
+            base.min(self.steps().len())
+        }
+    }
+
+    /// True when an active coordinator switch request should prevent launching any further step
+    /// (already securing the ship, script marked a safe point, crossed a step boundary, or waiting
+    /// between steps before a delegated step starts).
+    pub(crate) fn should_block_for_switch(&self) -> bool {
+        let Some(sw) = &self.pending_switch else {
+            return false;
+        };
+        if self.completed_steps_count() >= self.steps().len() {
+            return false;
+        }
+        if sw.stopped_at.is_some()
+            || sw.script_safe_point
+            || self.completed_steps_count() > sw.at_step
+        {
+            return true;
+        }
+        matches!(
+            current_step(&self.goal),
+            Some(GoalKind::DelegatedStep { in_flight: false, completed: false, .. })
+        )
     }
 
     /// True when this goal's current step can plot or commit a cast.
@@ -766,7 +856,18 @@ impl Outcome {
     }
 }
 
+#[cfg(test)]
 fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &ArbiterWorld) -> GoalTick {
+    tick_goal_kind_inner(goal_id, priority, kind, world, false)
+}
+
+fn tick_goal_kind_inner(
+    goal_id: &str,
+    priority: u8,
+    kind: &mut GoalKind,
+    world: &ArbiterWorld,
+    stop_at_step_boundary: bool,
+) -> GoalTick {
     let needs_ship = !matches!(kind, GoalKind::CraftOrder { .. } | GoalKind::FinishOrders { .. } | GoalKind::Sequence { .. });
     if world.ship_is_busy && needs_ship {
         return GoalTick::Blocked("another goal's step has the ship".into());
@@ -1021,9 +1122,18 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
         }
         GoalKind::Sequence { steps, cursor } => {
             while *cursor < steps.len() {
-                match tick_goal_kind(goal_id, priority, &mut steps[*cursor], world) {
+                match tick_goal_kind_inner(
+                    goal_id,
+                    priority,
+                    &mut steps[*cursor],
+                    world,
+                    stop_at_step_boundary,
+                ) {
                     GoalTick::Done => {
                         *cursor += 1;
+                        if stop_at_step_boundary && *cursor < steps.len() {
+                            return GoalTick::Blocked("pausing for coordinator switch".into());
+                        }
                     }
                     mut other => {
                         // If a craft or finish_orders step is followed by an explicit
@@ -3099,6 +3209,161 @@ impl ArbiterState {
         finished
     }
 
+    /// Requests a coordinator switch pause on an active goal by `goal_id` (shared between
+    /// `ScriptRequest::SwitchOrder` and `CheckInReply::Switch`). Idempotent: repeating a switch
+    /// request keeps the existing `until_ms` deadline without extending it.
+    pub(crate) fn request_switch_for_goal(
+        &mut self,
+        goal_id: &str,
+        to_job: Option<String>,
+        reason: Option<String>,
+        current_ms: u64,
+    ) -> Option<(u64, bool)> {
+        let goal = self.goals.iter_mut().find(|g| g.id == goal_id)?;
+        if goal.cancelling {
+            return None;
+        }
+        if let Some(existing) = &goal.pending_switch {
+            return Some((existing.until_ms, false));
+        }
+        let wait_s = goal
+            .switch_wait_s
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(crate::script_ipc::DEFAULT_SWITCH_WAIT_S);
+        let until_ms = current_ms.saturating_add((wait_s * 1_000.0).round().max(1.0) as u64);
+        let at_step = goal.completed_steps_count();
+        goal.pending_switch = Some(PendingSwitch {
+            to_job,
+            reason,
+            requested_ms: current_ms,
+            until_ms,
+            at_step,
+            script_safe_point: false,
+            stopped_at: None,
+            safe_action: None,
+        });
+        Some((until_ms, true))
+    }
+
+    /// Handles a `ScriptRequest::SwitchOrder` with the same ownership/finished/unknown semantics as
+    /// `cancel_script_order`. Returns `(ScriptResponse, state_changed)`.
+    pub(crate) fn request_switch_order(
+        &mut self,
+        script_id: &str,
+        claim_seq: Option<u64>,
+        order_id: &str,
+        to_job: Option<String>,
+        reason: Option<String>,
+        current_ms: u64,
+    ) -> (crate::script_ipc::ScriptResponse, bool) {
+        use crate::script_ipc::{OrderOutcome, ScriptResponse};
+        let seq = self
+            .script_claim
+            .as_ref()
+            .filter(|c| c.script_id == script_id)
+            .map(|c| c.claim_seq)
+            .or(claim_seq);
+        if let Some(existing) = self.order_outcomes.get(order_id).cloned() {
+            return (ScriptResponse::Outcome { outcome: existing, claim_seq: seq }, false);
+        }
+        if let Some(pos) = self
+            .goals
+            .iter()
+            .position(|g| g.order_id.as_deref() == Some(order_id))
+        {
+            if self.goals[pos].script_id.as_deref() != Some(script_id) {
+                return (
+                    ScriptResponse::Outcome {
+                        outcome: OrderOutcome::refused(
+                            order_id,
+                            "order_unknown",
+                            "order does not belong to this script",
+                            -1,
+                        ),
+                        claim_seq: seq,
+                    },
+                    false,
+                );
+            }
+            let gid = self.goals[pos].id.clone();
+            if let Some((until_ms, changed)) =
+                self.request_switch_for_goal(&gid, to_job, reason, current_ms)
+            {
+                return (
+                    ScriptResponse::Switching {
+                        order_id: order_id.to_owned(),
+                        until_ms,
+                        claim_seq: seq,
+                    },
+                    changed,
+                );
+            }
+            return (
+                ScriptResponse::Pending {
+                    order_id: order_id.to_owned(),
+                    step: self.goals[pos].steps_done(),
+                    claim_seq: seq,
+                    reason: Some("cast_goes_on".to_owned()),
+                },
+                false,
+            );
+        }
+        if self.pruned_order_ids.contains(order_id) {
+            return (
+                ScriptResponse::Outcome {
+                    outcome: OrderOutcome::refused(
+                        order_id,
+                        "order_pruned",
+                        "order was previously recorded and its outcome was pruned past retention cap",
+                        -1,
+                    ),
+                    claim_seq: seq,
+                },
+                false,
+            );
+        }
+        (
+            ScriptResponse::Outcome {
+                outcome: OrderOutcome::refused(
+                    order_id,
+                    "order_unknown",
+                    "daemon has never seen this order_id",
+                    -1,
+                ),
+                claim_seq: seq,
+            },
+            false,
+        )
+    }
+
+    /// Records a script-marked `safe_point()` on any matching active goal of `script_id` that has
+    /// a pending coordinator switch request.
+    pub(crate) fn mark_script_safe_point(
+        &mut self,
+        script_id: &str,
+        order_id: Option<&str>,
+    ) -> SafePointMark {
+        let goal = self.goals.iter_mut().find(|g| {
+            g.script_id.as_deref() == Some(script_id)
+                && order_id.is_none_or(|oid| g.order_id.as_deref() == Some(oid))
+                && g.pending_switch.is_some()
+        });
+        let Some(goal) = goal else {
+            return SafePointMark::default();
+        };
+        let Some(sw) = goal.pending_switch.as_mut() else {
+            return SafePointMark::default();
+        };
+        let changed = !sw.script_safe_point;
+        sw.script_safe_point = true;
+        SafePointMark {
+            switch_requested: true,
+            to_job: sw.to_job.clone(),
+            reason: sw.reason.clone(),
+            changed,
+        }
+    }
+
     /// Cancels one active script order owned by `script_id` and records a terminal `"cancelled"`
     /// outcome without releasing the script's claim or touching any other holder's orders.
     pub(crate) fn cancel_script_order(
@@ -3251,6 +3516,8 @@ pub fn mission_to_active_goal(
         on_escape: None,
         check_in_every_s: None,
         stuck_after_check_ins: None,
+        switch_wait_s: None,
+        pending_switch: None,
         allow_attack_player: false,
         cancelling: false,
         was_home: false,
@@ -3303,6 +3570,7 @@ pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str) -> Option<ActiveGoal>
         on_escape: sm.mission.on_escape.clone(),
         check_in_every_s: sm.mission.check_in_every_s,
         stuck_after_check_ins: sm.mission.stuck_after_check_ins,
+        switch_wait_s: sm.mission.switch_wait_s,
         allow_attack_player,
         ..goal
     })
@@ -4974,6 +5242,8 @@ pub(crate) mod tests {
             on_escape: None,
             check_in_every_s: None,
             stuck_after_check_ins: None,
+            switch_wait_s: None,
+            pending_switch: None,
             allow_attack_player: false,
             cancelling: false,
             was_home: false,
@@ -8552,5 +8822,36 @@ pub(crate) mod tests {
             vec![json!(103)],
             "DeactivateLeap must respect Kept::online_leaps when a trim offlined cached 101"
         );
+    }
+
+    #[test]
+    fn pending_switch_stops_sequence_at_step_boundary_without_starting_next_step() {
+        let steps = crate::step::parse_mission_str(
+            r#"[
+                {"do": "wait", "seconds": 5, "reason": "hold", "until": "timer_elapsed"},
+                {"do": "flight", "to": "point", "point": [100000.0, 2000.0, 0.0]}
+            ]"#,
+        )
+        .unwrap();
+        let mut goal = mission_to_active_goal("seq-sw", 2, "sha", &steps).unwrap();
+        let mut world = hot_world();
+        world.now_ms = 1_000;
+        // Start WaitUntil (deadline = 6_000).
+        assert!(matches!(goal.tick(&world), GoalTick::Blocked(_)));
+        assert_eq!(goal.completed_steps_count(), 0);
+
+        // Request coordinator switch during step 0.
+        let mut state = ArbiterState::default();
+        state.goals.push(goal);
+        assert!(state
+            .request_switch_for_goal("seq-sw", Some("job-x".into()), None, 2_000)
+            .is_some());
+
+        // When WaitUntil finishes at t = 6_500, cursor advances to 1 and Sequence MUST block
+        // instead of proposing step 1 on the same tick.
+        world.now_ms = 6_500;
+        let tick = state.goals[0].tick(&world);
+        assert!(matches!(tick, GoalTick::Blocked(ref why) if why.contains("coordinator switch")), "{tick:?}");
+        assert_eq!(state.goals[0].completed_steps_count(), 1);
     }
 }

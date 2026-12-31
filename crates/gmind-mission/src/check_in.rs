@@ -210,35 +210,42 @@ impl CheckInRuntime {
     }
 
     /// Reaps any completed non-blocking check-in reply (no answer or error means carry on).
-    pub async fn reap_in_flight(&mut self, options: &RunOptions) {
-        if let Some((gid, handle)) = self.in_flight.take_if(|(_, h)| h.is_finished()) {
-            match handle.await {
-                Ok(Ok(Some(reply))) => {
-                    options.log_decision(
-                        "mission_check_in_reply",
-                        json!({"goal_id": gid, "answered": true, "reply": reply}),
-                    );
-                }
-                Ok(Ok(None)) => {
-                    options.log_decision(
-                        "mission_check_in_reply",
-                        json!({"goal_id": gid, "answered": false, "reply": null}),
-                    );
-                }
-                Ok(Err(err)) => {
-                    options.log_decision(
-                        "mission_check_in_reply",
-                        json!({"goal_id": gid, "answered": false, "error": format!("{err:#}")}),
-                    );
-                }
-                Err(err) => {
-                    options.log_decision(
-                        "mission_check_in_reply",
-                        json!({"goal_id": gid, "answered": false, "error": format!("join error: {err}")}),
-                    );
+    /// Returns `Some((goal_id, to_job, reason))` when the coordinator replied with `CheckInReply::Switch`.
+    pub async fn reap_in_flight(
+        &mut self,
+        options: &RunOptions,
+    ) -> Option<(String, Option<String>, Option<String>)> {
+        let (gid, handle) = self.in_flight.take_if(|(_, h)| h.is_finished())?;
+        match handle.await {
+            Ok(Ok(Some(reply))) => {
+                options.log_decision(
+                    "mission_check_in_reply",
+                    json!({"goal_id": gid, "answered": true, "reply": reply}),
+                );
+                if let CheckInReply::Switch { to_job, reason } = reply {
+                    return Some((gid, to_job, reason));
                 }
             }
+            Ok(Ok(None)) => {
+                options.log_decision(
+                    "mission_check_in_reply",
+                    json!({"goal_id": gid, "answered": false, "reply": null}),
+                );
+            }
+            Ok(Err(err)) => {
+                options.log_decision(
+                    "mission_check_in_reply",
+                    json!({"goal_id": gid, "answered": false, "error": format!("{err:#}")}),
+                );
+            }
+            Err(err) => {
+                options.log_decision(
+                    "mission_check_in_reply",
+                    json!({"goal_id": gid, "answered": false, "error": format!("join error: {err}")}),
+                );
+            }
         }
+        None
     }
 
     /// Evaluates due check-ins, logs each `mission_check_in`, dispatches non-blocking coordinator
@@ -331,7 +338,13 @@ struct GoalCheckInState {
 /// Standalone local `gmind run` scripts and stacked missions without explicit overrides stay free
 /// of any generic daemon stuck timer.
 pub fn is_coordinator_goal(goal: &ActiveGoal, has_responder: bool) -> bool {
-    if goal.cancelling {
+    if goal.cancelling
+        || goal.completed_steps_count() >= goal.steps().len()
+        || goal
+            .pending_switch
+            .as_ref()
+            .is_some_and(|sw| sw.stopped_at.is_some())
+    {
         return false;
     }
     if goal.check_in_every_s.is_some() || goal.stuck_after_check_ins.is_some() {
