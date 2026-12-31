@@ -110,7 +110,12 @@ impl SurvivabilityReport {
         self.findings.iter().find(|f| f.part == part)
     }
 
-    /// Returns true when the order may depart (overall is `Fine` or `Warn`).
+    /// Returns true when the order may depart (`overall` is `Fine` or `Warn`).
+    ///
+    /// For normal orders (`is_escaping == false`), any non-advisory `Unknown` finding makes
+    /// `overall` equal `Unknown`, holding departure. For escaping orders (`is_escaping == true`),
+    /// `Unknown` findings stay `Unknown` in `findings` while `overall` becomes `Warn` unless a
+    /// part explicitly returned `Refuse`, so missing destination data never traps an escaping ship.
     pub fn allows_departure(&self) -> bool {
         matches!(self.overall, CheckVerdict::Fine | CheckVerdict::Warn)
     }
@@ -506,83 +511,133 @@ fn mark_starts_cast(legs: &mut Vec<TripHeatLeg>, cursor_ext_k: Option<f64>) {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum RouteEvent {
+    Segment { sys_id: u64, from: Vec3, to: Vec3 },
+    Teleport { sys_id: u64, to: Vec3 },
+    LeaveSystem { dest_sys: Option<u64> },
+}
+
 /// Evaluates whether a circular threat at `(threat_sys, c_pos, threat_r)` blocks the route or is
-/// only behind the ship as it moves strictly away.
+/// only behind the ship as it leaves the threat's radius or system.
 ///
 /// Returns:
-/// - `None` when the route stays outside `threat_r`
-/// - `Some((true, min_d, end_d))` to **Refuse** (route enters, approaches closer, crosses, or stays
-///   inside `threat_r`)
-/// - `Some((false, start_d, end_d))` to **Warn** (ship starts inside `threat_r` and the route only
-///   moves strictly away from `c_pos`, or `is_escaping` without ever getting closer than start)
+/// - `None` when the route starts and stays outside `threat_r`
+/// - `Some((true, min_d, end_d))` to Refuse (route enters `threat_r`, stays inside `threat_r`,
+///   moves closer while still inside `threat_r`, or comes back into `threat_r` after leaving)
+/// - `Some((false, start_d, end_d))` to Warn (ship starts inside `threat_r`, exits `threat_r` or
+///   leaves `threat_sys` without moving closer while inside, and never re-enters `threat_r`;
+///   `end_d` is `f64::INFINITY` when the ship left `threat_sys`)
 fn assess_threat_along_route(
     threat_sys: Option<u64>,
     c_pos: Vec3,
     threat_r: f64,
     origin: Option<(u64, Vec3)>,
-    route_segments: &[(u64, Vec3, Vec3)],
-    route_points_after_origin: &[(u64, Vec3)],
-    is_escaping: bool,
+    route_events: &[RouteEvent],
 ) -> Option<(bool, f64, f64)> {
     let origin_dist = origin.and_then(|(orig_sys, orig_pos)| {
         threat_sys
             .is_none_or(|s| s == orig_sys)
             .then(|| norm(sub(c_pos, orig_pos)))
     });
-    let mut min_after_d = f64::INFINITY;
-    let mut moves_closer = false;
-    let mut end_dist: Option<f64> = None;
+    let starts_inside = origin_dist.is_some_and(|d| d <= threat_r);
 
-    for &(seg_sys, a, b) in route_segments {
-        if !threat_sys.is_none_or(|s| s == seg_sys) {
-            continue;
+    if !starts_inside {
+        let mut min_after_d = f64::INFINITY;
+        let mut last_d = f64::INFINITY;
+        for &ev in route_events {
+            match ev {
+                RouteEvent::Segment { sys_id, from, to }
+                    if threat_sys.is_none_or(|s| s == sys_id) =>
+                {
+                    let d_seg = point_to_segment_distance_m(c_pos, from, to);
+                    min_after_d = min_after_d.min(d_seg);
+                    last_d = norm(sub(c_pos, to));
+                }
+                RouteEvent::Teleport { sys_id, to }
+                    if threat_sys.is_none_or(|s| s == sys_id) =>
+                {
+                    let d_pt = norm(sub(c_pos, to));
+                    min_after_d = min_after_d.min(d_pt);
+                    last_d = d_pt;
+                }
+                _ => {}
+            }
         }
-        let d_seg = point_to_segment_distance_m(c_pos, a, b);
-        let d_a = norm(sub(c_pos, a));
-        let d_b = norm(sub(c_pos, b));
-        min_after_d = min_after_d.min(d_seg);
-        if d_seg + 1e-3 < d_a || d_b + 1e-3 < d_a {
-            moves_closer = true;
-        }
-        end_dist = Some(d_b);
-    }
-    for &(pt_sys, pt) in route_points_after_origin {
-        if !threat_sys.is_none_or(|s| s == pt_sys) {
-            continue;
-        }
-        let d_pt = norm(sub(c_pos, pt));
-        min_after_d = min_after_d.min(d_pt);
-        if let Some(orig_d) = origin_dist
-            && d_pt + 1e-3 < orig_d
-        {
-            moves_closer = true;
-        }
-        end_dist = Some(d_pt);
+        return (min_after_d <= threat_r).then_some((true, min_after_d, last_d));
     }
 
-    let overall_min = match origin_dist {
-        Some(od) => od.min(min_after_d),
-        None => min_after_d,
-    };
-    if overall_min > threat_r {
-        return None;
-    }
+    let start_d = origin_dist.expect("checked starts_inside");
+    let mut exited_radius = false;
+    let mut refused = false;
+    let mut min_d = start_d;
+    let mut last_d_in_radius = start_d;
+    let mut last_d: Option<f64> = None;
 
-    // If the ship starts inside the threat radius and the route moves strictly farther away
-    // without ever coming closer than the starting distance, allow departure with a Warn.
-    if let Some(start_d) = origin_dist
-        && start_d <= threat_r
-        && !moves_closer
-        && min_after_d + 1e-3 >= start_d
-    {
-        let moved_away = end_dist.is_some_and(|ed| ed > start_d + 1.0);
-        let left_system = route_points_after_origin.is_empty() && route_segments.is_empty();
-        if moved_away || (is_escaping && !left_system) {
-            return Some((false, start_d, end_dist.unwrap_or(start_d)));
+    for &ev in route_events {
+        match ev {
+            RouteEvent::Segment { sys_id, from, to } => {
+                if !threat_sys.is_none_or(|s| s == sys_id) {
+                    exited_radius = true;
+                    last_d = None;
+                    continue;
+                }
+                let d_seg = point_to_segment_distance_m(c_pos, from, to);
+                let d_a = norm(sub(c_pos, from));
+                let d_b = norm(sub(c_pos, to));
+                min_d = min_d.min(d_seg);
+                last_d = Some(d_b);
+                if exited_radius {
+                    if d_seg <= threat_r {
+                        refused = true;
+                    }
+                } else {
+                    if d_seg + 1e-3 < d_a || d_b + 1e-3 < d_a || d_seg + 1e-3 < start_d {
+                        refused = true;
+                    }
+                    if d_b > threat_r {
+                        exited_radius = true;
+                    } else {
+                        last_d_in_radius = d_b;
+                    }
+                }
+            }
+            RouteEvent::Teleport { sys_id, to } => {
+                if !threat_sys.is_none_or(|s| s == sys_id) {
+                    exited_radius = true;
+                    last_d = None;
+                    continue;
+                }
+                let d_pt = norm(sub(c_pos, to));
+                min_d = min_d.min(d_pt);
+                last_d = Some(d_pt);
+                if exited_radius {
+                    if d_pt <= threat_r {
+                        refused = true;
+                    }
+                } else if d_pt > threat_r {
+                    exited_radius = true;
+                } else {
+                    if d_pt + 1e-3 < last_d_in_radius || d_pt + 1e-3 < start_d {
+                        refused = true;
+                    }
+                    last_d_in_radius = d_pt;
+                }
+            }
+            RouteEvent::LeaveSystem { dest_sys } => {
+                if let (Some(ts), Some(ds)) = (threat_sys, dest_sys) {
+                    exited_radius = ds != ts;
+                    last_d = None;
+                }
+            }
         }
     }
 
-    Some((true, overall_min, end_dist.unwrap_or(overall_min)))
+    if !refused && exited_radius {
+        Some((false, start_d, last_d.unwrap_or(f64::INFINITY)))
+    } else {
+        Some((true, min_d, last_d.unwrap_or(start_d)))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -634,11 +689,11 @@ pub fn evaluate_order_survivability(input: &SurvivabilityInput<'_>) -> Survivabi
         || ship.heat_grace > 0.0;
     let per_cast_kg = input.per_cast_fuel_kg.max(0.0);
 
-    // Track route segments, visited systems, and every checkpoint (for enemies and way-out).
-    let mut route_segments: Vec<(u64, Vec3, Vec3)> = Vec::new();
-    let mut route_points_after_origin: Vec<(u64, Vec3)> = Vec::new();
+    // Track route events, visited systems, and every checkpoint (for enemies and way-out).
+    let mut route_events: Vec<RouteEvent> = Vec::new();
     let mut visited_systems: BTreeSet<u64> = BTreeSet::new();
     let mut way_out_points: Vec<CheckPoint> = Vec::new();
+    let mut has_overheating_intermediate_stop = false;
     let origin_sys_pos = input.current_system_id.zip(input.current_position);
     if let Some(sys) = input.current_system_id {
         visited_systems.insert(sys);
@@ -683,9 +738,11 @@ pub fn evaluate_order_survivability(input: &SurvivabilityInput<'_>) -> Survivabi
                 }
                 let dist_m = cursor_pos.map(|from| norm(sub(*point, from)));
                 if let (Some(sys), Some(from)) = (cursor_sys, cursor_pos) {
-                    route_segments.push((sys, from, *point));
-                    route_points_after_origin.push((sys, *point));
+                    route_events.push(RouteEvent::Segment { sys_id: sys, from, to: *point });
                 } else {
+                    if let Some(sys) = cursor_sys {
+                        route_events.push(RouteEvent::Teleport { sys_id: sys, to: *point });
+                    }
                     has_unlocated_route_leg = true;
                 }
                 let dest_shaded =
@@ -765,6 +822,12 @@ pub fn evaluate_order_survivability(input: &SurvivabilityInput<'_>) -> Survivabi
                 }
                 cursor_pos = Some(*point);
                 cursor_ext_k = dest_k.or(leg_ext_k);
+                if idx + 1 < input.steps.len()
+                    && cursor_ext_k
+                        .is_some_and(|k| k + ship.thermal.idle_offset_k >= ship.overheat_at_k)
+                {
+                    has_overheating_intermediate_stop = true;
+                }
                 if let Some(sys) = cursor_sys {
                     way_out_points.push(CheckPoint {
                         label: format!("{label} travel"),
@@ -788,9 +851,11 @@ pub fn evaluate_order_survivability(input: &SurvivabilityInput<'_>) -> Survivabi
                 }
                 let dist_m = cursor_pos.map(|from| norm(sub(*point, from)));
                 if let (Some(sys), Some(from)) = (cursor_sys, cursor_pos) {
-                    route_segments.push((sys, from, *point));
-                    route_points_after_origin.push((sys, *point));
+                    route_events.push(RouteEvent::Segment { sys_id: sys, from, to: *point });
                 } else {
+                    if let Some(sys) = cursor_sys {
+                        route_events.push(RouteEvent::Teleport { sys_id: sys, to: *point });
+                    }
                     has_unlocated_route_leg = true;
                 }
                 let dest_shaded =
@@ -826,6 +891,12 @@ pub fn evaluate_order_survivability(input: &SurvivabilityInput<'_>) -> Survivabi
                 }
                 cursor_pos = Some(*point);
                 cursor_ext_k = dest_k.or(leg_ext_k);
+                if idx + 1 < input.steps.len()
+                    && cursor_ext_k
+                        .is_some_and(|k| k + ship.thermal.idle_offset_k >= ship.overheat_at_k)
+                {
+                    has_overheating_intermediate_stop = true;
+                }
                 if let Some(sys) = cursor_sys {
                     way_out_points.push(CheckPoint {
                         label: format!("{label} route"),
@@ -850,7 +921,7 @@ pub fn evaluate_order_survivability(input: &SurvivabilityInput<'_>) -> Survivabi
                     continue;
                 }
                 if let Some(sys) = cursor_sys {
-                    route_points_after_origin.push((sys, *point));
+                    route_events.push(RouteEvent::Teleport { sys_id: sys, to: *point });
                 } else {
                     has_unlocated_route_leg = true;
                 }
@@ -879,6 +950,12 @@ pub fn evaluate_order_survivability(input: &SurvivabilityInput<'_>) -> Survivabi
                     cursor_ext_k = None;
                 }
                 cursor_pos = Some(*point);
+                if idx + 1 < input.steps.len()
+                    && cursor_ext_k
+                        .is_some_and(|k| k + ship.thermal.idle_offset_k >= ship.overheat_at_k)
+                {
+                    has_overheating_intermediate_stop = true;
+                }
                 if let Some(sys) = cursor_sys {
                     way_out_points.push(CheckPoint {
                         label: format!("{label} cast"),
@@ -905,7 +982,7 @@ pub fn evaluate_order_survivability(input: &SurvivabilityInput<'_>) -> Survivabi
                         continue;
                     }
                     if let Some(lm) = at.find_landmark(sys, gate_to, Some("gate")) {
-                        route_points_after_origin.push((sys, lm.position));
+                        route_events.push(RouteEvent::Teleport { sys_id: sys, to: lm.position });
                         cursor_pos = Some(lm.position);
                     } else {
                         has_unlocated_route_leg = true;
@@ -966,6 +1043,7 @@ pub fn evaluate_order_survivability(input: &SurvivabilityInput<'_>) -> Survivabi
                 if let Some(next) = next_sys {
                     visited_systems.insert(next);
                 }
+                route_events.push(RouteEvent::LeaveSystem { dest_sys: next_sys });
                 if let (Some(cur), Some(next), Some(at)) = (cursor_sys, next_sys, input.atlas) {
                     let back = at.system(cur).map(|s| s.system_name.as_str()).unwrap_or("");
                     match at.gate_landing_external_k(next, back, 0.0) {
@@ -1022,8 +1100,7 @@ pub fn evaluate_order_survivability(input: &SurvivabilityInput<'_>) -> Survivabi
                         cursor_ext_k,
                     );
                     if let (Some(s), Some(from)) = (cursor_sys, cursor_pos) {
-                        route_segments.push((s, from, shade_pt));
-                        route_points_after_origin.push((s, shade_pt));
+                        route_events.push(RouteEvent::Segment { sys_id: s, from, to: shade_pt });
                     }
                     if let Some(ext_k) = leg_ext_k {
                         let hot_on_engines = ext_k >= ship.overheat_at_k;
@@ -1096,7 +1173,7 @@ pub fn evaluate_order_survivability(input: &SurvivabilityInput<'_>) -> Survivabi
                     format!("{label}: go_home multi-hop thermal route requires live system/gate graph")
                 });
                 if let (Some(sys), Some(pt)) = (dest_sys, *point) {
-                    route_points_after_origin.push((sys, pt));
+                    route_events.push(RouteEvent::Teleport { sys_id: sys, to: pt });
                     if *shade || is_known_shade(input.atlas, sys, pt).is_some() {
                         cursor_ext_k = Some(SHADOW_TEMP_K);
                     } else if let Some(k) = input
@@ -1110,6 +1187,7 @@ pub fn evaluate_order_survivability(input: &SurvivabilityInput<'_>) -> Survivabi
                         });
                     }
                 } else {
+                    route_events.push(RouteEvent::LeaveSystem { dest_sys });
                     heat_unknown_reason.get_or_insert_with(|| {
                         format!("{label}: go_home dynamic route requires live system/gate graph")
                     });
@@ -1141,7 +1219,7 @@ pub fn evaluate_order_survivability(input: &SurvivabilityInput<'_>) -> Survivabi
                     visited_systems.insert(ds);
                 }
                 let dest_k = if let (Some(sys), Some(pt)) = (dest_sys, *point) {
-                    route_points_after_origin.push((sys, pt));
+                    route_events.push(RouteEvent::Teleport { sys_id: sys, to: pt });
                     if is_known_shade(input.atlas, sys, pt).is_some() {
                         Some(SHADOW_TEMP_K)
                     } else {
@@ -1150,6 +1228,7 @@ pub fn evaluate_order_survivability(input: &SurvivabilityInput<'_>) -> Survivabi
                             .and_then(|a| a.landing_external_k(sys, pt, 0.0).ok())
                     }
                 } else if let (Some(sys), Some(ls), Some(at)) = (dest_sys, *size_ls, input.atlas) {
+                    route_events.push(RouteEvent::LeaveSystem { dest_sys: Some(sys) });
                     has_unlocated_route_leg = true;
                     at.system(sys)
                         .and_then(|s| s.stars.first().copied())
@@ -1162,6 +1241,7 @@ pub fn evaluate_order_survivability(input: &SurvivabilityInput<'_>) -> Survivabi
                             .ok()
                         })
                 } else {
+                    route_events.push(RouteEvent::LeaveSystem { dest_sys });
                     has_unlocated_route_leg = true;
                     None
                 };
@@ -1188,6 +1268,12 @@ pub fn evaluate_order_survivability(input: &SurvivabilityInput<'_>) -> Survivabi
                     .is_some_and(|(s, pt)| is_known_shade(input.atlas, s, pt).is_some());
                 cursor_sys = dest_sys;
                 cursor_pos = *point;
+                if idx + 1 < input.steps.len()
+                    && cursor_ext_k
+                        .is_some_and(|k| k + ship.thermal.idle_offset_k >= ship.overheat_at_k)
+                {
+                    has_overheating_intermediate_stop = true;
+                }
                 if let (Some(sys), Some(pt)) = (cursor_sys, cursor_pos) {
                     way_out_points.push(CheckPoint {
                         label: format!("{label} laid_cast"),
@@ -1310,12 +1396,33 @@ pub fn evaluate_order_survivability(input: &SurvivabilityInput<'_>) -> Survivabi
             data_ts_ms: heat_ts,
         }
     } else if let Some(Ok(ref th)) = trip_eval {
-        let gets_cooler = is_hot_now
+        let staying_overheats = input
+            .current_external_k
+            .is_some_and(|cur| cur + ship.thermal.idle_offset_k >= ship.overheat_at_k);
+        let ends_strictly_cooler = cursor_ext_k
+            .is_some_and(|ek| ek < input.current_external_k.unwrap_or(f64::INFINITY));
+        let ends_below_overheat = cursor_ext_k
+            .is_some_and(|ek| ek + ship.thermal.idle_offset_k < ship.overheat_at_k);
+        let casts_can_start =
+            th.can_start_outbound_casts && th.landings.iter().all(|l| l.can_start_cast);
+        let shell_survives =
+            ship.shell_points + f64::from(th.predicted_shell_injuries) < ship.shell_points_cap;
+        let escaping_to_cooler = is_hot_now
             && input.is_escaping
-            && cursor_ext_k
-                .is_some_and(|ek| ek < input.current_external_k.unwrap_or(f64::INFINITY))
-            && th.landings.iter().all(|l| l.can_start_cast)
-            && th.peak_k < crit_ceiling_k;
+            && ends_strictly_cooler
+            && casts_can_start
+            && th.peak_k < crit_ceiling_k
+            && shell_survives;
+        let cooling_from_hot_sun = is_hot_now
+            && staying_overheats
+            && ends_strictly_cooler
+            && ends_below_overheat
+            && !has_overheating_intermediate_stop
+            && heat_unknown_reason.is_none()
+            && casts_can_start
+            && th.peak_k < crit_ceiling_k
+            && shell_survives;
+        let gets_cooler = escaping_to_cooler || cooling_from_hot_sun;
         if let Some(ref why) = th.refused
             && !gets_cooler
         {
@@ -1341,7 +1448,7 @@ pub fn evaluate_order_survivability(input: &SurvivabilityInput<'_>) -> Survivabi
                 data_ts_ms: heat_ts,
             }
         } else if let Some(unknown) = heat_unknown_reason.as_ref()
-            && !gets_cooler
+            && !escaping_to_cooler
         {
             PartFinding {
                 part: CheckPart::Heat,
@@ -1349,13 +1456,21 @@ pub fn evaluate_order_survivability(input: &SurvivabilityInput<'_>) -> Survivabi
                 reason: unknown.clone(),
                 data_ts_ms: heat_ts,
             }
-        } else if gets_cooler {
+        } else if gets_cooler
+            && (input.is_escaping || th.refused.is_some() || th.peak_grace > SAFE_PEAK_GRACE)
+        {
             PartFinding {
                 part: CheckPart::Heat,
                 verdict: CheckVerdict::Warn,
                 reason: format!(
-                    "escaping overheat to cooler space (peak {:.0} K, grace {:.2})",
-                    th.peak_k, th.peak_grace
+                    "{} to cooler space (peak {:.0} K, grace {:.2})",
+                    if input.is_escaping {
+                        "escaping overheat"
+                    } else {
+                        "leaving hot sunlight"
+                    },
+                    th.peak_k,
+                    th.peak_grace
                 ),
                 data_ts_ms: heat_ts,
             }
@@ -1572,9 +1687,7 @@ pub fn evaluate_order_survivability(input: &SurvivabilityInput<'_>) -> Survivabi
                     zone.position,
                     r,
                     origin_sys_pos,
-                    &route_segments,
-                    &route_points_after_origin,
-                    input.is_escaping,
+                    &route_events,
                 ) {
                     let ts = (zone.recorded_ms > 0)
                         .then_some(zone.recorded_ms)
@@ -1631,9 +1744,7 @@ pub fn evaluate_order_survivability(input: &SurvivabilityInput<'_>) -> Survivabi
                 c_pos,
                 threat_r,
                 origin_sys_pos,
-                &route_segments,
-                &route_points_after_origin,
-                input.is_escaping,
+                &route_events,
             ) {
                 if refuse {
                     if closest_refuse.is_none_or(|(_, best, _)| dist_m < best) {
@@ -1677,23 +1788,38 @@ pub fn evaluate_order_survivability(input: &SurvivabilityInput<'_>) -> Survivabi
             PartFinding {
                 part: CheckPart::Enemies,
                 verdict: CheckVerdict::Warn,
-                reason: format!(
-                    "departing past hostile \"{}\" {:.1} km from start (route moves away to {:.1} km)",
-                    hit.name,
-                    start_d / 1_000.0,
-                    end_d / 1_000.0
-                ),
+                reason: if end_d.is_finite() {
+                    format!(
+                        "departing past hostile \"{}\" {:.1} km from start (route moves away to {:.1} km)",
+                        hit.name,
+                        start_d / 1_000.0,
+                        end_d / 1_000.0
+                    )
+                } else {
+                    format!(
+                        "departing system past hostile \"{}\" {:.1} km from start",
+                        hit.name,
+                        start_d / 1_000.0
+                    )
+                },
                 data_ts_ms: hit.data_ts_ms.or(input.enemies_ts_ms),
             }
         } else if let Some((desc, start_d, end_d, ts)) = zone_warn {
             PartFinding {
                 part: CheckPart::Enemies,
                 verdict: CheckVerdict::Warn,
-                reason: format!(
-                    "departing recorded {desc} ({:.1} km from center, moving out to {:.1} km)",
-                    start_d / 1_000.0,
-                    end_d / 1_000.0
-                ),
+                reason: if end_d.is_finite() {
+                    format!(
+                        "departing recorded {desc} ({:.1} km from center, moving out to {:.1} km)",
+                        start_d / 1_000.0,
+                        end_d / 1_000.0
+                    )
+                } else {
+                    format!(
+                        "departing system from recorded {desc} ({:.1} km from center)",
+                        start_d / 1_000.0
+                    )
+                },
                 data_ts_ms: ts,
             }
         } else {
@@ -1929,9 +2055,10 @@ pub fn evaluate_order_survivability(input: &SurvivabilityInput<'_>) -> Survivabi
 
     let overall = if findings.iter().any(|f| f.verdict == CheckVerdict::Refuse) {
         CheckVerdict::Refuse
-    } else if findings
-        .iter()
-        .any(|f| f.part != CheckPart::EmergencyShell && f.verdict == CheckVerdict::Unknown)
+    } else if !input.is_escaping
+        && findings
+            .iter()
+            .any(|f| f.part != CheckPart::EmergencyShell && f.verdict == CheckVerdict::Unknown)
     {
         CheckVerdict::Unknown
     } else if findings
@@ -2543,5 +2670,295 @@ mod tests {
         kz_in.enemies = None;
         let kz_none_rep = evaluate_order_survivability(&kz_in);
         assert_eq!(kz_none_rep.finding(CheckPart::Enemies).unwrap().verdict, CheckVerdict::Refuse, "{kz_none_rep:?}");
+    }
+
+    #[test]
+    fn survivability_allows_hot_shade_system_exit_and_outside_radius_turns_while_refusing_reentry() {
+        fn probe_in<'a>(steps: &'a [OrderStep], atlas: &'a Atlas) -> SurvivabilityInput<'a> {
+            SurvivabilityInput {
+                steps,
+                ship: base_ship(60.0, 4, true),
+                leap_params: Some(base_leap(true)),
+                current_system_id: Some(42),
+                current_position: Some([1.0e10, 0.0, 0.0]),
+                current_external_k: Some(2.7),
+                ship_data_ts_ms: Some(1),
+                fuel_aboard_kg: Some(800.0),
+                fuel_reserve_kg: 50.0,
+                per_cast_fuel_kg: 170.0,
+                return_casts: Some(1),
+                atlas: Some(atlas),
+                atlas_ts_ms: Some(1),
+                collision: Some(clear_collision()),
+                enemies: Some(&[]),
+                enemies_ts_ms: Some(1),
+                emergency_shell: Some(EmergencyShellInput {
+                    has_emergency_shell_at_home: Some(true),
+                    data_ts_ms: Some(1),
+                }),
+                is_escaping: false,
+                way_out_shade_radius_m: DEFAULT_WAY_OUT_SHADE_RADIUS_M,
+            }
+        }
+
+        // Probe 1: hot ship (505 K, grace 0.5, 680 K sun) going to shade 3 km off without and
+        // with is_escaping must Warn and allow departure (staying in sun is worse).
+        let mut near_shade_atlas = Atlas::default();
+        {
+            let y = near_shade_atlas.system_mut(42);
+            y.system_name = "SYS-TEST".into();
+            y.stars = vec![[0.0; 3]];
+            y.frostline_m = Some(1.0e10 * (680.0_f64 / 150.0).powi(2));
+            y.record_verified_shade(AtlasShade {
+                point: [1.0e10, 3_000.0, 0.0],
+                occluder_ball_id: String::new(),
+                occluder_type_name: String::new(),
+                external_k: 2.7,
+                verified_ms: 1,
+                notes: String::new(),
+            });
+        }
+        let shade = steps_from_json(&[json!({"do": "shade"})]);
+        for esc in [false, true] {
+            let mut i = probe_in(&shade, &near_shade_atlas);
+            i.current_external_k = Some(680.0);
+            i.leap_params = Some(base_leap(false));
+            i.ship = base_ship(505.0, 0, true);
+            i.ship.heat_grace = 0.5;
+            i.is_escaping = esc;
+            let rep = evaluate_order_survivability(&i);
+            assert_eq!(rep.finding(CheckPart::Heat).unwrap().verdict, CheckVerdict::Warn, "esc={esc}: {rep:?}");
+            assert_eq!(rep.overall, CheckVerdict::Warn, "esc={esc}: {rep:?}");
+            assert!(rep.allows_departure(), "esc={esc}: {rep:?}");
+        }
+
+        // Negative for Probe 1: fatal 100 km crawl in 680 K sun to a shade still refuses, and a
+        // non-escaping order with a sunlit intermediate stop before shade still refuses.
+        let mut far_shade_atlas = Atlas::default();
+        {
+            let y = far_shade_atlas.system_mut(42);
+            y.system_name = "SYS-TEST".into();
+            y.stars = vec![[0.0; 3]];
+            y.frostline_m = Some(1.0e10 * (680.0_f64 / 150.0).powi(2));
+            y.record_verified_shade(AtlasShade {
+                point: [1.0e10, 100_000.0, 0.0],
+                occluder_ball_id: String::new(),
+                occluder_type_name: String::new(),
+                external_k: 2.7,
+                verified_ms: 1,
+                notes: String::new(),
+            });
+        }
+        let mut fatal_crawl = probe_in(&shade, &far_shade_atlas);
+        fatal_crawl.current_external_k = Some(680.0);
+        fatal_crawl.leap_params = Some(base_leap(false));
+        fatal_crawl.ship = base_ship(505.0, 0, true);
+        fatal_crawl.ship.heat_grace = 0.5;
+        let fatal_rep = evaluate_order_survivability(&fatal_crawl);
+        assert_eq!(fatal_rep.finding(CheckPart::Heat).unwrap().verdict, CheckVerdict::Refuse, "{fatal_rep:?}");
+        assert!(!fatal_rep.allows_departure(), "{fatal_rep:?}");
+
+        let detour_sun_then_shade = steps_from_json(&[
+            json!({"do": "route", "point": [1.0e10, 1_500.0, 1_500.0]}),
+            json!({"do": "route", "point": [1.0e10, 3_000.0, 0.0]}),
+        ]);
+        let mut detour_in = probe_in(&detour_sun_then_shade, &near_shade_atlas);
+        detour_in.current_external_k = Some(680.0);
+        detour_in.leap_params = Some(base_leap(false));
+        detour_in.ship = base_ship(505.0, 0, true);
+        detour_in.ship.heat_grace = 0.5;
+        let detour_rep = evaluate_order_survivability(&detour_in);
+        assert_eq!(detour_rep.finding(CheckPart::Heat).unwrap().verdict, CheckVerdict::Refuse, "{detour_rep:?}");
+        assert!(!detour_rep.allows_departure(), "{detour_rep:?}");
+
+        // Probes 2a, 2b, 2c: leaving the hostile's system via laid_cast (size_ls or known point),
+        // jump, or cast-to-gate + jump is allowed (Warn) instead of refused on Enemies.
+        let foe = [EnemyContactInput {
+            name: "Raider".into(),
+            system_id: Some(42),
+            position: Some([1.0e10, -10_000.0, 0.0]),
+            threat_radius_m: 30_000.0,
+            hostile: true,
+            data_ts_ms: Some(1),
+        }];
+        let mut two = sample_atlas();
+        {
+            let n = two.system_mut(43);
+            n.system_name = "SYS-NEXT".into();
+            n.stars = vec![[0.0; 3]];
+            n.frostline_m = Some(1.0e10 * (200.0_f64 / 150.0).powi(2));
+            n.record_verified_shade(AtlasShade {
+                point: [1.0e10, 20_000.0, 0.0],
+                occluder_ball_id: String::new(),
+                occluder_type_name: String::new(),
+                external_k: 2.7,
+                verified_ms: 1,
+                notes: "Next Shade".into(),
+            });
+        }
+        for (name, st_json) in [
+            ("2a laid_cast size_ls", vec![json!({"do": "laid_cast", "system": "SYS-NEXT", "size_ls": 30.0})]),
+            ("2b jump", vec![json!({"do": "jump", "gate_to": "SYS-NEXT"})]),
+            (
+                "2c cast gate + jump",
+                vec![
+                    json!({"do": "cast", "gate_to": "SYS-NEXT"}),
+                    json!({"do": "jump", "gate_to": "SYS-NEXT"}),
+                ],
+            ),
+        ] {
+            let st = steps_from_json(&st_json);
+            let mut i = probe_in(&st, &two);
+            i.enemies = Some(&foe);
+            i.is_escaping = true;
+            let rep = evaluate_order_survivability(&i);
+            assert_ne!(rep.finding(CheckPart::Enemies).unwrap().verdict, CheckVerdict::Refuse, "{name}: {rep:?}");
+            assert_eq!(rep.overall, CheckVerdict::Warn, "{name}: {rep:?}");
+            assert!(rep.allows_departure(), "{name}: {rep:?}");
+        }
+
+        // Without is_escaping, a located cast to another system beside a hostile warns and departs,
+        // while an unlocated size_ls cast is Unknown (not Refuse) and still held when not escaping.
+        let located_out = steps_from_json(&[json!({
+            "do": "laid_cast",
+            "system": "SYS-NEXT",
+            "point": [1.0e10, 20_000.0, 0.0]
+        })]);
+        let mut out_no_esc = probe_in(&located_out, &two);
+        out_no_esc.enemies = Some(&foe);
+        let out_rep = evaluate_order_survivability(&out_no_esc);
+        assert_eq!(out_rep.finding(CheckPart::Enemies).unwrap().verdict, CheckVerdict::Warn, "{out_rep:?}");
+        assert_eq!(out_rep.overall, CheckVerdict::Warn, "{out_rep:?}");
+        assert!(out_rep.allows_departure(), "{out_rep:?}");
+
+        let size_ls_out = steps_from_json(&[json!({
+            "do": "laid_cast",
+            "system": "SYS-NEXT",
+            "size_ls": 30.0
+        })]);
+        let mut size_no_esc = probe_in(&size_ls_out, &two);
+        size_no_esc.enemies = Some(&foe);
+        let size_rep = evaluate_order_survivability(&size_no_esc);
+        assert_ne!(size_rep.finding(CheckPart::Enemies).unwrap().verdict, CheckVerdict::Refuse, "{size_rep:?}");
+        assert_eq!(size_rep.overall, CheckVerdict::Unknown, "{size_rep:?}");
+        assert!(!size_rep.allows_departure(), "{size_rep:?}");
+
+        // Probe 3 & 3b: moving away from a hostile 10 km off to 110 km, then turning to 107 km
+        // (well outside 30 km threat radius) must Warn and depart.
+        let atlas = sample_atlas();
+        let legs2 = steps_from_json(&[
+            json!({"do": "travel", "point": [1.0e10, 100_000.0, 0.0]}),
+            json!({"do": "travel", "point": [1.0e10, 95_000.0, 20_000.0]}),
+        ]);
+        let mut c = probe_in(&legs2, &atlas);
+        c.enemies = Some(&foe);
+        c.ship.salves = 40;
+        let rep3 = evaluate_order_survivability(&c);
+        assert_eq!(rep3.finding(CheckPart::Enemies).unwrap().verdict, CheckVerdict::Warn, "{rep3:?}");
+        assert_eq!(rep3.overall, CheckVerdict::Warn, "{rep3:?}");
+        assert!(rep3.allows_departure(), "{rep3:?}");
+
+        let one = steps_from_json(&[json!({"do": "travel", "point": [1.0e10, 100_000.0, 0.0]})]);
+        let mut o = probe_in(&one, &atlas);
+        o.enemies = Some(&foe);
+        o.ship.salves = 40;
+        let rep3b = evaluate_order_survivability(&o);
+        assert_eq!(rep3b.finding(CheckPart::Enemies).unwrap().verdict, CheckVerdict::Warn, "{rep3b:?}");
+        assert!(rep3b.allows_departure(), "{rep3b:?}");
+
+        // Negative enemy cases that must stay refused:
+        // (a) staying inside the 30 km threat radius (moving from 10 km to 20 km and stopping)
+        let stay_in = steps_from_json(&[json!({"do": "travel", "point": [1.0e10, 10_000.0, 0.0]})]);
+        let mut stay_i = probe_in(&stay_in, &atlas);
+        stay_i.enemies = Some(&foe);
+        stay_i.ship.salves = 40;
+        assert_eq!(
+            evaluate_order_survivability(&stay_i).finding(CheckPart::Enemies).unwrap().verdict,
+            CheckVerdict::Refuse
+        );
+
+        // (b) stationary step inside the threat radius
+        let still_in = steps_from_json(&[json!({"do": "wait"})]);
+        let mut still_i = probe_in(&still_in, &atlas);
+        still_i.enemies = Some(&foe);
+        assert_eq!(
+            evaluate_order_survivability(&still_i).finding(CheckPart::Enemies).unwrap().verdict,
+            CheckVerdict::Refuse
+        );
+
+        // (c) leaving to 110 km and then coming back into the 30 km radius (to 20 km from hostile)
+        let come_back = steps_from_json(&[
+            json!({"do": "travel", "point": [1.0e10, 100_000.0, 0.0]}),
+            json!({"do": "travel", "point": [1.0e10, 10_000.0, 0.0]}),
+        ]);
+        let mut back_i = probe_in(&come_back, &atlas);
+        back_i.enemies = Some(&foe);
+        back_i.ship.salves = 40;
+        assert_eq!(
+            evaluate_order_survivability(&back_i).finding(CheckPart::Enemies).unwrap().verdict,
+            CheckVerdict::Refuse
+        );
+
+        // (d) moving closer while still inside the 30 km radius (10 km -> 18 km -> 12 km -> 110 km)
+        let dip_closer = steps_from_json(&[
+            json!({"do": "travel", "point": [1.0e10, 8_000.0, 0.0]}),
+            json!({"do": "travel", "point": [1.0e10, 2_000.0, 0.0]}),
+            json!({"do": "travel", "point": [1.0e10, 100_000.0, 0.0]}),
+        ]);
+        let mut dip_i = probe_in(&dip_closer, &atlas);
+        dip_i.enemies = Some(&foe);
+        dip_i.ship.salves = 40;
+        assert_eq!(
+            evaluate_order_survivability(&dip_i).finding(CheckPart::Enemies).unwrap().verdict,
+            CheckVerdict::Refuse
+        );
+
+        // (e) starting outside the 30 km radius and entering it
+        let enter_r = steps_from_json(&[json!({"do": "travel", "point": [1.0e10, 10_000.0, 0.0]})]);
+        let mut enter_i = probe_in(&enter_r, &atlas);
+        enter_i.current_position = Some([1.0e10, 100_000.0, 0.0]);
+        enter_i.enemies = Some(&foe);
+        enter_i.ship.salves = 40;
+        assert_eq!(
+            evaluate_order_survivability(&enter_i).finding(CheckPart::Enemies).unwrap().verdict,
+            CheckVerdict::Refuse
+        );
+
+        // Brief stationary prep before shade (e.g. shield + shade) still cools cleanly.
+        let shield_then_shade = steps_from_json(&[json!({"do": "shield"}), json!({"do": "shade"})]);
+        let mut ss_in = probe_in(&shield_then_shade, &near_shade_atlas);
+        ss_in.current_external_k = Some(680.0);
+        ss_in.leap_params = Some(base_leap(false));
+        ss_in.ship = base_ship(505.0, 0, true);
+        ss_in.ship.heat_grace = 0.5;
+        let ss_rep = evaluate_order_survivability(&ss_in);
+        assert_eq!(ss_rep.finding(CheckPart::Heat).unwrap().verdict, CheckVerdict::Warn, "{ss_rep:?}");
+        assert!(ss_rep.allows_departure(), "{ss_rep:?}");
+
+        // (f) leaving system 42 and casting back into system 42 inside the 30 km radius
+        let leave_and_reenter = steps_from_json(&[
+            json!({"do": "laid_cast", "system": "SYS-NEXT", "point": [1.0e10, 20_000.0, 0.0]}),
+            json!({"do": "laid_cast", "system": "SYS-TEST", "point": [1.0e10, 10_000.0, 0.0]}),
+        ]);
+        let mut lr_i = probe_in(&leave_and_reenter, &two);
+        lr_i.enemies = Some(&foe);
+        lr_i.is_escaping = true;
+        assert_eq!(
+            evaluate_order_survivability(&lr_i).finding(CheckPart::Enemies).unwrap().verdict,
+            CheckVerdict::Refuse
+        );
+
+        // (g) leaving system 42 and returning to system 42 via unlocated size_ls refuses
+        let leave_and_return_unloc = steps_from_json(&[
+            json!({"do": "laid_cast", "system": "SYS-NEXT", "size_ls": 30.0}),
+            json!({"do": "laid_cast", "system": "SYS-TEST", "size_ls": 30.0}),
+        ]);
+        let mut lru_i = probe_in(&leave_and_return_unloc, &two);
+        lru_i.enemies = Some(&foe);
+        lru_i.is_escaping = true;
+        assert_eq!(
+            evaluate_order_survivability(&lru_i).finding(CheckPart::Enemies).unwrap().verdict,
+            CheckVerdict::Refuse
+        );
     }
 }

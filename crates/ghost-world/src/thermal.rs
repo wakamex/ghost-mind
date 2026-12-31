@@ -967,6 +967,10 @@ pub struct LandingHeatReport {
     pub survives_failed_escape_cast: bool,
 }
 
+fn default_true_bool() -> bool {
+    true
+}
+
 /// Whole-trip thermal forecast produced by `trip_heat`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TripHeat {
@@ -987,6 +991,9 @@ pub struct TripHeat {
     pub refused: Option<String>,
     /// True when every landing survives a failed first escape cast followed by a second charge.
     pub survives_failed_escape_cast: bool,
+    /// True when every outbound `starts_cast` leg stays below the cast heat limit while charging.
+    #[serde(default = "default_true_bool")]
+    pub can_start_outbound_casts: bool,
 }
 
 /// Pure whole-trip thermal forecast shared by `gmind` and the fleet coordinator.
@@ -1178,6 +1185,7 @@ pub fn trip_heat(ship: &TripHeatShip, legs: &[TripHeatLeg]) -> Result<TripHeat, 
     let mut landings = Vec::new();
     let mut refused: Option<String> = None;
     let mut all_survive_failed_escape = true;
+    let mut all_outbound_casts_can_start = true;
     let mut all_legs_cool = !legs.is_empty();
     let mut shield_drop_pending = ship.shield_drop_s.max(0.0);
 
@@ -1257,11 +1265,14 @@ pub fn trip_heat(ship: &TripHeatShip, legs: &[TripHeatLeg]) -> Result<TripHeat, 
             let start_k = st.internal_k;
             let charge_s = ship.cast_charge_s.max(0.0);
             step_span(&mut st, charge_s, ext_k, ship.thermal.cast_offset_k, true);
-            if refused.is_none() && (start_k >= cast_limit_k || st.internal_k >= cast_limit_k) {
-                refused = Some(format!(
-                    "{label}: cast cannot start/charge at {start_k:.0}..{:.0} K internal (limit {cast_limit_k:.0} K at {ext_k:.0} K external)",
-                    st.internal_k
-                ));
+            if start_k >= cast_limit_k || st.internal_k >= cast_limit_k {
+                all_outbound_casts_can_start = false;
+                if refused.is_none() {
+                    refused = Some(format!(
+                        "{label}: cast cannot start/charge at {start_k:.0}..{:.0} K internal (limit {cast_limit_k:.0} K at {ext_k:.0} K external)",
+                        st.internal_k
+                    ));
+                }
             }
         }
     }
@@ -1308,6 +1319,7 @@ pub fn trip_heat(ship: &TripHeatShip, legs: &[TripHeatLeg]) -> Result<TripHeat, 
         landings,
         refused,
         survives_failed_escape_cast: all_survive_failed_escape,
+        can_start_outbound_casts: all_outbound_casts_can_start,
     })
 }
 
