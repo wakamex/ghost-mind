@@ -2763,6 +2763,263 @@ async fn script_see_sections_and_call_trip_detail_preserve_json_payload() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn script_see_recipes_merges_fitted_facilities_normalizes_slots_and_drives_make_script() {
+    use crate::script_ipc::{ClaimMode, ScriptResponse};
+
+    assert!(crate::script::SEE_TOPICS.contains(&"recipes"));
+
+    let (dir, config) = in_folder("see_recipes_script");
+    let mut game = LeapGame::new([0.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 0.0);
+
+    // 1. Ship fits two Emergency Printers (one offline, one online), one Printer, and one
+    //    Emergency Processor. `see("recipes")` must query each distinct facility type once
+    //    (preferring the online Emergency Printer), merge shared recipes' `facilities` and
+    //    `max_runs`, and normalize missing `traits`/`qualifying_types` to `[]` as in recipes.json.
+    game.mock.set_default(
+        "list_industry",
+        json!({
+            "modules": [
+                {"module_id": 101, "name": "Emergency Printer", "kind": "printer", "online": false, "job": null},
+                {"module_id": 102, "name": "Emergency Printer", "kind": "printer", "online": true, "job": null},
+                {"module_id": 201, "name": "Printer", "kind": "printer", "online": true, "job": null},
+                {"module_id": 301, "name": "Emergency Processor", "kind": "processor", "online": true, "job": null}
+            ]
+        }),
+    );
+    let r69_inputs = json!([
+        {
+            "index": 0,
+            "name": "Structural metal",
+            "per_run": 1348.77,
+            "per_run_m3": 0.17047,
+            "unit": "kg",
+            "type_id": null,
+            "traits": ["Structural"],
+            "qualifying_types": [
+                {"type_id": 96703, "type_name": "Copper"},
+                {"type_id": 96710, "type_name": "Nickel-iron"}
+            ]
+        },
+        {
+            "index": 1,
+            "name": "Reinforcement",
+            "per_run": 205.95,
+            "per_run_m3": 0.05682,
+            "unit": "kg",
+            "type_id": null,
+            "traits": ["Reinforcement"],
+            "qualifying_types": [
+                {"type_id": 96711, "type_name": "Olivine"},
+                {"type_id": 96713, "type_name": "Silica"}
+            ]
+        }
+    ]);
+    let reply_102 = json!({
+        "module_id": 102,
+        "recipes": [
+            {
+                "recipe_id": 69,
+                "name": "Structural Plate",
+                "kind": "print",
+                "max_runs": 500,
+                "run_seconds": 5.0,
+                "inputs_per_run": r69_inputs,
+                "outputs_per_run": [
+                    {"index": 0, "name": "Structural Plate", "per_run": 150.0, "unit": "units", "type_id": 98214}
+                ]
+            },
+            {
+                "recipe_id": 198,
+                "name": "Control Frame",
+                "kind": "print",
+                "max_runs": 100,
+                "run_seconds": 10.0,
+                "inputs_per_run": [
+                    {"index": 0, "name": "Logic Die", "per_run": 1.0, "unit": "units", "type_id": 98100}
+                ],
+                "outputs_per_run": [
+                    {"index": 0, "name": "Control Frame", "per_run": 3.0, "unit": "units", "type_id": 98101}
+                ]
+            }
+        ]
+    });
+    let reply_201 = json!({
+        "module_id": 201,
+        "recipes": [
+            {
+                "recipe_id": 69,
+                "name": "Structural Plate",
+                "kind": "print",
+                "max_runs": 1000,
+                "run_seconds": 5.0,
+                "inputs_per_run": r69_inputs,
+                "outputs_per_run": [
+                    {"index": 0, "name": "Structural Plate", "per_run": 150.0, "unit": "units", "type_id": 98214}
+                ]
+            }
+        ]
+    });
+    let reply_301 = json!({
+        "module_id": 301,
+        "recipes": [
+            {
+                "recipe_id": 12,
+                "name": "Inkstone",
+                "kind": "refine",
+                "max_runs": 25,
+                "run_seconds": 1.0,
+                "inputs_per_run": [
+                    {"index": 0, "name": "Inkstone", "per_run": 1.0, "unit": "units", "type_id": 97937}
+                ],
+                "outputs_per_run": [
+                    {"index": 0, "name": "Olivine", "per_run": 1346.0, "unit": "kg", "type_id": 96711}
+                ]
+            }
+        ]
+    });
+    // Queue two rounds of replies: round 1 for direct answer_script_see, round 2 for run_script.
+    for _ in 0..2 {
+        game.mock.push_reply("list_recipes", reply_102.clone());
+        game.mock.push_reply("list_recipes", reply_201.clone());
+        game.mock.push_reply("list_recipes", reply_301.clone());
+    }
+    game.mock.set_default(
+        "list_modules",
+        json!({
+            "modules": [
+                {"module_id": 102, "type_name": "Emergency Printer", "online": true},
+                {"module_id": 201, "type_name": "Printer", "online": true},
+                {"module_id": 301, "type_name": "Emergency Processor", "online": true}
+            ]
+        }),
+    );
+    game.mock.set_default(
+        "list_cargo",
+        json!({
+            "items": [
+                {"item_id": 1, "type_name": "Nickel-iron", "quantity": 5000.0, "volume": 0.63},
+                {"item_id": 2, "type_name": "Copper", "quantity": 100.0, "volume": 0.011},
+                {"item_id": 3, "type_name": "Olivine", "quantity": 1000.0, "volume": 0.30}
+            ],
+            "containers": [{"free": 50.0, "capacity": 100.0}]
+        }),
+    );
+
+    let overlay = LocalOverlay::default();
+    let mut session = begin(&mut game, &config, &overlay).await;
+    let tick = session.observe().await.unwrap().expect("tick");
+    let resp = session.answer_script_see("recipes", &tick.world).await;
+    let ScriptResponse::Seen { data } = resp else {
+        panic!("expected Seen for see(recipes), got {resp:?}");
+    };
+    let recs = data["recipes"].as_array().expect("recipes array");
+    assert_eq!(recs.len(), 3, "expected 3 merged recipes sorted by recipe_id: {data}");
+    assert_eq!(recs[0]["recipe_id"], 12);
+    assert_eq!(recs[0]["kind"], "refine");
+    assert_eq!(recs[0]["facilities"], json!(["Emergency Processor"]));
+    assert_eq!(recs[0]["inputs_per_run"][0]["traits"], json!([]));
+    assert_eq!(recs[0]["inputs_per_run"][0]["qualifying_types"], json!([]));
+
+    assert_eq!(recs[1]["recipe_id"], 69);
+    assert_eq!(recs[1]["kind"], "print");
+    assert_eq!(recs[1]["facilities"], json!(["Emergency Printer", "Printer"]));
+    assert_eq!(recs[1]["max_runs"], 1000);
+    assert_eq!(recs[1]["run_seconds"], 5.0);
+    assert_eq!(recs[1]["inputs_per_run"][0]["per_run_m3"], 0.17047);
+    assert_eq!(recs[1]["outputs_per_run"][0]["name"], "Structural Plate");
+
+    assert_eq!(recs[2]["recipe_id"], 198);
+    assert_eq!(recs[2]["facilities"], json!(["Emergency Printer"]));
+    assert_eq!(recs[2]["inputs_per_run"][0]["traits"], json!([]));
+    assert_eq!(recs[2]["inputs_per_run"][0]["qualifying_types"], json!([]));
+
+    let called_modules: Vec<u64> = game
+        .mock
+        .history()
+        .iter()
+        .filter(|c| c.command == "list_recipes")
+        .filter_map(|c| c.arguments["module_id"].as_u64())
+        .collect();
+    assert_eq!(
+        called_modules,
+        vec![102, 201, 301],
+        "must skip duplicate offline module 101 and query each distinct facility once"
+    );
+
+    // 2. End-to-end mission script reading `see("recipes")["recipes"]` with make.py's exact
+    //    slot/qualifying_types/traits/facilities lookup runs cleanly in `run_script`.
+    let make_probe_script = r#"
+book = see("recipes")["recipes"]
+hold = see("hold")
+fitted = [m["type_name"] for m in see("machines")["modules"]]
+
+def check_make(item, count):
+    known = [r for r in book if r["kind"] == "print" and r["outputs_per_run"][0]["name"] == item]
+    if not known:
+        stuck(f"no recipe for {item}")
+    recipe = known[0]
+    gives = recipe["outputs_per_run"][0]["per_run"]
+    runs = int(-(-count // gives))
+    for slot in recipe["inputs_per_run"]:
+        mats = [q["type_name"] for q in slot["qualifying_types"]] or [slot["name"]]
+        _ = [t for t in slot["traits"]]
+        assert len(mats) >= 1
+    machines = [kind for kind in recipe["facilities"] if kind in fitted]
+    assert len(machines) >= 1
+    return (recipe["recipe_id"], runs, machines[0], recipe["max_runs"], recipe["run_seconds"])
+
+r69 = check_make("Structural Plate", 300)
+r198 = check_make("Control Frame", 3)
+progress({"r69_runs": r69[1], "r69_max": r69[3], "r198_id": r198[0]})
+"#;
+    let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut transport = fast_transport(ipc, "make-recipes", ClaimMode::Normal, routine_rights());
+    let daemon_task = run_daemon_until(&mut game, &config, &overlay, stop_rx);
+    let script_task = async {
+        let rep = run_script(make_probe_script, &ScriptRunConfig::default(), &mut transport)
+            .await
+            .unwrap();
+        let _ = stop_tx.send(());
+        rep
+    };
+    let (_state, rep) = tokio::join!(daemon_task, script_task);
+    assert!(rep.completed, "script using see(recipes) must complete: {rep:?}");
+    let last = rep.progress.last().expect("progress recorded");
+    assert_eq!(last.get("r69_runs"), Some(&2.0));
+    assert_eq!(last.get("r69_max"), Some(&1000.0));
+    assert_eq!(last.get("r198_id"), Some(&198.0));
+
+    // 3. No fitted industrial modules -> empty `{"recipes": []}`; RPC error -> execution_error.
+    game.mock.set_default("list_industry", json!({"modules": []}));
+    {
+        let mut session2 = begin(&mut game, &config, &overlay).await;
+        let tick2 = session2.observe().await.unwrap().expect("tick2");
+        let empty_resp = session2.answer_script_see("recipes", &tick2.world).await;
+        assert_eq!(empty_resp, ScriptResponse::Seen { data: json!({"recipes": []}) });
+    }
+
+    game.mock.set_default(
+        "list_industry",
+        json!({"modules": [{"module_id": 401, "name": "Printer", "kind": "printer", "online": true}]}),
+    );
+    game.mock.push_error(
+        "list_recipes",
+        gmind_client::GameError::new(-32000, "game_error", "recipes unavailable"),
+    );
+    {
+        let mut session3 = begin(&mut game, &config, &overlay).await;
+        let tick3 = session3.observe().await.unwrap().expect("tick3");
+        let err_resp = session3.answer_script_see("recipes", &tick3.world).await;
+        assert!(
+            matches!(err_resp, ScriptResponse::Error { ref reason, .. } if reason == "execution_error"),
+            "expected execution_error when list_recipes fails, got {err_resp:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
 async fn session_fuel_gating_and_advisory_honor_mission_fuel_overrides() {
     use crate::script_ipc::{ClaimMode, OrderState, ScriptRequest, ScriptResponse};
 

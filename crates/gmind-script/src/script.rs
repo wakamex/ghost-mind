@@ -482,7 +482,7 @@ pub struct ScriptReport {
 }
 
 /// Valid argument names for `see(what)`.
-pub const SEE_TOPICS: &[&str] = &["ship", "hold", "surroundings", "machines", "sections"];
+pub const SEE_TOPICS: &[&str] = &["ship", "hold", "surroundings", "machines", "sections", "recipes"];
 
 fn valid_step_names() -> String {
     STEP_DOCS

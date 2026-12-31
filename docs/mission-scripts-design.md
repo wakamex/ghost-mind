@@ -43,7 +43,7 @@ One critical detail surfaced during implementation: Monty's `ResourceLimits::max
 A script receives four names plus step constructors derived directly from gmind's canonical `STEP_DOCS` table:
 
 - `fly(*steps)`: submits one or more typed steps to the daemon. The daemon checks the whole step list before step 1 (lint, avoid zones, requirements, rights, and fuel advisories) and executes it even if the script process dies mid-flight. `fly` returns a `Trip` with `state` (`done`, `failed`, or `refused`), `done`, `reason` (drawn from a single tested list of machine-comparable codes in `REASON_CODES`, including `nothing_to_harvest`, `hold_full`, `missing_materials`, `low_fuel`, `in_danger`, `ship_claimed`, `claim_lost`, `owner_stopped`, and `outcome_unknown`), `text`, `step`, and `detail`. Unknown step names or fields are refused with the valid options.
-- `see(what)`: read-only query of `ship`, `hold`, `surroundings`, or `machines`. `flight_step: true` in the answer for `ship`, and in the `start` record of the log, says that the ship takes the `flight` step.
+- `see(what)`: read-only query of `ship`, `hold`, `surroundings`, `machines`, `sections`, or `recipes`. `flight_step: true` in the answer for `ship`, and in the `start` record of the log, says that the ship takes the `flight` step. `recipes` queries `list_industry` and `list_recipes` on the ship's fitted facilities and returns `{"recipes": [...]}` with `facilities`, `inputs_per_run`, and `outputs_per_run` normalized.
 - `sleep(seconds)`: pauses execution without consuming compute budget while keeping the ship claim alive.
 - `args`: caller-supplied arguments, keeping pilot-specific coordinates and rules out of reusable scripts.
 

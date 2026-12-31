@@ -4515,6 +4515,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     text: format!("see(sections) failed: {err:#}"),
                 },
             },
+            "recipes" => self.collect_ship_recipes().await,
             other => ScriptResponse::Error {
                 reason: "invalid_step".to_owned(),
                 text: format!(
@@ -4522,6 +4523,209 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     crate::script::SEE_TOPICS.join(", ")
                 ),
             },
+        }
+    }
+
+    /// Queries `list_industry` and `list_recipes` for each distinct fitted industrial facility
+    /// and merges the results into `{"recipes": [...]}` matching the catalog shape used by
+    /// mission scripts (`recipe_id`, `name`, `kind`, `facilities`, `max_runs`, `run_seconds`,
+    /// `inputs_per_run`, `outputs_per_run`).
+    async fn collect_ship_recipes(&mut self) -> crate::script_ipc::ScriptResponse {
+        use crate::script_ipc::ScriptResponse;
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let industry = match self.client.call("list_industry", json!({})).await {
+            Ok(data) => data,
+            Err(err) => {
+                return ScriptResponse::Error {
+                    reason: "execution_error".to_owned(),
+                    text: format!("see(recipes) failed: list_industry: {err:#}"),
+                };
+            }
+        };
+
+        // Group fitted industrial modules by facility name, preferring online modules first so we
+        // query `list_recipes` once per distinct facility type and fall back to a sibling module
+        // only if the first call errors.
+        let mut facility_groups: Vec<(String, Vec<(u64, bool)>)> = Vec::new();
+        for module in industry["modules"].as_array().into_iter().flatten() {
+            let Some(module_id) = module["module_id"].as_u64() else {
+                continue;
+            };
+            let facility = module["name"]
+                .as_str()
+                .or_else(|| module["type_name"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("module:{module_id}"));
+            let online = module["online"].as_bool().unwrap_or(true);
+            if let Some((_, entries)) = facility_groups.iter_mut().find(|(name, _)| *name == facility)
+            {
+                if !entries.iter().any(|(id, _)| *id == module_id) {
+                    entries.push((module_id, online));
+                }
+            } else {
+                facility_groups.push((facility, vec![(module_id, online)]));
+            }
+        }
+
+        let mut merged: BTreeMap<u64, (serde_json::Map<String, Value>, BTreeSet<String>)> =
+            BTreeMap::new();
+
+        for (facility, mut candidates) in facility_groups {
+            candidates.sort_by_key(|(id, online)| (!*online, *id));
+            let mut listed = None;
+            let mut last_err = None;
+            for (module_id, _) in candidates {
+                match self
+                    .client
+                    .call("list_recipes", json!({"module_id": module_id}))
+                    .await
+                {
+                    Ok(data) => {
+                        listed = Some(data);
+                        break;
+                    }
+                    Err(err) => last_err = Some((module_id, err)),
+                }
+            }
+            let Some(listed) = listed else {
+                if let Some((module_id, err)) = last_err {
+                    return ScriptResponse::Error {
+                        reason: "execution_error".to_owned(),
+                        text: format!(
+                            "see(recipes) failed for {facility} ({module_id}): {err:#}"
+                        ),
+                    };
+                }
+                continue;
+            };
+
+            let facility_label = (!facility.starts_with("module:")).then_some(facility.as_str());
+            for row in listed["recipes"].as_array().into_iter().flatten() {
+                let Some(src) = row.as_object() else {
+                    continue;
+                };
+                let Some(recipe_id) = src.get("recipe_id").and_then(Value::as_u64) else {
+                    continue;
+                };
+
+                let mut normalized = src.clone();
+                normalized
+                    .entry("name".to_owned())
+                    .or_insert_with(|| Value::String(String::new()));
+                normalized
+                    .entry("kind".to_owned())
+                    .or_insert_with(|| Value::String(String::new()));
+                let new_max_runs = normalized
+                    .get("max_runs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1);
+                normalized.insert("max_runs".to_owned(), json!(new_max_runs));
+                let run_seconds = normalized
+                    .get("run_seconds")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                normalized.insert("run_seconds".to_owned(), json!(run_seconds));
+
+                let inputs: Vec<Value> = normalized
+                    .get("inputs_per_run")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .filter_map(|(idx, slot)| {
+                        let mut obj = slot.as_object()?.clone();
+                        obj.entry("index".to_owned()).or_insert_with(|| json!(idx));
+                        if !obj.contains_key("name") {
+                            let fallback = obj
+                                .get("type_name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            obj.insert("name".to_owned(), Value::String(fallback));
+                        }
+                        obj.entry("unit".to_owned())
+                            .or_insert_with(|| Value::String("units".to_owned()));
+                        obj.entry("type_id".to_owned()).or_insert(Value::Null);
+                        if !obj.get("traits").is_some_and(Value::is_array) {
+                            obj.insert("traits".to_owned(), json!([]));
+                        }
+                        if !obj.get("qualifying_types").is_some_and(Value::is_array) {
+                            obj.insert("qualifying_types".to_owned(), json!([]));
+                        }
+                        Some(Value::Object(obj))
+                    })
+                    .collect();
+                normalized.insert("inputs_per_run".to_owned(), Value::Array(inputs));
+
+                let outputs: Vec<Value> = normalized
+                    .get("outputs_per_run")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .filter_map(|(idx, slot)| {
+                        let mut obj = slot.as_object()?.clone();
+                        obj.entry("index".to_owned()).or_insert_with(|| json!(idx));
+                        if !obj.contains_key("name") {
+                            let fallback = obj
+                                .get("type_name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            obj.insert("name".to_owned(), Value::String(fallback));
+                        }
+                        obj.entry("unit".to_owned())
+                            .or_insert_with(|| Value::String("units".to_owned()));
+                        obj.entry("type_id".to_owned()).or_insert(Value::Null);
+                        Some(Value::Object(obj))
+                    })
+                    .collect();
+                normalized.insert("outputs_per_run".to_owned(), Value::Array(outputs));
+
+                let mut facilities = BTreeSet::new();
+                if let Some(existing_facs) = normalized.get("facilities").and_then(Value::as_array)
+                {
+                    for f in existing_facs {
+                        if let Some(s) = f.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            facilities.insert(s.to_owned());
+                        }
+                    }
+                }
+                if let Some(label) = facility_label {
+                    facilities.insert(label.to_owned());
+                }
+
+                if let Some((existing_obj, existing_facs)) = merged.get_mut(&recipe_id) {
+                    existing_facs.extend(facilities);
+                    let prev_max = existing_obj
+                        .get("max_runs")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1);
+                    if new_max_runs > prev_max {
+                        existing_obj.insert("max_runs".to_owned(), json!(new_max_runs));
+                    }
+                } else {
+                    merged.insert(recipe_id, (normalized, facilities));
+                }
+            }
+        }
+
+        let recipes: Vec<Value> = merged
+            .into_values()
+            .map(|(mut obj, facs)| {
+                obj.insert(
+                    "facilities".to_owned(),
+                    Value::Array(facs.into_iter().map(Value::String).collect()),
+                );
+                Value::Object(obj)
+            })
+            .collect();
+
+        ScriptResponse::Seen {
+            data: json!({"recipes": recipes}),
         }
     }
 
