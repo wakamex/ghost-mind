@@ -93,6 +93,8 @@ pub struct Outfit {
     pub gives_no_fuel: bool,
     /// Whether no module fits into the hold any more.
     pub hold_is_full: bool,
+    /// Whether the server refuses an install inside the ship, by how many were ordered before it.
+    pub refuses_install: fn(usize) -> bool,
     pub beacons: Vec<Vec3>,
     pub merged: Vec<&'static str>,
     pub looted: Vec<&'static str>,
@@ -108,6 +110,8 @@ pub struct Outfit {
     pub exterior_limit: usize,
     /// What the generator gives at a time, in MW. Nothing means that the ship's power is off.
     pub generator: fn(f64) -> f64,
+    /// How many installs inside the ship were ordered.
+    installs: usize,
     modules: Vec<Module>,
     hold: Vec<(u64, &'static str, u64, f64)>,
     last_id: u64,
@@ -123,6 +127,7 @@ impl Outfit {
             fuel_docks: Vec::new(),
             gives_no_fuel: false,
             hold_is_full: false,
+            refuses_install: |_| false,
             beacons: Vec::new(),
             merged: Vec::new(),
             looted: Vec::new(),
@@ -132,6 +137,7 @@ impl Outfit {
             refusal_by_id: std::collections::HashMap::new(),
             exterior_limit: 15,
             generator: |_| 1.85,
+            installs: 0,
             modules: Vec::new(),
             hold: Vec::new(),
             last_id: 1_000,
@@ -328,8 +334,13 @@ impl Outfit {
             "list_fit_spots" => {
                 json!({"spots": [{"section_id": 7, "level": 2, "rotation": 90, "x": 0, "y": -2}]})
             }
+            "install_module" if (self.refuses_install)(self.installs) => {
+                self.installs += 1;
+                return Some(Err(refused("The server did not take the change")));
+            }
             "install_module" => match self.take_out(&args["item_id"]) {
                 Ok((kind, _)) => {
+                    self.installs += 1;
                     self.fit(kind, "", now_s + 0.7, now_s + 0.7);
                     json!({"fitted": true})
                 }

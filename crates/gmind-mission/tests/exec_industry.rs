@@ -1023,6 +1023,23 @@ mod creche_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_leap_that_the_server_refuses_once_is_fitted_in_place_and_a_further_one_can_stay_in_the_hold() {
+        let steps = parse_mission_str(r#"[{"do": "creche_exit", "take_all": true}]"#).unwrap();
+        // The first install is refused once; or every one after the first.
+        for (refuses, fitted) in [((|n| n == 0) as fn(usize) -> bool, 2), (|n| n > 0, 1)] {
+            let mut game = wakes_up(vec![
+                assembly("keeper-1", "Keeper", BAY, vec![(LEAP, 1), (BOOSTER, 2)]),
+                assembly("keeper-2", "Keeper", [4_200.0, 0.0, 800.0], vec![(LEAP, 1), (BOOSTER, 2)]),
+            ]);
+            game.outfit.as_mut().unwrap().refuses_install = refuses;
+            let out = Box::pin(run_mission(&mut game, &steps, &options())).await.unwrap();
+            assert!(is_out(&game), "ended {:?}", game.ship.position);
+            assert_eq!(out.steps[0].detail["leaps"], fitted);
+            assert_eq!(working(&game).1, fitted);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn take_all_goes_on_past_three_assemblies_until_the_ship_is_full() {
         let ids = ["keeper-1", "keeper-2", "keeper-3", "keeper-4", "keeper-5", "keeper-6"];
         let steps = parse_mission_str(r#"[{"do": "creche_exit", "take_all": true}]"#).unwrap();

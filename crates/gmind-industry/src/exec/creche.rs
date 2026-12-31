@@ -12,7 +12,7 @@ use crate::exec::fit::{
     modules,
 };
 use crate::exec::nav::ensure_arrived;
-use crate::exec::pace::Patience;
+use crate::exec::pace::{Patience, wait_out};
 use crate::exec::route::{
     Flight, MISSED_M, derive_exit_point, fly_by, fly_near, fly_on, fly_planned, place_of,
     surroundings_enclosing,
@@ -56,6 +56,8 @@ pub const POINT_GAP_M: f64 = 100.0;
 const SAME_HULL_M: f64 = 5.0;
 /// No event tells of a module, of cargo or of a marker.
 const LOOK: Duration = Duration::from_secs(1);
+/// How often a module that the server refused is tried again in place.
+const INSTALL_RETRIES: usize = 2;
 
 /// What to do about something that the ship did not find.
 pub const BY_HAND: &str = "Get it by hand, from a merge with another Assembly or out of a Cargo Container, and fly this step \
@@ -1353,6 +1355,7 @@ async fn fit_leaps(
 ) -> Result<usize> {
     let count_leaps = |all: &[Value]| all.iter().filter(|module| module["type_name"] == LEAP).count();
     let mut fitted_count = count_leaps(&modules(client).await?);
+    let mut refused = 0;
     while take_all || fitted_count == 0 {
         let Some(item) = find_cargo_item(client, LEAP).await? else {
             if fitted_count == 0 {
@@ -1361,11 +1364,23 @@ async fn fit_leaps(
             break;
         };
         let before = modules(client).await?;
-        if fit_inside(client, &item).await?.is_none() {
-            if fitted_count == 0 {
-                bail!("there is no place for a Leap inside the ship");
+        match fit_inside(client, &item).await {
+            Ok(Some(_)) => refused = 0,
+            Ok(None) if fitted_count == 0 => bail!("there is no place for a Leap inside the ship"),
+            Ok(None) => break,
+            // The server can refuse an install that it takes a moment later.
+            Err(_) if refused < INSTALL_RETRIES => {
+                refused += 1;
+                ctx.look(client, "waiting to fit a Leap again").await?;
+                wait_out(client, LOOK).await;
+                continue;
             }
-            break;
+            Err(err) if fitted_count == 0 => return Err(err),
+            Err(err) => {
+                let line = "Another Leap does not go in, so it stays in cargo.";
+                note(ctx, "leap_cargo", json!({"reason": format!("{err:#}")}), line);
+                break;
+            }
         }
         let target = fitted_count + 1;
         let after = modules_when(client, 15, |all| count_leaps(all) >= target, ctx)
