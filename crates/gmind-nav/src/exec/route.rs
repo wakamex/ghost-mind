@@ -1118,17 +1118,21 @@ pub async fn collect_nearby_floating_balls(
     if !to_resolve.is_empty() {
         to_resolve.sort_by(|a, b| a.0.total_cmp(&b.0));
         to_resolve.truncate(MAX_FLOATING_BALLS);
-        for chunk in to_resolve.chunks(MAX_BATCH_CALLS) {
-            let asks: Vec<(&str, Value)> = chunk
-                .iter()
-                .map(|(_, bid, _, _)| ("get_direction", json!({"ball_id": bid})))
+        for chunk in to_resolve.chunks(MAX_BATCH_CALLS - 1) {
+            // A direction counts from where the ship is when the game answers. A ship under way is some metres past
+            // `from` by then, and a hull at rest would seem to drift.
+            let asks: Vec<(&str, Value)> = std::iter::once(("get_ship_state", json!({})))
+                .chain(chunk.iter().map(|(_, bid, _, _)| ("get_direction", json!({"ball_id": bid}))))
                 .collect();
             let Ok(replies) = client.call_batch(&asks).await else {
                 break;
             };
+            let mut replies = replies.into_iter();
+            let ship = replies.next().and_then(Result::ok);
+            let here = ship.and_then(|ship| parse_vec3(&ship["position"])).unwrap_or(from);
             for ((_, _, id, type_name), way) in chunk.iter().zip(replies) {
                 if let Ok(way) = way
-                    && let Some(body) = place_told(&way, from)
+                    && let Some(body) = place_told(&way, here)
                 {
                     let radius_m = body
                         .radius
@@ -3838,6 +3842,30 @@ mod tests {
             queries2().len() >= 2,
             "retreat back to shade must ask detour hook for planned way back"
         );
+    }
+
+    #[tokio::test]
+    async fn a_hull_at_rest_keeps_its_place_while_the_ship_flies() {
+        let hull = [0.0, 60.0, 5_000.0];
+        for flown_m in [0.0, 11.0, 300.0] {
+            // The ship was at the origin when it was last looked at, and has flown on until the game answers.
+            let ship = [0.0, 0.0, flown_m];
+            let line = sub(hull, ship);
+            let mut client = gmind_client::MockClient::new();
+            client.set_default("get_ship_state", json!({"position": ship}));
+            client.set_default("list_ships", json!({"ships": []}));
+            client.set_default(
+                "list_nearby",
+                json!({"objects": [{"ball_id": "7", "type_name": "Assembly", "distance": norm(line) - 50.0}]}),
+            );
+            let way = json!({"direction": normalize(line), "centre_distance": norm(line), "distance": norm(line) - 50.0});
+            client.set_default("get_direction", way);
+            let balls =
+                collect_nearby_floating_balls(&mut client, [0.0; 3], [0.0, 0.0, 6_000.0], None, None, None).await;
+            assert_eq!(balls.len(), 1);
+            let off_m = norm(sub(balls[0].center, hull));
+            assert!(off_m < 0.01, "after {flown_m} m of flight the hull is told {off_m} m off its place");
+        }
     }
 
     #[tokio::test(start_paused = true)]
