@@ -727,6 +727,18 @@ mod dock_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_docking_flies_also_after_a_failed_call_left_the_ship_in_docking_mode() {
+        let opts = RunOptions::default();
+        let mut game = ship_at_a_dock(200.0, quay(|pair| pair.is_none()));
+        game.call("dock", json!({"ball_id": "dock-1", "ship_port": [7, 0], "target_port": ["dock-1", 0]})).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(game.call("get_dock_status", json!({})).await.unwrap()["docking_mode"], true);
+        let mut ctx = ExecContext::new(0.0, &opts);
+        execute_dock(&mut game, &Target::ByBallId("dock-1".into()), false, true, false, &mut ctx).await.unwrap();
+        assert!(game.is_docked());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_docking_tries_other_ports_when_the_ship_hangs_in_front_of_one() {
         let opts = RunOptions::default();
         for (closes, asked) in [

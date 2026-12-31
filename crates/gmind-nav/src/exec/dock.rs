@@ -1324,6 +1324,11 @@ pub async fn execute_dock(
 ) -> Result<Value> {
     let resolved = resolve_target_settling(client, target, ctx).await?;
     let id = &resolved.ball_id;
+    // A `dock` call of a script or a pilot that failed leaves the ship in docking mode, in which it cannot fly.
+    let status = client.call("get_dock_status", json!({})).await?;
+    if status["docking_mode"] == true && status["docked"] != true {
+        client.call("cancel_docking", json!({})).await?;
+    }
     if resolved.distance_m > BESIDE_M {
         fly_object_guarded(client, id, BESIDE_M, ctx.baseline_hull_damage, ctx.options)
             .await
