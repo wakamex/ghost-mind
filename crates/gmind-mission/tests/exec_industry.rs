@@ -999,6 +999,176 @@ mod creche_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn way_go_on_plans_to_end_in_one_flight_and_falls_back_to_checkpoints() {
+        use std::sync::{Arc, Mutex};
+
+        let pts = [
+            there([0.0, 0.0, 800.0]),
+            there([800.0, 450.0, 800.0]),
+            there([1_600.0, 450.0, 800.0]),
+            there([2_500.0, 0.0, 800.0]),
+        ];
+        let ways = Ways { into: pts.to_vec(), ..Ways::default() };
+        let bypass_corner = there([1_250.0, 600.0, 800.0]);
+        let end = pts[3];
+
+        // `there([x, y, z])` maps to `[500_000 + z, x, y]`, so local x is index 1 and local y is index 2.
+        // Place a real solid wall across x = 1_200 for y < 250 so any straight flight from start to end hits it.
+        let hits_wall = |from: Vec3, to: Vec3| -> bool {
+            let from_local = sub(from, there([0.0; 3]));
+            let to_local = sub(to, there([0.0; 3]));
+            let crosses_x = (from_local[1] <= 1_200.0 && to_local[1] >= 1_200.0)
+                || (from_local[1] >= 1_200.0 && to_local[1] <= 1_200.0);
+            crosses_x && from_local[2].min(to_local[2]) < 250.0
+        };
+        assert!(
+            hits_wall(there([1_150.0, 0.0, 800.0]), there([1_250.0, 0.0, 800.0])),
+            "wall must block the straight line between start and end"
+        );
+
+        // 1. With a planner that finds a route around the wall to the end of the way:
+        //    one go_on flight, one planner query targeting pts[3], zero stops at pts[0..3],
+        //    zero wall hits, arrives at pts[3].
+        let mut game = wakes_up(vec![assembly("keeper", "Keeper", BAY, vec![])]);
+        game.ship.wall = hits_wall;
+        let queried: Arc<Mutex<Vec<Vec3>>> = Arc::new(Mutex::new(Vec::new()));
+        let q_clone = Arc::clone(&queried);
+        let hook = gmind_mission::WaypointDetourHook::in_process(move |q| {
+            q_clone.lock().unwrap().push(q.to);
+            Ok(gmind_mission::DetourReply::RockPath {
+                waypoints: vec![bypass_corner, end],
+                turn_radii_m: None,
+            })
+        });
+        let opts = RunOptions { detour_hook: Some(hook), ..options() };
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let mut way = Way::new(&ways.into, &ways);
+        let mut go_on_calls = 0usize;
+        while way.go_on(&mut game, &mut ctx).await.unwrap() {
+            go_on_calls += 1;
+        }
+        assert_eq!(go_on_calls, 1, "expected a single planned flight across the whole way");
+        let qs = queried.lock().unwrap().clone();
+        assert_eq!(qs.len(), 1, "expected exactly 1 planner query to the end: {qs:?}");
+        assert!(norm(sub(qs[0], end)) <= 1.0, "query targeted {:?} instead of end {:?}", qs[0], end);
+        assert_eq!(game.ship.flown_from.len(), 2, "expected only [bypass_corner, end] legs");
+        for mid in &pts[..3] {
+            assert!(
+                game.ship.flown_from.iter().all(|(_, start)| norm(sub(*start, *mid)) > 200.0),
+                "ship must not stop at intermediate checkpoint {mid:?}: {:?}",
+                game.ship.flown_from
+            );
+        }
+        assert!(norm(sub(game.ship.position, end)) <= 125.0, "ended at {:?}", game.ship.position);
+
+        // 2. When the planner returns Shut for the direct end query, Way::go_on falls back to
+        //    the known checkpoints and still reaches the end cleanly without touching a wall.
+        let mut fallback_game = wakes_up(vec![assembly("keeper", "Keeper", BAY, vec![])]);
+        fallback_game.ship.wall = hits_wall;
+        let fb_queried: Arc<Mutex<Vec<Vec3>>> = Arc::new(Mutex::new(Vec::new()));
+        let fb_clone = Arc::clone(&fb_queried);
+        let fb_hook = gmind_mission::WaypointDetourHook::in_process(move |q| {
+            fb_clone.lock().unwrap().push(q.to);
+            if norm(sub(q.to, end)) <= 1.0 && norm(sub(q.from, there([0.0; 3]))) < 200.0 {
+                Ok(gmind_mission::DetourReply::Shut { reason: Some("blocked".into()) })
+            } else {
+                Ok(gmind_mission::DetourReply::RockPath {
+                    waypoints: vec![q.to],
+                    turn_radii_m: None,
+                })
+            }
+        });
+        let fb_opts = RunOptions { detour_hook: Some(fb_hook), ..options() };
+        let mut fb_ctx = ExecContext::new(0.0, &fb_opts);
+        let mut fb_way = Way::new(&ways.into, &ways);
+        let mut fb_steps = 0usize;
+        while fb_way.go_on(&mut fallback_game, &mut fb_ctx).await.unwrap() {
+            fb_steps += 1;
+        }
+        assert_eq!(fb_steps, 4, "Shut direct plan must fall back to all 4 known checkpoints");
+        assert!(norm(sub(fallback_game.ship.position, end)) <= 125.0);
+
+        // 3. Without a planner (detour_hook: None), the known checkpoints are flown as before.
+        let mut plain_game = wakes_up(vec![assembly("keeper", "Keeper", BAY, vec![])]);
+        plain_game.ship.wall = hits_wall;
+        let plain_opts = options();
+        let mut plain_ctx = ExecContext::new(0.0, &plain_opts);
+        let mut plain_way = Way::new(&ways.into, &ways);
+        let mut plain_steps = 0usize;
+        while plain_way.go_on(&mut plain_game, &mut plain_ctx).await.unwrap() {
+            plain_steps += 1;
+        }
+        assert_eq!(plain_steps, 4, "without a planner all 4 checkpoints must be flown");
+        assert_eq!(plain_game.ship.flown_from.len(), 4);
+        assert!(norm(sub(plain_game.ship.position, end)) <= 125.0);
+
+        // 4. Mid-flight NoWay fallback: when direct planning moves the ship partway along the way
+        //    (past pts[2] to x = 2_000) and then fails with NoWay, Way::go_on recomputes its
+        //    fallback checkpoint from the ship's current position and continues forward to pts[3]
+        //    instead of backtracking to pts[0].
+        let straight_pts = [
+            there([0.0, 0.0, 800.0]),
+            there([800.0, 0.0, 800.0]),
+            there([1_600.0, 0.0, 800.0]),
+            there([2_500.0, 0.0, 800.0]),
+        ];
+        let straight_ways = Ways { into: straight_pts.to_vec(), ..Ways::default() };
+        let mid_end = straight_pts[3];
+        let mid_wall = |from: Vec3, to: Vec3| -> bool {
+            let from_local = sub(from, there([0.0; 3]));
+            let to_local = sub(to, there([0.0; 3]));
+            let crosses = (from_local[1] <= 2_050.0 && to_local[1] >= 2_050.0)
+                || (from_local[1] >= 2_050.0 && to_local[1] <= 2_050.0);
+            crosses && from_local[2].min(to_local[2]) < 200.0
+        };
+        let mut mid_game = wakes_up(vec![assembly("keeper", "Keeper", BAY, vec![])]);
+        mid_game.ship.wall = mid_wall;
+        let mid_calls: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+        let mid_calls_c = Arc::clone(&mid_calls);
+        let mid_queried: Arc<Mutex<Vec<Vec3>>> = Arc::new(Mutex::new(Vec::new()));
+        let mid_queried_c = Arc::clone(&mid_queried);
+        let mid_hook = gmind_mission::WaypointDetourHook::in_process(move |q| {
+            let mut n = mid_calls_c.lock().unwrap();
+            *n += 1;
+            mid_queried_c.lock().unwrap().push(q.to);
+            if *n == 1 {
+                // Direct plan takes the ship to x = 2_000, then into the wall at x = 2_050.
+                Ok(gmind_mission::DetourReply::RockPath {
+                    waypoints: vec![there([2_000.0, 0.0, 800.0]), mid_end],
+                    turn_radii_m: None,
+                })
+            } else if *n == 2 {
+                // Retry of the direct plan fails with Shut -> Flight::NoWay after moving to x = 2_000.
+                Ok(gmind_mission::DetourReply::Shut { reason: Some("blocked".into()) })
+            } else {
+                // Fallback checkpoint query routes cleanly around the wall at y = 400 before crossing x = 2_050.
+                Ok(gmind_mission::DetourReply::RockPath {
+                    waypoints: vec![
+                        there([1_900.0, 400.0, 800.0]),
+                        there([2_250.0, 400.0, 800.0]),
+                        q.to,
+                    ],
+                    turn_radii_m: None,
+                })
+            }
+        });
+        let mid_opts = RunOptions { detour_hook: Some(mid_hook), ..options() };
+        let mut mid_ctx = ExecContext::new(0.0, &mid_opts);
+        let mut mid_way = Way::new(&straight_ways.into, &straight_ways);
+        let mut mid_steps = 0usize;
+        while mid_way.go_on(&mut mid_game, &mut mid_ctx).await.unwrap() {
+            mid_steps += 1;
+        }
+        assert_eq!(mid_steps, 1, "mid-flight NoWay at x=2000 must continue straight to pts[3], not restart at pts[0]");
+        assert!(
+            mid_queried.lock().unwrap().iter().all(|q| norm(sub(*q, mid_end)) <= 1.0),
+            "fallback must target only pts[3], never earlier checkpoints: {:?}",
+            mid_queried.lock().unwrap()
+        );
+        assert!(norm(sub(mid_game.ship.position, mid_end)) <= 125.0);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn take_all_merges_every_reachable_assembly_loots_all_containers_and_fits_extra_drives() {
         let container = |id, at, cargo| Find { id, owner: "Unknown", place: there(at), cargo, outside: vec![] };
         let mut game = wakes_up(vec![

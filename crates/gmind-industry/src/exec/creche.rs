@@ -692,6 +692,8 @@ pub struct Way<'a> {
     is_flown: bool,
     gap_m: f64,
     next: Option<usize>,
+    /// Whether a single direct detour-hook plan to the final point has already been attempted.
+    direct_end_tried: bool,
 }
 
 impl<'a> Way<'a> {
@@ -700,21 +702,62 @@ impl<'a> Way<'a> {
     }
 
     fn with_gap(points: &'a [Vec3], ways: &Ways, gap_m: f64) -> Self {
-        Self { points, is_flown: ways.unknown.is_none(), gap_m, next: None }
+        Self {
+            points,
+            is_flown: ways.unknown.is_none(),
+            gap_m,
+            next: None,
+            direct_end_tried: false,
+        }
     }
 
-    /// Flies to the next point, and returns false when there is none. A ship that starts in the middle goes
-    /// to the end of the leg that it is on. When it is on none, it tries one point after the other, the
-    /// nearest first, because a deck can stand in between. When a detour hook is configured, it plans
-    /// through `fly_by` first instead of flying straight with `fly_on` into walls or pipes.
+    /// Checkpoint-by-checkpoint traversal when the caller already tried planning directly to the end.
+    fn by_points(points: &'a [Vec3], ways: &Ways, gap_m: f64) -> Self {
+        Self { direct_end_tried: true, ..Self::with_gap(points, ways, gap_m) }
+    }
+
+    /// Flies to the next point, and returns false when there is none. When a detour hook is
+    /// configured and more than one point remains, plans once directly to the end of the way so
+    /// the ship flies through in one continuous planned flight without stopping at intermediate
+    /// checkpoints, falling back to the known points only if the planner finds no way. Without a
+    /// detour hook, a ship that starts in the middle goes to the end of the leg that it is on, or
+    /// tries one known point after another, the nearest first.
     pub async fn go_on(&mut self, client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<bool> {
-        let tries = match self.next {
+        let mut tries = match self.next {
             Some(next) => (next..self.points.len()).take(1).collect(),
             None => self.starts(client).await?,
         };
-        let Some(&first) = tries.first() else {
+        let Some(mut first) = tries.first().copied() else {
             return Ok(false);
         };
+        let end_idx = self.points.len() - 1;
+        if ctx.options.detour_hook.is_some() && !self.direct_end_tried && first < end_idx {
+            self.direct_end_tried = true;
+            match fly_planned(client, self.points[end_idx], self.gap_m, ctx).await? {
+                Flight::Flown(_) => {
+                    self.next = Some(self.points.len());
+                    return Ok(true);
+                }
+                Flight::NoWay(why) => {
+                    // Recompute candidate checkpoints from the ship's current position:
+                    // NoWay can occur after the ship has already flown partway along the way.
+                    tries = self.starts(client).await?;
+                    let Some(&next_first) = tries.first() else {
+                        return Ok(false);
+                    };
+                    first = next_first;
+                    ctx.options.log_decision(
+                        "way_plan_fallback",
+                        json!({
+                            "reason": why,
+                            "end_index": end_idx,
+                            "fallback_index": first,
+                        }),
+                    );
+                }
+                Flight::Unplanned => {}
+            }
+        }
         let mut reached = None;
         if ctx.options.detour_hook.is_none() {
             for point in tries.into_iter().filter(|_| self.is_flown) {
@@ -1745,7 +1788,7 @@ pub async fn leave(
                             json!({"outcome": "no_way", "reason": &why}),
                             &format!("No planned route to the exit mouth ({why}); flying by the known points."),
                         );
-                        let mut way = Way::with_gap(interior, ways, gap_m);
+                        let mut way = Way::by_points(interior, ways, gap_m);
                         while way.go_on(client, ctx).await? {}
                     }
                     crate::exec::nav::travel_point_multihop(client, final_exit, gap_m, ctx).await?;
@@ -1818,7 +1861,7 @@ pub async fn leave(
         }
     }
     if ways.unknown.is_none() {
-        let mut way = Way::with_gap(&ways.out, ways, gap_m);
+        let mut way = Way::by_points(&ways.out, ways, gap_m);
         while way.go_on(client, ctx).await? {}
         return Ok(());
     }
