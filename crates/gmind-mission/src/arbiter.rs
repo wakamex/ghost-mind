@@ -2617,6 +2617,22 @@ pub(crate) fn current_in_flight_step_name(goal: &GoalKind) -> Option<String> {
     }
 }
 
+/// Deferred `goal_failed` for a script's most recent failed order, persisted in
+/// `daemon_state.json` across restarts until the script calls `stuck(...)` (merging into one
+/// message), issues a new `fly(...)` order (superseding), exits via `Release`, or loses/lapses its
+/// ship claim (flushing `goal_failed` once).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PendingScriptFailure {
+    pub goal_id: String,
+    pub reason: String,
+    pub error: String,
+    pub payload: Value,
+    #[serde(default)]
+    pub claim_epoch: u64,
+    #[serde(default)]
+    pub recorded_ms: u64,
+}
+
 /// Level-triggered durable daemon state (`daemon_state.json`).
 /// Persists ONLY what cannot be observed from live space: active goals, completed mission keys, and active printer
 /// bindings.
@@ -2667,6 +2683,10 @@ pub struct ArbiterState {
     /// Persisted terminal outcomes keyed by `order_id` so orders survive restarts and never fly twice.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub order_outcomes: BTreeMap<String, crate::script_ipc::OrderOutcome>,
+    /// Deferred `goal_failed` notices for scripts whose order failed, persisted so a killed script
+    /// or daemon restart still delivers one `goal_failed` once its claim lapses or passes on.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_script_failures: BTreeMap<String, PendingScriptFailure>,
     /// Tombstone set of `order_id`s whose full outcomes were pruned past `MAX_STORED_OUTCOMES`,
     /// distinguishing `order_pruned` (had it; do not resend) from `order_unknown` (never had it).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -2726,6 +2746,7 @@ impl Default for ArbiterState {
             claim_epoch: 0,
             evicted_scripts: BTreeSet::new(),
             order_outcomes: BTreeMap::new(),
+            pending_script_failures: BTreeMap::new(),
             pruned_order_ids: BTreeSet::new(),
             owner_held: false,
             owner_held_reason: None,
@@ -2917,6 +2938,46 @@ impl ArbiterState {
         self.script_claim
             .as_ref()
             .is_some_and(|c| !c.is_lapsed(now_ms(), crate::script_ipc::CLAIM_LAPSE_MS))
+    }
+
+    /// Drains any persisted `pending_script_failures` whose owning script has lost its ship claim
+    /// (evicted, owner-held, epoch changed, another script holds the claim) or lapsed past
+    /// `CLAIM_LAPSE_MS`.
+    pub(crate) fn drain_orphaned_script_failures(
+        &mut self,
+        current_ms: u64,
+    ) -> Vec<PendingScriptFailure> {
+        if self.pending_script_failures.is_empty() {
+            return Vec::new();
+        }
+        let lapsed_sids: Vec<String> = self
+            .pending_script_failures
+            .iter()
+            .filter_map(|(sid, pending)| {
+                let claim_still_live = match &self.script_claim {
+                    Some(c) if c.script_id == *sid => {
+                        !c.is_lapsed(current_ms, crate::script_ipc::CLAIM_LAPSE_MS)
+                    }
+                    Some(_) => false,
+                    None => {
+                        current_ms.saturating_sub(pending.recorded_ms)
+                            <= crate::script_ipc::CLAIM_LAPSE_MS
+                    }
+                };
+                let orphaned = self.evicted_scripts.contains(sid)
+                    || self.owner_held
+                    || self.claim_epoch != pending.claim_epoch
+                    || !claim_still_live;
+                orphaned.then(|| sid.clone())
+            })
+            .collect();
+        let mut drained = Vec::with_capacity(lapsed_sids.len());
+        for sid in lapsed_sids {
+            if let Some(pf) = self.pending_script_failures.remove(&sid) {
+                drained.push(pf);
+            }
+        }
+        drained
     }
 
     /// Evicts any currently held script claim (on owner takeover, `--stop`, or `--replace`),

@@ -1034,12 +1034,6 @@ struct Session<'a, G: GhostClient> {
     last_see_ship: Option<Value>,
     /// Timer 1 check-in runtime state (boxed to keep `Session` stack frames compact in debug builds).
     check_in: Box<crate::check_in::CheckInRuntime>,
-    /// Deferred `goal_failed` for a script's most recent failed order (`script_id -> (goal_id,
-    /// reason_code, error_text, payload)`). Held until the script either calls `stuck(...)`
-    /// (merging into one message carrying both the order reason code and the script's own reason),
-    /// exits via `Release` (emitting the deferred `goal_failed`), or issues a new `fly(...)` order
-    /// (recovering without a spurious failure notice).
-    pending_script_failure: HashMap<String, (String, String, String, Value)>,
     /// True after a disconnect/reconnect until the first live in-space `list_modules` poll checks
     /// and restores any pre-drop online modules that came back offline.
     rejoin_modules_pending: bool,
@@ -2172,7 +2166,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
             step_mismatch: StepMismatchTracker::default(),
             last_see_ship: None,
             check_in: Box::new(crate::check_in::CheckInRuntime::new()),
-            pending_script_failure: HashMap::new(),
             rejoin_modules_pending: rejoin_after_drop,
             rejoin_shield_pending: rejoin_after_drop,
             policy_cache: HashMap::new(),
@@ -2350,10 +2343,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 self.sync_auto_update_status();
                 self.write_status();
             }
+            self.flush_orphaned_script_failures();
             return Ok(None);
         };
         self.last_see_ship = Some(self.build_script_see_ship(&tick.world));
         gmind_spec::run_options::on_heap(|| self.service_script_ipc(&tick.world)).await;
+        self.flush_orphaned_script_failures();
         gmind_spec::run_options::on_heap(|| self.shield(&mut tick)).await;
         self.watch_dodge(&mut tick);
         gmind_spec::run_options::on_heap(|| self.free_ship_for_escape(&tick)).await;
@@ -2880,12 +2875,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
             }
             ScriptRequest::Release { script_id, claim_seq } => {
                 self.check_in.clear_script(&script_id, self.options.log.as_ref());
-                if let Some((goal_id, _, _, payload)) = self.pending_script_failure.remove(&script_id) {
-                    self.status.last_event = Some(format!("goal_failed: {goal_id}"));
-                    self.options.log_decision("goal_failed", payload.clone());
-                    self.tell_hooks("goal_failed", &payload);
-                }
                 let mut changed = false;
+                if let Some(pf) = self.state.pending_script_failures.remove(&script_id) {
+                    self.status.last_event = Some(format!("goal_failed: {}", pf.goal_id));
+                    self.options.log_decision("goal_failed", pf.payload.clone());
+                    self.tell_hooks("goal_failed", &pf.payload);
+                    changed = true;
+                }
                 if let Some(claim) = &self.state.script_claim
                     && claim.script_id == script_id
                     && claim_seq.is_none_or(|seq| seq == claim.claim_seq)
@@ -3030,7 +3026,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.orphan_cast_from_cancel = true;
         }
         if let Some(sid) = goal.script_id.as_deref() {
-            self.pending_script_failure.remove(sid);
+            self.state.pending_script_failures.remove(sid);
             self.check_in.script_progress_left.remove(sid);
             if !goal.background {
                 self.state.refresh_script_claim_after_order(sid);
@@ -3089,6 +3085,22 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 Box::pin(self.end_goal_as_stuck(&gid, &why, &tick.world)).await;
             }
         }
+    }
+
+    /// Emits `goal_failed` once for any deferred script order failure whose script has lost its
+    /// claim (evicted, owner takeover, replaced, or lapsed past `CLAIM_LAPSE_MS`), persisting the
+    /// cleared state so daemon restarts never drop or duplicate the notice.
+    fn flush_orphaned_script_failures(&mut self) {
+        let drained = self.state.drain_orphaned_script_failures(now_ms());
+        if drained.is_empty() {
+            return;
+        }
+        for pf in drained {
+            self.status.last_event = Some(format!("goal_failed: {}", pf.goal_id));
+            self.options.log_decision("goal_failed", pf.payload.clone());
+            self.tell_hooks("goal_failed", &pf.payload);
+        }
+        self.save();
     }
 
     /// Drops an in-flight `under_way` task if its goal was removed from `self.state.goals`
@@ -3217,14 +3229,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 // Emit exactly one failure message with the script's own reason for the dispatcher.
                 // If an order of this script just failed before stuck() ran, merge its reason code
                 // into this single message instead of emitting two goal_failed notices.
-                let prior = self.pending_script_failure.remove(&script_id);
+                let prior = self.state.pending_script_failures.remove(&script_id);
                 let final_goal_id = prior
                     .as_ref()
-                    .map(|(gid, _, _, _)| gid.clone())
+                    .map(|pf| pf.goal_id.clone())
                     .unwrap_or(stuck_goal_id);
                 let final_reason = prior
                     .as_ref()
-                    .map(|(_, code, _, _)| code.clone())
+                    .map(|pf| pf.reason.clone())
                     .filter(|code| !code.is_empty() && code != "execution_error")
                     .unwrap_or_else(|| "stuck".to_owned());
                 let mut payload = json!({
@@ -3235,9 +3247,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     "stuck": true,
                     "safe_action": safe_action,
                 });
-                if let Some((_, order_reason, order_error, _)) = prior {
-                    payload["order_reason"] = json!(order_reason);
-                    payload["order_error"] = json!(order_error);
+                if let Some(pf) = prior {
+                    payload["order_reason"] = json!(pf.reason);
+                    payload["order_error"] = json!(pf.error);
                 }
                 self.status.last_event = Some(format!("goal_failed: {final_goal_id}"));
                 self.options.log_decision("goal_failed", payload.clone());
@@ -3277,16 +3289,18 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     log.write("operation", "wait_exited", exit);
                 }
                 let evicted_pending: Vec<_> = self
-                    .pending_script_failure
+                    .state
+                    .pending_script_failures
                     .keys()
                     .filter(|sid| sid.starts_with(&prefix))
                     .cloned()
                     .collect();
                 for sid in evicted_pending {
-                    if let Some((goal_id, _, _, payload)) = self.pending_script_failure.remove(&sid) {
-                        self.status.last_event = Some(format!("goal_failed: {goal_id}"));
-                        self.options.log_decision("goal_failed", payload.clone());
-                        self.tell_hooks("goal_failed", &payload);
+                    if let Some(pf) = self.state.pending_script_failures.remove(&sid) {
+                        self.status.last_event = Some(format!("goal_failed: {}", pf.goal_id));
+                        self.options.log_decision("goal_failed", pf.payload.clone());
+                        self.tell_hooks("goal_failed", &pf.payload);
+                        changed = true;
                     }
                 }
                 let mut evicted_goals = Vec::new();
@@ -3465,8 +3479,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 allow_rights,
                 mode,
             } => {
-                // Starting a new order supersedes any prior failed order of this script.
-                self.pending_script_failure.remove(&script_id);
                 if let Some(prev) =
                     self.check_in.active_script_sleep.take_if(|cur| cur.script_id == script_id)
                     && let Some(log) = &self.options.log
@@ -3872,6 +3884,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 if self.options.log.is_some() {
                     goal.execution_id = Some(crate::telemetry::unique_id());
                 }
+                // An accepted new order supersedes any prior deferred failure of this script.
+                self.state.pending_script_failures.remove(&script_id);
                 self.state.goals.push(goal);
                 self.state.goals.sort_by_key(|g| g.priority);
 
@@ -7827,8 +7841,17 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 }
                 self.state.remember_failed(goal, &why);
                 if let Some(sid) = goal_script_id {
-                    self.pending_script_failure
-                        .insert(sid, (goal_id_str, reason_code, why.clone(), payload));
+                    self.state.pending_script_failures.insert(
+                        sid,
+                        crate::arbiter::PendingScriptFailure {
+                            goal_id: goal_id_str,
+                            reason: reason_code,
+                            error: why.clone(),
+                            payload,
+                            claim_epoch: self.state.claim_epoch,
+                            recorded_ms: now_ms(),
+                        },
+                    );
                 } else {
                     self.options.log_decision("goal_failed", payload.clone());
                     self.tell_hooks("goal_failed", &payload);
@@ -11954,15 +11977,18 @@ impl<'a, G: GhostClient> Session<'a, G> {
             if what == "goal_failed"
                 && let Some(sid) = dropped_script_id
             {
-                self.pending_script_failure.insert(
+                self.state.pending_script_failures.insert(
                     sid,
-                    (
-                        goal_id.to_owned(),
-                        reason_code.to_owned(),
-                        error.to_owned(),
-                        payload.clone(),
-                    ),
+                    crate::arbiter::PendingScriptFailure {
+                        goal_id: goal_id.to_owned(),
+                        reason: reason_code.to_owned(),
+                        error: error.to_owned(),
+                        payload: payload.clone(),
+                        claim_epoch: self.state.claim_epoch,
+                        recorded_ms: now_ms(),
+                    },
                 );
+                self.save();
             } else {
                 self.options.log_decision(what, payload.clone());
                 self.tell_hooks(what, &payload);

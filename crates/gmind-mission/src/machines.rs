@@ -430,6 +430,8 @@ pub(crate) fn accept_script_fly_state(
     if options.log.is_some() {
         goal.execution_id = Some(crate::telemetry::unique_id());
     }
+    // An accepted new order supersedes any prior deferred failure of this script.
+    state.pending_script_failures.remove(&script_id);
     state.goals.push(goal);
     state.goals.sort_by_key(|g| g.priority);
 
@@ -560,6 +562,10 @@ pub(crate) fn service_beside_script_ipc(
             ScriptRequest::Release { script_id, claim_seq } => {
                 if let Some(ci) = check_in.as_deref_mut() {
                     ci.clear_script(&script_id, eff_opts.log.as_ref());
+                }
+                if let Some(pf) = state.pending_script_failures.remove(&script_id) {
+                    eff_opts.log_decision("goal_failed", pf.payload);
+                    dirty = true;
                 }
                 if let Some(claim) = &state.script_claim
                     && claim.script_id == script_id
@@ -730,6 +736,18 @@ pub(crate) fn service_beside_script_ipc(
             ScriptRequest::EvictPrefix { prefix, reason, text } => {
                 if let Some(ci) = check_in.as_deref_mut() {
                     ci.clear_script_prefix(&prefix, eff_opts.log.as_ref());
+                }
+                let evicted_pending: Vec<String> = state
+                    .pending_script_failures
+                    .keys()
+                    .filter(|sid| sid.starts_with(&prefix))
+                    .cloned()
+                    .collect();
+                for sid in evicted_pending {
+                    if let Some(pf) = state.pending_script_failures.remove(&sid) {
+                        eff_opts.log_decision("goal_failed", pf.payload);
+                        dirty = true;
+                    }
                 }
                 if state
                     .script_claim
@@ -929,6 +947,16 @@ pub(crate) fn service_dead_ship_script_ipc(
                 }
             }
             ScriptRequest::EvictPrefix { prefix, reason, text } => {
+                let evicted_pending: Vec<String> = state
+                    .pending_script_failures
+                    .keys()
+                    .filter(|sid| sid.starts_with(&prefix))
+                    .cloned()
+                    .collect();
+                for sid in evicted_pending {
+                    crate::script_ipc::remember_evicted(&mut state.evicted_scripts, sid);
+                    dirty = true;
+                }
                 if state
                     .script_claim
                     .as_ref()

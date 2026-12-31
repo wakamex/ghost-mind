@@ -5245,3 +5245,490 @@ async fn coordinator_check_in_aborts_stalled_delegated_travel_inside_beside_and_
     assert_eq!(failed_msgs[0]["payload"]["stuck"], json!(true));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(start_paused = true)]
+async fn killed_script_after_failed_order_emits_goal_failed_on_lapse_takeover_and_daemon_restart() {
+    let here = [100_000.0, 0.0, 0.0];
+    let target = [100_000.0, 2_000.0, 0.0];
+    let overlay = LocalOverlay::default();
+
+    let failing_fly = |sid: &str, oid: &str| ScriptRequest::Fly {
+        script_id: sid.to_owned(),
+        claim_seq: None,
+        order_id: oid.to_owned(),
+        steps: parse_mission_str(r#"[{"do": "travel", "point": [500000000.0, 0.0, 0.0]}]"#)
+            .unwrap(),
+        requires: Default::default(),
+        when_attacked: None,
+        max_death_chance: None,
+        avoid_zones: vec![],
+        override_escape: false,
+        fuel_reserve_kg: None,
+        return_casts: None,
+        max_shell_injuries: None,
+        on_stranger: None,
+        on_escape: None,
+        check_in_every_s: None,
+        stuck_after_check_ins: None,
+        allow_rights: routine_rights(),
+        mode: ClaimMode::Normal,
+    };
+
+    let read_goal_failed = |path: &std::path::Path| -> Vec<Value> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|r| r["kind"] == "decision" && r["name"] == "goal_failed")
+            .collect()
+    };
+
+    // Case A: Script's order fails, script dies before calling stuck()/Release/fly() ->
+    // daemon emits exactly 1 goal_failed once its claim lapses past CLAIM_LAPSE_MS.
+    {
+        let (dir, config) = in_folder("killed_script_lapse");
+        let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+        let log_path = dir.join("ship.ndjson");
+        let mut game = LeapGame::new(here, target, 40.0);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let log_sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+        let daemon_log = log_sink.clone();
+        let daemon = async {
+            let mut options = RunOptions::by(overlay.clone());
+            options.log = Some(daemon_log);
+            let signals = Arc::clone(&game.signals);
+            let stack = StackWatch::new(config.stack_file.clone());
+            let mut session = Session::begin(
+                &mut game,
+                Some(&config),
+                stack,
+                &options,
+                0,
+                signals,
+                LeaseHeartbeat::new(),
+            )
+            .await;
+            tokio::select! {
+                _ = session.run() => {}
+                _ = stop_rx => {}
+            }
+            session.state.save().unwrap();
+            session.state
+        };
+        let script_side = async {
+            let resp = ipc
+                .round_trip("a-fly", failing_fly("scr-dead-lapse", "ord-dead-lapse"), Duration::from_secs(10))
+                .await
+                .unwrap();
+            assert!(matches!(resp, ScriptResponse::Accepted { .. }), "{resp:?}");
+            // Wait until the order records its terminal Failed outcome (script then dies silently).
+            let mut poll_i = 0u64;
+            loop {
+                poll_i += 1;
+                let poll = ScriptRequest::Poll {
+                    script_id: "scr-dead-lapse".into(),
+                    claim_seq: None,
+                    order_id: "ord-dead-lapse".into(),
+                };
+                if let ScriptResponse::Outcome { outcome, .. } = ipc
+                    .round_trip(&format!("a-poll-{poll_i}"), poll, Duration::from_secs(5))
+                    .await
+                    .unwrap()
+                {
+                    assert!(!outcome.done);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            // Script dies without calling stuck() or Release. Before CLAIM_LAPSE_MS, still deferred.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            log_sink.flush();
+            assert_eq!(
+                read_goal_failed(&log_path).len(),
+                0,
+                "goal_failed must stay deferred while claim is still live"
+            );
+            // Advance past CLAIM_LAPSE_MS -> daemon flushes exactly 1 goal_failed.
+            tokio::time::sleep(Duration::from_millis(CLAIM_LAPSE_MS + 10_000)).await;
+            let _ = stop_tx.send(());
+        };
+        let (state, ()) = tokio::join!(daemon, script_side);
+        log_sink.flush();
+        let failed = read_goal_failed(&log_path);
+        assert_eq!(failed.len(), 1, "expected 1 goal_failed on claim lapse: {failed:?}");
+        assert_eq!(failed[0]["payload"]["reason"], json!("way_blocked"));
+        assert!(state.pending_script_failures.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Case B: Script A's order fails and A dies; Script B takes the ship with --replace before
+    // lapse -> daemon immediately flushes exactly 1 goal_failed for A.
+    {
+        let (dir, config) = in_folder("killed_script_takeover");
+        let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+        let log_path = dir.join("ship.ndjson");
+        let mut game = LeapGame::new(here, target, 40.0);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let log_sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+        let daemon_log = log_sink.clone();
+        let daemon = async {
+            let mut options = RunOptions::by(overlay.clone());
+            options.log = Some(daemon_log);
+            let signals = Arc::clone(&game.signals);
+            let stack = StackWatch::new(config.stack_file.clone());
+            let mut session = Session::begin(
+                &mut game,
+                Some(&config),
+                stack,
+                &options,
+                0,
+                signals,
+                LeaseHeartbeat::new(),
+            )
+            .await;
+            tokio::select! {
+                _ = session.run() => {}
+                _ = stop_rx => {}
+            }
+            session.state.save().unwrap();
+            session.state
+        };
+        let script_side = async {
+            let resp = ipc
+                .round_trip("b-fly-a", failing_fly("scr-dead-a", "ord-dead-a"), Duration::from_secs(10))
+                .await
+                .unwrap();
+            assert!(matches!(resp, ScriptResponse::Accepted { .. }), "{resp:?}");
+            let mut poll_i = 0u64;
+            loop {
+                poll_i += 1;
+                let poll = ScriptRequest::Poll {
+                    script_id: "scr-dead-a".into(),
+                    claim_seq: None,
+                    order_id: "ord-dead-a".into(),
+                };
+                if let ScriptResponse::Outcome { outcome, .. } = ipc
+                    .round_trip(&format!("b-poll-{poll_i}"), poll, Duration::from_secs(5))
+                    .await
+                    .unwrap()
+                {
+                    assert!(!outcome.done);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            // Script B takes over via --replace well before CLAIM_LAPSE_MS.
+            let takeover = ScriptRequest::Fly {
+                script_id: "scr-takeover-b".into(),
+                claim_seq: None,
+                order_id: "ord-b-1".into(),
+                steps: parse_mission_str(
+                    r#"[{"do": "travel", "point": [100000.0, 2000.0, 0.0]}]"#,
+                )
+                .unwrap(),
+                requires: Default::default(),
+                when_attacked: None,
+                max_death_chance: None,
+                avoid_zones: vec![],
+                override_escape: false,
+                fuel_reserve_kg: None,
+                return_casts: None,
+                max_shell_injuries: None,
+                on_stranger: None,
+                on_escape: None,
+                check_in_every_s: None,
+                stuck_after_check_ins: None,
+                allow_rights: routine_rights(),
+                mode: ClaimMode::Replace,
+            };
+            let b_resp = ipc
+                .round_trip("b-fly-b", takeover, Duration::from_secs(10))
+                .await
+                .unwrap();
+            assert!(matches!(b_resp, ScriptResponse::Accepted { .. }), "{b_resp:?}");
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let _ = stop_tx.send(());
+        };
+        let (state, ()) = tokio::join!(daemon, script_side);
+        log_sink.flush();
+        let failed = read_goal_failed(&log_path);
+        assert_eq!(failed.len(), 1, "expected 1 goal_failed on takeover by another script: {failed:?}");
+        assert_eq!(failed[0]["payload"]["reason"], json!("way_blocked"));
+        assert!(state.pending_script_failures.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Case C: Script's order fails, script dies, AND the daemon restarts in between ->
+    // persisted pending_script_failures survives restart and emits 1 goal_failed on lapse.
+    {
+        let (dir, config) = in_folder("killed_script_daemon_restart");
+        let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+        let log_path = dir.join("ship.ndjson");
+        let mut game = LeapGame::new(here, target, 40.0);
+
+        // First daemon run: script order fails, daemon shuts down before claim lapses.
+        let (stop_tx1, stop_rx1) = oneshot::channel::<()>();
+        let log_sink1 = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+        let daemon_log1 = log_sink1.clone();
+        let daemon1 = async {
+            let mut options = RunOptions::by(overlay.clone());
+            options.log = Some(daemon_log1);
+            let signals = Arc::clone(&game.signals);
+            let stack = StackWatch::new(config.stack_file.clone());
+            let mut session = Session::begin(
+                &mut game,
+                Some(&config),
+                stack,
+                &options,
+                0,
+                signals,
+                LeaseHeartbeat::new(),
+            )
+            .await;
+            tokio::select! {
+                _ = session.run() => {}
+                _ = stop_rx1 => {}
+            }
+            session.state.save().unwrap();
+            session.state
+        };
+        let script1 = async {
+            let resp = ipc
+                .round_trip("c-fly", failing_fly("scr-dead-restart", "ord-dead-restart"), Duration::from_secs(10))
+                .await
+                .unwrap();
+            assert!(matches!(resp, ScriptResponse::Accepted { .. }), "{resp:?}");
+            let mut poll_i = 0u64;
+            loop {
+                poll_i += 1;
+                let poll = ScriptRequest::Poll {
+                    script_id: "scr-dead-restart".into(),
+                    claim_seq: None,
+                    order_id: "ord-dead-restart".into(),
+                };
+                if let ScriptResponse::Outcome { outcome, .. } = ipc
+                    .round_trip(&format!("c-poll-{poll_i}"), poll, Duration::from_secs(5))
+                    .await
+                    .unwrap()
+                {
+                    assert!(!outcome.done);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            let _ = stop_tx1.send(());
+        };
+        let (state1, ()) = tokio::join!(daemon1, script1);
+        log_sink1.flush();
+        assert!(
+            state1.pending_script_failures.contains_key("scr-dead-restart"),
+            "pending failure must persist across daemon shutdown"
+        );
+        assert_eq!(read_goal_failed(&log_path).len(), 0);
+
+        // Advance past CLAIM_LAPSE_MS while daemon is down, then restart a fresh Session.
+        tokio::time::sleep(Duration::from_millis(CLAIM_LAPSE_MS + 10_000)).await;
+        let (stop_tx2, stop_rx2) = oneshot::channel::<()>();
+        let log_sink2 = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+        let daemon_log2 = log_sink2.clone();
+        let daemon2 = async {
+            let mut options = RunOptions::by(overlay.clone());
+            options.log = Some(daemon_log2);
+            let signals = Arc::clone(&game.signals);
+            let stack = StackWatch::new(config.stack_file.clone());
+            let mut session = Session::begin(
+                &mut game,
+                Some(&config),
+                stack,
+                &options,
+                0,
+                signals,
+                LeaseHeartbeat::new(),
+            )
+            .await;
+            tokio::select! {
+                _ = session.run() => {}
+                _ = stop_rx2 => {}
+            }
+            session.state.save().unwrap();
+            session.state
+        };
+        let wait2 = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let _ = stop_tx2.send(());
+        };
+        let (state2, ()) = tokio::join!(daemon2, wait2);
+        log_sink2.flush();
+        let failed = read_goal_failed(&log_path);
+        assert_eq!(
+            failed.len(),
+            1,
+            "restarted daemon must emit exactly 1 goal_failed once claim lapses: {failed:?}"
+        );
+        assert_eq!(failed[0]["payload"]["reason"], json!("way_blocked"));
+        assert!(state2.pending_script_failures.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_script_failure_survives_rejected_or_duplicate_fly() {
+    use crate::script_ipc::CLAIM_LAPSE_MS;
+
+    let here = [100_000.0, 0.0, 0.0];
+    let fly = |sid: &str, oid: &str, mode: ClaimMode| ScriptRequest::Fly {
+        script_id: sid.to_owned(),
+        claim_seq: None,
+        order_id: oid.to_owned(),
+        steps: parse_mission_str(r#"[{"do": "travel", "point": [100000.0, 2000.0, 0.0]}]"#)
+            .unwrap(),
+        requires: Default::default(),
+        when_attacked: None,
+        max_death_chance: None,
+        avoid_zones: vec![],
+        override_escape: false,
+        fuel_reserve_kg: None,
+        return_casts: None,
+        max_shell_injuries: None,
+        on_stranger: None,
+        on_escape: None,
+        check_in_every_s: None,
+        stuck_after_check_ins: None,
+        allow_rights: routine_rights(),
+        mode,
+    };
+    let count_goal_failed = |p: &std::path::Path| -> usize {
+        std::fs::read_to_string(p)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|r| r["kind"] == "decision" && r["name"] == "goal_failed")
+            .count()
+    };
+
+    // (1) Owner takes the ship after the failure and the script's next Fly arrives before flush:
+    //     Fly is refused/evicted without wiping the pending failure, and 1 goal_failed is emitted.
+    // (2) Another script replaces it (--replace) and both Flys lie in the same tick:
+    //     old script's Fly is evicted without wiping the pending failure, and 1 goal_failed is emitted.
+    // (3) Same order_id is resent (answered with stored Outcome) and the script then dies:
+    //     pending failure stays held until claim lapses, then emits 1 goal_failed.
+    // (4) Normal recovery: valid new Fly is accepted -> pending failure cleared, 0 goal_failed.
+    for case in ["owner_takeover_then_fly", "same_tick_replace_and_fly", "duplicate_order_then_lapse", "normal_recovery_fly"] {
+        let (dir, config) = in_folder(&format!("pending_fail_{case}"));
+        let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+        let log_path = dir.join("ship.ndjson");
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+        let mut game = LeapGame::new(here, [100_000.0, 2_000.0, 0.0], 40.0);
+        let mut options = RunOptions::by(LocalOverlay::default());
+        options.log = Some(sink.clone());
+        let signals = Arc::clone(&game.signals);
+        let stack = StackWatch::new(config.stack_file.clone());
+        let mut s = Session::begin(
+            &mut game,
+            Some(&config),
+            stack,
+            &options,
+            0,
+            signals,
+            LeaseHeartbeat::new(),
+        )
+        .await;
+        for _ in 0..2 {
+            let _ = s.step_once().await;
+        }
+        s.state.claim_epoch = 1;
+        s.state.script_claim = Some(crate::script_ipc::ScriptClaim {
+            script_id: "A".into(),
+            claim_seq: 1,
+            last_seen_ms: now_ms(),
+            has_active_order: false,
+        });
+        s.state
+            .order_outcomes
+            .insert("o1".into(), OrderOutcome::failed("o1", "the way is blocked", 0));
+        s.state.pending_script_failures.insert(
+            "A".into(),
+            crate::arbiter::PendingScriptFailure {
+                goal_id: "o1".into(),
+                reason: "way_blocked".into(),
+                error: "the way is blocked".into(),
+                payload: json!({"goal_id": "o1", "reason": "way_blocked"}),
+                claim_epoch: 1,
+                recorded_ms: now_ms(),
+            },
+        );
+
+        match case {
+            "owner_takeover_then_fly" => {
+                s.state.set_owner_held("flown_by_hand");
+                let ask = ipc.round_trip("r1", fly("A", "o2", ClaimMode::Normal), Duration::from_secs(20));
+                let mut ask = std::pin::pin!(ask);
+                let _ = tokio::time::timeout(Duration::from_millis(1), ask.as_mut()).await;
+                for _ in 0..3 {
+                    let _ = s.step_once().await;
+                }
+                let resp = ask.await.unwrap();
+                assert!(matches!(resp, ScriptResponse::Evicted { .. }), "{resp:?}");
+                sink.flush();
+                assert_eq!(count_goal_failed(&log_path), 1, "{case}");
+                assert!(s.state.pending_script_failures.is_empty(), "{case}");
+            }
+            "same_tick_replace_and_fly" => {
+                let ask_b = ipc.round_trip("r1", fly("B", "b1", ClaimMode::Replace), Duration::from_secs(20));
+                let ask_a = ipc.round_trip("r2", fly("A", "o2", ClaimMode::Normal), Duration::from_secs(20));
+                let mut ask_b = std::pin::pin!(ask_b);
+                let mut ask_a = std::pin::pin!(ask_a);
+                let _ = tokio::time::timeout(Duration::from_millis(1), ask_b.as_mut()).await;
+                let _ = tokio::time::timeout(Duration::from_millis(1), ask_a.as_mut()).await;
+                for _ in 0..3 {
+                    let _ = s.step_once().await;
+                }
+                let resp_b = ask_b.await.unwrap();
+                let resp_a = ask_a.await.unwrap();
+                assert!(matches!(resp_b, ScriptResponse::Accepted { .. }), "{resp_b:?}");
+                assert!(matches!(resp_a, ScriptResponse::Evicted { .. }), "{resp_a:?}");
+                sink.flush();
+                assert_eq!(count_goal_failed(&log_path), 1, "{case}");
+                assert!(s.state.pending_script_failures.is_empty(), "{case}");
+            }
+            "duplicate_order_then_lapse" => {
+                let ask = ipc.round_trip("r1", fly("A", "o1", ClaimMode::Normal), Duration::from_secs(20));
+                let mut ask = std::pin::pin!(ask);
+                let _ = tokio::time::timeout(Duration::from_millis(1), ask.as_mut()).await;
+                for _ in 0..2 {
+                    let _ = s.step_once().await;
+                }
+                let resp = ask.await.unwrap();
+                assert!(matches!(resp, ScriptResponse::Outcome { .. }), "{resp:?}");
+                assert!(
+                    s.state.pending_script_failures.contains_key("A"),
+                    "duplicate order_id must keep pending failure held until script acts or lapses"
+                );
+                sink.flush();
+                assert_eq!(count_goal_failed(&log_path), 0, "{case}: before lapse");
+                tokio::time::advance(Duration::from_millis(CLAIM_LAPSE_MS + 5_000)).await;
+                for _ in 0..2 {
+                    let _ = s.step_once().await;
+                }
+                sink.flush();
+                assert_eq!(count_goal_failed(&log_path), 1, "{case}: after lapse");
+                assert!(s.state.pending_script_failures.is_empty(), "{case}");
+            }
+            "normal_recovery_fly" => {
+                let ask = ipc.round_trip("r1", fly("A", "o2", ClaimMode::Normal), Duration::from_secs(20));
+                let mut ask = std::pin::pin!(ask);
+                let _ = tokio::time::timeout(Duration::from_millis(1), ask.as_mut()).await;
+                for _ in 0..2 {
+                    let _ = s.step_once().await;
+                }
+                let resp = ask.await.unwrap();
+                assert!(matches!(resp, ScriptResponse::Accepted { .. }), "{resp:?}");
+                sink.flush();
+                assert_eq!(count_goal_failed(&log_path), 0, "{case}");
+                assert!(s.state.pending_script_failures.is_empty(), "{case}");
+            }
+            _ => unreachable!(),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
