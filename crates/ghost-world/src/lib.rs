@@ -19,6 +19,7 @@ pub mod shapes;
 pub mod ship_log;
 pub mod steer;
 pub mod strategy;
+pub mod survivability;
 pub mod thermal;
 pub mod track;
 pub mod wire;
@@ -65,6 +66,13 @@ pub use scout::{
     TourLeg, plan_cluster_sweep, plan_graph_tour, plan_system_tour,
 };
 pub use shapes::{Hull, HullClass, Vec3, add, cross, dot, norm, normalize, scale, sub};
+pub use survivability::{
+    COLLISION_WARN_CLEARANCE_M, CheckPart, CheckVerdict, CollisionLookInput,
+    DEFAULT_ENEMY_THREAT_RADIUS_M, DEFAULT_WAY_OUT_SHADE_RADIUS_M, EmergencyShellInput,
+    EnemyContactInput, OrderStep, PartFinding, SURVIVABILITY_HOT_LEAP_FROM_M,
+    SURVIVABILITY_LEAP_FROM_M, SURVIVABILITY_SHADE_RADIUS_M, SurvivabilityInput,
+    SurvivabilityReport, evaluate_order_survivability, should_use_leap_for_leg, steps_from_json,
+};
 pub use thermal::{MAX_SAFE_LEAP_INTERNAL_K, SHADOW_TEMP_K, SHIP_CRITICAL_TEMP_K};
 pub use wire::{AbilitiesSummary, FittedModulesSummary, parse_abilities, parse_fitted_modules};
 

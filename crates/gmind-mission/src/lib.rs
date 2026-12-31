@@ -153,7 +153,8 @@ pub use offline_plan::{
     format_offline_plan_report, plan_from_log,
 };
 pub use plan::{
-    ExecutionPlan, MAX_APPLY_DRIFT_M, PlanDiff, StepPlanDiff, apply_plan, build_plan, diff_plans, format_plan_diff,
+    ExecutionPlan, MAX_APPLY_DRIFT_M, PlanDiff, StepPlanDiff, apply_plan, build_plan,
+    check_mission_survivability, diff_plans, format_plan_diff, order_steps_from_steps,
 };
 pub use resolve::{
     ResolvedAbility, ResolvedAssembly, ResolvedGate, ResolvedModule, ResolvedTarget, ShadeGeometry,

@@ -73,25 +73,36 @@ pub fn estimate_goal_trip_fuel_kg_with_way_home(
     f64::from(outbound_casts.saturating_add(return_casts)) * headroom.per_cast_kg + reserve_kg
 }
 
-/// Whether the steps that `goal` has left bring the ship home from the system it is in, so that no fuel has to be
-/// kept for another way back. They do when they name each system on the way and end in the home system. A mission that
-/// has been in the home system, or comes back through this one first, is a round trip and keeps the reserve.
-pub fn is_way_home(goal: &ActiveGoal, system_id: u64, policy: &FuelPolicy, atlas: &Atlas) -> bool {
+/// Whether `steps` bring the ship home from `system_id` so that no fuel has to be kept for another
+/// way back (matching [`is_way_home`]).
+pub fn steps_are_way_home(steps: &[Step], system_id: u64, policy: &FuelPolicy, atlas: &Atlas) -> bool {
     let id_of = |name: &str| {
-        let is_home = policy.home_system_name.as_deref().is_some_and(|home| home.eq_ignore_ascii_case(name.trim()));
-        policy.home_system_id.filter(|_| is_home).or_else(|| atlas.system_id_by_name(name))
+        let is_home = policy
+            .home_system_name
+            .as_deref()
+            .is_some_and(|home| home.eq_ignore_ascii_case(name.trim()));
+        policy
+            .home_system_id
+            .filter(|_| is_home)
+            .or_else(|| atlas.system_id_by_name(name))
     };
-    let home_id = policy.home_system_id.or_else(|| id_of(policy.home_system_name.as_deref()?));
-    if home_id.is_none() || home_id == Some(system_id) || goal.was_home {
+    let home_id = policy
+        .home_system_id
+        .or_else(|| id_of(policy.home_system_name.as_deref()?));
+    if home_id.is_none() || home_id == Some(system_id) {
         return false;
     }
-    for step in goal.steps().iter().skip(goal.steps_done()) {
-        let GoalKind::DelegatedStep { step, .. } = step else { continue };
+    for step in steps {
         // The atlas has every system the ship has been in, so a name it does not have is not this one.
-        let next_id = match step.as_ref() {
-            Step::Jump { gate_to: Some(name), .. } | Step::LaidCast { system: Some(name), .. } => id_of(name),
+        let next_id = match step {
+            Step::Jump { gate_to: Some(name), .. } | Step::LaidCast { system: Some(name), .. } => {
+                id_of(name)
+            }
             Step::Cast { target_id: Some(id), .. } => Some(*id),
-            Step::Jump { .. } | Step::GoHome { .. } | Step::ScoutSystem { .. } | Step::Backtrack { .. } => return false,
+            Step::Jump { .. }
+            | Step::GoHome { .. }
+            | Step::ScoutSystem { .. }
+            | Step::Backtrack { .. } => return false,
             _ => continue,
         };
         if next_id == home_id {
@@ -102,4 +113,23 @@ pub fn is_way_home(goal: &ActiveGoal, system_id: u64, policy: &FuelPolicy, atlas
         }
     }
     false
+}
+
+/// Whether the steps that `goal` has left bring the ship home from the system it is in, so that no fuel has to be
+/// kept for another way back. They do when they name each system on the way and end in the home system. A mission that
+/// has been in the home system, or comes back through this one first, is a round trip and keeps the reserve.
+pub fn is_way_home(goal: &ActiveGoal, system_id: u64, policy: &FuelPolicy, atlas: &Atlas) -> bool {
+    if goal.was_home {
+        return false;
+    }
+    let remaining: Vec<Step> = goal
+        .steps()
+        .iter()
+        .skip(goal.steps_done())
+        .filter_map(|s| match s {
+            GoalKind::DelegatedStep { step, .. } => Some((**step).clone()),
+            _ => None,
+        })
+        .collect();
+    steps_are_way_home(&remaining, system_id, policy, atlas)
 }

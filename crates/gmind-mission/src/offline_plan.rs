@@ -21,7 +21,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use ghost_world::Atlas;
 use ghost_world::leap::{LeapShipParams, simulate_leap_leg};
 use ghost_world::thermal::{
-    HeatOffsetMode, SHADOW_TEMP_K, TripHeat, TripHeatLeg, TripHeatShip, trip_heat,
+    HeatOffsetMode, LEAP_STOP_SHORT_TAIL_M, SHADOW_TEMP_K, TripHeat, TripHeatLeg, TripHeatShip,
+    point_flight_heat_legs, trip_heat,
 };
 use gmind_client::{GameError, GhostClient};
 use gmind_spec::safety::count_salves_from_value;
@@ -413,6 +414,8 @@ pub struct OfflinePlanReport {
     pub legs: Vec<OfflineLegSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub whole_trip_heat: Option<TripHeat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub survivability: Option<ghost_world::SurvivabilityReport>,
     pub total_distance_m: f64,
     pub total_estimated_s: f64,
     pub total_fuel_burn_kg: f64,
@@ -813,11 +816,24 @@ pub async fn plan_from_log(
                     issues.push(msg);
                 }
 
-                let leg_sunlit_k = if !covered {
-                    sunlit_k_env_known
-                } else {
-                    dest_ext_k.or(sunlit_k_env_known)
-                };
+                let leg_sunlit_k = [
+                    sunlit_k_env_known,
+                    cursor_pos.and_then(|from| {
+                        options
+                            .atlas
+                            .as_ref()?
+                            .landing_external_k(cursor_sys, from, 0.0)
+                            .ok()
+                    }),
+                    options
+                        .atlas
+                        .as_ref()
+                        .and_then(|at| at.landing_external_k(cursor_sys, *pt, 0.0).ok()),
+                    dest_ext_k.filter(|&k| k > SHADOW_TEMP_K + 0.5),
+                ]
+                .into_iter()
+                .flatten()
+                .reduce(f64::max);
                 let has_leap = ship_params.has_online_leap && ship_params.online_boosters > 0;
                 let hot_sun = snap.overheat_at_k > 0.0
                     && leg_sunlit_k.is_some_and(|k| k >= snap.overheat_at_k);
@@ -888,13 +904,7 @@ pub async fn plan_from_log(
                 } else if let Some(s) = est_s
                     && s > 0.0
                 {
-                    let leg_ext_k = if covered && dest_shaded && !use_leap {
-                        Some(SHADOW_TEMP_K)
-                    } else {
-                        dest_ext_k
-                            .filter(|&k| k >= options.limits.sunlit_k)
-                            .or(leg_sunlit_k)
-                    };
+                    let leg_ext_k = leg_sunlit_k.or(dest_ext_k);
                     if dest_ext_k.is_none() && !dest_shaded && leg_ext_k.is_none() {
                         let msg = format!(
                             "step {}: {label} sunlit external temperature unknown (pass --atlas FILE with calibrated frostline)",
@@ -903,19 +913,37 @@ pub async fn plan_from_log(
                         notes.push(msg.clone());
                         unresolved_steps.push(msg);
                     }
-                    let th_leg = TripHeatLeg {
-                        external_k: leg_ext_k,
-                        seconds: s,
-                        offset: offset_mode,
-                        starts_cast: false,
-                        is_landing: false,
-                        label: Some(label.clone()),
+                    let step_gap_m = match &ps.step {
+                        Step::Travel { gap, .. } | Step::Route { gap, .. } => {
+                            gap.unwrap_or(50.0).max(0.0)
+                        }
+                        _ => 50.0,
+                    };
+                    let th_legs = if let Some(d) = dist_m {
+                        point_flight_heat_legs(
+                            &ship_params,
+                            d,
+                            step_gap_m,
+                            leg_ext_k,
+                            use_leap,
+                            if use_leap { LEAP_STOP_SHORT_TAIL_M } else { 0.0 },
+                            Some(label.clone()),
+                        )
+                    } else {
+                        vec![TripHeatLeg {
+                            external_k: leg_ext_k,
+                            seconds: s,
+                            offset: offset_mode,
+                            starts_cast: false,
+                            is_landing: false,
+                            label: Some(label.clone()),
+                        }]
                     };
                     if cursor_sys == snap.solar_system_id && leg_ext_k.is_some() {
-                        trip_legs.push(th_leg.clone());
+                        trip_legs.extend(th_legs.iter().cloned());
                     }
                     let cur_ship = make_trip_ship(sim_internal_k, sim_grace, sim_triggered);
-                    match trip_heat(&cur_ship, &[th_leg]) {
+                    match trip_heat(&cur_ship, &th_legs) {
                         Ok(th) => {
                             peak_k = Some(th.peak_k);
                             peak_grace = Some(th.peak_grace);
@@ -1225,22 +1253,12 @@ pub async fn plan_from_log(
                         let use_leap = has_leap
                             && (dist_m >= MULTIHOP_LEAP_MIN_M
                                 || (hot_sun && dist_m >= DRILL_LEAP_MIN_M));
-                        let (mode, est_s, fuel_kg, offset_mode) = if use_leap {
+                        let (mode, est_s, fuel_kg) = if use_leap {
                             let sim = simulate_leap_leg(&ship_params, dist_m, 1_500.0, 0.8, false);
-                            (
-                                "leap".to_owned(),
-                                sim.total_flight_s,
-                                sim.fuel_used_units,
-                                HeatOffsetMode::Leap,
-                            )
+                            ("leap".to_owned(), sim.total_flight_s, sim.fuel_used_units)
                         } else {
                             let cruise = ship_params.cruise_speed_mps.max(25.0);
-                            (
-                                "sublight".to_owned(),
-                                dist_m / cruise,
-                                0.0,
-                                HeatOffsetMode::Sublight,
-                            )
+                            ("sublight".to_owned(), dist_m / cruise, 0.0)
                         };
                         total_estimated_s += est_s;
                         total_fuel_burn_kg += fuel_kg;
@@ -1256,19 +1274,20 @@ pub async fn plan_from_log(
                         if !temp_known {
                             notes.push("thermal check skipped: get_temperature missing in log".to_owned());
                         } else if est_s > 0.0 {
-                            let th_leg = TripHeatLeg {
-                                external_k: leg_sunlit_k,
-                                seconds: est_s,
-                                offset: offset_mode,
-                                starts_cast: false,
-                                is_landing: false,
-                                label: Some(label.clone()),
-                            };
+                            let th_legs = point_flight_heat_legs(
+                                &ship_params,
+                                dist_m,
+                                50.0,
+                                leg_sunlit_k,
+                                use_leap,
+                                if use_leap { LEAP_STOP_SHORT_TAIL_M } else { 0.0 },
+                                Some(label.clone()),
+                            );
                             if cursor_sys == snap.solar_system_id && leg_sunlit_k.is_some() {
-                                trip_legs.push(th_leg.clone());
+                                trip_legs.extend(th_legs.iter().cloned());
                             }
                             let cur_ship = make_trip_ship(sim_internal_k, sim_grace, sim_triggered);
-                            match trip_heat(&cur_ship, &[th_leg]) {
+                            match trip_heat(&cur_ship, &th_legs) {
                                 Ok(th) => {
                                     peak_k = Some(th.peak_k);
                                     peak_grace = Some(th.peak_grace);
@@ -1632,6 +1651,48 @@ pub async fn plan_from_log(
         recorded_polls: client.recorded_polls(),
     };
 
+    let typed_steps: Vec<Step> = steps.iter().map(|ps| ps.step.clone()).collect();
+    let mission_reserve_override = missions
+        .iter()
+        .find_map(|sm| sm.mission.fuel_reserve_kg)
+        .or(options.fuel_reserve_kg);
+    let mission_return_casts_override = missions
+        .iter()
+        .find_map(|sm| sm.mission.return_casts)
+        .or(options.return_casts);
+    let surv = crate::plan::check_mission_survivability(
+        &typed_steps,
+        &snap,
+        make_trip_ship(snap.internal_k, snap.heat_grace, snap.heat_triggered),
+        modules_known.then_some(ship_params.clone()),
+        temp_known,
+        fuel_aboard_kg,
+        &options.overlay.fuel,
+        mission_reserve_override,
+        mission_return_casts_override,
+        options.is_way_home,
+        options.atlas.as_ref(),
+        client.snapshot_ts_ms,
+        None,
+        None,
+        None,
+        None,
+        options.is_fleeing,
+    );
+    for finding in &surv.findings {
+        if finding.verdict == ghost_world::CheckVerdict::Refuse {
+            let msg = format!(
+                "survivability {} refused: {}",
+                finding.part.as_str(),
+                finding.reason
+            );
+            if !issues.iter().any(|existing| existing == &msg) {
+                issues.push(msg);
+            }
+        }
+    }
+    let survivability = Some(surv);
+
     let feasible =
         issues.is_empty() && missing_telemetry.is_empty() && unresolved_steps.is_empty();
 
@@ -1642,6 +1703,7 @@ pub async fn plan_from_log(
         ship,
         legs,
         whole_trip_heat,
+        survivability,
         total_distance_m,
         total_estimated_s,
         total_fuel_burn_kg,
@@ -1718,6 +1780,32 @@ pub fn format_offline_plan_report(report: &OfflinePlanReport) -> String {
             th.salves_needed_zero_injury,
             th.refused.as_deref().unwrap_or("within budget"),
         ));
+    }
+    if let Some(ref surv) = report.survivability {
+        let parts: Vec<String> = surv
+            .findings
+            .iter()
+            .map(|f| format!("{}={:?}", f.part.as_str(), f.verdict))
+            .collect();
+        out.push_str(&format!(
+            "  Survivability ({:?}, {} us): {}\n",
+            surv.overall,
+            surv.elapsed_us,
+            parts.join(", "),
+        ));
+        for f in &surv.findings {
+            if matches!(
+                f.verdict,
+                ghost_world::CheckVerdict::Refuse | ghost_world::CheckVerdict::Warn
+            ) {
+                out.push_str(&format!(
+                    "    - {} ({:?}): {}\n",
+                    f.part.as_str(),
+                    f.verdict,
+                    f.reason
+                ));
+            }
+        }
     }
     out.push_str("  Steps:\n");
     for leg in &report.legs {
@@ -1927,7 +2015,7 @@ mod tests {
 
         // 1. Feasible shaded 20 km Leap mission with caster + salves + fuel aboard.
         let ok_log = dir.path().join("ship_ok.ndjson");
-        std::fs::write(&ok_log, sample_log_lines(start, 60.0, 2.7, true, 5, 400.0)).unwrap();
+        std::fs::write(&ok_log, sample_log_lines(start, 60.0, 2.7, true, 5, 600.0)).unwrap();
         let ok_mission = mission_from_steps(
             "shaded_leap",
             json!([{"do": "travel", "point": shade_dest}]),
@@ -1935,7 +2023,7 @@ mod tests {
         let opts = RunOptions { atlas: Some(atlas.clone()), ..RunOptions::default() };
         let ok_report = plan_from_log(&ok_log, &ok_mission, &opts).await.unwrap();
         assert!(ok_report.feasible, "expected feasible shaded Leap: {ok_report:?}");
-        assert_eq!(ok_report.ship.fuel_kg, Some(400.0));
+        assert_eq!(ok_report.ship.fuel_kg, Some(600.0));
         assert_eq!(ok_report.legs.len(), 1);
         assert_eq!(ok_report.legs[0].mode, "leap");
         assert!((ok_report.legs[0].distance_m.unwrap() - 20_000.0).abs() < 1.0);
@@ -2210,11 +2298,54 @@ mod tests {
         });
         let cool_opts = RunOptions { atlas: Some(cool_atlas), ..RunOptions::default() };
         let cool_log = dir.path().join("cool.ndjson");
-        std::fs::write(&cool_log, sample_log_lines(start, 60.0, 200.0, true, 0, 400.0)).unwrap();
+        std::fs::write(&cool_log, sample_log_lines(start, 60.0, 200.0, true, 0, 800.0)).unwrap();
         let bare_cast = mission_from_steps("cast", json!([{"do": "cast", "gate_to": "SYS-NEXT"}]));
         let cool_rep = plan_from_log(&cool_log, &bare_cast, &cool_opts).await.unwrap();
-        assert!(cool_rep.feasible, "cast landing at 200 K (< sunlit_k) must not refuse as sunlit: {cool_rep:?}");
+        assert!(cool_rep.feasible, "cast landing at 200 K (< sunlit_k) with adequate fuel must not refuse: {cool_rep:?}");
         assert_eq!(cool_rep.salves_required, 0, "{cool_rep:?}");
+
+        // Review round 2 C: Survivability Refuse (e.g. fuel shortfall on 400 kg vs 710 kg
+        // needed for outbound+return+reserve, or hot shade Leap) must keep the headline from
+        // saying OFFLINE PLAN OK, record the reason in issues, and print it in the report.
+        let low_return_cool_log = dir.path().join("cool_400kg.ndjson");
+        std::fs::write(
+            &low_return_cool_log,
+            sample_log_lines(start, 60.0, 200.0, true, 0, 400.0),
+        )
+        .unwrap();
+        let low_ret_rep = plan_from_log(&low_return_cool_log, &bare_cast, &cool_opts)
+            .await
+            .unwrap();
+        assert!(!low_ret_rep.feasible, "survivability fuel Refuse must prevent feasible=true: {low_ret_rep:?}");
+        assert!(
+            low_ret_rep
+                .issues
+                .iter()
+                .any(|i| i.contains("survivability fuel refused") && i.contains("fuel shortfall")),
+            "{low_ret_rep:?}"
+        );
+        let low_ret_text = format_offline_plan_report(&low_ret_rep);
+        assert!(low_ret_text.contains("OFFLINE PLAN REFUSED"), "{low_ret_text}");
+        assert!(!low_ret_text.contains("OFFLINE PLAN OK"), "{low_ret_text}");
+        assert!(low_ret_text.contains("fuel (Refuse):"), "{low_ret_text}");
+
+        // And whole-trip heat vs survivability heat agree on 300 km shade Leap (point_flight_heat_legs).
+        let sh_text = format_offline_plan_report(&sh_atlas);
+        assert!(
+            !sh_text.contains("OFFLINE PLAN OK") || sh_atlas.survivability.as_ref().unwrap().overall != ghost_world::CheckVerdict::Refuse,
+            "headline must never say OFFLINE PLAN OK beside Survivability (Refuse): {sh_text}"
+        );
+        if let (Some(wt), Some(surv_th)) = (
+            sh_atlas.whole_trip_heat.as_ref(),
+            sh_atlas.survivability.as_ref().and_then(|s| s.trip_heat.as_ref()),
+        ) {
+            assert!(
+                (wt.peak_grace - surv_th.peak_grace).abs() < 0.05,
+                "whole_trip_heat ({:.2}) and survivability ({:.2}) must agree on 300 km Leap",
+                wt.peak_grace,
+                surv_th.peak_grace
+            );
+        }
 
         // 10. Step::Shade excludes atlas shades inside recorded kill zones (falls back to safe
         //     shade or unresolved_live_target when only kill-zone shades exist).
@@ -2319,6 +2450,67 @@ mod tests {
         assert_eq!(
             live_shade.point, shade_20km_from_10km,
             "live find_shade must skip shade 40 km from 50 km zone and pick shade 20 km from 10 km zone"
+        );
+
+        // 12. Review round 3 finding 5: way-home casts keep only escape reserve (not
+        //     return_casts_from_away), and mission-level return_casts / fuel_reserve_kg overrides
+        //     apply in offline_plan just as in session.rs.
+        let mut home_atlas = Atlas::default();
+        let away_sys = home_atlas.system_mut(42);
+        away_sys.system_name = "SYS-AWAY".to_owned();
+        away_sys.stars = vec![[0.0, 0.0, 0.0]];
+        away_sys.frostline_m = Some(1.0e10 * (200.0_f64 / 150.0).powi(2));
+        let home_sys = home_atlas.system_mut(99);
+        home_sys.system_name = "SYS-HOME".to_owned();
+        home_sys.stars = vec![[0.0, 0.0, 0.0]];
+        home_sys.frostline_m = Some(1.0e10 * (200.0_f64 / 150.0).powi(2));
+        home_sys.record_verified_shade(AtlasShade {
+            point: [1.0e10, 0.0, 0.0],
+            occluder_ball_id: String::new(),
+            occluder_type_name: String::new(),
+            external_k: 2.7,
+            verified_ms: 1_700_000_000_000,
+            notes: "Home Shade".to_owned(),
+        });
+        let mut home_overlay = crate::overlay::LocalOverlay::default();
+        home_overlay.fuel.home_system_id = Some(99);
+        home_overlay.fuel.home_system_name = Some("SYS-HOME".to_owned());
+        home_overlay.fuel.return_casts_from_away = Some(4);
+        let home_opts = RunOptions {
+            atlas: Some(home_atlas),
+            overlay: std::sync::Arc::new(home_overlay),
+            ..RunOptions::default()
+        };
+        let cast_home = mission_from_steps(
+            "cast_home",
+            json!([{"do": "laid_cast", "system": "SYS-HOME", "size_ls": 1.0}]),
+        );
+        // 400 kg covers 170 outbound + 0 return + 200 reserve = 370 kg (would fail if
+        // return_casts_from_away=4 added 680 kg -> 1050 kg).
+        let home_rep = plan_from_log(&low_return_cool_log, &cast_home, &home_opts)
+            .await
+            .unwrap();
+        let home_surv = home_rep.survivability.as_ref().unwrap();
+        assert_eq!(
+            home_surv.finding(ghost_world::CheckPart::Fuel).unwrap().verdict,
+            ghost_world::CheckVerdict::Fine,
+            "way-home laid_cast must not charge return_casts_from_away: {home_rep:?}"
+        );
+        assert!(
+            !home_rep.issues.iter().any(|i| i.contains("fuel shortfall")),
+            "{home_rep:?}"
+        );
+
+        // Mission-level return_casts=0 and fuel_reserve_kg=50.0 override default policy on 400 kg cast.
+        let mut custom_cast = bare_cast.clone();
+        custom_cast[0].mission.return_casts = Some(0);
+        custom_cast[0].mission.fuel_reserve_kg = Some(50.0);
+        let custom_rep = plan_from_log(&low_return_cool_log, &custom_cast, &cool_opts)
+            .await
+            .unwrap();
+        assert!(
+            custom_rep.feasible,
+            "mission fuel overrides (return_casts=0, reserve=50 kg) must allow 400 kg cast: {custom_rep:?}"
         );
     }
 }

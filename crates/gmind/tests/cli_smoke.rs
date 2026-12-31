@@ -1816,7 +1816,7 @@ fn plan_from_log_evaluates_mission_offline_json_and_text() {
         }),
         serde_json::json!({
             "seq": 11, "ts_ms": 1_700_000_000_100u64, "asset_id": "9001", "kind": "poll", "name": "get_vitals",
-            "result": {"hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 400.0, "fuel_tanks": [{"fuel": 400.0, "capacity": 600.0, "online": true}]}
+            "result": {"hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 600.0, "fuel_tanks": [{"fuel": 600.0, "capacity": 800.0, "online": true}]}
         }),
         serde_json::json!({
             "seq": 12, "ts_ms": 1_700_000_000_200u64, "asset_id": "9001", "kind": "poll", "name": "get_temperature",

@@ -1585,6 +1585,122 @@ pub fn format_plan_diff(diff: &PlanDiff) -> String {
     out
 }
 
+/// Converts typed mission [`Step`] values into shared [`ghost_world::OrderStep`] values for
+/// [`ghost_world::evaluate_order_survivability`]. Any step that fails JSON serialization becomes a
+/// conservative [`ghost_world::OrderStep::LiveOnly`] entry rather than being silently dropped.
+pub fn order_steps_from_steps(steps: &[Step]) -> Vec<ghost_world::OrderStep> {
+    let mut out = Vec::with_capacity(steps.len());
+    for step in steps {
+        match serde_json::to_value(step) {
+            Ok(val) => {
+                let mut parsed = ghost_world::steps_from_json(&[val]);
+                if let Some(item) = parsed.pop() {
+                    out.push(item);
+                } else {
+                    out.push(ghost_world::OrderStep::LiveOnly {
+                        label: step.kind().to_owned(),
+                        ends_shaded: false,
+                    });
+                }
+            }
+            Err(_) => out.push(ghost_world::OrderStep::LiveOnly {
+                label: step.kind().to_owned(),
+                ends_shaded: false,
+            }),
+        }
+    }
+    out
+}
+
+/// Evaluates a mission's typed steps through the shared pure
+/// [`ghost_world::evaluate_order_survivability`] check using a pre-flight [`SafetySnapshot`] and
+/// optional live/offline inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn check_mission_survivability(
+    steps: &[Step],
+    snap: &SafetySnapshot,
+    ship: ghost_world::thermal::TripHeatShip,
+    leap_params: Option<ghost_world::leap::LeapShipParams>,
+    temp_known: bool,
+    fuel_aboard_kg: Option<f64>,
+    fuel_policy: &crate::fuel::FuelPolicy,
+    fuel_reserve_kg_override: Option<f64>,
+    return_casts_override: Option<u32>,
+    is_way_home: bool,
+    atlas: Option<&ghost_world::Atlas>,
+    ship_data_ts_ms: Option<u64>,
+    collision: Option<ghost_world::CollisionLookInput>,
+    enemies: Option<&[ghost_world::EnemyContactInput]>,
+    enemies_ts_ms: Option<u64>,
+    emergency_shell: Option<ghost_world::EmergencyShellInput>,
+    is_escaping: bool,
+) -> ghost_world::SurvivabilityReport {
+    let order_steps = order_steps_from_steps(steps);
+    let leaving_via_gate = steps.iter().any(Step::leaves_system);
+    let way_home = is_way_home
+        || (snap.solar_system_id != 0
+            && atlas.is_some_and(|a| {
+                crate::fuel::steps_are_way_home(steps, snap.solar_system_id, fuel_policy, a)
+            }));
+    let return_casts = return_casts_override.or_else(|| {
+        if way_home {
+            Some(0)
+        } else {
+            (snap.solar_system_id != 0).then(|| {
+                fuel_policy.estimate_return_casts(
+                    snap.solar_system_id,
+                    snap.position,
+                    leaving_via_gate,
+                )
+            })
+        }
+    });
+    let fuel_reserve_kg = fuel_reserve_kg_override
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or_else(|| fuel_policy.effective_escape_reserve_kg());
+    let atlas_ts_ms = atlas.and_then(|a| {
+        let sys = (snap.solar_system_id != 0)
+            .then(|| a.system(snap.solar_system_id))
+            .flatten();
+        let newest = sys
+            .map(|s| {
+                s.shades
+                    .iter()
+                    .map(|sh| sh.verified_ms)
+                    .fold(s.updated_ms, u64::max)
+            })
+            .unwrap_or_else(|| {
+                a.systems
+                    .values()
+                    .map(|s| s.updated_ms)
+                    .max()
+                    .unwrap_or(0)
+            });
+        (newest > 0).then_some(newest)
+    });
+    ghost_world::evaluate_order_survivability(&ghost_world::SurvivabilityInput {
+        steps: &order_steps,
+        ship,
+        leap_params,
+        current_system_id: (snap.solar_system_id != 0).then_some(snap.solar_system_id),
+        current_position: snap.position,
+        current_external_k: temp_known.then_some(snap.external_k),
+        ship_data_ts_ms,
+        fuel_aboard_kg,
+        fuel_reserve_kg,
+        per_cast_fuel_kg: fuel_policy.effective_per_cast_kg(),
+        return_casts,
+        atlas,
+        atlas_ts_ms,
+        collision,
+        enemies,
+        enemies_ts_ms,
+        emergency_shell,
+        is_escaping,
+        way_out_shade_radius_m: ghost_world::DEFAULT_WAY_OUT_SHADE_RADIUS_M,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2457,5 +2573,106 @@ mod tests {
                 exec_client.history()
             );
         }
+    }
+
+    #[test]
+    fn order_steps_bridge_feeds_shared_ghost_world_survivability_check() {
+        let mut atlas = ghost_world::atlas::Atlas::default();
+        let sys = atlas.system_mut(42);
+        sys.system_name = "SYS-TEST".to_owned();
+        sys.stars = vec![[0.0, 0.0, 0.0]];
+        sys.frostline_m = Some(1.0e10 * (680.0_f64 / 150.0).powi(2));
+        sys.record_verified_shade(ghost_world::atlas::AtlasShade {
+            point: [1.0e10, 20_000.0, 0.0],
+            occluder_ball_id: String::new(),
+            occluder_type_name: String::new(),
+            external_k: 2.7,
+            verified_ms: 1_700_000_000_000,
+            notes: "Safe Shade".to_owned(),
+        });
+
+        let mission = parse_mission_doc_str(
+            r#"{
+                "format": 1,
+                "system": "SYS-TEST",
+                "steps": [
+                    {"do": "travel", "point": [10000000000.0, 20000.0, 0.0]},
+                    {"do": "shade"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let typed_steps: Vec<Step> = mission
+            .steps_with_system()
+            .into_iter()
+            .map(|ms| ms.step)
+            .collect();
+        let order_steps = order_steps_from_steps(&typed_steps);
+        assert_eq!(order_steps.len(), 2);
+
+        let ship = ghost_world::thermal::TripHeatShip {
+            internal_k: 60.0,
+            overheat_at_k: 500.0,
+            heat_grace: 0.0,
+            heat_triggered: false,
+            heat_immune: false,
+            salve_immune_s: 0.0,
+            thermal: ghost_world::thermal::ThermalModel::default(),
+            salves: 4,
+            salve_duration_s: 30.0,
+            shell_points: 0.0,
+            shell_points_cap: 100.0,
+            shield_drop_s: 0.0,
+            cast_settle_s: 20.0,
+            cast_charge_s: 18.6,
+            has_cast_gear: true,
+            cast_heat_margin_k: None,
+        };
+        let leap = ghost_world::leap::LeapShipParams {
+            cruise_speed_mps: 75.0,
+            leap_speed_mps: 4_000.0,
+            has_online_leap: true,
+            online_boosters: 2,
+            agility: 1.5,
+            brake_decel_mps2: 0.0,
+            cap_mj: 250.0,
+            cap_max_mj: 250.0,
+            fuel_units: 400.0,
+            leap_cap_drain_mw: 2.0,
+            leap_fuel_rate_per_s: 0.029,
+            mass_kg: 1_500_000.0,
+        };
+        let report = ghost_world::evaluate_order_survivability(&ghost_world::SurvivabilityInput {
+            steps: &order_steps,
+            ship,
+            leap_params: Some(leap),
+            current_system_id: Some(42),
+            current_position: Some([1.0e10, 0.0, 0.0]),
+            current_external_k: Some(2.7),
+            ship_data_ts_ms: Some(1_700_000_001_000),
+            fuel_aboard_kg: Some(400.0),
+            fuel_reserve_kg: 50.0,
+            per_cast_fuel_kg: 170.0,
+            return_casts: Some(1),
+            atlas: Some(&atlas),
+            atlas_ts_ms: Some(1_700_000_000_000),
+            collision: Some(ghost_world::CollisionLookInput {
+                look_performed: true,
+                blank_look: false,
+                clear_of_obstacles: Some(true),
+                min_clearance_m: Some(500.0),
+                obstacle_label: None,
+                data_ts_ms: Some(1_700_000_001_000),
+            }),
+            enemies: Some(&[]),
+            enemies_ts_ms: Some(1_700_000_001_000),
+            emergency_shell: Some(ghost_world::EmergencyShellInput {
+                has_emergency_shell_at_home: Some(true),
+                data_ts_ms: Some(1_700_000_000_500),
+            }),
+            is_escaping: false,
+            way_out_shade_radius_m: ghost_world::DEFAULT_WAY_OUT_SHADE_RADIUS_M,
+        });
+        assert_eq!(report.overall, ghost_world::CheckVerdict::Fine, "{report:?}");
     }
 }
