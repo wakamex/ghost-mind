@@ -95,7 +95,7 @@ pub fn known_way(creche: &str) -> Option<CrechePlan> {
     Some(CrechePlan { hull, way_in: way_in.to_vec(), way_out: way_out.to_vec() })
 }
 
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct CrecheProgress {
     #[serde(default)]
     pub outfitted: bool,
@@ -113,6 +113,10 @@ pub struct CrecheProgress {
     pub fuel: Value,
     #[serde(default)]
     pub outfit_note: Option<String>,
+    /// Module IDs that were already offline without a reason on our own ship before any merge in
+    /// this exit and must stay offline through subsequent merges, post-outfit switch-on, and restarts.
+    #[serde(default)]
+    pub leave_off: Option<Vec<String>>,
 }
 
 /// Executes `Step::CrecheExit`.
@@ -162,6 +166,7 @@ pub async fn execute_creche_exit(
     }
 
     let saved: CrecheProgress = ctx.options.progress.get();
+    let mut leave_off: Option<HashSet<String>> = saved.leave_off.as_ref().map(|ids| ids.iter().cloned().collect());
     let (has_leap, leaps_fitted, leaps_in_cargo, boosters, boosters_in_cargo, fuel, outfit_note) = if saved.outfitted {
         note(
             ctx,
@@ -184,7 +189,9 @@ pub async fn execute_creche_exit(
         )
     } else {
         let mut outfit_note = None;
-        if let OutfitOutcome::Incomplete { lacking, reason } = outfit(client, &ways, take_all, ctx).await? {
+        if let OutfitOutcome::Incomplete { lacking, reason } =
+            outfit(client, &ways, take_all, &mut leave_off, &saved, ctx).await?
+        {
             if require_leap {
                 bail!("{reason}. {BY_HAND}");
             }
@@ -254,6 +261,8 @@ pub async fn execute_creche_exit(
         } else {
             Value::Null
         };
+        let mut persisted_leave_off: Vec<String> = leave_off.iter().flatten().cloned().collect();
+        persisted_leave_off.sort();
         ctx.options.progress.set(&CrecheProgress {
             outfitted: true,
             has_leap,
@@ -263,6 +272,7 @@ pub async fn execute_creche_exit(
             boosters_in_cargo: kit_after.boosters_in_cargo,
             fuel: fuel.clone(),
             outfit_note: outfit_note.clone(),
+            leave_off: Some(persisted_leave_off),
         });
         (
             has_leap,
@@ -274,11 +284,12 @@ pub async fn execute_creche_exit(
             outfit_note,
         )
     };
+    let leave_off = leave_off.unwrap_or_default();
     // A merge does not wait for its Section when a Thruster works already, so what that Section still lacks comes on here.
     let mut patience = Patience::new(SWITCHES_ON_IN.as_secs() as usize, LOOK);
     loop {
         let all = modules(client).await?;
-        if switch_on(client, &all).await || !patience.wait(client, &[], LOOK).await {
+        if switch_on(client, &all, &leave_off).await || !patience.wait(client, &[], LOOK).await {
             break;
         }
     }
@@ -792,6 +803,7 @@ struct Kit {
     pub leaps_in_cargo: usize,
     pub boosters_in_cargo: usize,
     exterior: ExteriorBudget,
+    off_without_reason: HashSet<String>,
 }
 
 impl Kit {
@@ -799,6 +811,7 @@ impl Kit {
         let listed = client.call("list_modules", json!({})).await?;
         let fitted = listed["modules"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         let exterior = exterior_budget_from_modules(&listed);
+        let off_without_reason = off_without_reason_ids(fitted);
         let hold = client.call("list_cargo", json!({})).await?;
         let held_count = |name: &str| -> usize {
             let held = hold["items"].as_array().into_iter().flatten().filter(|item| item["type_name"] == name);
@@ -820,6 +833,7 @@ impl Kit {
             leaps_in_cargo,
             boosters_in_cargo,
             exterior,
+            off_without_reason,
         })
     }
 
@@ -848,6 +862,8 @@ async fn outfit(
     client: &mut impl GhostClient,
     ways: &Ways,
     take_all: bool,
+    leave_off: &mut Option<HashSet<String>>,
+    saved: &CrecheProgress,
     ctx: &mut ExecContext<'_>,
 ) -> Result<OutfitOutcome> {
     let poll = ctx.options.poll_interval;
@@ -861,6 +877,15 @@ async fn outfit(
     let mut refused = String::new();
     let mut is_full = false;
     let initial = Kit::of(client).await?;
+    let leave_off: &HashSet<String> = leave_off.get_or_insert_with(|| {
+        let mut persisted: Vec<String> = initial.off_without_reason.iter().cloned().collect();
+        persisted.sort();
+        ctx.options.progress.set(&CrecheProgress {
+            leave_off: Some(persisted),
+            ..saved.clone()
+        });
+        initial.off_without_reason.clone()
+    });
     let outfit_line = if take_all {
         "Outfitting from all reachable Keeper Assemblies and Cargo Containers."
     } else if initial.is_full() {
@@ -1022,7 +1047,7 @@ async fn outfit(
                 }
             }),
         );
-        let merged = merge(client, &assembly, ctx).await?;
+        let merged = merge_with_leave_off(client, &assembly, Some(leave_off), ctx).await?;
         let after = if merged.is_ok() { Kit::of(client).await.ok() } else { None };
         let non_countable = merged.as_ref().err().is_some_and(|why| {
             why.to_ascii_lowercase().contains("docking module") || is_exterior_ceiling_error(why)
@@ -1284,6 +1309,15 @@ pub async fn merge(
     assembly: &str,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Docking> {
+    merge_with_leave_off(client, assembly, None, ctx).await
+}
+
+async fn merge_with_leave_off(
+    client: &mut impl GhostClient,
+    assembly: &str,
+    pre_exit_leave_off: Option<&HashSet<String>>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Docking> {
     ctx.options.say("Flying to one of them.");
     if let Err(err) = fly_near(client, assembly, BESIDE_M, ctx).await {
         let why = format!("{err:#}");
@@ -1351,13 +1385,21 @@ pub async fn merge(
         };
         return Ok(Err(reason));
     }
+    let owned_leave_off;
+    let leave_off = match pre_exit_leave_off {
+        Some(ids) => ids,
+        None => {
+            owned_leave_off = off_without_reason_ids(&modules(client).await?);
+            &owned_leave_off
+        }
+    };
     let merged = client.call("merge_section", json!({})).await?;
     let [sections, modules_count] = ["section_count", "module_count"].map(|count| &preview[count]);
     ctx.options.say(&format!(
         "Merged: the ship has {sections} Sections and {modules_count} modules now. They need a minute or so to come online."
     ));
     let count = merged["modules"].as_u64().unwrap_or(0) as usize;
-    if !merged_modules_work(client, count, ctx).await? {
+    if !merged_modules_work(client, count, leave_off, ctx).await? {
         let all = modules(client).await?;
         if all.len() < count {
             bail!("the merged modules did not come online");
@@ -1374,10 +1416,12 @@ pub async fn merge(
 
 /// Waits until the ship shows `count` modules after a merge and a Thruster of it works, or until none of them will.
 /// Returns whether it came to that. A merged Section can stay offline without a reason for good, so the modules of it
-/// are switched on.
+/// are switched on, while modules in `leave_off` (already off without a reason on our own ship before the merge) stay
+/// offline and are not waited on.
 async fn merged_modules_work(
     client: &mut impl GhostClient,
     count: usize,
+    leave_off: &HashSet<String>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<bool> {
     let poll = ctx.options.poll_interval;
@@ -1389,12 +1433,15 @@ async fn merged_modules_work(
         if all.len() >= count {
             let has_thrust = all.iter().any(|m| m["type_name"] == "Thruster" && m["online"] == true);
             if asked.is_none_or(|at| at.elapsed() >= SWITCHES_ON_IN) {
-                let is_waiting = |m: &Value| m["offline_reason"].as_str().is_some_and(is_transient_online_wait);
-                if !all.iter().any(|m| is_off_without_reason(m) || is_waiting(m)) {
+                let is_waiting = |m: &Value| {
+                    !should_leave_off(m, leave_off)
+                        && m["offline_reason"].as_str().is_some_and(is_transient_online_wait)
+                };
+                if !all.iter().any(|m| is_off_without_reason(m, leave_off) || is_waiting(m)) {
                     return Ok(true);
                 }
                 asked = Some(Instant::now());
-                switch_on(client, &all).await;
+                switch_on(client, &all, leave_off).await;
             }
             if has_thrust {
                 return Ok(true);
@@ -1406,21 +1453,45 @@ async fn merged_modules_work(
     }
 }
 
-/// Switches on every module that is off without a reason. Returns whether the game took every order: it refuses one for
-/// a module that is still coming online.
-async fn switch_on(client: &mut impl GhostClient, all: &[Value]) -> bool {
+/// Switches on every module that is off without a reason, leaving modules in `leave_off` as they are.
+/// Returns whether the game took every order: it refuses one for a module that is still coming online.
+async fn switch_on(client: &mut impl GhostClient, all: &[Value], leave_off: &HashSet<String>) -> bool {
     let mut took_all = true;
-    for module in all.iter().filter(|m| is_off_without_reason(m)) {
+    for module in all.iter().filter(|m| is_off_without_reason(m, leave_off)) {
         let order = json!({"module_id": &module["module_id"], "online": true});
         took_all &= client.call("set_module_online", order).await.is_ok();
     }
     took_all
 }
 
-fn is_off_without_reason(module: &Value) -> bool {
+fn module_id_key(module: &Value) -> Option<String> {
+    let id = module.get("module_id")?;
+    if let Some(n) = id.as_u64() {
+        Some(n.to_string())
+    } else {
+        id.as_str().filter(|s| !s.trim().is_empty()).map(str::to_owned)
+    }
+}
+
+fn should_leave_off(module: &Value, leave_off: &HashSet<String>) -> bool {
+    module_id_key(module).is_some_and(|id| leave_off.contains(&id))
+}
+
+fn is_off_without_reason_raw(module: &Value) -> bool {
     module["online"] != true
         && module["power_switch"] != false
         && module["offline_reason"].as_str().is_none_or(|reason| reason.trim().is_empty())
+}
+
+fn off_without_reason_ids(all: &[Value]) -> HashSet<String> {
+    all.iter()
+        .filter(|m| is_off_without_reason_raw(m))
+        .filter_map(module_id_key)
+        .collect()
+}
+
+fn is_off_without_reason(module: &Value, leave_off: &HashSet<String>) -> bool {
+    !should_leave_off(module, leave_off) && is_off_without_reason_raw(module)
 }
 
 /// Takes what is in the containers in sight, except in those it went to before.

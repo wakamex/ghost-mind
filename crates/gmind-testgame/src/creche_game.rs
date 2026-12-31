@@ -100,6 +100,9 @@ pub struct Outfit {
     /// Set when what a merge brings stays offline without a reason until it is switched on: for how many seconds after a
     /// module shows the server refuses that.
     pub merged_stays_off: Option<f64>,
+    /// Own module IDs that were online before a merge and are knocked offline (without a reason)
+    /// when `merge_section` runs.
+    pub merge_turns_off_own: Vec<u64>,
     /// For how many seconds after the merged modules show the server refuses to take a module off.
     pub merge_syncs_s: f64,
     pub looted: Vec<&'static str>,
@@ -139,6 +142,7 @@ impl Outfit {
             beacons: Vec::new(),
             merged: Vec::new(),
             merged_stays_off: None,
+            merge_turns_off_own: Vec::new(),
             merge_syncs_s: 0.0,
             merged_at_s: f64::NEG_INFINITY,
             looted: Vec::new(),
@@ -336,6 +340,11 @@ impl Outfit {
                 let merged = self.bring(find(&json!(dock)).expect("docked with it"), now_s + MERGED_S);
                 self.merged.push(merged.id);
                 self.merged_at_s = now_s + MERGED_S;
+                for m in &mut self.modules {
+                    if self.merge_turns_off_own.contains(&m.id) {
+                        m.works_s = f64::INFINITY;
+                    }
+                }
                 let works_s = if self.merged_stays_off.is_some() { f64::INFINITY } else { now_s + POWERED_S };
                 for (kind, side) in &merged.outside {
                     self.fit(kind, side, now_s + MERGED_S, works_s);

@@ -2064,6 +2064,7 @@ mod creche_tests {
             boosters_in_cargo: 0,
             fuel: json!({"fuel": 900.0, "fuel_capacity": 1500.0}),
             outfit_note: None,
+            leave_off: None,
         });
         let out = execute_creche_exit(&mut game, true, false, false, true, &mut ExecContext::new(0.0, &opts))
             .await
@@ -2172,6 +2173,194 @@ mod creche_tests {
         let leapt_from: Vec<_> = game.ship.engaged.iter().map(|(_, from)| norm(sub(*from, mouth))).collect();
         assert!(leapt_from.first().is_some_and(|m| *m < 1_000.0), "Leapt {leapt_from:?} m from the mouth");
         assert!(norm(sub(game.ship.position, exit)) < 1_000.0, "ended {:?}", game.ship.position);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn creche_exit_leaves_pre_merge_offline_own_modules_off_and_switches_on_merged_and_re_offlined_modules() {
+        // 1. Single merge:
+        //    - own_off: an own module already off without a reason before the merge -> stays off,
+        //      never gets set_module_online(online=true), and is never waited on.
+        //    - own_on_then_off: an own module that was online before the merge and knocked offline
+        //      without a reason by merge_section -> switched back on.
+        //    - merged Thruster: brought by the merged Assembly offline without a reason -> switched on.
+        let mut game = wakes_up(vec![Find {
+            outside: vec![("Thruster", "y-")],
+            ..assembly("keeper", "Keeper", BAY, vec![(LEAP, 1), (BOOSTER, 1)])
+        }]);
+        game.ship.wall = |_, _| false;
+        let (own_off_id, own_on_then_off_id) = {
+            let outfit = game.outfit.as_mut().unwrap();
+            outfit.merged_stays_off = Some(0.0);
+            let off_id = outfit.fit("Scanner", "", 0.0, f64::INFINITY);
+            let on_id = outfit.fit("Tractor", "", 0.0, 0.0);
+            outfit.merge_turns_off_own.push(on_id);
+            (off_id, on_id)
+        };
+
+        execute_creche_exit(&mut game, true, false, false, true, &mut ExecContext::new(0.0, &options()))
+            .await
+            .unwrap();
+        assert!(is_out(&game), "creche_exit must reach outside, ended {:?}", game.ship.position);
+
+        let listed = game.call("list_modules", json!({})).await.unwrap();
+        let mods = listed["modules"].as_array().unwrap();
+        let find_mod = |id: u64| mods.iter().find(|m| m["module_id"] == json!(id)).unwrap();
+        assert_eq!(find_mod(own_off_id)["online"], json!(false), "pre-merge offline own module must stay off");
+        assert_eq!(
+            find_mod(own_on_then_off_id)["online"],
+            json!(true),
+            "own module that was online before merge and went off with merge must come back online"
+        );
+        let thruster_ids: Vec<u64> = mods
+            .iter()
+            .filter(|m| m["type_name"] == "Thruster")
+            .filter_map(|m| m["module_id"].as_u64())
+            .collect();
+        assert!(
+            mods.iter().any(|m| m["type_name"] == "Thruster" && m["online"] == json!(true)),
+            "merged Thruster must be switched online: {mods:?}"
+        );
+
+        let online_calls: Vec<u64> = game
+            .ship
+            .mock
+            .history()
+            .iter()
+            .filter(|c| c.command == "set_module_online" && c.arguments["online"] == json!(true))
+            .filter_map(|c| c.arguments["module_id"].as_u64())
+            .collect();
+        assert!(
+            online_calls.iter().any(|id| thruster_ids.contains(id)),
+            "expected set_module_online(online=true) for merged Thruster {thruster_ids:?}, got {online_calls:?}"
+        );
+        assert!(
+            online_calls.contains(&own_on_then_off_id),
+            "expected set_module_online(online=true) for own module knocked off by merge ({own_on_then_off_id}), got {online_calls:?}"
+        );
+        assert!(
+            !online_calls.contains(&own_off_id),
+            "must never send set_module_online(online=true) for pre-merge offline own module ({own_off_id}), got {online_calls:?}"
+        );
+
+        // Verify merged_modules_work did not keep waiting for own_off_id after the merged Thruster
+        // and re-offlined module were switched on.
+        let history = game.ship.mock.history();
+        let merge_idx = history.iter().position(|c| c.command == "merge_section").unwrap();
+        let after_merge = &history[merge_idx + 1..];
+        let switch_idx = after_merge
+            .iter()
+            .position(|c| {
+                c.command == "set_module_online"
+                    && c.arguments["online"] == json!(true)
+                    && c.arguments["module_id"]
+                        .as_u64()
+                        .is_some_and(|id| thruster_ids.contains(&id))
+            })
+            .unwrap();
+        let after_switch = &after_merge[switch_idx + 1..];
+        let end_wait_idx = after_switch
+            .iter()
+            .position(|c| matches!(c.command.as_str(), "list_cargo" | "install_module" | "list_markers"))
+            .unwrap_or(after_switch.len());
+        let polls_after_switch = after_switch[..end_wait_idx]
+            .iter()
+            .filter(|c| c.command == "list_modules")
+            .count();
+        assert!(
+            polls_after_switch <= 3,
+            "merged_modules_work must not wait for pre-merge offline own module (polled {polls_after_switch} times)"
+        );
+
+        // 2. Two merges in a row (take_all = true):
+        //    The ship already has an online Thruster so Merge 1's merged_modules_work returns early
+        //    while Merge 1's newly merged modules are still offline (refused for 20 s). Merge 2
+        //    begins while Merge 1's modules are still offline without a reason: Merge 1's modules
+        //    must NOT be added to leave_off and must come online, while pre-merge own_off stays off.
+        let mut game2 = wakes_up(vec![
+            Find {
+                outside: vec![("Thruster", "y-"), (BOOSTER, "y-")],
+                ..assembly("keeper-1", "Keeper", BAY, vec![(LEAP, 1)])
+            },
+            Find {
+                outside: vec![("Thruster", "y-")],
+                ..assembly("keeper-2", "Keeper", [3_600.0, 0.0, 800.0], vec![])
+            },
+        ]);
+        game2.ship.wall = |_, _| false;
+        let own_off2 = {
+            let outfit = game2.outfit.as_mut().unwrap();
+            outfit.merged_stays_off = Some(20.0);
+            outfit.fit("Thruster", "y-", 0.0, 0.0);
+            outfit.fit("Scanner", "", 0.0, f64::INFINITY)
+        };
+        let opts2 = options();
+        execute_creche_exit(&mut game2, true, false, true, true, &mut ExecContext::new(0.0, &opts2))
+            .await
+            .unwrap();
+        assert!(is_out(&game2), "two-merge creche_exit must reach outside");
+        assert_eq!(game2.outfit.as_ref().unwrap().merged.len(), 2, "expected both assemblies to merge");
+
+        let listed2 = game2.call("list_modules", json!({})).await.unwrap();
+        let mods2 = listed2["modules"].as_array().unwrap();
+        assert_eq!(
+            mods2.iter().find(|m| m["module_id"] == json!(own_off2)).unwrap()["online"],
+            json!(false),
+            "pre-merge offline own module must stay off across two merges"
+        );
+        // Every module brought by Merge 1 and Merge 2 (Thrusters, Leap Booster, Spare Guns) came online.
+        for m in mods2.iter().filter(|m| m["module_id"] != json!(own_off2)) {
+            assert_eq!(
+                m["online"],
+                json!(true),
+                "module from Merge 1 or Merge 2 must not be mistaken for pre-merge offline own module: {m}"
+            );
+        }
+        assert!(
+            !game2.ship.mock.history().iter().any(|c| {
+                c.command == "set_module_online"
+                    && c.arguments["module_id"] == json!(own_off2)
+                    && c.arguments["online"] == json!(true)
+            }),
+            "must never send set_module_online(online=true) for own_off2"
+        );
+        // Saved CrecheProgress preserves leave_off for restarts, and legacy JSON without leave_off loads cleanly.
+        let saved2: CrecheProgress = opts2.progress.get();
+        assert_eq!(saved2.leave_off, Some(vec![own_off2.to_string()]));
+        let legacy: CrecheProgress = serde_json::from_value(json!({"outfitted": true})).unwrap();
+        assert!(legacy.outfitted && legacy.leave_off.is_none());
+
+        // 3. Post-outfit resume with persisted leave_off sends zero set_module_online calls and does
+        //    not wait for the pre-merge offline own module.
+        let mut game_post = wakes_up(vec![]);
+        game_post.ship.wall = |_, _| false;
+        let post_off_id = game_post.outfit.as_mut().unwrap().fit("Scanner", "", 0.0, f64::INFINITY);
+        let opts_post = options();
+        opts_post.progress.set(&CrecheProgress {
+            outfitted: true,
+            has_leap: true,
+            leaps_fitted: 1,
+            leaps_in_cargo: 0,
+            boosters: 1,
+            boosters_in_cargo: 0,
+            fuel: json!({"fuel": 900.0, "fuel_capacity": 1500.0}),
+            outfit_note: None,
+            leave_off: Some(vec![post_off_id.to_string()]),
+        });
+        execute_creche_exit(&mut game_post, true, false, false, true, &mut ExecContext::new(0.0, &opts_post))
+            .await
+            .unwrap();
+        assert!(is_out(&game_post));
+        assert_eq!(
+            game_post
+                .ship
+                .mock
+                .history()
+                .iter()
+                .filter(|c| c.command == "set_module_online")
+                .count(),
+            0,
+            "resumed post-outfit switch_on must send zero set_module_online calls for persisted leave_off"
+        );
     }
 
     #[cfg(unix)]
