@@ -973,6 +973,9 @@ struct Session<'a, G: GhostClient> {
     was_powered: bool,
     /// Where the last guided flight goes, and whether it goes around things.
     ordered_flight: Option<(Vec3, bool)>,
+    /// Target of the last raw script `fly_to` call, kept across gaps between script steps while
+    /// the ship is still flying toward it so the safety filter compares continuing vs turning back.
+    script_fly_target: Option<Vec3>,
     /// Active waypoint polyline planned through `detour_hook` for a sublight shade escape inside
     /// an enclosing structure.
     escape_route: Option<EscapeRoute>,
@@ -2113,6 +2116,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             left_missing: 0,
             was_powered: true,
             ordered_flight: None,
+            script_fly_target: None,
             escape_route: None,
             escape_surroundings: None,
             last_live_ship_item_id: None,
@@ -4908,6 +4912,158 @@ impl<'a, G: GhostClient> Session<'a, G> {
             ensure_mission_recipes(self.client, &self.state, &self.ship.machines, cargo, &mut self.ship.recipes).await;
         }
 
+        // Attach active planned flight path (blocking step plan, raw script `fly_to`, or pending
+        // active travel/route/shade destination) so `chain` compares continuing on path against
+        // turning back to shade instead of blindly preempting safe sunlit flights.
+        if let Some(target) = self.script_fly_target
+            && (!snap.in_space
+                || ws.docked
+                || snap.speed < 1.0
+                || norm(sub(target, ws.pos)) <= 150.0)
+        {
+            self.script_fly_target = None;
+        }
+        if let Ok(pf) = self.options.planned_flight.lock()
+            && pf.is_some()
+        {
+            ws.planned_flight = pf.clone();
+        } else if !self.escape.active && snap.in_space && !ws.docked {
+            let moving_flight = if snap.speed >= 1.0 {
+                self.script_fly_target.or_else(|| self.ordered_flight.map(|(pt, _)| pt))
+            } else {
+                None
+            };
+            let candidate_dest: Option<(Vec3, bool, bool)> = moving_flight
+                .map(|pt| {
+                    let is_shade = ws.atlas_shades.iter().any(|&s| norm(sub(s, pt)) <= 700.0);
+                    (pt, is_shade, false)
+                })
+                .or_else(|| {
+                    fn first_step(goal: &GoalKind) -> Option<&Step> {
+                        match goal {
+                            GoalKind::DelegatedStep { step, completed: false, .. } => Some(step),
+                            GoalKind::Sequence { steps, cursor } => {
+                                steps.get(*cursor).and_then(first_step)
+                            }
+                            _ => None,
+                        }
+                    }
+                    self.state.goals.iter().find_map(|g| {
+                        let step = first_step(&g.goal)?;
+                        match step {
+                            Step::Travel { point: Some(pt), shade, .. } => {
+                                let is_shade = shade.unwrap_or(false)
+                                    || ws.atlas_shades.iter().any(|&s| norm(sub(s, *pt)) <= 700.0);
+                                Some((*pt, is_shade, !ws.indoors))
+                            }
+                            Step::Route { point: Some(pt), .. } => {
+                                let is_shade =
+                                    ws.atlas_shades.iter().any(|&s| norm(sub(s, *pt)) <= 700.0);
+                                Some((*pt, is_shade, false))
+                            }
+                            Step::Call { command, arguments, .. } if command == "fly_to" => {
+                                let x = arguments["x"].as_f64()?;
+                                let y = arguments["y"].as_f64()?;
+                                let z = arguments["z"].as_f64()?;
+                                if x.is_finite() && y.is_finite() && z.is_finite() {
+                                    let pt = [x, y, z];
+                                    let is_shade = ws
+                                        .atlas_shades
+                                        .iter()
+                                        .any(|&s| norm(sub(s, pt)) <= 700.0);
+                                    Some((pt, is_shade, false))
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        }
+                    })
+                });
+            if let Some((dest, goal_is_shade, allow_leap)) = candidate_dest {
+                let mut thermal = ws.thermal_model();
+                if !snap.is_shaded(limits.sunlit_k) {
+                    thermal.sunlit_external_k = snap.external_k;
+                }
+                let shades = crate::exec::shade::exact_shade_points(&ws);
+                let req = ghost_world::route_opt::FlightPlanRequest {
+                    start: ws.pos,
+                    goal: dest,
+                    goal_label: "active_flight",
+                    goal_in_shade: goal_is_shade,
+                    start_in_shade: snap.is_shaded(limits.sunlit_k),
+                    candidate_shades: &shades,
+                    shadows: None,
+                    ship: &ws.ship_params,
+                    thermal: &thermal,
+                    initial_internal_k: ws.internal_k,
+                    initial_grace: ws.heat_grace,
+                    initial_heat_triggered: ws.heat_triggered,
+                    initial_shell_points: ws.shell_points,
+                    shell_points_cap: ws.shell_points_cap,
+                    overheat_at_k: ws.overheat_at_k,
+                    max_total_salves: ws.thermal_salves,
+                    max_peak_grace: ghost_world::thermal::SAFE_PEAK_GRACE,
+                    max_shell_injuries: 0.0,
+                    desired_gap_m: 100.0,
+                    allow_leap,
+                    min_leap_m: ghost_world::safety_filter::BACKUP_LEAP_MIN_DISTANCE_M,
+                    escape_cap_reserve_mj: Some(ws.ship_params.cap_max_mj * 0.08),
+                };
+                let plan = ghost_world::route_opt::plan_flight(&req);
+                if plan.reachable {
+                    let first_hop = plan.hops.first();
+                    ws.planned_flight = Some(ghost_world::PlannedFlightPath {
+                        goal: first_hop.map_or(dest, |h| h.to),
+                        goal_in_shade: first_hop
+                            .map_or(goal_is_shade, |h| h.is_cooling_stop || goal_is_shade),
+                        remaining_s: first_hop.map_or(plan.total_flight_s, |h| h.flight_s),
+                        peak_internal_k: first_hop.map_or(plan.peak_internal_k, |h| h.peak_internal_k),
+                        peak_grace: first_hop.map_or(plan.peak_grace, |h| h.peak_grace),
+                        expected_shell_injuries: first_hop
+                            .map_or(plan.expected_shell_injuries, |h| h.expected_shell_injuries),
+                        survives: plan.survives,
+                        leap_speed_mps: if allow_leap
+                            && !ws.indoors
+                            && ws.ship_params.has_online_leap
+                            && first_hop.is_none_or(|h| h.uses_leap)
+                        {
+                            ws.ship_params.leap_speed_mps
+                        } else {
+                            0.0
+                        },
+                    });
+                } else if moving_flight.is_some() {
+                    // For raw script `fly_to` points (even if above grace budget), still pass the
+                    // direct forecast so PSF compares continuing vs turning back to shade.
+                    let d = norm(sub(dest, ws.pos));
+                    let cruise = ws.ship_params.cruise_speed_mps.max(25.0);
+                    let survives = plan.direct_peak_k
+                        < SafetyCalibration::default().critical_temp_ceiling_k
+                        && ws.shell_points + plan.direct_expected_injuries
+                            < ws.shell_points_cap;
+                    ws.planned_flight = Some(ghost_world::PlannedFlightPath {
+                        goal: dest,
+                        goal_in_shade: goal_is_shade,
+                        remaining_s: d / cruise,
+                        peak_internal_k: plan.direct_peak_k,
+                        peak_grace: plan.direct_peak_grace,
+                        expected_shell_injuries: plan.direct_expected_injuries,
+                        survives,
+                        leap_speed_mps: 0.0,
+                    });
+                }
+            }
+        }
+
+        let has_cast_gear = self
+            .polls
+            .cached_modules()
+            .is_some_and(|m| ghost_world::wire::parse_fitted_modules(m).has_casting_gear);
+        self.options
+            .has_cast_gear
+            .store(has_cast_gear, std::sync::atomic::Ordering::Relaxed);
+
         let envelope = RiskEnvelope {
             parked_ok: parked_ok.filter(|_| snap.danger.is_none() && !snap.stranded),
             ..RiskEnvelope::default()
@@ -6137,6 +6293,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// with its next lookout.
     fn end_escape(&mut self, world: &ArbiterWorld, drop_foreground: bool, contact: &str) {
         self.escape_route = None;
+        self.ordered_flight = None;
+        self.script_fly_target = None;
+        if let Ok(mut pf) = self.options.planned_flight.lock() {
+            *pf = None;
+        }
         self.ship.feral_fight.broken_off = false;
         // A ship that dropped out of the last look or two may be back in the next.
         if !(1..LEFT_MISSING_LOOKS).contains(&self.left_missing) {
@@ -8365,12 +8526,20 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
         // 1. Heat forecast by formula (star_external_temp_k from position when temperature is
         //    absent/lagged, live external_k + Newton heating + 90 s grace + shell injury otherwise).
-        let heat_threatening = ws.external_k >= ghost_world::safety_filter::EXTREME_HEAT_EXTERNAL_K
-            || (ws.overheat_at_k > 0.0 && ws.external_k + ws.idle_offset_k >= ws.overheat_at_k)
-            || ws.heat_grace > 0.0
-            || ws.heat_triggered
-            || (ws.overheat_at_k > 0.0 && ws.internal_k >= ws.overheat_at_k - 50.0)
-            || (self.escape.active && self.escape.from_heat);
+        //    Suppress alarms when an active planned flight reaches shade safely within budget.
+        let live_plan = ws.planned_flight.as_ref().map(|p| p.live_remaining(ws, &cal));
+        let safe_planned_flight = ws
+            .planned_flight
+            .as_ref()
+            .zip(live_plan)
+            .is_some_and(|(p, l)| p.goal_in_shade && l.within_grace_budget);
+        let heat_threatening = !safe_planned_flight
+            && (ws.external_k >= ghost_world::safety_filter::EXTREME_HEAT_EXTERNAL_K
+                || (ws.overheat_at_k > 0.0 && ws.external_k + ws.idle_offset_k >= ws.overheat_at_k)
+                || ws.heat_grace > 0.0
+                || ws.heat_triggered
+                || (ws.overheat_at_k > 0.0 && ws.internal_k >= ws.overheat_at_k)
+                || (self.escape.active && self.escape.from_heat));
         let cast_settle_s = snap.since_landing_s.map_or(0.0, |since| (20.0 - since).max(0.0));
         if heat_threatening
             && let Some(hf) = ghost_world::thermal::forecast_heat_loss(
@@ -8397,49 +8566,40 @@ impl<'a, G: GhostClient> Session<'a, G> {
             } else {
                 escape
             };
+            let target_pt = self
+                .escape
+                .last_escape_fly
+                .map(|(p, _)| p)
+                .or_else(|| world.place_to_rest(&self.options.limits));
+            let pure_shade = !self.escape.from_a_player && world.snap.aggressors.is_empty();
+            let shade_s = gmind_spec::run_options::estimate_shade_time_s(
+                ws,
+                target_pt,
+                shield_drop_s,
+                pure_shade,
+                self.escape.indoors,
+            );
             let escape_eta_s = if !world.has_cast_gear || heat_escape == Some("escape_shade") {
-                let target_pt = self
-                    .escape
-                    .last_escape_fly
-                    .map(|(p, _)| p)
-                    .or_else(|| world.place_to_rest(&self.options.limits));
-                target_pt.map(|pt| {
-                    let dist = norm(sub(pt, ws.rests()));
-                    let pure_shade =
-                        !self.escape.from_a_player && world.snap.aggressors.is_empty();
-                    let leaps = world.fitted_leap_id.is_some()
-                        && ghost_world::safety_filter::escape_shade_uses_leap(
-                            ws,
-                            dist,
-                            pure_shade,
-                            self.escape.indoors,
-                            Some(ws.cap_mj),
-                        );
-                    let turn_s = ws.ship_params.tau_s().clamp(3.0, 12.0);
-                    let leg_s = if leaps {
-                        ghost_world::leap::simulate_leap_leg(
-                            &ws.ship_params,
-                            dist,
-                            1_500.0,
-                            0.8,
-                            false,
-                        )
-                        .total_flight_s
-                    } else {
-                        dist / ws.ship_params.cruise_speed_mps.max(20.0)
-                    };
-                    LossForecastTracker::round1(shield_drop_s + turn_s + leg_s)
-                })
+                shade_s
             } else {
                 None
             };
             consider(LossForecastSnapshot {
                 cause: "heat",
                 left_s: LossForecastTracker::round1(hf.left_s),
+                injury_s: Some(LossForecastTracker::round1(hf.injury_s)),
+                shade_s,
                 death_s: Some(LossForecastTracker::round1(hf.death_s)),
                 basis: if self.position_forecast_active { "position" } else { "temperature" },
                 escape: heat_escape,
                 escape_eta_s,
+                planned_arrival_s: ws
+                    .planned_flight
+                    .as_ref()
+                    .filter(|p| p.goal_in_shade)
+                    .and(live_plan)
+                    .map(|l| LossForecastTracker::round1(l.remaining_s)),
+                predicted_peak_k: live_plan.map(|l| LossForecastTracker::round1(l.peak_internal_k)),
             });
         }
 
@@ -8461,10 +8621,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
             consider(LossForecastSnapshot {
                 cause: "shell",
                 left_s: LossForecastTracker::round1(left_s),
+                injury_s: Some(LossForecastTracker::round1(t_grace)),
+                shade_s: None,
                 death_s: Some(LossForecastTracker::round1(death_s)),
                 basis: "rate",
                 escape,
                 escape_eta_s: None,
+                planned_arrival_s: None,
+                predicted_peak_k: None,
             });
         }
 
@@ -8476,10 +8640,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
             consider(LossForecastSnapshot {
                 cause: "hull",
                 left_s: LossForecastTracker::round1((death_s - lead_s).max(0.0)),
+                injury_s: None,
+                shade_s: None,
                 death_s: Some(LossForecastTracker::round1(death_s)),
                 basis: "rate",
                 escape,
                 escape_eta_s: None,
+                planned_arrival_s: None,
+                predicted_peak_k: None,
             });
         }
 
@@ -8502,10 +8670,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
             best = Some(LossForecastSnapshot {
                 cause: "fuel",
                 left_s: 0.0,
+                injury_s: None,
+                shade_s: None,
                 death_s: None,
                 basis: "position",
                 escape,
                 escape_eta_s: None,
+                planned_arrival_s: None,
+                predicted_peak_k: None,
             });
         }
 
@@ -8976,6 +9148,22 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.ship.flown_by_hand |= matches!(&win.command, ShipCommand::ExecuteStep { step, .. }
                 if matches!(step.as_ref(), Step::Call { command, .. } if command == "set_throttle"));
             self.ordered_flight = None;
+            if let ShipCommand::ExecuteStep { step, .. } = &win.command
+                && let Step::Call { command, arguments, .. } = step.as_ref()
+                && command == "fly_to"
+                && let (Some(x), Some(y), Some(z)) = (
+                    arguments["x"].as_f64(),
+                    arguments["y"].as_f64(),
+                    arguments["z"].as_f64(),
+                )
+                && x.is_finite()
+                && y.is_finite()
+                && z.is_finite()
+            {
+                self.script_fly_target = Some([x, y, z]);
+            } else if matches!(win.command, ShipCommand::Stop) {
+                self.script_fly_target = None;
+            }
             if let Some(mut leap) = self.ship.leap.take() {
                 leap.leg.release(self.client).await;
             }

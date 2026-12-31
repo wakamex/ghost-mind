@@ -4652,6 +4652,484 @@ async fn shaded_ship_20km_outside_hollow_structure_leaps_toward_entrance_through
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn replay_dec30_planned_flight_continuation_and_loss_forecast() {
+    use ghost_world::safety_filter::{
+        ProposedAction, SafetyCalibration, SafetyDecision, WorldState, evaluate_safety_filter,
+    };
+
+    let mut sublight_ship = WorldState::default().ship_params;
+    sublight_ship.cruise_speed_mps = 78.0;
+    sublight_ship.has_online_leap = false;
+
+    // 1. 6:12 PM & 7:34 PM replays: continuing on a known path toward shade ahead (2,208 m at
+    //    451.9 K vs 8,118 m shade behind, and 4,700 m raw fly_to at 490 K vs 4,700 m shade behind)
+    //    is allowed by the Predictive Safety Filter instead of turning around.
+    let cal = SafetyCalibration::default();
+    let ws_612 = WorldState {
+        pos: [1.0e9, 0.0, 0.0],
+        vel: [0.0, 78.0, 0.0],
+        speed_mps: 78.0,
+        sun_pos: [0.0, 0.0, 0.0],
+        external_k: 666.0,
+        sunlit_external_k: 666.0,
+        internal_k: 451.9,
+        overheat_at_k: 500.0,
+        atlas_shades: vec![[1.0e9, -8_118.0, 0.0]],
+        ship_params: sublight_ship.clone(),
+        planned_flight: Some(ghost_world::PlannedFlightPath {
+            goal: [1.0e9, 2_208.0, 0.0],
+            goal_in_shade: true,
+            remaining_s: 2_208.0 / 78.0,
+            peak_internal_k: 560.0,
+            peak_grace: 0.25,
+            expected_shell_injuries: 0.0,
+            survives: true,
+            leap_speed_mps: 0.0,
+        }),
+        ..WorldState::default()
+    };
+    let dec_612 = evaluate_safety_filter(
+        &ws_612,
+        &ProposedAction::PreemptibleStep {
+            target_pos: Some([1.0e9, 2_208.0, 0.0]),
+        },
+        &cal,
+    );
+    assert!(
+        matches!(dec_612, SafetyDecision::Allow { .. }),
+        "6:12 PM replay (451.9 K, 2.2 km to shade vs 8.1 km behind) must continue: {dec_612:?}"
+    );
+
+    let ws_734 = WorldState {
+        pos: [1.0e9, 0.0, 0.0],
+        vel: [0.0, 78.0, 0.0],
+        speed_mps: 78.0,
+        sun_pos: [0.0, 0.0, 0.0],
+        external_k: 666.0,
+        sunlit_external_k: 666.0,
+        internal_k: 490.0,
+        overheat_at_k: 500.0,
+        atlas_shades: vec![[1.0e9, -4_700.0, 0.0]],
+        ship_params: sublight_ship,
+        planned_flight: Some(ghost_world::PlannedFlightPath {
+            goal: [1.0e9, 4_700.0, 0.0],
+            goal_in_shade: true,
+            remaining_s: 4_700.0 / 78.0,
+            peak_internal_k: 625.0,
+            peak_grace: 0.72,
+            expected_shell_injuries: 0.0,
+            survives: true,
+            leap_speed_mps: 0.0,
+        }),
+        ..WorldState::default()
+    };
+    let dec_734 = evaluate_safety_filter(
+        &ws_734,
+        &ProposedAction::PreemptibleStep {
+            target_pos: Some([1.0e9, 4_700.0, 0.0]),
+        },
+        &cal,
+    );
+    assert!(
+        matches!(dec_734, SafetyDecision::Allow { .. }),
+        "7:34 PM replay (490 K raw fly_to, 4.7 km to shade vs 4.7 km behind) must continue: {dec_734:?}"
+    );
+
+    // 2. Look-back 845 (7:00 PM) + loss_forecast fields (injury_s, shade_s, planned_arrival_s,
+    //    predicted_peak_k): holds back alarm when scheduled shaded Leap has left_s > shade_s + 60 s,
+    //    reports injury_s + shade_s + unified left_s when an unscheduled hot ship needs an alert,
+    //    and emits planned_arrival_s ONLY when goal_in_shade is true.
+    let lf_dir = temp_dir("dec30_loss_forecast");
+    let lf_path = lf_dir.join("lf.ndjson");
+    let lf_sink = crate::telemetry::LogSink::spawn(&lf_path, "test").unwrap();
+    let mut lf_atlas = Atlas::default();
+    lf_atlas.system_mut(1).record_verified_shade(
+        serde_json::from_value(json!({
+            "point": [1.0e9, 1_500.0, 0.0],
+            "external_k": 2.7,
+            "verified_ms": 1,
+        }))
+        .unwrap(),
+    );
+    let lf_opts = RunOptions {
+        atlas: Some(lf_atlas),
+        log: Some(lf_sink.clone()),
+        ..RunOptions::default()
+    };
+    let hot_snap = crate::safety::snapshot_from_values(
+        &json!({"in_space": true, "solar_system_id": 1, "position": [1.0e9, 0.0, 0.0], "speed": 61.35, "max_speed": 61.35}),
+        &json!({"external": 666.0, "internal": 505.0, "overheat_at": 500.0}),
+        &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+        &json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}),
+        &json!({"ships": []}),
+        &SafetyLimits::default(),
+    );
+    // 2a. With an active on-schedule shaded Leap plan whose left_s > shade_s + 60 s, held back.
+    *lf_opts.planned_flight.lock().unwrap() = Some(ghost_world::PlannedFlightPath {
+        goal: [1.0e9, 20_000.0, 0.0],
+        goal_in_shade: true,
+        remaining_s: 15.0,
+        peak_internal_k: 515.0,
+        peak_grace: 0.15,
+        expected_shell_injuries: 0.0,
+        survives: true,
+        leap_speed_mps: 2_000.0,
+    });
+    lf_opts.loss_forecast.lock().unwrap().update_step_heat(&hot_snap, &lf_opts);
+    lf_sink.flush();
+    assert!(
+        named(&decisions(&lf_path), "loss_forecast").is_empty(),
+        "Look-back 845: safe on-schedule shaded flight must not emit a false mortal alarm"
+    );
+
+    // 2b. With a sunny goal (goal_in_shade == false), planned_arrival_s MUST be omitted (None).
+    *lf_opts.planned_flight.lock().unwrap() = Some(ghost_world::PlannedFlightPath {
+        goal: [1.0e9, 20_000.0, 0.0],
+        goal_in_shade: false,
+        remaining_s: 15.0,
+        peak_internal_k: 540.0,
+        peak_grace: 0.25,
+        expected_shell_injuries: 0.0,
+        survives: true,
+        leap_speed_mps: 2_000.0,
+    });
+    let mut sunny_snap = hot_snap.clone();
+    sunny_snap.heat_grace = 0.82;
+    lf_opts.loss_forecast.lock().unwrap().update_step_heat(&sunny_snap, &lf_opts);
+    lf_sink.flush();
+    let sunny_recs = named(&decisions(&lf_path), "loss_forecast");
+    assert_eq!(sunny_recs.len(), 1, "expected 1 heat loss_forecast for sunny goal: {sunny_recs:?}");
+    assert!(
+        sunny_recs[0].get("planned_arrival_s").is_none() || sunny_recs[0]["planned_arrival_s"].is_null(),
+        "planned_arrival_s must be omitted when goal_in_shade is false: {:?}",
+        sunny_recs[0]
+    );
+    assert!(sunny_recs[0]["injury_s"].is_number(), "injury_s missing: {:?}", sunny_recs[0]);
+    assert!(sunny_recs[0]["shade_s"].is_number(), "shade_s missing: {:?}", sunny_recs[0]);
+    assert!(sunny_recs[0]["left_s"].is_number(), "left_s missing: {:?}", sunny_recs[0]);
+
+    // 2c. With a shaded goal that is NOT within grace budget (so alert fires), planned_arrival_s is populated.
+    let lf_dir2 = temp_dir("dec30_loss_forecast_shaded");
+    let lf_path2 = lf_dir2.join("lf2.ndjson");
+    let lf_sink2 = crate::telemetry::LogSink::spawn(&lf_path2, "test").unwrap();
+    let lf_opts2 = RunOptions {
+        log: Some(lf_sink2.clone()),
+        ..RunOptions::default()
+    };
+    *lf_opts2.planned_flight.lock().unwrap() = Some(ghost_world::PlannedFlightPath {
+        goal: [1.0e9, 20_000.0, 0.0],
+        goal_in_shade: true,
+        remaining_s: 15.0,
+        peak_internal_k: 540.0,
+        peak_grace: 0.25,
+        expected_shell_injuries: 0.0,
+        survives: true,
+        leap_speed_mps: 2_000.0,
+    });
+    lf_opts2.loss_forecast.lock().unwrap().update_step_heat(&sunny_snap, &lf_opts2);
+    lf_sink2.flush();
+    let shaded_recs = named(&decisions(&lf_path2), "loss_forecast");
+    let _ = std::fs::remove_dir_all(&lf_dir);
+    let _ = std::fs::remove_dir_all(&lf_dir2);
+    assert_eq!(shaded_recs.len(), 1, "expected 1 heat loss_forecast for hot shaded flight: {shaded_recs:?}");
+    assert!(
+        shaded_recs[0]["planned_arrival_s"].is_number(),
+        "planned_arrival_s must be reported when goal_in_shade is true: {:?}",
+        shaded_recs[0]
+    );
+    assert!(shaded_recs[0]["injury_s"].is_number(), "injury_s missing: {:?}", shaded_recs[0]);
+    assert!(shaded_recs[0]["left_s"].is_number(), "left_s missing: {:?}", shaded_recs[0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn planned_flight_clears_after_direct_travel_and_rejects_stale_or_unsafe_plans() {
+    use ghost_world::safety_filter::{
+        BackupPlan, BackupPrimitive, ChainState, ProposedAction, RolloutOutcome, SafetyCalibration,
+        SafetyDecision, WorldState, evaluate_safety_filter,
+    };
+
+    // 1. After a 1-hop direct sunlit travel completes Ok, RunOptions::planned_flight must be
+    //    cleared back to None (via PlannedFlightGuard) so later sunlit heat escapes & alarms fire.
+    let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [500_000.0, 0.0, 9e4], 0.0);
+    game.rock = Some(([500_000.0, 0.0, 20_000.0], 200.0));
+    (game.sun_k, game.sunny_k, game.shade_k) = (560.0, 200.0, 2.7);
+    let opts = RunOptions::default();
+    let mut ctx = crate::exec::ExecContext::new(0.0, &opts);
+    let goal = [500_000.0, 0.0, 15_000.0];
+    crate::exec::nav::travel_point_multihop(&mut game, goal, 500.0, &mut ctx)
+        .await
+        .expect("1-hop direct sunlit travel must succeed");
+    assert!(
+        opts.planned_flight.lock().unwrap().is_none(),
+        "options.planned_flight must be None after 1-hop direct sunlit travel completes"
+    );
+
+    // 2. A stale PlannedFlightPath (peak_grace 0.25) MUST NOT bypass safety checks when live
+    //    heat_grace >= 0.85 or heat_triggered == true (backup.rs, gate.rs, arbiter.rs, loss_forecast),
+    //    and a ship stalled against a wall at 0 m/s breaks off while a ship 400 m (6 s) before its
+    //    shaded goal at 78 m/s continues straight into shade.
+    let stale_plan = ghost_world::PlannedFlightPath {
+        goal: [1.0e9, 10_000.0, 0.0],
+        goal_in_shade: true,
+        remaining_s: 15.0,
+        peak_internal_k: 540.0,
+        peak_grace: 0.25,
+        expected_shell_injuries: 0.0,
+        survives: true,
+        leap_speed_mps: 0.0,
+    };
+    let cal = SafetyCalibration::default();
+    for (label, grace, triggered) in [("high_grace", 0.85, false), ("triggered", 1.0, true)] {
+        let mut ws = WorldState {
+            pos: [1.0e9, 0.0, 0.0],
+            sun_pos: [0.0, 0.0, 0.0],
+            external_k: 666.0,
+            sunlit_external_k: 666.0,
+            internal_k: 520.0,
+            overheat_at_k: 500.0,
+            heat_grace: grace,
+            heat_triggered: triggered,
+            atlas_shades: vec![[1.0e9, -1_500.0, 0.0]],
+            planned_flight: Some(stale_plan.clone()),
+            ..WorldState::default()
+        };
+        ws.ship_params.has_online_leap = false;
+        let dec = evaluate_safety_filter(
+            &ws,
+            &ProposedAction::PreemptibleStep {
+                target_pos: Some(stale_plan.goal),
+            },
+            &cal,
+        );
+        assert!(
+            !matches!(dec, SafetyDecision::Allow { .. }),
+            "{label}: stalled/stale planned_flight 10 km from goal must not Allow when 1.5 km shade is safer: {dec:?}"
+        );
+
+        let mut snap = crate::safety::snapshot_from_values(
+            &json!({"in_space": true, "solar_system_id": 1, "position": [1.0e9, 0.0, 0.0], "speed": 61.35}),
+            &json!({"external": 666.0, "internal": 520.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0, "heat": {"grace": grace, "triggered": triggered}}),
+            &json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}),
+            &json!({"ships": []}),
+            &SafetyLimits::default(),
+        );
+        snap.heat_grace = grace;
+        snap.heat_triggered = triggered;
+        let verdict = crate::exec::gate::evaluate_step_safety_with_plan(
+            &snap,
+            0.0,
+            &SafetyLimits::default(),
+            None,
+            None,
+            Some(&stale_plan),
+        );
+        assert!(
+            !verdict.is_safe(),
+            "{label}: gate must not trust stale planned_flight when live heat diverged: {verdict:?}"
+        );
+
+        let lf_dir = temp_dir(&format!("stale_plan_lf_{label}"));
+        let lf_path = lf_dir.join("lf.ndjson");
+        let lf_sink = crate::telemetry::LogSink::spawn(&lf_path, "test").unwrap();
+        let lf_opts = RunOptions {
+            log: Some(lf_sink.clone()),
+            ..RunOptions::default()
+        };
+        *lf_opts.planned_flight.lock().unwrap() = Some(stale_plan.clone());
+        lf_opts.loss_forecast.lock().unwrap().update_step_heat(&snap, &lf_opts);
+        lf_sink.flush();
+        let lf_recs = named(&decisions(&lf_path), "loss_forecast");
+        let _ = std::fs::remove_dir_all(&lf_dir);
+        assert_eq!(
+            lf_recs.len(),
+            1,
+            "{label}: loss_forecast must fire when live heat diverged from stale plan: {lf_recs:?}"
+        );
+    }
+
+    // 2b. 400 m (6 s) before shaded goal at 0.65 grace while flying at 78 m/s, live remaining
+    //     forecast continues into shade instead of turning around to a distant shade 180 km away
+    //     (routes 0/116/137), while a ship pinned at 0 m/s against a wall (even 200 m or 3 km from
+    //     goal) breaks off to nearby shade.
+    let mut near_shade_ws = WorldState {
+        pos: [1.0e9, 9_600.0, 0.0],
+        vel: [0.0, 78.0, 0.0],
+        speed_mps: 78.0,
+        sun_pos: [0.0, 0.0, 0.0],
+        external_k: 673.0,
+        sunlit_external_k: 673.0,
+        internal_k: 610.0,
+        overheat_at_k: 500.0,
+        heat_grace: 0.65,
+        heat_triggered: false,
+        atlas_shades: vec![[1.0e9, -180_000.0, 0.0]],
+        planned_flight: Some(stale_plan.clone()),
+        ..WorldState::default()
+    };
+    near_shade_ws.ship_params.has_online_leap = true;
+    let dec_near = evaluate_safety_filter(
+        &near_shade_ws,
+        &ProposedAction::PreemptibleStep {
+            target_pos: Some(stale_plan.goal),
+        },
+        &cal,
+    );
+    assert!(
+        matches!(dec_near, SafetyDecision::Allow { .. }),
+        "ship 400 m before its shaded goal at 78 m/s must continue into shade instead of turning around: {dec_near:?}"
+    );
+
+    for (label, pos_y, shade_y) in [
+        ("wall_stuck_3km", 7_000.0, 6_000.0),
+        ("wall_stuck_200m", 9_800.0, 8_800.0),
+    ] {
+        let mut wall_stuck_ws = WorldState {
+            pos: [1.0e9, pos_y, 0.0],
+            vel: [0.0, 0.0, 0.0],
+            speed_mps: 0.0,
+            sun_pos: [0.0, 0.0, 0.0],
+            external_k: 673.0,
+            sunlit_external_k: 673.0,
+            internal_k: 610.0,
+            overheat_at_k: 500.0,
+            heat_grace: 0.65,
+            heat_triggered: false,
+            atlas_shades: vec![[1.0e9, shade_y, 0.0]],
+            planned_flight: Some(stale_plan.clone()),
+            ..WorldState::default()
+        };
+        wall_stuck_ws.ship_params.has_online_leap = false;
+        let dec_stuck = evaluate_safety_filter(
+            &wall_stuck_ws,
+            &ProposedAction::PreemptibleStep {
+                target_pos: Some(stale_plan.goal),
+            },
+            &cal,
+        );
+        assert!(
+            matches!(dec_stuck, SafetyDecision::PreemptForBackup { .. }),
+            "{label}: ship pinned at 0 m/s against a wall must break off to 1 km shade: {dec_stuck:?}"
+        );
+    }
+
+    // 2c. A ship accelerating into a planned 120 km Leap at 200 m/s (between 1.5x cruise and the
+    //     500 m/s `leaping` threshold) must be judged by the planned Leap, not as coasting down
+    //     to sublight engines over 120 km.
+    let accel_leap_plan = ghost_world::PlannedFlightPath {
+        goal: [1.0e9, 120_000.0, 0.0],
+        goal_in_shade: true,
+        remaining_s: 60.0,
+        peak_internal_k: 560.0,
+        peak_grace: 0.35,
+        expected_shell_injuries: 0.0,
+        survives: true,
+        leap_speed_mps: 2_100.0,
+    };
+    let mut accel_leap_ws = WorldState {
+        pos: [1.0e9, 0.0, 0.0],
+        vel: [0.0, 200.0, 0.0],
+        speed_mps: 200.0,
+        leaping: false,
+        sun_pos: [0.0, 0.0, 0.0],
+        external_k: 666.0,
+        sunlit_external_k: 666.0,
+        internal_k: 350.0,
+        overheat_at_k: 500.0,
+        heat_grace: 0.0,
+        heat_triggered: false,
+        cap_mj: 250.0,
+        cap_max_mj: 250.0,
+        atlas_shades: vec![[1.0e9, -2_000.0, 0.0]],
+        planned_flight: Some(accel_leap_plan.clone()),
+        ..WorldState::default()
+    };
+    accel_leap_ws.ship_params.has_online_leap = true;
+    accel_leap_ws.ship_params.leap_speed_mps = 2_100.0;
+    let live_accel = accel_leap_plan.live_remaining(&accel_leap_ws, &cal);
+    assert!(
+        live_accel.remaining_s < 120.0 && live_accel.new_shell_injuries == 0.0,
+        "200 m/s accelerating Leap must be judged by the Leap, not 1500+ s sublight crawl: {live_accel:?}"
+    );
+    let dec_accel = evaluate_safety_filter(
+        &accel_leap_ws,
+        &ProposedAction::PreemptibleStep {
+            target_pos: Some(accel_leap_plan.goal),
+        },
+        &cal,
+    );
+    assert!(
+        matches!(dec_accel, SafetyDecision::Allow { .. }),
+        "200 m/s accelerating Leap to shade must Allow instead of breaking off: {dec_accel:?}"
+    );
+
+    // 3. An unsafe/fatal PlannedFlightPath (survives=false, expected_shell_injuries=100) MUST NOT
+    //    suppress heat escape in arbiter::escape_needed on ChainState::Closed.
+    let fatal_snap = crate::safety::snapshot_from_values(
+        &json!({"in_space": true, "solar_system_id": 1, "position": [1.0e9, 0.0, 0.0], "speed": 61.35}),
+        &json!({"external": 666.0, "internal": 510.0, "overheat_at": 500.0}),
+        &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+        &json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}),
+        &json!({"ships": []}),
+        &SafetyLimits::default(),
+    );
+    let mut fatal_ws = fatal_snap.to_world_state(&[]);
+    fatal_ws.planned_flight = Some(ghost_world::PlannedFlightPath {
+        goal: [1.0e9, 50_000.0, 0.0],
+        goal_in_shade: false,
+        remaining_s: 800.0,
+        peak_internal_k: 690.0,
+        peak_grace: 1.0,
+        expected_shell_injuries: 100.0,
+        survives: false,
+        leap_speed_mps: 0.0,
+    });
+    let closed_world = crate::arbiter::ArbiterWorld {
+        tick: 1,
+        now_ms: 1_000,
+        snap: fatal_snap,
+        ws: fatal_ws,
+        chain_state: ChainState::Closed {
+            best_backup: BackupPlan {
+                primitive: BackupPrimitive::Hold,
+                use_thermal_salve: false,
+                recharge_to_mj: None,
+                outcome: RolloutOutcome {
+                    survived_to_safe: true,
+                    survival_time_s: 300.0,
+                    is_hold: true,
+                    new_shell_injuries: 0.0,
+                    hull_lost_frac: 0.0,
+                    salves_used: 0,
+                    time_to_safe_s: 0.0,
+                    peak_heat_grace: 0.0,
+                    peak_internal_k: 510.0,
+                    end_cap_mj: 250.0,
+                    certified: true,
+                    in_kill_zone: false,
+                    from_atlas_fallback: false,
+                },
+            },
+            reason: "closed".into(),
+        },
+        industry: Default::default(),
+        fitted_leap_id: None,
+        fitted_weapon_id: None,
+        fitted_weapon_range_m: 0.0,
+        fitted_weapon_aimed: false,
+        has_cast_gear: false,
+        craft_held_reason: None,
+        ship_is_busy: true,
+        active_duel_assessment: None,
+        active_feral_fight: None,
+        feral_must_escape: false,
+    };
+    assert!(
+        crate::arbiter::escape_needed(&closed_world, 0.0, &SafetyLimits::default()),
+        "unsafe/fatal planned_flight must not suppress heat escape on ChainState::Closed"
+    );
+}
 
 
 

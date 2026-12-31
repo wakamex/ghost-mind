@@ -1353,6 +1353,28 @@ async fn travel(
     travel_styled(client, to, gap_m, pass, around, TravelStyle::default(), ctx).await
 }
 
+/// Restores `RunOptions::planned_flight` when `travel_styled` exits (normal return, `?` error, or
+/// dropped future), preserving any outer multi-hop plan across recursive cooling-leg calls.
+struct PlannedFlightGuard {
+    slot: std::sync::Arc<std::sync::Mutex<Option<ghost_world::PlannedFlightPath>>>,
+    previous: Option<ghost_world::PlannedFlightPath>,
+}
+
+impl PlannedFlightGuard {
+    fn new(slot: std::sync::Arc<std::sync::Mutex<Option<ghost_world::PlannedFlightPath>>>) -> Self {
+        let previous = slot.lock().ok().and_then(|g| g.clone());
+        Self { slot, previous }
+    }
+}
+
+impl Drop for PlannedFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.slot.lock() {
+            *g = self.previous.take();
+        }
+    }
+}
+
 async fn travel_styled(
     client: &mut impl GhostClient,
     to: &Sphere,
@@ -1362,6 +1384,7 @@ async fn travel_styled(
     style: TravelStyle,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
+    let _planned_guard = PlannedFlightGuard::new(std::sync::Arc::clone(&ctx.options.planned_flight));
     let out = Box::pin(travel_styled_inner(client, to, gap_m, pass, around, style, ctx)).await;
     ctx.shaded_leap_plan = None;
     out
@@ -1410,6 +1433,32 @@ async fn travel_styled_inner(
         if dist <= gap_m + 50.0 || stops_short {
             ctx.shaded_leap_plan = None;
             let _ = client.call("stop", json!({})).await;
+            if !stops_short
+                && snap.speed >= 5.0
+                && !snap.is_shaded(sunlit_k)
+                && snap.overheat_at_k > 0.0
+                && snap.internal_k >= snap.overheat_at_k
+            {
+                // Settle briefly after `stop` so a ship arriving from a Leap comes to rest
+                // (< 5 m/s) before releasing `planned_flight` and handing off to the next step.
+                // Exit immediately if the ship is not decelerating (e.g. a static test fixture).
+                let settle_deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+                let mut prev_speed = snap.speed;
+                while tokio::time::Instant::now() < settle_deadline {
+                    if pending_signal(ctx.options, &ctx.limits).is_some() {
+                        break;
+                    }
+                    let wait = ctx.options.poll_interval.min(Duration::from_secs(1));
+                    let _ = client.wait_event(&["came_to_rest"], wait).await;
+                    let Ok(next) = ctx.read(client).await else { break };
+                    let decel = prev_speed - next.speed;
+                    snap = next;
+                    if snap.speed < 5.0 || decel < 0.5 {
+                        break;
+                    }
+                    prev_speed = snap.speed;
+                }
+            }
             if let (true, Some(sink)) = (stops_short, &ctx.options.log) {
                 sink.write("decision", "travel_stopped_short", json!({"left_m": dist.round(), "hops": hops}));
             }
@@ -1635,11 +1684,13 @@ async fn travel_styled_inner(
         let mut leap_speed_mps: Option<f64> = None;
         let mut recharging_for_mps: Option<f64> = None;
         let mut can_brake = false;
+        let mut live_shade_points: Vec<Vec3> = Vec::new();
         if beside.is_some() || leap_m >= effective_min_leap_m {
             let (ws, chain_state) =
                 evaluate_guard_chain(client, &snap, ctx.baseline_hull_damage, None, ctx.options)
                     .await;
-            let live_shade_points = crate::exec::shade::exact_shade_points(&ws);
+            live_shade_points = crate::exec::shade::exact_shade_points(&ws);
+            let mut active_plan_safe = false;
             // Unified flight planner (`ghost_world::route_opt::plan_flight`): on hop 1 of a sunlit
             // transit, plan direct or multi-hop partial-dwell routes over coupled `(T, g, C, salves)`
             // using the Shell grace budget (`SAFE_PEAK_GRACE = 0.80`, ~72 s above 500 K, 0 injuries).
@@ -1735,6 +1786,31 @@ async fn travel_styled_inner(
                         if !plan.reachable {
                             return Err(NoWay(plan.reason).into());
                         }
+                        active_plan_safe = plan.survives
+                            && plan.expected_shell_injuries <= 0.01
+                            && plan.peak_grace <= ghost_world::thermal::SAFE_PEAK_GRACE + 1e-4;
+                        if let Ok(mut pf) = ctx.options.planned_flight.lock() {
+                            let first_hop = plan.hops.first();
+                            *pf = Some(ghost_world::PlannedFlightPath {
+                                goal: first_hop.map_or(destination, |h| h.to),
+                                goal_in_shade: first_hop
+                                    .map_or(goal_is_shade, |h| h.is_cooling_stop || goal_is_shade),
+                                remaining_s: first_hop.map_or(plan.total_flight_s, |h| h.flight_s),
+                                peak_internal_k: first_hop.map_or(plan.peak_internal_k, |h| h.peak_internal_k),
+                                peak_grace: first_hop.map_or(plan.peak_grace, |h| h.peak_grace),
+                                expected_shell_injuries: first_hop
+                                    .map_or(plan.expected_shell_injuries, |h| h.expected_shell_injuries),
+                                survives: plan.survives,
+                                leap_speed_mps: if !ws.indoors
+                                    && ws.ship_params.has_online_leap
+                                    && first_hop.is_none_or(|h| h.uses_leap)
+                                {
+                                    ws.ship_params.leap_speed_mps
+                                } else {
+                                    0.0
+                                },
+                            });
+                        }
                         if plan.start_dwell_s > 0.5 && start_in_shade {
                             let target_k = plan
                                 .start_dwell_target_temp_k
@@ -1762,6 +1838,22 @@ async fn travel_styled_inner(
                             )
                             .await;
                             for leg in &plan.hops {
+                                if let Ok(mut pf) = ctx.options.planned_flight.lock() {
+                                    *pf = Some(ghost_world::PlannedFlightPath {
+                                        goal: leg.to,
+                                        goal_in_shade: leg.is_cooling_stop || goal_is_shade,
+                                        remaining_s: leg.flight_s,
+                                        peak_internal_k: leg.peak_internal_k,
+                                        peak_grace: leg.peak_grace,
+                                        expected_shell_injuries: leg.expected_shell_injuries,
+                                        survives: plan.survives,
+                                        leap_speed_mps: if leg.uses_leap && !ws.indoors {
+                                            ws.ship_params.leap_speed_mps
+                                        } else {
+                                            0.0
+                                        },
+                                    });
+                                }
                                 if leg.is_cooling_stop {
                                     let leg_done = Box::pin(travel(
                                         client,
@@ -1812,8 +1904,15 @@ async fn travel_styled_inner(
                     }
                 }
             }
-            if let ChainState::Open { reason, .. } = chain_state {
-                return Err(break_off(client, "aborted before multi-hop Leap", &[reason]).await);
+            if let ChainState::Open { contact, reason, .. } = chain_state {
+                let heat_covered_by_plan = active_plan_safe
+                    && matches!(
+                        contact,
+                        ghost_world::SafetyContact::Heat | ghost_world::SafetyContact::Cover
+                    );
+                if !heat_covered_by_plan {
+                    return Err(break_off(client, "aborted before multi-hop Leap", &[reason]).await);
+                }
             }
             let leap_mps = ws.ship_params.leap_speed_mps;
             let mut why_not = "no Leap online";
@@ -1914,28 +2013,34 @@ async fn travel_styled_inner(
             recharging_for_mps,
             tau_s,
             last_shade_pos: initial_shade,
+            live_shades: live_shade_points,
             min_left_m: norm(sub(leg_target, here)),
         };
-        // Look-back 699 Fix 1: while actively Leaping to a verified atlas shade (or finishing the
-        // short post-Leap glide into it), tell ExecContext::read the planned arrival ETA so
-        // LossForecastTracker suppresses false mortal heat alarms when predicted peak at arrival
-        // stays well below overheat. Refused Leaps, mid-flight stops, unshaded targets, or past-ETA
-        // delays clear this immediately so real heat alarms still fire.
+        // Look-back 699 & 845: pass planned arrival to ExecContext::read both when Leaping to a
+        // verified atlas shade AND when Leaping with a known departure/atlas shade in reach
+        // (holding the heat forecast while on schedule and left_s > shade_s + 60 s). Keep the
+        // plan across obstacle sidesteps (`met.is_some()`) within its original deadline; clear
+        // immediately on failure or refused Leap.
         let target_is_verified_shade = crate::exec::route::is_known_atlas_shade(
             ctx.options.atlas.as_ref(),
             snap.solar_system_id,
             leg_target,
         );
-        ctx.shaded_leap_plan = if target_is_verified_shade && leg.leap.is_some() {
+        let fallback_shade = initial_shade.or_else(|| {
+            nearest_known_shade_point(&snap, None, ctx.options.atlas.as_ref(), &leg.live_shades)
+        });
+        if leg.leap.is_some() && (target_is_verified_shade || fallback_shade.is_some()) {
             let v_est = leap_speed_mps.filter(|&v| v.is_finite() && v > 500.0).unwrap_or(2_000.0);
             let v_floor = v_est.min(2_000.0);
             let leg_dist = norm(sub(leg_target, here));
             let deadline_s = (leg_dist / v_floor + 30.0).clamp(25.0, 180.0);
-            Some((
+            ctx.shaded_leap_plan = Some((
                 leg_target,
                 v_est,
                 tokio::time::Instant::now() + Duration::from_secs_f64(deadline_s),
-            ))
+                target_is_verified_shade,
+                fallback_shade,
+            ));
         } else if target_is_verified_shade
             && leaps_used > 0
             && met.is_none()
@@ -1944,25 +2049,33 @@ async fn travel_styled_inner(
             let cruise = snap.max_speed.unwrap_or(50.0).max(snap.speed).max(25.0);
             let leg_dist = norm(sub(leg_target, here));
             let deadline_s = (leg_dist / cruise + 15.0).clamp(10.0, 60.0);
-            Some((
+            ctx.shaded_leap_plan = Some((
                 leg_target,
                 cruise,
                 tokio::time::Instant::now() + Duration::from_secs_f64(deadline_s),
-            ))
-        } else {
-            None
-        };
+                true,
+                fallback_shade,
+            ));
+        } else if met.is_none() {
+            ctx.shaded_leap_plan = None;
+        }
         let flown = leg.fly(client, snap, ctx).await;
-        if let Some(ref mut leap) = leg.leap {
+        let leap_engaged = if let Some(ref mut leap) = leg.leap {
             leap.release(client).await;
-            leaps_used += usize::from(leap.engaged());
+            let eng = leap.engaged();
+            leaps_used += usize::from(eng);
             passed |= leap.passes();
             met = leap.met.take();
             if leap.flies_aside {
                 aside.get_or_insert((leg_since, leg_from_m));
             }
-        }
-        if flown.is_err() || met.is_some() || leg.leap.is_none() {
+            eng
+        } else {
+            false
+        };
+        // Keep `shaded_leap_plan` across a Leap that engaged and only ended early to fly aside of
+        // an obstacle (Look-back 845 Fix 2), clearing immediately on failure or refused Leap.
+        if flown.is_err() || leg.leap.is_none() || (met.is_none() && !leap_engaged) {
             ctx.shaded_leap_plan = None;
         }
         flown?;
@@ -1994,6 +2107,8 @@ struct TravelLeg {
     tau_s: f64,
     /// Most recent shaded ship position seen on this leg (for return-to-shade margin and retreat).
     last_shade_pos: Option<Vec3>,
+    /// Live visible shade points gathered when planning this leg (for nearest-shade lookup).
+    live_shades: Vec<Vec3>,
     /// Closest distance to `target` seen during a sublight leg (detects `go_around` wandering away).
     min_left_m: f64,
 }
@@ -2002,6 +2117,7 @@ fn nearest_known_shade_point(
     snap: &SafetySnapshot,
     last_shade_pos: Option<Vec3>,
     atlas: Option<&ghost_world::Atlas>,
+    live_shades: &[Vec3],
 ) -> Option<Vec3> {
     let here = snap.position?;
     let mut best: Option<(f64, Vec3)> = last_shade_pos.map(|p| (norm(sub(p, here)), p));
@@ -2011,6 +2127,12 @@ fn nearest_known_shade_point(
             if best.is_none_or(|(bd, _)| d < bd) {
                 best = Some((d, sh.point));
             }
+        }
+    }
+    for &pt in live_shades {
+        let d = norm(sub(pt, here));
+        if best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, pt));
         }
     }
     best.map(|(_, p)| p)
@@ -2103,6 +2225,7 @@ impl TravelLeg {
                             &snap,
                             self.last_shade_pos,
                             options.atlas.as_ref(),
+                            &self.live_shades,
                         )
                         && snap
                             .position
@@ -2184,6 +2307,7 @@ impl TravelLeg {
                         &snap,
                         self.last_shade_pos,
                         options.atlas.as_ref(),
+                        &self.live_shades,
                     )
                 {
                     let retreat_dist = norm(sub(shade_pt, pos));
@@ -2197,7 +2321,7 @@ impl TravelLeg {
                         options.atlas.as_ref(),
                         snap.solar_system_id,
                         self.target,
-                    );
+                    ) || self.live_shades.iter().any(|&s| norm(sub(s, self.target)) <= 500.0);
                     let thermal = snap.thermal_model_for(snap.external_k);
                     let retreat_s = retreat_dist / cruise + 6.0;
                     let retreat_proj = ghost_world::thermal::predict_shell_heat_exposure(
@@ -2267,6 +2391,7 @@ impl TravelLeg {
                     &snap,
                     self.last_shade_pos,
                     options.atlas.as_ref(),
+                    &self.live_shades,
                 )
                 .filter(|&p| {
                     snap.position

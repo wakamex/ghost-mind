@@ -1100,6 +1100,70 @@ pub fn evaluate_safety_filter(
         }
     }
 
+    // When a non-combat flight is already following a known path (either a planned flight or an
+    // active script `fly_to`), compare continuing on that path against turning back to shade:
+    // - If continuing stays within the 0-injury grace budget (`SAFE_PEAK_GRACE = 0.80`), allow it
+    //   without breaking off.
+    // - Even above grace budget, only preempt when a backup to shade is strictly safer (saves the
+    //   ship from dying, causes fewer Shell injuries, or reaches shade sooner with lower grace).
+    if matches!(action, ProposedAction::PreemptibleStep { .. })
+        && let Some(ref plan) = state.planned_flight
+        && !state.threats.under_active_fire
+        && !state.threats.known_hostile_evade
+        && !strain_or_corruption
+        && state.external_k <= EXTREME_HEAT_EXTERNAL_K
+    {
+        let live = plan.live_remaining(state, cal);
+        if live.within_grace_budget
+            || (plan.goal_in_shade && live.survives && live.new_shell_injuries <= 0.01)
+        {
+            let backup = best_current
+                .unwrap_or_else(|| simulate_backup(state, BackupPrimitive::Hold, false, cal));
+            return SafetyDecision::Allow {
+                best_backup: backup,
+                reason: format!(
+                    "continuing on planned flight ({:.0} s left, peak {:.0} K, grace {:.2}, 0 injuries)",
+                    live.remaining_s, live.peak_internal_k, live.peak_grace
+                ),
+            };
+        }
+        let best_escape = best_non_hold_escape(&current_backups);
+        let backup_strictly_safer = best_escape.as_ref().is_some_and(|b| {
+            b.outcome.survived_to_safe
+                && (!live.survives || b.outcome.new_shell_injuries + 0.05 < live.new_shell_injuries)
+        });
+        let active_or_hot = state.leaping
+            || state.speed_mps > 1.0
+            || state.heat_grace > 0.0
+            || state.heat_triggered
+            || (state.overheat_at_k > 0.0 && state.internal_k >= state.overheat_at_k);
+        if backup_strictly_safer
+            && active_or_hot
+            && crate::thermal::is_sunlight(state.external_k)
+            && let Some(escape) = best_escape
+        {
+            return SafetyDecision::PreemptForBackup {
+                backup: escape,
+                can_resume_when_rested: true,
+                reason: format!(
+                    "retreating to shade is safer than continuing to planned goal ({:.0} s left, {:.1} injuries, grace {:.2})",
+                    live.remaining_s, live.new_shell_injuries, live.peak_grace
+                ),
+            };
+        }
+        if live.survives && plan.goal_in_shade {
+            let backup = best_current
+                .unwrap_or_else(|| simulate_backup(state, BackupPrimitive::Hold, false, cal));
+            return SafetyDecision::Allow {
+                best_backup: backup,
+                reason: format!(
+                    "continuing on planned flight to shade ({:.0} s left, {:.1} injuries) is no worse than turning back",
+                    live.remaining_s, live.new_shell_injuries
+                ),
+            };
+        }
+    }
+
     // Project state across the proposed action's commit window.
     let (post_state, commit_ok) = match project_after_commit(state, action, cal) {
         Ok(res) => res,

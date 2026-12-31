@@ -326,10 +326,59 @@ impl Progress {
 pub struct LossForecastSnapshot {
     pub cause: &'static str,
     pub left_s: f64,
+    /// Seconds until Shell heat/strain injury begins (`0.0` if already triggered; `None` for hull/fuel).
+    pub injury_s: Option<f64>,
+    /// Seconds to the nearest known shade as the ship would really fly there (Leap + engine tail or
+    /// sublight, shield drop included), or `None` when no shade is known.
+    pub shade_s: Option<f64>,
     pub death_s: Option<f64>,
     pub basis: &'static str,
     pub escape: Option<&'static str>,
     pub escape_eta_s: Option<f64>,
+    /// Seconds to planned arrival in shade when firing during an active flight, if any.
+    pub planned_arrival_s: Option<f64>,
+    /// Predicted peak internal temperature (K) on the active flight, if any.
+    pub predicted_peak_k: Option<f64>,
+}
+
+/// Estimates real flight time (s) from `ws` to `shade_point` (shield drop + turn + Leap with
+/// residual 400 m engine tail, or sublight cruise), returning `None` when no shade is known.
+pub fn estimate_shade_time_s(
+    ws: &ghost_world::safety_filter::WorldState,
+    shade_point: Option<ghost_world::shapes::Vec3>,
+    shield_drop_s: f64,
+    is_pure_shade: bool,
+    indoors: bool,
+) -> Option<f64> {
+    let pt = shade_point?;
+    let here = ws.rests();
+    let dist = ghost_world::shapes::norm(ghost_world::shapes::sub(pt, here));
+    if !dist.is_finite() {
+        return None;
+    }
+    if dist <= 150.0 {
+        return Some(LossForecastTracker::round1(shield_drop_s.max(0.0)));
+    }
+    let leaps = ghost_world::safety_filter::escape_shade_uses_leap(
+        ws,
+        dist,
+        is_pure_shade,
+        indoors,
+        Some(ws.cap_mj),
+    );
+    let leg_s: f64 = ghost_world::thermal::point_flight_heat_legs(
+        &ws.ship_params,
+        dist,
+        150.0,
+        None,
+        leaps,
+        ghost_world::thermal::LEAP_INTO_RESIDUAL_TAIL_M,
+        None,
+    )
+    .iter()
+    .map(|l| l.seconds.max(0.0))
+    .sum();
+    Some(LossForecastTracker::round1(shield_drop_s.max(0.0) + leg_s))
 }
 
 #[derive(Debug, Default)]
@@ -345,18 +394,30 @@ impl LossForecastTracker {
     /// Emits `decision/loss_forecast` while a blocking mission step runs whenever the ship is
     /// exposed to overheating sunlight or rising heat grace/trigger, clearing once back in shade.
     pub fn update_step_heat(&mut self, snap: &SafetySnapshot, options: &RunOptions) {
-        self.update_step_heat_with_plan(snap, options, None);
+        self.update_step_heat_with_context(snap, options, None, false, None);
     }
 
     /// Like [`Self::update_step_heat`], suppressing false mortal heat forecasts while an active
-    /// Leap to a verified atlas shade is on schedule (`shaded_leap_rem_s = Some(rem_s)`), heat
-    /// grace is 0 and untriggered, and predicted temperature at planned arrival plus 5 s margin
-    /// stays below `overheat_at_k - 50 K`.
+    /// Leap to a verified shade is on schedule (`shaded_leap_rem_s = Some(rem_s)`) and stays within
+    /// the Shell grace budget (`SAFE_PEAK_GRACE = 0.80`, 0 injuries).
     pub fn update_step_heat_with_plan(
         &mut self,
         snap: &SafetySnapshot,
         options: &RunOptions,
         shaded_leap_rem_s: Option<f64>,
+    ) {
+        self.update_step_heat_with_context(snap, options, shaded_leap_rem_s, true, None);
+    }
+
+    /// Full step-level heat forecast update carrying whether the active Leap destination is a
+    /// verified shade plus an optional fallback shade point (such as the departure shade).
+    pub fn update_step_heat_with_context(
+        &mut self,
+        snap: &SafetySnapshot,
+        options: &RunOptions,
+        shaded_leap_rem_s: Option<f64>,
+        dest_is_verified_shade: bool,
+        fallback_shade: Option<ghost_world::shapes::Vec3>,
     ) {
         if !snap.in_space {
             if let Some(payload) = self.update(None, Instant::now()) {
@@ -366,51 +427,134 @@ impl LossForecastTracker {
         }
         let cal = SafetyCalibration::default();
         let thermal = snap.thermal_model_for(snap.external_k);
-        let safe_shaded_leap = shaded_leap_rem_s.is_some_and(|rem_s| {
-            snap.heat_grace <= 0.0
-                && !snap.heat_triggered
-                && snap.overheat_at_k > 0.0
-                && rem_s.is_finite()
-                && rem_s >= 0.0
-                && ghost_world::thermal::predict_temp_after(
-                    snap.internal_k,
-                    snap.external_k + thermal.leap_offset_k,
-                    rem_s + 5.0,
-                    thermal.tau_heat_s,
-                ) < (snap.overheat_at_k - 50.0).max(100.0)
+        let shield_drop_s = if snap.cannot_move() { 11.1 } else { 0.0 };
+        let cast_settle_s = snap.since_landing_s.map_or(0.0, |s| (20.0 - s).max(0.0));
+        let active_plan = options
+            .planned_flight
+            .lock()
+            .ok()
+            .and_then(|pf| pf.clone());
+
+        // Find nearest known shade (atlas shades + optional fallback shade) for `shade_s`.
+        let mut ws = snap.to_world_state(&options.overlay.avoid_zones);
+        if let Some(atlas) = options.atlas.as_ref()
+            && snap.solar_system_id != 0
+        {
+            atlas.populate_world_state(snap.solar_system_id, &mut ws);
+        }
+        let nearest_shade = snap.position.and_then(|here| {
+            ws.atlas_shades
+                .iter()
+                .copied()
+                .chain(fallback_shade)
+                .min_by(|a, b| {
+                    ghost_world::shapes::norm(ghost_world::shapes::sub(*a, here))
+                        .total_cmp(&ghost_world::shapes::norm(ghost_world::shapes::sub(*b, here)))
+                })
         });
-        let threatening = !safe_shaded_leap
+        let shade_s = estimate_shade_time_s(&ws, nearest_shade, shield_drop_s, true, ws.indoors);
+
+        let has_cast_gear =
+            !snap.stranded && options.has_cast_gear.load(std::sync::atomic::Ordering::Relaxed);
+        let heat_forecast = ghost_world::thermal::forecast_heat_loss(
+            snap.internal_k,
+            snap.external_k,
+            snap.overheat_at_k,
+            snap.heat_grace,
+            snap.heat_triggered,
+            0.0,
+            snap.shell_points,
+            snap.shell_points_cap,
+            thermal.tau_heat_s,
+            cal.idle_heat_offset_k,
+            shield_drop_s,
+            cast_settle_s,
+            has_cast_gear,
+            &cal,
+        );
+
+        let live_plan = active_plan.as_ref().map(|p| p.live_remaining(&ws, &cal));
+        let planned_arrival_s = shaded_leap_rem_s
+            .filter(|_| dest_is_verified_shade)
+            .or_else(|| {
+                active_plan
+                    .as_ref()
+                    .filter(|p| p.goal_in_shade)
+                    .and(live_plan.map(|l| l.remaining_s))
+            })
+            .filter(|s| s.is_finite() && *s >= 0.0);
+        let predicted_peak_k = live_plan
+            .map(|l| l.peak_internal_k)
+            .or_else(|| {
+                shaded_leap_rem_s
+                    .filter(|s| s.is_finite() && *s >= 0.0)
+                    .map(|rem_s| {
+                        ghost_world::thermal::predict_temp_after(
+                            snap.internal_k,
+                            snap.external_k + thermal.leap_offset_k,
+                            rem_s + 5.0,
+                            thermal.tau_heat_s,
+                        )
+                    })
+            });
+
+        // Suppress false alarms when the active planned flight reaches shade safely within the
+        // Shell grace budget (0 injuries), or while a scheduled Leap still has >= 60 s margin to a
+        // known fallback shade (Look-back 845 Fix 1).
+        let safe_planned_flight = active_plan
+            .as_ref()
+            .zip(live_plan)
+            .is_some_and(|(p, l)| p.goal_in_shade && l.within_grace_budget);
+        let safe_shaded_leap = shaded_leap_rem_s.is_some_and(|rem_s| {
+            if !rem_s.is_finite() || rem_s < 0.0 || snap.overheat_at_k <= 0.0 {
+                return false;
+            }
+            if dest_is_verified_shade {
+                let mut leap_tm = thermal;
+                leap_tm.flight_offset_k = thermal.leap_offset_k;
+                let proj = ghost_world::thermal::predict_shell_heat_exposure(
+                    &leap_tm,
+                    snap.internal_k,
+                    snap.heat_grace,
+                    snap.heat_triggered,
+                    snap.overheat_at_k,
+                    rem_s + 5.0,
+                    0,
+                    30.0,
+                    true,
+                );
+                !proj.triggers_injury
+                    && proj.peak_grace <= ghost_world::thermal::SAFE_PEAK_GRACE + 1e-4
+                    && proj.peak_internal_k < cal.critical_temp_ceiling_k
+            } else {
+                snap.heat_grace <= 0.0
+                    && !snap.heat_triggered
+                    && shade_s.is_some_and(|sh_s| {
+                        heat_forecast
+                            .as_ref()
+                            .is_some_and(|hf| hf.left_s > sh_s + 60.0)
+                    })
+            }
+        });
+        let threatening = !safe_planned_flight
+            && !safe_shaded_leap
             && snap.overheat_at_k > 0.0
             && (snap.external_k + cal.idle_heat_offset_k >= snap.overheat_at_k
                 || snap.heat_grace > 0.0
                 || snap.heat_triggered
-                || snap.internal_k >= snap.overheat_at_k - 50.0);
+                || snap.internal_k >= snap.overheat_at_k);
         let next = if threatening {
-            let shield_drop_s = if snap.cannot_move() { 11.1 } else { 0.0 };
-            let cast_settle_s = snap.since_landing_s.map_or(0.0, |s| (20.0 - s).max(0.0));
-            ghost_world::thermal::forecast_heat_loss(
-                snap.internal_k,
-                snap.external_k,
-                snap.overheat_at_k,
-                snap.heat_grace,
-                snap.heat_triggered,
-                0.0,
-                snap.shell_points,
-                snap.shell_points_cap,
-                thermal.tau_heat_s,
-                cal.idle_heat_offset_k,
-                shield_drop_s,
-                cast_settle_s,
-                false,
-                &cal,
-            )
-            .map(|hf| LossForecastSnapshot {
+            heat_forecast.map(|hf| LossForecastSnapshot {
                 cause: "heat",
                 left_s: Self::round1(hf.left_s),
+                injury_s: Some(Self::round1(hf.injury_s)),
+                shade_s,
                 death_s: Some(Self::round1(hf.death_s)),
                 basis: "temperature",
                 escape: None,
                 escape_eta_s: None,
+                planned_arrival_s: planned_arrival_s.map(Self::round1),
+                predicted_peak_k: predicted_peak_k.map(Self::round1),
             })
         } else {
             None
@@ -421,12 +565,35 @@ impl LossForecastTracker {
     }
 
     pub fn update(&mut self, next: Option<LossForecastSnapshot>, now: Instant) -> Option<Value> {
+        let build_payload = |cur: &LossForecastSnapshot| {
+            let mut payload = json!({
+                "cause": cur.cause,
+                "left_s": cur.left_s,
+                "injury_s": cur.injury_s,
+                "shade_s": cur.shade_s,
+                "death_s": cur.death_s,
+                "basis": cur.basis,
+                "escape": cur.escape,
+            });
+            if let Some(eta_s) = cur.escape_eta_s {
+                payload["escape_eta_s"] = json!(eta_s);
+            }
+            if let Some(arr_s) = cur.planned_arrival_s {
+                payload["planned_arrival_s"] = json!(arr_s);
+            }
+            if let Some(pk) = cur.predicted_peak_k {
+                payload["predicted_peak_k"] = json!(pk);
+            }
+            payload
+        };
         match (self.active.as_ref(), next) {
             (None, None) => None,
             (Some((prev, _)), None) => {
                 let clear = json!({
                     "cause": prev.cause,
                     "left_s": Value::Null,
+                    "injury_s": Value::Null,
+                    "shade_s": Value::Null,
                     "death_s": Value::Null,
                     "basis": prev.basis,
                     "escape": Value::Null,
@@ -435,16 +602,7 @@ impl LossForecastTracker {
                 Some(clear)
             }
             (None, Some(cur)) => {
-                let mut payload = json!({
-                    "cause": cur.cause,
-                    "left_s": cur.left_s,
-                    "death_s": cur.death_s,
-                    "basis": cur.basis,
-                    "escape": cur.escape,
-                });
-                if let Some(eta_s) = cur.escape_eta_s {
-                    payload["escape_eta_s"] = json!(eta_s);
-                }
+                let payload = build_payload(&cur);
                 self.active = Some((cur, now));
                 Some(payload)
             }
@@ -455,20 +613,12 @@ impl LossForecastTracker {
                     || (prev.left_s - cur.left_s).abs() >= 10.0
                     || (prev.left_s > 0.0 && cur.left_s == 0.0)
                     || prev.escape_eta_s.is_some() != cur.escape_eta_s.is_some()
+                    || prev.shade_s.is_some() != cur.shade_s.is_some()
                     || now.saturating_duration_since(*last_at) >= Duration::from_secs(15);
                 if !changed {
                     return None;
                 }
-                let mut payload = json!({
-                    "cause": cur.cause,
-                    "left_s": cur.left_s,
-                    "death_s": cur.death_s,
-                    "basis": cur.basis,
-                    "escape": cur.escape,
-                });
-                if let Some(eta_s) = cur.escape_eta_s {
-                    payload["escape_eta_s"] = json!(eta_s);
-                }
+                let payload = build_payload(&cur);
                 self.active = Some((cur, now));
                 Some(payload)
             }
@@ -575,6 +725,12 @@ pub struct RunOptions {
     /// blocking step executors (`ExecContext::read`) so step-level alerts and clearing records stay
     /// in sync without duplicates or orphaned active records.
     pub loss_forecast: Arc<std::sync::Mutex<LossForecastTracker>>,
+    /// Active planned flight path currently under way, shared between flight execution and the
+    /// safety filter so PSF compares continuing on path against turning back to shade.
+    pub planned_flight: Arc<std::sync::Mutex<Option<ghost_world::PlannedFlightPath>>>,
+    /// Whether the ship has online cast gear (updated by the daemon loop when fitted modules are
+    /// read) so in-step and out-of-step `loss_forecast` compute identical `left_s`.
+    pub has_cast_gear: Arc<std::sync::atomic::AtomicBool>,
     /// Runtime least-privilege scope ceiling from the active mission's `allow.scopes` block.
     /// Empty for internal daemon duties or unrestricted CLI `--step` commands.
     pub allowed_scopes: Vec<String>,
@@ -665,6 +821,8 @@ impl Default for RunOptions {
             is_script_order: false,
             override_escape: false,
             loss_forecast: Arc::default(),
+            planned_flight: Arc::default(),
+            has_cast_gear: Arc::default(),
             allowed_scopes: Vec::new(),
             when_attacked_override: None,
             fuel_reserve_kg: None,

@@ -945,6 +945,19 @@ pub fn evaluate_step_safety(
     overlay: Option<&LocalOverlay>,
     atlas: Option<&Atlas>,
 ) -> SafetyVerdict {
+    evaluate_step_safety_with_plan(snapshot, baseline_hull_damage, limits, overlay, atlas, None)
+}
+
+/// Like [`evaluate_step_safety`], passing the active [`ghost_world::PlannedFlightPath`] into the
+/// safety filter so it compares continuing on the planned path against breaking off to shade.
+pub fn evaluate_step_safety_with_plan(
+    snapshot: &SafetySnapshot,
+    baseline_hull_damage: f64,
+    limits: &SafetyLimits,
+    overlay: Option<&LocalOverlay>,
+    atlas: Option<&Atlas>,
+    planned_flight: Option<&ghost_world::PlannedFlightPath>,
+) -> SafetyVerdict {
     let mut reasons = match evaluate_preflight(snapshot, limits) {
         SafetyVerdict::Safe => Vec::new(),
         SafetyVerdict::Refuse(r) => r,
@@ -964,19 +977,6 @@ pub fn evaluate_step_safety(
     let salved_heat_bypass = limits.allow_hot_salved_step
         && snapshot.internal_k < ghost_world::thermal::SHIP_CRITICAL_TEMP_K - 100.0
         && (snapshot.heat_immune || snapshot.heat_grace < ghost_world::thermal::SAFE_PEAK_GRACE);
-    let at_grace_budget = !salved_heat_bypass
-        && !snapshot.is_shaded(limits.sunlit_k)
-        && !snapshot.heat_immune
-        && (snapshot.heat_triggered
-            || snapshot.heat_grace >= ghost_world::thermal::SAFE_PEAK_GRACE);
-    if at_grace_budget {
-        reasons.push(format!(
-            "Shell heat grace {:.0}% reached {:.0}% budget at {:.1} K in sunlight",
-            snapshot.heat_grace * 100.0,
-            ghost_world::thermal::SAFE_PEAK_GRACE * 100.0,
-            snapshot.internal_k
-        ));
-    }
 
     // Consult the shared Predictive Safety Filter chain for Contacts 1 (thermal grace / extreme
     // heat) and 4 (Rift Strain and Feral Corruption) so running steps obey the same physical
@@ -987,6 +987,26 @@ pub fn evaluate_step_safety(
         && snapshot.solar_system_id != 0
     {
         atlas.populate_world_state(snapshot.solar_system_id, &mut ws);
+    }
+    ws.planned_flight = planned_flight.cloned();
+    let cal = SafetyCalibration::default();
+    let planned_path_covers_heat = planned_flight.is_some_and(|pf| {
+        let live = pf.live_remaining(&ws, &cal);
+        live.within_grace_budget
+            || (pf.goal_in_shade && live.survives && live.new_shell_injuries <= 0.01)
+    });
+    if !salved_heat_bypass
+        && !planned_path_covers_heat
+        && !snapshot.is_shaded(limits.sunlit_k)
+        && !snapshot.heat_immune
+        && (snapshot.heat_triggered || snapshot.heat_grace >= ghost_world::thermal::SAFE_PEAK_GRACE)
+    {
+        reasons.push(format!(
+            "Shell heat grace {:.0}% reached {:.0}% budget at {:.1} K in sunlight",
+            snapshot.heat_grace * 100.0,
+            ghost_world::thermal::SAFE_PEAK_GRACE * 100.0,
+            snapshot.internal_k
+        ));
     }
     let envelope = RiskEnvelope {
         parked_ok: limits.parked_ok_limit.filter(|_| snapshot.danger.is_none() && !snapshot.stranded),
@@ -1004,9 +1024,9 @@ pub fn evaluate_step_safety(
         }
         ChainState::Open {
             contact: SafetyContact::Heat,
-            plan: Some(_),
             reason,
-        } if !salved_heat_bypass && !at_grace_budget && !snapshot.is_shaded(limits.sunlit_k) => {
+            ..
+        } if !salved_heat_bypass && !snapshot.is_shaded(limits.sunlit_k) && reasons.is_empty() => {
             reasons.push(reason);
         }
         _ => {}
@@ -1158,12 +1178,14 @@ pub fn check_step_snapshot<G: GhostClient>(
             calm.aggressors.clear();
             calm.hit_by_another = false;
             calm.all_players.retain(|p| !p.tribe_member);
-            if let SafetyVerdict::Refuse(reasons) = evaluate_step_safety(
+            let planned = options.planned_flight.lock().ok().and_then(|pf| pf.clone());
+            if let SafetyVerdict::Refuse(reasons) = evaluate_step_safety_with_plan(
                 &calm,
                 snap.hull_damage,
                 limits,
                 Some(&options.overlay),
                 options.atlas.as_ref(),
+                planned.as_ref(),
             ) {
                 save_hull_base(client, state);
                 return Err(reasons);
@@ -1173,12 +1195,14 @@ pub fn check_step_snapshot<G: GhostClient>(
             return Ok(());
         }
     }
-    if let SafetyVerdict::Refuse(reasons) = evaluate_step_safety(
+    let planned = options.planned_flight.lock().ok().and_then(|pf| pf.clone());
+    if let SafetyVerdict::Refuse(reasons) = evaluate_step_safety_with_plan(
         snap,
         effective_baseline,
         limits,
         Some(&options.overlay),
         options.atlas.as_ref(),
+        planned.as_ref(),
     ) {
         save_hull_base(client, state);
         return Err(reasons);

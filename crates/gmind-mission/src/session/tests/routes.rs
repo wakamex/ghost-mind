@@ -38,6 +38,12 @@ struct Outcome {
     /// Why the daemon gave the flight up.
     #[serde(skip_serializing_if = "Option::is_none")]
     refused: Option<String>,
+    /// Planner's pre-departure forecast total time (s), if `flight_plan` ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    forecast_s: Option<f64>,
+    /// Planner's pre-departure forecast Shell injuries, if `flight_plan` ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    forecast_injuries: Option<f64>,
 }
 
 async fn fly(number: usize, leap: &FlownLeap) -> Outcome {
@@ -80,11 +86,20 @@ async fn fly(number: usize, leap: &FlownLeap) -> Outcome {
     let sunlight = game.sunlight.unwrap();
     let trip_s = sunlight.ended_s.filter(|_| !sunlight.is_deadly()).map(f64::round);
     let error = named(&log, "goal_error").last().map(|error| error["error"].as_str().unwrap_or_default().to_owned());
+    let plan = named(&log, "flight_plan").first().cloned();
+    let forecast_s = plan.as_ref().and_then(|p| {
+        let fl = p["total_flight_s"].as_f64()?;
+        let cd = p["total_cooldown_s"].as_f64().unwrap_or(0.0);
+        Some((fl + cd).round())
+    });
+    let forecast_injuries = plan.as_ref().and_then(|p| p["expected_shell_injuries"].as_f64());
     Outcome {
         trip_s,
         injuries: sunlight.injuries.floor(),
         peak_k: sunlight.peak_k.round(),
         refused: error.filter(|_| trip_s.is_none()),
+        forecast_s,
+        forecast_injuries,
     }
 }
 
@@ -105,6 +120,8 @@ fn fly_all(leaps: &[FlownLeap]) -> Vec<Outcome> {
                     injuries: 0.0,
                     peak_k: 0.0,
                     refused: Some(why.downcast_ref::<String>().cloned().unwrap_or_else(|| "panicked".into())),
+                    forecast_s: None,
+                    forecast_injuries: None,
                 });
                 flown.push((number, outcome));
             }
@@ -169,7 +186,14 @@ fn every_leap_a_ship_has_flown_can_still_be_flown() {
 
 #[test]
 fn a_lost_or_more_harmful_or_slower_route_counts_as_a_loss() {
-    let outcome = |trip_s: Option<f64>, injuries: f64| Outcome { trip_s, injuries, peak_k: 400.0, refused: None };
+    let outcome = |trip_s: Option<f64>, injuries: f64| Outcome {
+        trip_s,
+        injuries,
+        peak_k: 400.0,
+        refused: None,
+        forecast_s: None,
+        forecast_injuries: None,
+    };
     let before = [outcome(Some(100.0), 0.0), outcome(None, 0.0), outcome(Some(50.0), 2.0)];
     assert_eq!(losses(&before, &before), Vec::<String>::new());
     let now = [outcome(None, 0.0), outcome(None, 9.0), outcome(Some(60.0), 4.0)];
@@ -220,3 +244,167 @@ async fn every_route_lists_boosters_matching_its_leap_speed_for_planner_and_sim(
         );
     }
 }
+
+/// Starts in shade, flies to a point in 681 K sun, and remains in the daemon for 900 s.
+/// Proves that clearing `planned_flight` on travel completion lets the daemon escape back to shade
+/// with 0 Shell injuries instead of staying in the sun until the Shell dies.
+async fn assert_escapes_back_to_shade(
+    name: &str,
+    sun_k: f64,
+    away: Vec3,
+    leap_mps: f64,
+    steps: serde_json::Value,
+    rock: Option<(Vec3, f64)>,
+) {
+    let place = |from_start: Vec3| add([STAR_AWAY_M, 0.0, 0.0], from_start);
+    let (start, goal) = (place([0.0; 3]), place(away));
+    let dir = temp_dir(&format!(
+        "stays_{}",
+        name.replace(|c: char| !c.is_alphanumeric(), "_")
+    ));
+    let mut sunlight = Sunlight::of(sun_k, start, 10.0);
+    sunlight.shades = vec![(start, SHADE_REACHES_M)];
+    let mut atlas = ghost_world::Atlas::default();
+    let system = atlas.system_mut(SYS_A);
+    system.record_stars(&[[0.0; 3]], 1_000);
+    system.frostline_m = Some(sunlight.frostline_m);
+    system.shades = vec![AtlasShade {
+        point: start,
+        occluder_ball_id: "rock-0".into(),
+        occluder_type_name: "Asteroid".into(),
+        external_k: 2.7,
+        verified_ms: 1_000,
+        notes: String::new(),
+    }];
+    atlas.save(&dir.join("atlas.json")).unwrap();
+    let mut game = LeapGame::new(start, goal, 0.0);
+    game.set_leap_speed(leap_mps);
+    (game.ship.internal_k, game.sunlight) = (10.0, Some(sunlight));
+    game.may_wait_s = f64::INFINITY;
+    game.rock = rock.map(|(at, r)| (place(at), r));
+    put_on_stack(
+        &dir,
+        &steps.to_string().replace("\"GOAL\"", &json!(goal).to_string()),
+    );
+    let _ = Box::pin(watch_session(&mut game, &dir, 900, None)).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    let s = game.sunlight.as_ref().unwrap();
+    assert!(
+        s.shaded(game.position),
+        "{name}: ship must return to shade instead of cooking in sun (dist {:.1} km, peak {:.0} K, inside {:.0} K, injuries {:.1})",
+        norm(sub(game.position, start)) / 1e3,
+        s.peak_k,
+        s.internal_k,
+        s.injuries
+    );
+    assert!(
+        s.injuries < 0.5,
+        "{name}: ship must return to shade with 0 injuries (got {:.1}, peak {:.0} K)",
+        s.injuries,
+        s.peak_k
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn ship_left_in_hot_sun_after_planned_travel_escapes_back_to_shade() {
+    let go = || json!([{"do": "travel", "point": "GOAL"}]);
+    let then_wait = || json!([{"do": "travel", "point": "GOAL"}, {"do": "wait", "seconds": 600}]);
+    assert_escapes_back_to_shade(
+        "20 km Leap, then nothing",
+        681.0,
+        [0.0, 20_000.0, 0.0],
+        4_000.0,
+        go(),
+        None,
+    )
+    .await;
+    assert_escapes_back_to_shade(
+        "20 km Leap, then wait 600 s",
+        681.0,
+        [0.0, 20_000.0, 0.0],
+        4_000.0,
+        then_wait(),
+        None,
+    )
+    .await;
+    assert_escapes_back_to_shade(
+        "3 km engines, then wait 600 s",
+        681.0,
+        [0.0, 3_000.0, 0.0],
+        4_000.0,
+        then_wait(),
+        None,
+    )
+    .await;
+}
+
+#[test]
+fn sunny_goal_flights_refuse_or_turn_back_while_return_to_shade_is_still_safe() {
+    let then_wait = || json!([{"do": "travel", "point": "GOAL"}, {"do": "wait", "seconds": 600}]);
+    let raw_fly = json!([
+        {"do": "call", "command": "fly_to", "arguments": {"x": STAR_AWAY_M, "y": 10_000.0, "z": 0.0}},
+        {"do": "wait", "seconds": 600}
+    ]);
+    let mut cases: Vec<(String, f64, Vec3, f64, serde_json::Value)> = [
+        (681.0, 120.0, 4_000.0),
+        (681.0, 160.0, 4_000.0),
+        (681.0, 250.0, 4_000.0),
+        (681.0, 300.0, 4_000.0),
+        (760.0, 180.0, 4_000.0),
+        (760.0, 200.0, 4_000.0),
+        (760.0, 250.0, 4_000.0),
+        (760.0, 300.0, 4_000.0),
+        (681.0, 120.0, 2_100.0),
+        (681.0, 160.0, 2_100.0),
+        (681.0, 200.0, 2_100.0),
+        (760.0, 120.0, 2_100.0),
+        (760.0, 160.0, 2_100.0),
+    ]
+    .into_iter()
+    .map(|(sun_k, km, leap_mps)| {
+        (
+            format!("travel {km:.0} km {sun_k:.0} K {leap_mps:.0} m/s"),
+            sun_k,
+            [0.0, km * 1e3, 0.0],
+            leap_mps,
+            then_wait(),
+        )
+    })
+    .collect();
+    cases.push((
+        "raw fly_to 10 km 681 K".to_owned(),
+        681.0,
+        [0.0, 10_000.0, 0.0],
+        4_000.0,
+        raw_fly,
+    ));
+    let threads = std::thread::available_parallelism().map_or(4, |c| c.get().min(cases.len()));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    while let Some(case) = cases.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        let clock = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .start_paused(true)
+                            .build()
+                            .unwrap();
+                        clock.block_on(assert_escapes_back_to_shade(
+                            &case.0,
+                            case.1,
+                            case.2,
+                            case.3,
+                            case.4.clone(),
+                            None,
+                        ));
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+}
+

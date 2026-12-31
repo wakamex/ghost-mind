@@ -1351,13 +1351,19 @@ pub(crate) fn escape_needed(world: &ArbiterWorld, base_hull: f64, limits: &Safet
         return true;
     }
     let is_hot = is_hot(&world.snap, limits);
+    let cal = SafetyCalibration::default();
+    let planned_flight_safe = world.ws.planned_flight.as_ref().is_some_and(|p| {
+        let live = p.live_remaining(&world.ws, &cal);
+        live.within_grace_budget
+            || (p.goal_in_shade && live.survives && live.new_shell_injuries <= 0.01)
+    });
     match &world.chain_state {
         ChainState::Open { contact: SafetyContact::Cover, plan: None, .. } => {
             let can_cast = should_cast_for_escape(&world.ws, None, world.has_cast_gear, false);
             is_hot && (can_cast || world.ws.thermal_salves > 0 || world.nearest_shade_point().is_some())
         }
         ChainState::Open { .. } => true,
-        ChainState::Closed { .. } => is_hot,
+        ChainState::Closed { .. } => is_hot && !planned_flight_safe,
     }
 }
 

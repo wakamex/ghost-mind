@@ -56,8 +56,8 @@ pub use route_opt::{
 pub use rendezvous::{Rendezvous, RendezvousLook, RendezvousOrder};
 pub use safety_filter::{
     BackupPrimitive, ChainState, DEFAULT_COVER_RADIUS_M, NearbyPlayer, PLAYER_KILL_ZONE_RADIUS_M,
-    ProposedAction, RiskEnvelope, SafetyCalibration, SafetyContact, SafetyDecision, WorldState,
-    chain, evaluate_safety_filter,
+    PlannedFlightPath, ProposedAction, RiskEnvelope, SafetyCalibration, SafetyContact,
+    SafetyDecision, WorldState, chain, evaluate_safety_filter,
 };
 pub use scout::{
     ClusterSweepPlan, DEFAULT_MIN_STANDOFF_M, MAX_DSCAN_HALF_ANGLE_DEG, MAX_DSCAN_RANGE_M,

@@ -687,3 +687,319 @@ pub(super) fn on_salves(state: &WorldState, primitive: &BackupPrimitive, cal: &S
     plan.outcome.time_to_safe_s += wait_s;
     Some(plan)
 }
+
+impl PlannedFlightPath {
+    /// Projects the remaining flight from the ship's live position, speed, temperature, and grace
+    /// to `self.goal` using the exact same `SimState` integrator as `simulate_backup`.
+    /// Never relies on a stale departure `peak_grace` or `remaining_s`.
+    pub fn live_remaining(
+        &self,
+        state: &WorldState,
+        cal: &SafetyCalibration,
+    ) -> LiveRemainingForecast {
+        let mut sim = SimState::from_world(state, cal, false);
+        let d = dist(state.pos, self.goal);
+        let mut ship_params = state.ship_params.clone();
+        if self.leap_speed_mps > 0.0 {
+            ship_params.has_online_leap = true;
+            ship_params.leap_speed_mps = self.leap_speed_mps;
+        } else {
+            ship_params.has_online_leap = false;
+        }
+        let sunlit_k = if crate::thermal::is_sunlight(state.external_k) {
+            state.external_k
+        } else {
+            state.sunlit_external_k
+        };
+        let mut remaining_s = 0.0;
+        let nominal_cruise = ship_params.cruise_speed_mps.max(25.0);
+        let dir = normalize(sub(self.goal, state.pos)).unwrap_or([0.0; 3]);
+        let vel_norm = norm(state.vel);
+        let closing_mps = if vel_norm >= 0.5 {
+            dot(state.vel, dir)
+        } else {
+            state.speed_mps
+        };
+        let fast_speed_mps = closing_mps;
+        let stalled_with_cap = (state.heat_grace >= 0.55 || state.heat_triggered)
+            && closing_mps < 5.0
+            && state.cap_mj >= ESCAPE_LEAP_MIN_CAP_MJ;
+        let can_plan_leap = !state.indoors
+            && !stalled_with_cap
+            && ship_params.has_online_leap
+            && d >= BACKUP_LEAP_MIN_DISTANCE_M;
+        let sublight_speed = if state.heat_grace >= 0.55 || state.heat_triggered {
+            closing_mps.max(2.0)
+        } else {
+            nominal_cruise.max(closing_mps)
+        };
+        if d > 10.0 {
+            // Already mid-Leap or coasting fast toward the goal: account for acceleration up to
+            // `leap_speed_mps` while the Leap is still held (`d_total = v0 * tau + v_leap * t_hold`)
+            // and exponential coast-down once released, down to the residual sublight tail.
+            // (a Leap that has just begun is not `leaping` yet: it is judged as the planned Leap below)
+            if fast_speed_mps > nominal_cruise * 1.5 && (state.leaping || !can_plan_leap) {
+                let tail_m = d.min(crate::thermal::LEAP_INTO_RESIDUAL_TAIL_M);
+                let fast_m = (d - tail_m).max(0.0);
+                if fast_m > 0.0 {
+                    let tau = ship_params.tau_s();
+                    if state.leaping && ship_params.has_online_leap {
+                        let v_leap = ship_params.leap_speed_mps.max(fast_speed_mps);
+                        let hold_s = ((fast_m - fast_speed_mps * tau).max(0.0)) / v_leap;
+                        if hold_s > 0.0 {
+                            let leap_off = state.effective_leap_offset_k(cal);
+                            sim.step_segment(
+                                hold_s,
+                                sunlit_k,
+                                leap_off,
+                                -ship_params.leap_cap_drain_mw,
+                                0.0,
+                                ship_params.leap_fuel_rate_per_s,
+                                cal,
+                            );
+                            remaining_s += hold_s;
+                        }
+                        let v_rel = v_leap - (v_leap - fast_speed_mps) * (-hold_s / tau).exp();
+                        let coast_s = ship_params.stop_time_s(v_rel, nominal_cruise, false);
+                        if coast_s > 0.0 {
+                            let idle_off = state.effective_idle_offset_k(cal);
+                            sim.step_segment(coast_s, sunlit_k, idle_off, 0.0, 0.0, 0.0, cal);
+                            remaining_s += coast_s;
+                        }
+                    } else {
+                        let coast_m = (fast_speed_mps * tau).min(fast_m);
+                        let coast_s = if coast_m > 0.0 {
+                            let v_end = (fast_speed_mps - coast_m / tau).max(nominal_cruise);
+                            ship_params.stop_time_s(fast_speed_mps, v_end, false)
+                        } else {
+                            0.0
+                        };
+                        if coast_s > 0.0 {
+                            let idle_off = state.effective_idle_offset_k(cal);
+                            sim.step_segment(coast_s, sunlit_k, idle_off, 0.0, 0.0, 0.0, cal);
+                            remaining_s += coast_s;
+                        }
+                        let left_m = (fast_m - coast_m).max(0.0);
+                        if left_m > 0.0 {
+                            let sub_s = left_m / nominal_cruise;
+                            let sub_off = state.effective_sublight_offset_k(cal);
+                            sim.step_segment(sub_s, sunlit_k, sub_off, 0.0, 0.0, 0.0, cal);
+                            remaining_s += sub_s;
+                        }
+                    }
+                }
+                if tail_m > 0.0 {
+                    let tail_s = tail_m / nominal_cruise;
+                    let sub_off = state.effective_sublight_offset_k(cal);
+                    sim.step_segment(tail_s, sunlit_k, sub_off, 0.0, 0.0, 0.0, cal);
+                    remaining_s += tail_s;
+                }
+            } else if can_plan_leap {
+                let legs = crate::thermal::point_flight_heat_legs(
+                    &ship_params,
+                    d,
+                    0.0,
+                    Some(sunlit_k),
+                    true,
+                    crate::thermal::LEAP_INTO_RESIDUAL_TAIL_M,
+                    None,
+                );
+                let leap_hold_s: f64 = legs
+                    .iter()
+                    .filter(|l| matches!(l.offset, crate::thermal::HeatOffsetMode::Leap))
+                    .map(|l| l.seconds)
+                    .sum();
+                let cap_needed_mj = (leap_hold_s * ship_params.leap_cap_drain_mw
+                    + RECHARGE_MARGIN_MJ)
+                    .max(ESCAPE_LEAP_MIN_CAP_MJ);
+                let cap_max_mj = ship_params.cap_max_mj.max(state.cap_max_mj);
+                if state.cap_mj >= ESCAPE_LEAP_MIN_CAP_MJ || cap_needed_mj <= cap_max_mj {
+                    if state.cap_mj < cap_needed_mj && cap_needed_mj <= cap_max_mj {
+                        let wait_s = (cap_needed_mj - state.cap_mj) / RECHARGE_MW;
+                        let idle_off = state.effective_idle_offset_k(cal);
+                        sim.step_segment(wait_s, sunlit_k, idle_off, RECHARGE_MW, 0.0, 0.0, cal);
+                        remaining_s += wait_s;
+                    }
+                    for leg in &legs {
+                        let heat_off = match leg.offset {
+                            crate::thermal::HeatOffsetMode::Sublight => {
+                                state.effective_sublight_offset_k(cal)
+                            }
+                            crate::thermal::HeatOffsetMode::Leap => {
+                                state.effective_leap_offset_k(cal)
+                            }
+                            crate::thermal::HeatOffsetMode::Idle => {
+                                state.effective_idle_offset_k(cal)
+                            }
+                            crate::thermal::HeatOffsetMode::Cast => {
+                                state.cast_offset_k.max(cal.leap_heat_offset_k)
+                            }
+                            crate::thermal::HeatOffsetMode::Custom(v) => v,
+                        };
+                        let (cap_mw, fuel_rate) =
+                            if matches!(leg.offset, crate::thermal::HeatOffsetMode::Leap) {
+                                (
+                                    -ship_params.leap_cap_drain_mw,
+                                    ship_params.leap_fuel_rate_per_s,
+                                )
+                            } else {
+                                (0.0, 0.0)
+                            };
+                        sim.step_segment(leg.seconds, sunlit_k, heat_off, cap_mw, 0.0, fuel_rate, cal);
+                        remaining_s += leg.seconds;
+                    }
+                } else {
+                    let sub_s = d / sublight_speed;
+                    let heat_off = state.effective_sublight_offset_k(cal);
+                    sim.step_segment(sub_s, sunlit_k, heat_off, 0.0, 0.0, 0.0, cal);
+                    remaining_s += sub_s;
+                }
+            } else {
+                let sub_s = d / sublight_speed;
+                let heat_off = state.effective_sublight_offset_k(cal);
+                sim.step_segment(sub_s, sunlit_k, heat_off, 0.0, 0.0, 0.0, cal);
+                remaining_s += sub_s;
+            }
+        }
+        // Include post-arrival exposure:
+        // - For a shaded goal: cooling tail in shade until internal_k drops below overheat_at_k.
+        // - For a sunlit non-shade goal in overheating sunlight: if any known shade exists, count
+        //   the return leg from `self.goal` to the nearest known shade (including capacitor
+        //   recharge if a Leap return needs it) plus the cooling tail in that shade. `remaining_s`
+        //   stays the ETA to `self.goal`, while peak grace/temp/injuries reflect the round-trip.
+        let mut reaches_shade = self.goal_in_shade;
+        if !self.goal_in_shade
+            && sim.alive
+            && crate::thermal::is_sunlight(sunlit_k)
+            && sim.overheat_at_k > 0.0
+            && sunlit_k + state.effective_idle_offset_k(cal) >= sim.overheat_at_k
+        {
+            let mut nearest_d: Option<f64> = None;
+            for &sh in &state.atlas_shades {
+                let sd = dist(self.goal, sh);
+                if nearest_d.is_none_or(|bd| sd < bd) {
+                    nearest_d = Some(sd);
+                }
+            }
+            for occ in &state.occluders {
+                let sh = state.way_into_shade(occ.pos, Some(occ));
+                let sd = dist(self.goal, sh);
+                if nearest_d.is_none_or(|bd| sd < bd) {
+                    nearest_d = Some(sd);
+                }
+            }
+            if let Some(d_back) = nearest_d {
+                reaches_shade = true;
+                if d_back > 10.0 {
+                    let can_leap_back = !state.indoors
+                        && ship_params.has_online_leap
+                        && d_back >= BACKUP_LEAP_MIN_DISTANCE_M;
+                    let mut flew_leap_back = false;
+                    if can_leap_back {
+                        let back_legs = crate::thermal::point_flight_heat_legs(
+                            &ship_params,
+                            d_back,
+                            0.0,
+                            Some(sunlit_k),
+                            true,
+                            crate::thermal::LEAP_INTO_RESIDUAL_TAIL_M,
+                            None,
+                        );
+                        let leap_hold_s: f64 = back_legs
+                            .iter()
+                            .filter(|l| matches!(l.offset, crate::thermal::HeatOffsetMode::Leap))
+                            .map(|l| l.seconds)
+                            .sum();
+                        let cap_needed_mj = (leap_hold_s * ship_params.leap_cap_drain_mw
+                            + RECHARGE_MARGIN_MJ)
+                            .max(ESCAPE_LEAP_MIN_CAP_MJ);
+                        let cap_max_mj = ship_params.cap_max_mj.max(state.cap_max_mj);
+                        if cap_needed_mj <= cap_max_mj {
+                            if sim.cap_mj < cap_needed_mj {
+                                let wait_s = (cap_needed_mj - sim.cap_mj) / RECHARGE_MW;
+                                let idle_off = state.effective_idle_offset_k(cal);
+                                sim.step_segment(wait_s, sunlit_k, idle_off, RECHARGE_MW, 0.0, 0.0, cal);
+                            }
+                            for leg in &back_legs {
+                                let heat_off = match leg.offset {
+                                    crate::thermal::HeatOffsetMode::Sublight => {
+                                        state.effective_sublight_offset_k(cal)
+                                    }
+                                    crate::thermal::HeatOffsetMode::Leap => {
+                                        state.effective_leap_offset_k(cal)
+                                    }
+                                    crate::thermal::HeatOffsetMode::Idle => {
+                                        state.effective_idle_offset_k(cal)
+                                    }
+                                    crate::thermal::HeatOffsetMode::Cast => {
+                                        state.cast_offset_k.max(cal.leap_heat_offset_k)
+                                    }
+                                    crate::thermal::HeatOffsetMode::Custom(v) => v,
+                                };
+                                let (cap_mw, fuel_rate) =
+                                    if matches!(leg.offset, crate::thermal::HeatOffsetMode::Leap) {
+                                        (
+                                            -ship_params.leap_cap_drain_mw,
+                                            ship_params.leap_fuel_rate_per_s,
+                                        )
+                                    } else {
+                                        (0.0, 0.0)
+                                    };
+                                sim.step_segment(
+                                    leg.seconds,
+                                    sunlit_k,
+                                    heat_off,
+                                    cap_mw,
+                                    0.0,
+                                    fuel_rate,
+                                    cal,
+                                );
+                            }
+                            flew_leap_back = true;
+                        }
+                    }
+                    if !flew_leap_back {
+                        let back_s = d_back / nominal_cruise;
+                        let heat_off = state.effective_sublight_offset_k(cal);
+                        sim.step_segment(back_s, sunlit_k, heat_off, 0.0, 0.0, 0.0, cal);
+                    }
+                }
+            }
+        }
+        if reaches_shade
+            && sim.alive
+            && sim.internal_k >= sim.overheat_at_k
+            && sim.overheat_at_k > 0.0
+        {
+            let idle_off = state.effective_idle_offset_k(cal);
+            let cool_eq = SHADOW_TEMP_K + idle_off;
+            let cool_s = crate::thermal::seconds_to_temp(
+                sim.internal_k,
+                cool_eq,
+                sim.overheat_at_k - 1.0,
+                sim.tau_cool_s,
+            )
+            .clamp(0.0, 120.0);
+            if cool_s > 0.0 {
+                sim.step_segment(cool_s, SHADOW_TEMP_K, idle_off, 0.0, 0.0, 0.0, cal);
+            }
+        }
+        let new_shell_injuries = (sim.shell_points - sim.initial_shell_points).max(0.0);
+        let survives = sim.alive
+            && sim.shell_points < sim.shell_points_cap - 1.0
+            && sim.peak_internal_k < cal.critical_temp_ceiling_k;
+        let within_grace_budget = survives
+            && !state.heat_triggered
+            && !sim.heat_triggered
+            && new_shell_injuries <= 0.01
+            && sim.peak_heat_grace <= crate::thermal::SAFE_PEAK_GRACE + 1e-4;
+        LiveRemainingForecast {
+            remaining_s,
+            peak_internal_k: sim.peak_internal_k,
+            peak_grace: sim.peak_heat_grace,
+            new_shell_injuries,
+            survives,
+            within_grace_budget,
+        }
+    }
+}

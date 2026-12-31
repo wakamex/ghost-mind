@@ -501,6 +501,8 @@ pub fn filter_stale_heat_triggered(
 pub struct HeatLossForecast {
     /// Seconds until the last moment an escape can start (`0.0` if already past it).
     pub left_s: f64,
+    /// Seconds until Shell heat injury begins (`0.0` if already triggered).
+    pub injury_s: f64,
     /// Seconds until shell failure or `SHIP_CRITICAL_TEMP_K` if the ship stays exposed.
     pub death_s: f64,
     /// False when post-landing Emitter settling or shield drop finishes after the 800 K cast start ceiling.
@@ -646,6 +648,7 @@ pub fn forecast_heat_loss(
 
     Some(HeatLossForecast {
         left_s: left_s.min(death_s),
+        injury_s: t_inj_start.min(death_s).max(0.0),
         death_s,
         cast_possible,
     })

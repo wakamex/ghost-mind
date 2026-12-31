@@ -637,6 +637,39 @@ pub struct WorldState {
     /// be engaged.
     #[serde(default)]
     pub indoors: bool,
+    /// Remaining planned flight path currently under way, if any. Used by `evaluate_safety_filter`
+    /// to compare continuing on the active path against turning back to shade.
+    #[serde(default)]
+    pub planned_flight: Option<PlannedFlightPath>,
+}
+
+/// Summary of the remaining active flight path handed to the safety filter so it judges whether
+/// continuing on path survives within budget or whether breaking off to shade is strictly safer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlannedFlightPath {
+    pub goal: Vec3,
+    pub goal_in_shade: bool,
+    pub remaining_s: f64,
+    pub peak_internal_k: f64,
+    pub peak_grace: f64,
+    pub expected_shell_injuries: f64,
+    pub survives: bool,
+    /// Planned Leap speed (m/s) when this flight uses a Leap (`0.0` for sublight-only flights),
+    /// preserved across snapshot-only `gate.rs` checks where `to_world_state` lacks module lists.
+    #[serde(default)]
+    pub leap_speed_mps: f64,
+}
+
+/// Live remaining-path forecast from the ship's current position, speed, temperature, and grace
+/// to `PlannedFlightPath::goal`, computed with the same `SimState` integrator as `simulate_backup`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiveRemainingForecast {
+    pub remaining_s: f64,
+    pub peak_internal_k: f64,
+    pub peak_grace: f64,
+    pub new_shell_injuries: f64,
+    pub survives: bool,
+    pub within_grace_budget: bool,
 }
 
 /// How long a ship that casts away stays in the sun, from the order until it lands: 37 to 52 s in 15 of 16
@@ -921,6 +954,7 @@ impl Default for WorldState {
             min_salves_explore: None,
             mission_goal: None,
             indoors: false,
+            planned_flight: None,
         }
     }
 }
