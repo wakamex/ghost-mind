@@ -997,6 +997,8 @@ pub struct LeapGame {
     /// Optional 3D solid wall world checked continuously on every physics step and exposed via
     /// `list_collision_objects`, `get_collision_shapes`, and `look_around`.
     pub wall_world: Option<WallWorld>,
+    /// Radius of the ship, as the game tells it and as it meets `wall_world`. Merged Sections make it larger.
+    pub hull_m: f64,
     /// Number of continuous swept-hull wall collisions recorded against `wall_world`.
     pub wall_hits: usize,
     /// Recorded wall collisions: `(time_s, position, penetration_m)`.
@@ -1366,6 +1368,7 @@ impl LeapGame {
             wanders: false,
             wall: |_, _| false,
             wall_world: None,
+            hull_m: HULL_M,
             wall_hits: 0,
             wall_hit_locations: Vec::new(),
             min_wall_clearance_m: f64::INFINITY,
@@ -2095,7 +2098,7 @@ impl LeapGame {
                         if c < self.min_wall_clearance_m {
                             self.min_wall_clearance_m = c;
                         }
-                        ww.segment_penetrates(self.position, next, HULL_M)
+                        ww.segment_penetrates(self.position, next, self.hull_m)
                     });
                 if let Some(depth_m) = wall_pen {
                     self.wall_hits += 1;
@@ -2745,7 +2748,7 @@ impl LeapGame {
                 } else {
                     self.cruises_at_mps()
                 },
-                "radius": 28.3
+                "radius": self.hull_m
             }),
             "get_flight_input" => json!({
                 "throttle": self.commanded_throttle(),

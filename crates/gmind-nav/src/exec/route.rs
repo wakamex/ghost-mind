@@ -66,6 +66,16 @@ const SHUT_WAY_SUNLIT_M: f64 = 100_000.0;
 /// Farther than this from a point, a wall may stand in front of the next one.
 pub const MISSED_M: f64 = 75.0;
 const BACK_OFF_M: f64 = 250.0;
+/// What the hook says of a ship that stands closer to a wall than its radius and the margin, as after a merge.
+const START_SHUT: &str = "start inside obstacle margin";
+/// How far such a ship moves at a time before it asks again. The game brakes so early that it stays slow on these.
+const CLEAR_STEPS_M: [f64; 3] = [10.0, 20.0, 30.0];
+/// How much more room a place must have to be worth the move.
+const CLEAR_GAIN_M: f64 = 2.0;
+/// How near to that place the ship brakes.
+const CLEAR_NEAR_M: f64 = 5.0;
+/// How many such moves one flight makes.
+const MAX_CLEAR_MOVES: usize = 4;
 const LOOK_M: f64 = 5_000.0;
 /// Clearance beyond an enclosing structure's bounding box when deriving a fallback exit point.
 pub const EXIT_CLEARANCE_M: f64 = 2_000.0;
@@ -288,6 +298,7 @@ async fn fly_planned_excluding(
     let mut plans = 0usize;
     let mut missed = 0usize;
     let mut replans = 0usize;
+    let mut clear_moves = 0usize;
     let mut prefer_saved = true;
     let mut in_flight_alert: Option<ObstacleAlert> = None;
     loop {
@@ -332,17 +343,27 @@ async fn fly_planned_excluding(
                                 Some(r) => format!("no way through the structure to {point:?}: {r}"),
                                 None => format!("no way through the structure to {point:?}"),
                             };
+                            let is_too_close = reason.as_deref().is_some_and(|r| r.contains(START_SHUT));
+                            let clearer = if is_too_close && clear_moves < MAX_CLEAR_MOVES {
+                                find_clearer_place(client, ship_radius_m, ctx).await?
+                            } else {
+                                None
+                            };
                             log_plan_fallback(
                                 ctx,
                                 "shut",
                                 reason.as_deref().unwrap_or("detour hook found no way"),
-                                "no_way",
+                                if clearer.is_some() { "move_clear" } else { "no_way" },
                                 &structure,
                                 balls.len(),
                                 from,
                                 point,
                             );
-                            return Ok(Flight::NoWay(why));
+                            let Some(place) = clearer else { return Ok(Flight::NoWay(why)) };
+                            clear_moves += 1;
+                            fly_straight(client, place, CLEAR_NEAR_M, ctx).await?;
+                            come_to_rest(client, ctx).await?;
+                            continue;
                         }
                         Ok(other) => {
                             let (reply_kind, reason) = match other {
@@ -3012,12 +3033,8 @@ async fn fly_straight_leg(
     }
 }
 
-/// Scans all directions with a thin and a hull-width `look_around` sweep, returning the
-/// shortest obstacle distance seen across all directions and the clearest `(direction, free_m)`.
-async fn scan_open_room(
-    client: &mut impl GhostClient,
-    radius_m: f64,
-) -> Result<(f64, Option<(Vec3, f64)>)> {
+/// Scans all directions with a thin and a hull-width `look_around` sweep, returning how far each is free.
+async fn look_all_round(client: &mut impl GhostClient, radius_m: f64) -> Result<Vec<(Vec3, f64)>> {
     let mut room: BTreeMap<String, (Vec3, f64)> = BTreeMap::new();
     // A wide look misses what is closer than its width, and a thin one what the hull would graze.
     for width in [0.0, radius_m.clamp(8.0, 20.0)] {
@@ -3031,9 +3048,53 @@ async fn scan_open_room(
             seen.1 = seen.1.min(free_m);
         }
     }
-    let min_free = room.values().map(|(_, d)| *d).fold(f64::INFINITY, f64::min);
-    let most = room.into_values().max_by(|a, b| a.1.total_cmp(&b.1));
+    Ok(room.into_values().collect())
+}
+
+/// The shortest obstacle distance across all directions and the clearest `(direction, free_m)`.
+async fn scan_open_room(
+    client: &mut impl GhostClient,
+    radius_m: f64,
+) -> Result<(f64, Option<(Vec3, f64)>)> {
+    let room = look_all_round(client, radius_m).await?;
+    let min_free = room.iter().map(|(_, d)| *d).fold(f64::INFINITY, f64::min);
+    let most = room.into_iter().max_by(|a, b| a.1.total_cmp(&b.1));
     Ok((min_free, most))
+}
+
+/// Stops the ship and looks for a place close by with more room than it has. `None` when no look shows one.
+async fn find_clearer_place(
+    client: &mut impl GhostClient,
+    radius_m: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Option<Vec3>> {
+    let Some(here) = come_to_rest(client, ctx).await?.position else { return Ok(None) };
+    let room = look_all_round(client, radius_m).await.unwrap_or_default();
+    Ok(clearer_place(here, &room))
+}
+
+/// The place a short move away that is farthest from all that the looks met. On the way there the ship comes no
+/// closer to any of it than the nearest is now.
+fn clearer_place(here: Vec3, room: &[(Vec3, f64)]) -> Option<Vec3> {
+    let met: Vec<Vec3> = room
+        .iter()
+        .filter(|(_, free_m)| *free_m < LOOK_M)
+        .map(|(direction, free_m)| add(here, scale(*direction, *free_m)))
+        .collect();
+    if met.is_empty() {
+        return None;
+    }
+    let nearest_m = |from: Vec3, to: Vec3| {
+        met.iter().map(|at| point_to_segment_distance(*at, from, to)).fold(f64::INFINITY, f64::min)
+    };
+    let now_m = nearest_m(here, here);
+    room.iter()
+        .flat_map(|(direction, _)| CLEAR_STEPS_M.map(|step_m| add(here, scale(*direction, step_m))))
+        .filter(|place| nearest_m(here, *place) >= now_m - 0.1)
+        .map(|place| (place, nearest_m(place, place)))
+        .filter(|(_, room_m)| *room_m >= now_m + CLEAR_GAIN_M)
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(place, _)| place)
 }
 
 /// Outcome of trying to back away from a touched structure.
@@ -4333,6 +4394,75 @@ mod tests {
             assert_eq!(hit["payload"]["enclosing"], true);
             assert_eq!(hit["payload"]["structure_ball_id"], "hull");
         }
+    }
+
+    #[test]
+    fn a_clearer_place_lies_away_from_the_nearest_wall_or_there_is_none() {
+        let axes = [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]];
+        let looks = |free: [f64; 6]| -> Vec<(Vec3, f64)> { axes.into_iter().zip(free).collect() };
+        let place = clearer_place(START, &looks([LOOK_M, 40.0, 80.0, 80.0, 80.0, 80.0])).unwrap();
+        assert!(norm(sub(place, add(START, [30.0, 0.0, 0.0]))) < 1e-6, "{place:?}");
+        assert_eq!(clearer_place(START, &looks([50.0; 6])), None);
+        assert_eq!(clearer_place(START, &looks([LOOK_M; 6])), None);
+        assert_eq!(clearer_place(START, &[]), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_that_has_grown_in_a_berth_leaves_it_without_a_contact() {
+        use ghost_world::shapes::OrientedBox;
+        use gmind_testgame::walls::WallWorld;
+
+        const GROWN_M: f64 = 60.0;
+        const MARGIN_M: f64 = 12.0;
+        let slab = |center: Vec3, half: Vec3| OrientedBox {
+            center: add(START, center),
+            axes: [[half[0], 0.0, 0.0], [0.0, half[1], 0.0], [0.0, 0.0, half[2]]],
+        };
+        // The berth is open ahead and above. The back wall is 62 m from the ship, and the sides and the floor 80 m.
+        let berth = WallWorld::new(
+            "yard",
+            "Shipyard",
+            vec![
+                slab([0.0, 0.0, -72.0], [100.0, 100.0, 10.0]),
+                slab([-90.0, 0.0, 40.0], [10.0, 100.0, 122.0]),
+                slab([90.0, 0.0, 40.0], [10.0, 100.0, 122.0]),
+                slab([0.0, -90.0, 40.0], [100.0, 10.0, 122.0]),
+            ],
+        );
+        let ahead = add(START, [0.0, 0.0, 600.0]);
+        let keeper = add(START, [600.0, 0.0, 600.0]);
+        let grown = || {
+            let mut game = LeapGame::new(START, add(START, [600.0, 0.0, 0.0]), 0.0);
+            game.wall_world = Some(berth.clone());
+            game.hull_m = GROWN_M;
+            game.may_wait_s = f64::INFINITY;
+            game.others.push(("keeper", keeper, 30.0));
+            game
+        };
+
+        // The game's own flight to the next Keeper goes into the side of the berth.
+        let mut straight = grown();
+        straight.call("fly_to", json!({"ball_id": "keeper", "distance": 150.0, "go_around": true})).await.unwrap();
+        straight.wait_event(&[], Duration::from_secs(30)).await.unwrap();
+        assert!(straight.wall_hits > 0, "at {:?}", straight.position);
+
+        let walls = berth.clone();
+        let hook = WaypointDetourHook::in_process(move |query| {
+            if walls.point_clearance_m(query.from) < query.ship_radius_m + MARGIN_M {
+                return Ok(DetourReply::Shut { reason: Some(START_SHUT.into()) });
+            }
+            Ok(way(&[ahead, keeper]))
+        });
+        let opts = RunOptions { detour_hook: Some(hook), ..RunOptions::default() };
+        let mut game = grown();
+        fly_near(&mut game, "keeper", 150.0, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+        assert_eq!(game.wall_hits, 0, "{:?}", game.wall_hit_locations);
+        let left_m = norm(sub(game.position, keeper));
+        assert!(left_m <= 190.0, "there at {left_m} m");
+        // It went out of the margin first, and set off for the Keeper from there.
+        let set_off = game.flown_from[1].1;
+        assert!(berth.point_clearance_m(set_off) >= GROWN_M + MARGIN_M, "{set_off:?}");
+        assert!(norm(sub(set_off, START)) <= 45.0, "{set_off:?}");
     }
 
     #[tokio::test(start_paused = true)]
