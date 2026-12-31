@@ -871,14 +871,62 @@ async fn execute_cast_depth(
         };
         match ghost_world::thermal::trip_heat(&th_ship, &[leg]) {
             Ok(th) if th.refused.is_some() => {
+                let reason = th.refused.as_deref().unwrap_or("");
                 let crit_ceiling =
                     ghost_world::safety_filter::SafetyCalibration::default().critical_temp_ceiling_k;
                 let safe_escape_to_cooler = overheating_now
                     && cooler_or_shade
                     && th.landings.iter().all(|l| l.can_start_cast)
                     && th.peak_k < crit_ceiling;
+                let injury_only_refusal = th.landings.iter().all(|l| l.can_start_cast)
+                    && th.peak_k < crit_ceiling
+                    && reason.starts_with("trip causes shell heat injury");
+                let max_injuries = options.effective_max_shell_injuries();
+                let expected_injuries = th.predicted_shell_injuries as f64;
+                let survives = th.peak_k < crit_ceiling
+                    && snap.shell_points + expected_injuries < snap.shell_points_cap - 1.0;
+                let cast_fuel_kg = quote["fuel_kg"]
+                    .as_f64()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(crate::fuel::DEFAULT_PER_CAST_FUEL_KG);
+                let can_recover = crate::safety::cast_can_recover_after_injuries(
+                    options.atlas.as_ref(),
+                    snap.solar_system_id,
+                    arrival_pos,
+                    landing_k,
+                    snap.overheat_at_k,
+                    true,
+                    snap.fuel,
+                    0.0,
+                    cast_fuel_kg,
+                );
+                let accepted_by_budget = injury_only_refusal
+                    && can_recover
+                    && max_injuries > 0.0
+                    && expected_injuries <= max_injuries + 1e-4
+                    && survives;
                 if !safe_escape_to_cooler {
-                    bail!("cast refused for {label} by trip heat: {}", th.refused.unwrap());
+                    options.log_decision(
+                        "flight_plan",
+                        json!({
+                            "source": "cast_trip_heat",
+                            "destination": label,
+                            "reachable": accepted_by_budget,
+                            "peak_internal_k": th.peak_k.round(),
+                            "initial_shell_points": (snap.shell_points * 10.0).round() / 10.0,
+                            "expected_shell_injuries": expected_injuries,
+                            "max_shell_injuries": options.max_shell_injuries,
+                            "survives": survives,
+                            "reason": if accepted_by_budget {
+                                "cast landing accepted within shell injury budget"
+                            } else {
+                                reason
+                            },
+                        }),
+                    );
+                    if !accepted_by_budget {
+                        bail!("cast refused for {label} by trip heat: {reason}");
+                    }
                 }
             }
             Err(err) if !options.is_fleeing => {
@@ -897,19 +945,38 @@ async fn execute_cast_depth(
     } else {
         None
     };
-    ensure_certified(
-        "cast",
-        snap.certify_cast_with_context(
-            arrival_pos,
-            spread,
-            dest_k,
-            dest_k_known,
-            salves,
-            options.effective_avoid_zones(),
-            options.atlas.as_ref(),
-            fitted_leap_mps,
-        ),
-    )?;
+    let quote_fuel_kg = quote["fuel_kg"]
+        .as_f64()
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let (cast_dec, cast_forecast) = snap.certify_cast_with_budget(
+        arrival_pos,
+        spread,
+        dest_k,
+        dest_k_known,
+        salves,
+        options.effective_avoid_zones(),
+        options.atlas.as_ref(),
+        fitted_leap_mps,
+        quote_fuel_kg,
+        options.effective_max_shell_injuries(),
+    );
+    if cast_forecast.new_shell_injuries > 0.01 {
+        options.log_decision(
+            "flight_plan",
+            json!({
+                "source": "cast_commit",
+                "destination": label,
+                "reachable": matches!(cast_dec, ghost_world::safety_filter::SafetyDecision::Allow { .. }),
+                "peak_internal_k": cast_forecast.peak_internal_k.round(),
+                "peak_grace": (cast_forecast.peak_heat_grace * 100.0).round() / 100.0,
+                "initial_shell_points": (snap.shell_points * 10.0).round() / 10.0,
+                "expected_shell_injuries": (cast_forecast.new_shell_injuries * 10.0).round() / 10.0,
+                "max_shell_injuries": options.max_shell_injuries,
+                "survives": cast_forecast.survives,
+            }),
+        );
+    }
+    ensure_certified("cast", cast_dec)?;
 
     let plot = match align_cast_plot(
         client,
@@ -1045,19 +1112,35 @@ async fn execute_cast_depth(
     }
     dest_k = predicted_dest_k.unwrap_or(pre_commit.external_k);
     dest_k_known = predicted_dest_k.is_some();
-    if let Err(err) = ensure_certified(
-        "cast_commit",
-        pre_commit.certify_cast_with_context(
-            arrival_pos,
-            spread,
-            dest_k,
-            dest_k_known,
-            salves,
-            options.effective_avoid_zones(),
-            options.atlas.as_ref(),
-            fitted_leap_mps,
-        ),
-    ) {
+    let (commit_dec, commit_forecast) = pre_commit.certify_cast_with_budget(
+        arrival_pos,
+        spread,
+        dest_k,
+        dest_k_known,
+        salves,
+        options.effective_avoid_zones(),
+        options.atlas.as_ref(),
+        fitted_leap_mps,
+        quote_fuel_kg,
+        options.effective_max_shell_injuries(),
+    );
+    if commit_forecast.new_shell_injuries > 0.01 {
+        options.log_decision(
+            "flight_plan",
+            json!({
+                "source": "cast_commit",
+                "destination": label,
+                "reachable": matches!(commit_dec, ghost_world::safety_filter::SafetyDecision::Allow { .. }),
+                "peak_internal_k": commit_forecast.peak_internal_k.round(),
+                "peak_grace": (commit_forecast.peak_heat_grace * 100.0).round() / 100.0,
+                "initial_shell_points": (pre_commit.shell_points * 10.0).round() / 10.0,
+                "expected_shell_injuries": (commit_forecast.new_shell_injuries * 10.0).round() / 10.0,
+                "max_shell_injuries": options.max_shell_injuries,
+                "survives": commit_forecast.survives,
+            }),
+        );
+    }
+    if let Err(err) = ensure_certified("cast_commit", commit_dec) {
         let _ = client.call("cast_abort", json!({})).await;
         return Err(err);
     }

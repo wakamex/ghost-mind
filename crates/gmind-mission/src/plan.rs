@@ -291,14 +291,42 @@ async fn plan_cast(
         };
         match ghost_world::thermal::trip_heat(&th_ship, &[leg]) {
             Ok(th) if th.refused.is_some() => {
+                let reason = th.refused.as_deref().unwrap_or("");
                 let crit_ceiling =
                     ghost_world::safety_filter::SafetyCalibration::default().critical_temp_ceiling_k;
                 let safe_escape_to_cooler = overheating_now
                     && cooler_or_shade
                     && th.landings.iter().all(|l| l.can_start_cast)
                     && th.peak_k < crit_ceiling;
-                if !safe_escape_to_cooler {
-                    bail!("cast refused for {label} by trip heat: {}", th.refused.unwrap());
+                let injury_only_refusal = th.landings.iter().all(|l| l.can_start_cast)
+                    && th.peak_k < crit_ceiling
+                    && reason.starts_with("trip causes shell heat injury");
+                let max_injuries = options.effective_max_shell_injuries();
+                let expected_injuries = th.predicted_shell_injuries as f64;
+                let survives = th.peak_k < crit_ceiling
+                    && snap.shell_points + expected_injuries < snap.shell_points_cap - 1.0;
+                let cast_fuel_kg = quote["fuel_kg"]
+                    .as_f64()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(crate::fuel::DEFAULT_PER_CAST_FUEL_KG);
+                let can_recover = crate::safety::cast_can_recover_after_injuries(
+                    options.atlas.as_ref(),
+                    snap.solar_system_id,
+                    resolved_pos,
+                    landing_k,
+                    snap.overheat_at_k,
+                    true,
+                    snap.fuel,
+                    0.0,
+                    cast_fuel_kg,
+                );
+                let accepted_by_budget = injury_only_refusal
+                    && can_recover
+                    && max_injuries > 0.0
+                    && expected_injuries <= max_injuries + 1e-4
+                    && survives;
+                if !safe_escape_to_cooler && !accepted_by_budget {
+                    bail!("cast refused for {label} by trip heat: {reason}");
                 }
             }
             Err(err) if !options.is_fleeing => {
@@ -325,7 +353,7 @@ async fn plan_cast(
     };
     ensure_certified(
         "cast",
-        snap.certify_cast_with_context(
+        snap.certify_cast_with_budget(
             resolved_pos,
             spread,
             dest_k,
@@ -334,7 +362,10 @@ async fn plan_cast(
             &overlay.avoid_zones,
             options.atlas.as_ref(),
             fitted_leap_mps,
-        ),
+            quote["fuel_kg"].as_f64().filter(|v| v.is_finite() && *v > 0.0),
+            options.effective_max_shell_injuries(),
+        )
+        .0,
     )?;
     Ok(json!({
         "action": "cast",

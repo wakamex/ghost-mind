@@ -39,7 +39,10 @@ mod rollout;
 #[cfg(test)]
 mod tests;
 
-pub use backup::{backup_end_point, enumerate_backups, evaluate_safety_filter, should_resume_pending};
+pub use backup::{
+    CastCommitThermal, backup_end_point, enumerate_backups, evaluate_safety_filter,
+    forecast_cast_commit, should_resume_pending,
+};
 pub use chain::{ChainState, RiskEnvelope, SafetyContact, chain};
 pub use corridor::{
     BeamCorridorVerdict, can_restart_or_stop, check_beam_corridor, eligible_occluders, is_in_safe_set,
@@ -571,6 +574,15 @@ pub struct WorldState {
     pub corruption_immune: bool,
     pub shell_points: f64,
     pub shell_points_cap: f64,
+    /// Maximum new Shell injuries accepted for a cast commit (`0.0` = strict zero-injury check;
+    /// positive or `f64::INFINITY` = accept up to this many new injuries while the Shell survives).
+    #[serde(default)]
+    pub max_shell_injuries: f64,
+    /// Whether the ship has enough fuel left after this cast to cast out of overheating sunlight
+    /// (`dest_external_k < CAST_SAFE_START_K`). Used alongside known nearby shade and
+    /// below-overheat landings to decide whether a cast may accept Shell injuries.
+    #[serde(default)]
+    pub cast_can_escape_by_cast: bool,
     pub thermal_salves: u32,
     pub psyche_inoculations: u32,
     /// Environment and memory.
@@ -955,6 +967,8 @@ impl Default for WorldState {
             corruption_immune: false,
             shell_points: 0.0,
             shell_points_cap: 100.0,
+            max_shell_injuries: 0.0,
+            cast_can_escape_by_cast: false,
             thermal_salves: 5,
             psyche_inoculations: 0,
             sun_pos: [0.0, 0.0, 0.0],

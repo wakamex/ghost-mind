@@ -465,19 +465,36 @@ async fn ready_to_lay(
             } else {
                 None
             };
-            crate::safety::ensure_certified(
-                "laid_cast",
-                from.certify_cast_with_context(
-                    Some(at),
-                    quoted_m,
-                    dest_k,
-                    true,
-                    salves,
-                    ctx.options.effective_avoid_zones(),
-                    ctx.options.atlas.as_ref(),
-                    fitted_leap_mps,
-                ),
-            )?;
+            let quote_fuel_kg = quote.fuel_kg.filter(|v| v.is_finite() && *v > 0.0);
+            let (dec, forecast) = from.certify_cast_with_budget(
+                Some(at),
+                quoted_m,
+                dest_k,
+                true,
+                salves,
+                ctx.options.effective_avoid_zones(),
+                ctx.options.atlas.as_ref(),
+                fitted_leap_mps,
+                quote_fuel_kg,
+                ctx.options.effective_max_shell_injuries(),
+            );
+            if forecast.new_shell_injuries > 0.01 {
+                ctx.options.log_decision(
+                    "flight_plan",
+                    json!({
+                        "source": "laid_cast",
+                        "destination": label,
+                        "reachable": matches!(dec, ghost_world::safety_filter::SafetyDecision::Allow { .. }),
+                        "peak_internal_k": forecast.peak_internal_k.round(),
+                        "peak_grace": (forecast.peak_heat_grace * 100.0).round() / 100.0,
+                        "initial_shell_points": (from.shell_points * 10.0).round() / 10.0,
+                        "expected_shell_injuries": (forecast.new_shell_injuries * 10.0).round() / 10.0,
+                        "max_shell_injuries": ctx.options.max_shell_injuries,
+                        "survives": forecast.survives,
+                    }),
+                );
+            }
+            crate::safety::ensure_certified("laid_cast", dec)?;
         }
     }
     if let Place::System { id, .. } = goal.to

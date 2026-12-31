@@ -3,6 +3,80 @@ use super::*;
 /// Shade farther than this is no escape: a full capacitor lasts a Leap of a few hundred km.
 pub(super) const SHADE_SEARCH_M: f64 = 1.0e7;
 
+/// Blind-arrival thermal rollout outcome for a proposed Cast commit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CastCommitThermal {
+    pub internal_k: f64,
+    pub peak_internal_k: f64,
+    pub heat_grace: f64,
+    pub peak_heat_grace: f64,
+    pub heat_triggered: bool,
+    pub shell_points: f64,
+    pub new_shell_injuries: f64,
+    pub survives: bool,
+}
+
+/// Simulates blind-arrival thermal exposure across the worst-case post-landing escape Leap +
+/// final crawl into shade using onboard Thermal Salves.
+pub fn forecast_cast_commit(
+    state: &WorldState,
+    projected_dest_k: f64,
+    cover_dist_m: f64,
+    cal: &SafetyCalibration,
+) -> CastCommitThermal {
+    let leg = simulate_leap_leg(&state.ship_params, cover_dist_m, 1_500.0, 0.8, false);
+    let mut arrival_sim = SimState::from_world(state, cal, false);
+    let mut salves_left = state.thermal_salves;
+    let leap_off = state.effective_leap_offset_k(cal);
+    let cool_landing = projected_dest_k + leap_off < state.overheat_at_k
+        && state.internal_k < state.overheat_at_k
+        && !state.heat_triggered
+        && state.heat_grace <= 0.0;
+    let crawl_s = 1_500.0 / state.ship_params.cruise_speed_mps.max(20.0);
+    // Cap the thermal rollout horizon to 1 hour (3,600 s) so galactic-scale inter-system
+    // laid_cast landing spreads never spin billions of simulation chunks.
+    let total_s = if cool_landing {
+        (leg.total_flight_s + crawl_s).min(60.0)
+    } else {
+        (leg.total_flight_s + crawl_s).min(3_600.0)
+    };
+    let chunks = (total_s / 2.0).ceil().max(1.0) as usize;
+    let dt = total_s / (chunks as f64);
+    for _ in 0..chunks {
+        if !arrival_sim.alive || arrival_sim.peak_internal_k >= cal.critical_temp_ceiling_k {
+            break;
+        }
+        if arrival_sim.heat_grace >= 0.55 && arrival_sim.salve_immune_s <= dt && salves_left > 0 {
+            salves_left -= 1;
+            arrival_sim.salve_immune_s = cal.salve_immune_s;
+        }
+        arrival_sim.step_segment(
+            dt,
+            projected_dest_k,
+            leap_off,
+            -state.ship_params.leap_cap_drain_mw,
+            0.0,
+            state.ship_params.leap_fuel_rate_per_s,
+            cal,
+        );
+    }
+    let new_shell_injuries =
+        (arrival_sim.shell_points - arrival_sim.initial_shell_points).max(0.0);
+    let survives = arrival_sim.alive
+        && arrival_sim.shell_points < arrival_sim.shell_points_cap - 1.0
+        && arrival_sim.peak_internal_k < cal.critical_temp_ceiling_k;
+    CastCommitThermal {
+        internal_k: arrival_sim.internal_k,
+        peak_internal_k: arrival_sim.peak_internal_k,
+        heat_grace: arrival_sim.heat_grace,
+        peak_heat_grace: arrival_sim.peak_heat_grace,
+        heat_triggered: arrival_sim.heat_triggered,
+        shell_points: arrival_sim.shell_points,
+        new_shell_injuries,
+        survives,
+    }
+}
+
 /// Destination position of a backup plan (`current_pos` for `Hold`).
 pub fn backup_end_point(plan: &BackupPlan, current_pos: Vec3) -> Vec3 {
     match &plan.primitive {
@@ -894,48 +968,12 @@ pub(super) fn project_after_commit(
                 ));
             }
             // Also verify thermal exposure across that blind-arrival escape leg using onboard salves.
-            // Cap the thermal rollout horizon to 1 hour (3,600 s) so galactic-scale inter-system
-            // laid_cast landing spreads (e.g. 5e15 m) never spin billions of simulation chunks,
-            // and skip the long escape rollout when the landing ambient plus Leap heat stays safely
-            // below overheat from a cool ship.
-            let mut arrival_sim = SimState::from_world(state, cal, false);
-            let mut salves_left = state.thermal_salves;
-            let leap_off = state.effective_leap_offset_k(cal);
-            let cool_landing = projected_dest_k + leap_off < state.overheat_at_k
-                && state.internal_k < state.overheat_at_k
-                && !state.heat_triggered
-                && state.heat_grace <= 0.0;
-            let crawl_s = 1_500.0 / state.ship_params.cruise_speed_mps.max(20.0);
-            let total_s = if cool_landing {
-                (leg.total_flight_s + crawl_s).min(60.0)
-            } else {
-                (leg.total_flight_s + crawl_s).min(3_600.0)
-            };
-            let chunks = (total_s / 2.0).ceil().max(1.0) as usize;
-            let dt = total_s / (chunks as f64);
-            for _ in 0..chunks {
-                if !arrival_sim.alive
-                    || arrival_sim.peak_internal_k >= cal.critical_temp_ceiling_k
-                {
-                    break;
-                }
-                if arrival_sim.heat_grace >= 0.55
-                    && arrival_sim.salve_immune_s <= dt
-                    && salves_left > 0
-                {
-                    salves_left -= 1;
-                    arrival_sim.salve_immune_s = cal.salve_immune_s;
-                }
-                arrival_sim.step_segment(
-                    dt,
-                    projected_dest_k,
-                    leap_off,
-                    -state.ship_params.leap_cap_drain_mw,
-                    0.0,
-                    state.ship_params.leap_fuel_rate_per_s,
-                    cal,
-                );
-            }
+            let thermal = forecast_cast_commit(
+                state,
+                projected_dest_k,
+                cover_dist_m,
+                cal,
+            );
             // (a ship in the sun with no shade to reach only gets hotter by staying: on 2026-12-19 this
             // check held one at an empty place, at a salve a minute)
             let stranded = || {
@@ -955,21 +993,36 @@ pub(super) fn project_after_commit(
                     state.heat_grace
                 ));
             }
-            if (!arrival_sim.alive
-                || (!state.heat_triggered && arrival_sim.peak_heat_grace >= 1.0 - cal.grace_margin)
-                || arrival_sim.peak_internal_k >= cal.critical_temp_ceiling_k)
-                && !stranded()
-            {
+            let can_recover_after_injuries =
+                projected_dest_k + cal.idle_heat_offset_k < state.overheat_at_k
+                    || nearest_atlas_cover_m.is_some()
+                    || (state.cast_can_escape_by_cast
+                        && projected_dest_k < crate::thermal::CAST_SAFE_START_K);
+            let within_injury_budget = if state.max_shell_injuries > 0.0 && can_recover_after_injuries {
+                thermal.survives && thermal.new_shell_injuries <= state.max_shell_injuries + 1e-4
+            } else {
+                thermal.survives
+                    && (state.heat_triggered
+                        || thermal.peak_heat_grace < 1.0 - cal.grace_margin)
+            };
+            if !within_injury_budget && !stranded() {
+                if state.max_shell_injuries > 0.0 && !can_recover_after_injuries {
+                    return Err(format!(
+                        "blind-arrival cast refused: overheating landing ({projected_dest_k:.0} K) has no known shade near landing and insufficient fuel to cast out (projected {:.1} shell injuries)",
+                        thermal.new_shell_injuries
+                    ));
+                }
                 return Err(format!(
-                    "blind-arrival cast thermal budget exceeded (peak grace {:.2}, salves {})",
-                    arrival_sim.peak_heat_grace, state.thermal_salves
+                    "blind-arrival cast thermal budget exceeded (peak grace {:.2}, projected {:.1} shell injuries, salves {})",
+                    thermal.peak_heat_grace, thermal.new_shell_injuries, state.thermal_salves
                 ));
             }
             // Cast arrival is verified; reflect post-cast state cleanly.
             next.external_k = SHADOW_TEMP_K;
-            next.internal_k = arrival_sim.internal_k;
-            next.heat_grace = arrival_sim.heat_grace;
-            next.heat_triggered = arrival_sim.heat_triggered;
+            next.internal_k = thermal.internal_k;
+            next.heat_grace = thermal.heat_grace;
+            next.heat_triggered = thermal.heat_triggered;
+            next.shell_points = thermal.shell_points;
             next.cap_mj = cap_after_escape.max(0.0);
             return Ok((next, true));
         }

@@ -639,3 +639,278 @@ async fn shell_injury_budget_reports_before_leaving_flies_10_refuses_0_and_check
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn cast_shell_injury_budget_goes_without_limit_or_above_forecast_and_refuses_zero_or_fatal() {
+    // 1. Standalone cast whose landing costs Shell injuries:
+    //    Ship sits in warm sunlit space below overheat (470 K external, 470 K internal,
+    //    grace 0.0, so Hold is safe with no escape cast and no shade cooling applies) and casts
+    //    closer to the star (760 K external) with no nearby shade cover.
+    let start = [STAR_AWAY_M, 0.0, 0.0];
+    let ratio = (470.0_f64 / 760.0_f64).powi(2);
+    let hot_cast_dest = [STAR_AWAY_M * ratio, 0.0, 0.0];
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_cast_case(
+        start: Vec3,
+        cast_dest: Vec3,
+        sun_k_at_start: f64,
+        start_in_shade: bool,
+        start_internal_k: f64,
+        start_grace: f64,
+        tag: &str,
+        start_shell: f64,
+        max_inj: Option<f64>,
+        extra_sunlit_step: Option<Value>,
+    ) -> (usize, usize, Option<Value>, Vec<Value>) {
+        let dir = temp_dir(&format!("cast_injury_budget_{tag}"));
+        let mut sunlight = Sunlight::of(sun_k_at_start, start, start_internal_k);
+        sunlight.grace = start_grace;
+        sunlight.injuries = start_shell;
+        if start_in_shade {
+            sunlight.shades = vec![(start, SHADE_REACHES_M)];
+        }
+        let mut atlas = ghost_world::Atlas::default();
+        let sys = atlas.system_mut(SYS_A);
+        sys.record_stars(&[[0.0; 3]], 1_000);
+        sys.frostline_m = Some(sunlight.frostline_m);
+        if start_in_shade {
+            sys.shades = vec![AtlasShade {
+                point: start,
+                occluder_ball_id: "rock-start".into(),
+                occluder_type_name: "Asteroid".into(),
+                external_k: 2.7,
+                verified_ms: 1_000,
+                notes: String::new(),
+            }];
+        }
+        atlas.save(&dir.join("atlas.json")).unwrap();
+
+        let mut game = LeapGame::new(start, cast_dest, 0.0);
+        game.fit_cast_gear();
+        game.set_leap_speed(2_110.0);
+        (game.ship.internal_k, game.sunlight) = (start_internal_k, Some(sunlight));
+        game.may_wait_s = f64::INFINITY;
+        let mut steps = vec![json!({"do": "cast", "point": cast_dest, "refuel": false})];
+        if let Some(step) = extra_sunlit_step {
+            steps.push(step);
+        }
+        let mission = match max_inj {
+            Some(limit) => json!({
+                "format": 1,
+                "max_shell_injuries": limit,
+                "steps": steps,
+            }),
+            None => Value::Array(steps),
+        };
+        put_on_stack(&dir, &mission.to_string());
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 140, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let forecast = named(&log, "flight_plan")
+            .into_iter()
+            .find(|p| p["expected_shell_injuries"].as_f64().is_some_and(|v| v > 0.0));
+        let mission_casts = named(&log, "cast_completed")
+            .into_iter()
+            .filter(|c| c["source"] == "executor" && c["label"] != "escape_cast")
+            .count();
+        (mission_casts, named(&log, "mission_done").len(), forecast, log)
+    }
+
+    // (a) Refused with max_shell_injuries = 0 before committing any cast, logging forecast.
+    let (casts_0, done_0, plan_0, log_0) = run_cast_case(
+        start, hot_cast_dest, 470.0, false, 470.0, 0.0, "cast_limit0", 0.0, Some(0.0), None,
+    )
+    .await;
+    assert_eq!(
+        (casts_0, done_0),
+        (0, 0),
+        "max_shell_injuries=0 cast must refuse before committing: {:?}",
+        named(&log_0, "goal_failed")
+    );
+    let forecast_0 = plan_0
+        .as_ref()
+        .and_then(|p| p["expected_shell_injuries"].as_f64())
+        .unwrap_or(0.0);
+    assert!(
+        forecast_0 > 0.0,
+        "refused cast must log expected_shell_injuries > 0 before leaving: {plan_0:?}"
+    );
+
+    // (b) Goes without a limit (None) and logs the forecast before leaving.
+    let (casts_none, done_none, plan_none, log_none) = run_cast_case(
+        start, hot_cast_dest, 470.0, false, 470.0, 0.0, "cast_unbounded", 0.0, None, None,
+    )
+    .await;
+    assert!(
+        casts_none >= 1 && done_none == 1,
+        "cast without injury limit must go when Shell survives (casts={casts_none}, done={done_none}, plan={plan_none:?}, errors={:?})",
+        named(&log_none, "goal_failed")
+    );
+    assert!(
+        plan_none
+            .as_ref()
+            .and_then(|p| p["expected_shell_injuries"].as_f64())
+            .is_some_and(|v| v > 0.0),
+        "unbounded cast must report expected_shell_injuries before leaving: {plan_none:?}"
+    );
+
+    // (c) Goes with an explicit limit above the forecast.
+    let above_limit = (forecast_0 + 10.0).ceil();
+    let (casts_above, done_above, plan_above, log_above) = run_cast_case(
+        start, hot_cast_dest, 470.0, false, 470.0, 0.0, "cast_above", 0.0, Some(above_limit), None,
+    )
+    .await;
+    assert!(
+        casts_above >= 1 && done_above == 1,
+        "cast with limit {above_limit} above forecast {forecast_0} must go (casts={casts_above}, done={done_above}, errors={:?})",
+        named(&log_above, "goal_failed")
+    );
+    assert!(
+        plan_above
+            .as_ref()
+            .and_then(|p| p["expected_shell_injuries"].as_f64())
+            .is_some_and(|v| v > 0.0 && v <= above_limit),
+        "cast with limit above forecast must log forecast before leaving: {plan_above:?}"
+    );
+
+    // (d) Refused when existing shell_points + forecast would kill the Shell (even without limit).
+    let fatal_start = (100.0 - forecast_0 + 0.5).clamp(90.0, 99.0);
+    let (casts_fatal, done_fatal, plan_fatal, log_fatal) = run_cast_case(
+        start, hot_cast_dest, 470.0, false, 470.0, 0.0, "cast_fatal", fatal_start, None, None,
+    )
+    .await;
+    assert_eq!(
+        (casts_fatal, done_fatal),
+        (0, 0),
+        "cast whose landing injuries would not survive must refuse before committing (start={fatal_start}, forecast={forecast_0}): {:?}",
+        named(&log_fatal, "goal_failed")
+    );
+    assert_eq!(
+        plan_fatal.as_ref().and_then(|p| p["survives"].as_bool()),
+        Some(false),
+        "fatal cast must report survives=false before leaving: {plan_fatal:?}"
+    );
+
+    // 2. Cold shade ship casting to 673 K sun followed by a 14 km sunlit sublight flight:
+    //    goes without a limit (reporting forecast before leaving) and is refused with 0.
+    let sunlit_dest = [STAR_AWAY_M, 400_000.0, 0.0];
+    let post_sun_leg = json!({"do": "route", "point": add(sunlit_dest, [0.0, 14_000.0, 0.0]), "gap": 100});
+    let (post_casts_0, post_done_0, post_plan_0, post_log_0) = run_cast_case(
+        start,
+        sunlit_dest,
+        673.0,
+        true,
+        20.0,
+        0.0,
+        "post_sun_limit0",
+        0.0,
+        Some(0.0),
+        Some(post_sun_leg.clone()),
+    )
+    .await;
+    assert_eq!(
+        (post_casts_0, post_done_0),
+        (0, 0),
+        "cast + sunlit flight with max_shell_injuries=0 must refuse before leaving: {:?}",
+        named(&post_log_0, "goal_failed")
+    );
+    assert!(
+        post_plan_0
+            .as_ref()
+            .and_then(|p| p["expected_shell_injuries"].as_f64())
+            .is_some_and(|v| v > 0.0),
+        "refused cast + sunlit flight must log expected_shell_injuries before leaving: {post_plan_0:?}"
+    );
+    let (post_casts_none, _, post_plan_none, post_log_none) = run_cast_case(
+        start,
+        sunlit_dest,
+        673.0,
+        true,
+        20.0,
+        0.0,
+        "post_sun_unbounded",
+        0.0,
+        None,
+        Some(post_sun_leg),
+    )
+    .await;
+    assert!(
+        post_casts_none >= 1,
+        "cast + sunlit flight without limit must depart when Shell survives (plan={post_plan_none:?}, errors={:?})",
+        named(&post_log_none, "goal_failed")
+    );
+    assert!(
+        post_plan_none
+            .as_ref()
+            .and_then(|p| p["expected_shell_injuries"].as_f64())
+            .is_some_and(|v| v > 0.0),
+        "unbounded cast + sunlit flight must log expected_shell_injuries before leaving: {post_plan_none:?}"
+    );
+
+    // 3. Recovery requirement: a hot cast without a limit refuses when there is neither a known
+    //    shade near the landing nor fuel for a cast out, and goes once either a nearby shade or
+    //    return-cast fuel is present.
+    for (tag, dest_k, fuel_kg, shade_near_dest, expect_go) in [
+        ("no_shade_low_fuel_760", 760.0, 200.0, false, false),
+        ("no_shade_low_fuel_700", 700.0, 200.0, false, false),
+        ("no_shade_low_fuel_680", 680.0, 200.0, false, false),
+        ("nearby_shade_low_fuel_760", 760.0, 200.0, true, true),
+        ("no_shade_return_fuel_760", 760.0, 900.0, false, true),
+    ] {
+        let dir = temp_dir(&format!("cast_recovery_{tag}"));
+        let dest = [STAR_AWAY_M * (470.0_f64 / dest_k).powi(2), 0.0, 0.0];
+        let mut sunlight = Sunlight::of(470.0, start, 470.0);
+        let mut atlas = ghost_world::Atlas::default();
+        let sys = atlas.system_mut(SYS_A);
+        sys.record_stars(&[[0.0; 3]], 1_000);
+        sys.frostline_m = Some(sunlight.frostline_m);
+        if shade_near_dest {
+            let shade_pt = add(dest, [0.0, 50_000.0, 0.0]);
+            sunlight.shades.push((shade_pt, SHADE_REACHES_M));
+            sys.shades.push(AtlasShade {
+                point: shade_pt,
+                occluder_ball_id: "rock-dest".into(),
+                occluder_type_name: "Asteroid".into(),
+                external_k: 2.7,
+                verified_ms: 1_000,
+                notes: String::new(),
+            });
+        }
+        atlas.save(&dir.join("atlas.json")).unwrap();
+        let mut game = LeapGame::new(start, dest, 0.0);
+        game.fit_cast_gear();
+        game.set_leap_speed(2_110.0);
+        (game.ship.internal_k, game.sunlight) = (470.0, Some(sunlight));
+        game.fuel_kg = fuel_kg;
+        game.may_wait_s = f64::INFINITY;
+        let mission = json!({
+            "format": 1,
+            "return_casts": 0,
+            "fuel_reserve_kg": 0,
+            "steps": [{"do": "cast", "point": dest, "refuel": false}],
+        });
+        put_on_stack(&dir, &mission.to_string());
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 140, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let mission_casts = named(&log, "cast_completed")
+            .into_iter()
+            .filter(|c| c["source"] == "executor" && c["label"] != "escape_cast")
+            .count();
+        let injuries = game.sunlight.as_ref().unwrap().injuries;
+        if expect_go {
+            assert!(
+                mission_casts >= 1,
+                "{tag}: cast with recovery path must go (casts={mission_casts}, errors={:?})",
+                named(&log, "goal_failed")
+            );
+        } else {
+            assert_eq!(
+                (mission_casts, named(&log, "mission_done").len()),
+                (0, 0),
+                "{tag}: hot cast with no shade and no fuel for cast out must refuse before committing (injuries={injuries:.1}): {:?}",
+                named(&log, "goal_failed")
+            );
+            assert_eq!(injuries, 0.0, "{tag}: refused cast must take 0 injuries");
+        }
+    }
+}
+

@@ -9360,6 +9360,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     let mut last_dest: Option<Vec3> = None;
                     let mut trip_legs: Vec<ghost_world::thermal::TripHeatLeg> = Vec::new();
                     let mut has_cast_leg = false;
+                    let mut cast_legs = 0usize;
                     let mut sunlit_k_for_sublight: Option<f64> = None;
 
                     for step in goal.steps().iter().skip(cursor) {
@@ -9436,14 +9437,18 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                     && (!is_first_move || world.ws.cap_mj >= ESCAPE_LEAP_MIN_CAP_MJ)
                                     && !blocked_indoors
                                     && leg_m >= crate::exec::nav::DRILL_LEAP_MIN_M;
-                                let env_k = if !is_shaded_here {
+                                let env_k = if !is_shaded_here && !has_cast_leg {
                                     Some(world.snap.external_k)
                                 } else {
-                                    crate::exec::route::estimate_sunlit_external_k(
-                                        &world.snap,
-                                        *dest,
-                                        &self.options,
-                                    )
+                                    self.atlas
+                                        .predicted_sunlit_k(system, *dest)
+                                        .or_else(|| {
+                                            crate::exec::route::estimate_sunlit_external_k(
+                                                &world.snap,
+                                                *dest,
+                                                &self.options,
+                                            )
+                                        })
                                 };
                                 if let Some(ext_k) = env_k {
                                     sunlit_k_for_sublight.get_or_insert(ext_k);
@@ -9468,14 +9473,18 @@ impl<'a, G: GhostClient> Session<'a, G> {
                             Step::Route { point: Some(dest), gap, .. } => {
                                 let leg_m = norm(sub(*dest, pos));
                                 let gap_m = gap.unwrap_or(50.0);
-                                let env_k = if !is_shaded_here {
+                                let env_k = if !is_shaded_here && !has_cast_leg {
                                     Some(world.snap.external_k)
                                 } else {
-                                    crate::exec::route::estimate_sunlit_external_k(
-                                        &world.snap,
-                                        *dest,
-                                        &self.options,
-                                    )
+                                    self.atlas
+                                        .predicted_sunlit_k(system, *dest)
+                                        .or_else(|| {
+                                            crate::exec::route::estimate_sunlit_external_k(
+                                                &world.snap,
+                                                *dest,
+                                                &self.options,
+                                            )
+                                        })
                                 };
                                 if let Some(ext_k) = env_k {
                                     sunlit_k_for_sublight.get_or_insert(ext_k);
@@ -9524,6 +9533,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                         label: Some("cast landing".to_owned()),
                                     });
                                     has_cast_leg = true;
+                                    cast_legs += 1;
                                     last_dest = Some(*dest);
                                     pos = *dest;
                                 } else {
@@ -9546,6 +9556,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                         label: Some(format!("cast gate_to {gate_to}")),
                                     });
                                     has_cast_leg = true;
+                                    cast_legs += 1;
                                 } else {
                                     break;
                                 }
@@ -9571,6 +9582,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     let check_non_cast_legs = !is_shaded_here
                         || (!world.ws.indoors
                             && (has_travel_leg
+                                || has_cast_leg
                                 || (!ends_at_known_shade
                                     && sublight_legs >= 2
                                     && total_sublight_m > 7_500.0)));
@@ -9586,6 +9598,37 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         && (world.snap.internal_k > cool_floor_k
                             || world.snap.heat_grace > 0.0
                             || world.snap.heat_triggered);
+                    let can_recover_after_injuries = |dest_k: f64| -> bool {
+                        if has_cast_leg {
+                            crate::safety::cast_can_recover_after_injuries(
+                                Some(&self.atlas),
+                                system,
+                                last_dest,
+                                if ends_at_known_shade {
+                                    ghost_world::thermal::SHADOW_TEMP_K
+                                } else {
+                                    dest_k
+                                },
+                                world.snap.overheat_at_k,
+                                world.has_cast_gear,
+                                world.snap.fuel,
+                                self.polls.cached_cargo_fuel_kg().unwrap_or(0.0),
+                                (cast_legs.max(1) as f64)
+                                    * self.options.overlay.fuel.effective_per_cast_kg(),
+                            )
+                        } else {
+                            let idle_off = ghost_world::safety_filter::SafetyCalibration::default()
+                                .idle_heat_offset_k;
+                            ends_at_known_shade
+                                || (dest_k.is_finite()
+                                    && dest_k + idle_off < world.snap.overheat_at_k)
+                                || !world.ws.atlas_shades.is_empty()
+                                || self
+                                    .atlas
+                                    .system(system)
+                                    .is_some_and(|sys| !sys.safe_shades().is_empty())
+                        }
+                    };
                     if failed.is_none() && !trip_legs.is_empty() && (check_non_cast_legs || has_cast_leg) {
                         let legs_to_check: Vec<_> = if check_non_cast_legs {
                             trip_legs
@@ -9619,14 +9662,24 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                     && has_travel_leg
                                     && total_sublight_m <= 0.0
                                     && !has_cast_leg;
+                                let max_injuries = goal
+                                    .max_shell_injuries
+                                    .filter(|v| v.is_finite() && *v >= 0.0)
+                                    .unwrap_or(f64::INFINITY);
+                                let expected_injuries = th.predicted_shell_injuries as f64;
+                                let survives = th.peak_k < crit_ceiling
+                                    && world.snap.shell_points + expected_injuries
+                                        < world.snap.shell_points_cap - 1.0;
+                                let final_dest_k = legs_to_check
+                                    .last()
+                                    .and_then(|l| l.external_k)
+                                    .unwrap_or(world.snap.external_k);
+                                let can_recover = can_recover_after_injuries(final_dest_k);
                                 let accepted_by_mission_budget = injury_only_refusal
-                                    && goal.max_shell_injuries.is_some_and(|limit| {
-                                        limit > 0.0
-                                            && (th.predicted_shell_injuries as f64) <= limit + 1e-4
-                                            && world.snap.shell_points
-                                                + (th.predicted_shell_injuries as f64)
-                                                < world.snap.shell_points_cap - 1.0
-                                    });
+                                    && can_recover
+                                    && max_injuries > 0.0
+                                    && expected_injuries <= max_injuries + 1e-4
+                                    && survives;
                                 let feasible_after_shade_cool = can_cool_in_shade && {
                                     let mut cooled = th_ship;
                                     cooled.internal_k = cool_floor_k;
@@ -9638,12 +9691,31 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                 if !safe_escape_to_cooler
                                     && !feasible_after_shade_cool
                                     && !deferred_to_leap_planner
-                                    && !accepted_by_mission_budget
                                 {
-                                    failed = Some((
-                                        goal.id.clone(),
-                                        format!("too_hot: planned trip refused by trip_heat: {reason}"),
-                                    ));
+                                    self.options.log_decision(
+                                        "flight_plan",
+                                        json!({
+                                            "goal_id": goal.id,
+                                            "source": "trip_heat",
+                                            "reachable": accepted_by_mission_budget,
+                                            "peak_internal_k": th.peak_k.round(),
+                                            "initial_shell_points": (world.snap.shell_points * 10.0).round() / 10.0,
+                                            "expected_shell_injuries": expected_injuries,
+                                            "max_shell_injuries": goal.max_shell_injuries,
+                                            "survives": survives,
+                                            "reason": if accepted_by_mission_budget {
+                                                "accepted within shell injury budget".to_owned()
+                                            } else {
+                                                reason.clone()
+                                            },
+                                        }),
+                                    );
+                                    if !accepted_by_mission_budget {
+                                        failed = Some((
+                                            goal.id.clone(),
+                                            format!("too_hot: planned trip refused by trip_heat: {reason}"),
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -9655,11 +9727,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         && total_sublight_m > 0.0
                         && let Some(dest) = first_dest
                         && let Some(sunlit_k_env) = sunlit_k_for_sublight.or_else(|| {
-                            crate::exec::route::estimate_sunlit_external_k(
-                                &world.snap,
-                                dest,
-                                &self.options,
-                            )
+                            self.atlas
+                                .predicted_sunlit_k(system, dest)
+                                .or_else(|| {
+                                    crate::exec::route::estimate_sunlit_external_k(
+                                        &world.snap,
+                                        dest,
+                                        &self.options,
+                                    )
+                                })
                         })
                     {
                         let mut ship_tm = world.ws.thermal_model();
@@ -9691,30 +9767,52 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                 )
                                 .is_none();
                             if !feasible_after_shade_cool {
-                                let within_explicit_budget = goal.max_shell_injuries.is_some_and(|limit| {
-                                    if limit <= 0.0 {
-                                        return false;
-                                    }
-                                    let proj = ghost_world::thermal::predict_shell_heat_exposure(
-                                        &ship_tm,
-                                        world.snap.internal_k,
-                                        world.snap.heat_grace,
-                                        world.snap.heat_triggered,
-                                        world.snap.overheat_at_k,
-                                        refusal.travel_s,
-                                        world.ws.thermal_salves,
-                                        30.0,
-                                        ends_at_known_shade,
-                                    );
-                                    let crit = ghost_world::safety_filter::SafetyCalibration::default()
-                                        .critical_temp_ceiling_k;
-                                    proj.peak_internal_k < crit
-                                        && (proj.predicted_shell_injuries as f64) <= limit + 1e-4
-                                        && world.snap.shell_points
-                                            + (proj.predicted_shell_injuries as f64)
-                                            < world.snap.shell_points_cap - 1.0
-                                });
-                                if !within_explicit_budget {
+                                let proj = ghost_world::thermal::predict_shell_heat_exposure(
+                                    &ship_tm,
+                                    world.snap.internal_k,
+                                    world.snap.heat_grace,
+                                    world.snap.heat_triggered,
+                                    world.snap.overheat_at_k,
+                                    refusal.travel_s,
+                                    world.ws.thermal_salves,
+                                    30.0,
+                                    ends_at_known_shade,
+                                );
+                                let crit = ghost_world::safety_filter::SafetyCalibration::default()
+                                    .critical_temp_ceiling_k;
+                                let max_injuries = goal
+                                    .max_shell_injuries
+                                    .filter(|v| v.is_finite() && *v >= 0.0)
+                                    .unwrap_or(f64::INFINITY);
+                                let expected_injuries = proj.predicted_shell_injuries as f64;
+                                let survives = proj.peak_internal_k < crit
+                                    && world.snap.shell_points + expected_injuries
+                                        < world.snap.shell_points_cap - 1.0;
+                                let can_recover = can_recover_after_injuries(sunlit_k_env);
+                                let within_budget = can_recover
+                                    && max_injuries > 0.0
+                                    && expected_injuries <= max_injuries + 1e-4
+                                    && survives;
+                                self.options.log_decision(
+                                    "flight_plan",
+                                    json!({
+                                        "goal_id": goal.id,
+                                        "source": "sublight_heat",
+                                        "reachable": within_budget,
+                                        "peak_internal_k": proj.peak_internal_k.round(),
+                                        "peak_grace": (proj.peak_grace * 100.0).round() / 100.0,
+                                        "initial_shell_points": (world.snap.shell_points * 10.0).round() / 10.0,
+                                        "expected_shell_injuries": expected_injuries,
+                                        "max_shell_injuries": goal.max_shell_injuries,
+                                        "survives": survives,
+                                        "reason": if within_budget {
+                                            "accepted within shell injury budget".to_owned()
+                                        } else {
+                                            refusal.format_error("planned sunlit mission legs")
+                                        },
+                                    }),
+                                );
+                                if !within_budget {
                                     failed = Some((
                                         goal.id.clone(),
                                         refusal.format_error("planned sunlit mission legs"),

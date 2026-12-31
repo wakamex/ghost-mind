@@ -991,6 +991,66 @@ pub struct SafetySnapshot {
     pub left_only: bool,
 }
 
+/// Maximum distance (m) from a cast landing to a known safe atlas shade that counts as a
+/// reachable recovery shade for accepting Shell injuries on a cast.
+pub const CAST_RECOVERY_SHADE_RANGE_M: f64 = 200_000.0;
+
+/// Returns `true` when onboard fuel (bays plus optional cargo fuel) covers `cast_fuel_needed_kg`
+/// plus one escape cast out (`DEFAULT_ESCAPE_CAST_RESERVE_KG = 200 kg`), and `dest_external_k`
+/// stays below `CAST_SAFE_START_K` (800 K) so an escape cast can start after landing.
+pub fn has_fuel_for_cast_out(
+    bay_fuel_kg: Option<f64>,
+    cargo_fuel_kg: f64,
+    cast_fuel_needed_kg: f64,
+    dest_external_k: f64,
+) -> bool {
+    if !dest_external_k.is_finite() || dest_external_k >= ghost_world::thermal::CAST_SAFE_START_K {
+        return false;
+    }
+    let Some(bay) = bay_fuel_kg.filter(|v| v.is_finite() && *v >= 0.0) else {
+        return false;
+    };
+    let total = bay + cargo_fuel_kg.max(0.0);
+    let needed = cast_fuel_needed_kg.max(0.0) + crate::fuel::DEFAULT_ESCAPE_CAST_RESERVE_KG;
+    total >= needed
+}
+
+/// Returns `true` when a cast or post-cast destination at `dest_pos` (`dest_external_k`) has a
+/// verified thermal recovery path after taking Shell injuries:
+/// - the landing/destination is below overheat (`dest_external_k + idle_heat_offset_k < overheat_at_k`), or
+/// - a known safe atlas shade lies within `CAST_RECOVERY_SHADE_RANGE_M` (200 km) of `dest_pos`, or
+/// - the ship has cast gear and enough fuel for `cast_fuel_needed_kg` plus a cast out below 800 K.
+#[allow(clippy::too_many_arguments)]
+pub fn cast_can_recover_after_injuries(
+    atlas: Option<&ghost_world::Atlas>,
+    solar_system_id: u64,
+    dest_pos: Option<[f64; 3]>,
+    dest_external_k: f64,
+    overheat_at_k: f64,
+    has_cast_gear: bool,
+    bay_fuel_kg: Option<f64>,
+    cargo_fuel_kg: f64,
+    cast_fuel_needed_kg: f64,
+) -> bool {
+    let cal = SafetyCalibration::default();
+    if dest_external_k.is_finite() && dest_external_k + cal.idle_heat_offset_k < overheat_at_k {
+        return true;
+    }
+    let has_nearby_shade = dest_pos
+        .and_then(|tp| atlas.and_then(|a| a.system(solar_system_id)).map(|sys| (tp, sys)))
+        .is_some_and(|(tp, sys)| {
+            sys.safe_shades().into_iter().any(|pt| {
+                let d = ghost_world::shapes::norm(ghost_world::shapes::sub(pt, tp));
+                d.is_finite() && d <= CAST_RECOVERY_SHADE_RANGE_M
+            })
+        });
+    if has_nearby_shade {
+        return true;
+    }
+    has_cast_gear
+        && has_fuel_for_cast_out(bay_fuel_kg, cargo_fuel_kg, cast_fuel_needed_kg, dest_external_k)
+}
+
 impl SafetySnapshot {
     /// The ship of `ball_id` in this look, if the game listed it.
     pub fn listed(&self, ball_id: &str) -> Option<&NearbyShipSummary> {
@@ -1321,7 +1381,7 @@ impl SafetySnapshot {
 
     /// Runs the shared `ghost_world::safety_filter` certifier on a proposed Cast commit,
     /// supplying known atlas shade cover distances around `target_pos` and fitted
-    /// `leap_speed_mps` when available.
+    /// `leap_speed_mps` when available (with strict zero-injury default).
     #[allow(clippy::too_many_arguments)]
     pub fn certify_cast_with_context(
         &self,
@@ -1334,8 +1394,43 @@ impl SafetySnapshot {
         atlas: Option<&ghost_world::Atlas>,
         leap_speed_mps: Option<f64>,
     ) -> SafetyDecision {
+        self.certify_cast_with_budget(
+            target_pos,
+            landing_spread_m,
+            dest_external_k,
+            dest_external_k_known,
+            thermal_salves,
+            avoid_zones,
+            atlas,
+            leap_speed_mps,
+            None,
+            0.0,
+        )
+        .0
+    }
+
+    /// Runs the shared `ghost_world::safety_filter` certifier on a proposed Cast commit under an
+    /// effective new-Shell-injury budget (`0.0` = strict zero-injury refusal; positive or
+    /// `f64::INFINITY` = allow up to that many new injuries while the Shell survives when a
+    /// recovery path exists: below-overheat landing, known shade within 200 km, or fuel to cast
+    /// out below 800 K), returning both the decision and the blind-arrival thermal forecast.
+    #[allow(clippy::too_many_arguments)]
+    pub fn certify_cast_with_budget(
+        &self,
+        target_pos: Option<[f64; 3]>,
+        landing_spread_m: f64,
+        dest_external_k: f64,
+        dest_external_k_known: bool,
+        thermal_salves: u32,
+        avoid_zones: &[AvoidZone],
+        atlas: Option<&ghost_world::Atlas>,
+        leap_speed_mps: Option<f64>,
+        cast_fuel_kg: Option<f64>,
+        max_shell_injuries: f64,
+    ) -> (SafetyDecision, ghost_world::safety_filter::CastCommitThermal) {
         let mut ws = self.to_world_state(avoid_zones);
         ws.thermal_salves = thermal_salves;
+        ws.max_shell_injuries = max_shell_injuries.max(0.0);
         if let Some(v) = leap_speed_mps.filter(|v| v.is_finite() && *v > 0.0) {
             ws.ship_params.leap_speed_mps = v;
             ws.ship_params.has_online_leap = true;
@@ -1370,6 +1465,32 @@ impl SafetySnapshot {
             })
             .unwrap_or((None, None));
         let cal = SafetyCalibration::default();
+        let projected_dest_k = if !dest_external_k_known
+            && dest_external_k > ghost_world::safety_filter::EXTREME_HEAT_EXTERNAL_K
+        {
+            ws.sunlit_external_k
+                .min(ghost_world::safety_filter::EXTREME_HEAT_EXTERNAL_K)
+        } else {
+            dest_external_k
+        };
+        ws.cast_can_escape_by_cast = has_fuel_for_cast_out(
+            self.fuel,
+            0.0,
+            cast_fuel_kg
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(crate::fuel::DEFAULT_PER_CAST_FUEL_KG),
+            projected_dest_k,
+        );
+        let cover_dist_m = second_atlas_cover_m
+            .or(nearest_atlas_cover_m)
+            .unwrap_or(200_000.0)
+            + landing_spread_m.max(0.0);
+        let forecast = ghost_world::safety_filter::forecast_cast_commit(
+            &ws,
+            projected_dest_k,
+            cover_dist_m,
+            &cal,
+        );
         let action = ProposedAction::CastCommit {
             target_pos,
             landing_spread_m,
@@ -1378,7 +1499,7 @@ impl SafetySnapshot {
             dest_external_k,
             dest_external_k_known,
         };
-        evaluate_safety_filter(&ws, &action, &cal)
+        (evaluate_safety_filter(&ws, &action, &cal), forecast)
     }
 }
 

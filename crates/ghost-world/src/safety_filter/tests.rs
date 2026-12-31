@@ -2550,6 +2550,70 @@ fn salved_cast_into_hot_sun_renews_salves_without_gap_and_refuses_when_short() {
 }
 
 #[test]
+fn hot_cast_with_unbounded_injury_budget_requires_shade_or_escape_cast_fuel() {
+    let cal = SafetyCalibration::default();
+    let mut ws = WorldState::default();
+    ws.external_k = 470.0;
+    ws.internal_k = 470.0;
+    ws.overheat_at_k = 500.0;
+    ws.cap_mj = 257.2;
+    ws.cap_max_mj = 257.2;
+    ws.thermal_salves = 0;
+    ws.max_shell_injuries = f64::INFINITY;
+    ws.ship_params.has_online_leap = true;
+    ws.ship_params.leap_speed_mps = 2_110.0;
+    ws.ship_params.cap_mj = 257.2;
+    ws.ship_params.cap_max_mj = 257.2;
+
+    let blind_hot = ProposedAction::CastCommit {
+        target_pos: Some([1.0e10, 0.0, 0.0]),
+        landing_spread_m: 100.0,
+        nearest_atlas_cover_m: None,
+        second_atlas_cover_m: None,
+        dest_external_k: 760.0,
+        dest_external_k_known: true,
+    };
+
+    // No known shade and no fuel for a cast out: refuse even with unbounded max_shell_injuries.
+    ws.cast_can_escape_by_cast = false;
+    assert!(
+        matches!(
+            evaluate_safety_filter(&ws, &blind_hot, &cal),
+            SafetyDecision::RejectInfeasible { .. }
+        ),
+        "hot cast with no shade and no escape cast fuel must refuse"
+    );
+
+    // Known shade near landing allows recovery under unbounded budget.
+    let shaded_hot = ProposedAction::CastCommit {
+        target_pos: Some([1.0e10, 0.0, 0.0]),
+        landing_spread_m: 100.0,
+        nearest_atlas_cover_m: Some(50_000.0),
+        second_atlas_cover_m: None,
+        dest_external_k: 760.0,
+        dest_external_k_known: true,
+    };
+    assert!(
+        matches!(evaluate_safety_filter(&ws, &shaded_hot, &cal), SafetyDecision::Allow { .. }),
+        "hot cast with known nearby shade must allow when Shell survives"
+    );
+
+    // Fuel for a cast out allows recovery below CAST_SAFE_START_K (800 K).
+    ws.cast_can_escape_by_cast = true;
+    assert!(
+        matches!(evaluate_safety_filter(&ws, &blind_hot, &cal), SafetyDecision::Allow { .. }),
+        "hot cast with escape cast fuel below 800 K must allow when Shell survives"
+    );
+
+    // Explicit max_shell_injuries = 0 still refuses even with escape cast fuel.
+    ws.max_shell_injuries = 0.0;
+    assert!(
+        !matches!(evaluate_safety_filter(&ws, &blind_hot, &cal), SafetyDecision::Allow { .. }),
+        "max_shell_injuries = 0 must refuse hot cast even with escape cast fuel"
+    );
+}
+
+#[test]
 fn escape_shade_uses_leap_respects_minimum_pulse_distance_for_fast_leap() {
     let mut ws = WorldState::default();
     ws.external_k = 666.0;

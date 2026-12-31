@@ -3276,11 +3276,15 @@ async fn two_leg_pilot_order_leaving_shaded_creche_into_hot_sunlight_is_refused_
     let here = [1.0e9, 0.0, 0.0];
     let mouth = [1.0e9 + 1_200.0, 0.0, 0.0];
     let exterior = [1.0e9 + 9_700.0, 0.0, 0.0];
-    let mission = json!([
-        {"do": "route", "point": mouth},
-        {"do": "travel", "point": exterior}
-    ]);
-    put_all_on_stack(&dir, &[("pilot-exit", serde_json::to_string(&mission).unwrap())]);
+    let strict_mission = json!({
+        "format": 1,
+        "max_shell_injuries": 0.0,
+        "steps": [
+            {"do": "route", "point": mouth},
+            {"do": "travel", "point": exterior}
+        ]
+    });
+    put_all_on_stack(&dir, &[("pilot-exit", serde_json::to_string(&strict_mission).unwrap())]);
 
     let mut game = LeapGame::new(here, [1.0e9, 0.0, 9e4], 0.0);
     (game.sun_k, game.sunny_k, game.shade_k) = (666.0, 2.7, 2.7);
@@ -3298,7 +3302,7 @@ async fn two_leg_pilot_order_leaving_shaded_creche_into_hot_sunlight_is_refused_
     session.check_requirements(&tick.world).await;
     assert!(
         !session.state.goals.iter().any(|g| g.id == "pilot-exit"),
-        "two-leg sunlit exit order must be refused pre-flight by trip_heat before moving"
+        "two-leg sunlit exit order with max_shell_injuries=0 must be refused pre-flight by trip_heat before moving"
     );
     let err = session
         .state
@@ -3309,6 +3313,39 @@ async fn two_leg_pilot_order_leaving_shaded_creche_into_hot_sunlight_is_refused_
         .unwrap_or_default();
     assert!(err.contains("too_hot"), "expected too_hot refusal, got: {err}");
     let _ = std::fs::remove_dir_all(&dir);
+
+    // Without a Shell injury limit, the same survivable two-leg exit is allowed while a fatal
+    // starting Shell injury load (98/100) is still refused pre-flight.
+    for (tag, shell_pts, expect_kept) in [("unbounded_survives", 0.0, true), ("unbounded_fatal", 98.0, false)] {
+        let (dir2, config2) = in_folder(&format!("two_leg_pilot_creche_exit_{tag}"));
+        atlas.save(&dir2.join("atlas.json")).unwrap();
+        let unbounded_mission = json!([
+            {"do": "route", "point": mouth},
+            {"do": "travel", "point": exterior}
+        ]);
+        put_all_on_stack(&dir2, &[("pilot-exit", serde_json::to_string(&unbounded_mission).unwrap())]);
+        let mut game2 = LeapGame::new(here, [1.0e9, 0.0, 9e4], 0.0);
+        (game2.sun_k, game2.sunny_k, game2.shade_k) = (666.0, 2.7, 2.7);
+        game2.ship.internal_k = 118.0;
+        game2.cruise_mps = 61.0;
+        game2.leap_mps = 0.0;
+        game2.mock.set_default("list_modules", json!({"modules": []}));
+        game2.mock.set_default("list_abilities", json!({"ship_powered": true, "modules": []}));
+        game2.mock.set_default("list_cargo", json!({"items": []}));
+        game2.mock.set_default("get_shell_status", json!({"shell_points": shell_pts, "shell_cap": 100.0}));
+        let mut session2 = begin(&mut game2, &config2, &overlay).await;
+        session2.options.note_sunlit_temp(sys_id, Some(here), 666.0);
+        let tick2 = session2.observe().await.unwrap().expect("tick");
+        session2.check_requirements(&tick2.world).await;
+        assert_eq!(
+            session2.state.goals.iter().any(|g| g.id == "pilot-exit"),
+            expect_kept,
+            "{tag}: goals={:?} failed={:?}",
+            session2.state.goals.len(),
+            session2.state.failed_missions
+        );
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
 }
 
 #[test]
