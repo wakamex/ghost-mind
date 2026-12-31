@@ -105,7 +105,7 @@ const OPERATIONS: [&str; 12] = [
 /// viewers always have the current thermal model without displacing event/decision `NEWS`.
 const LATEST_DECISIONS: [&str; 1] = ["trip_heat_ship"];
 /// What happens to the ship, and what gmind decides. Messages of the game's chat are not among it.
-const NEWS: [&str; 142] = [
+const NEWS: [&str; 144] = [
     "arbiter",
     "cast_quote",
     "client_recovery",
@@ -208,7 +208,9 @@ const NEWS: [&str; 142] = [
     "locked_by",
     "lookout_left",
     "loss_forecast",
+    "mission_check_in",
     "mission_done",
+    "mission_paused",
     "mode",
     "module_empty",
     "never_attack_refused",
@@ -951,6 +953,23 @@ fn player_ball_ids(line: &str) -> Option<BTreeSet<String>> {
     Some(ids)
 }
 
+fn is_urgent_news_record(name: &str) -> bool {
+    matches!(
+        name,
+        "copilot_order"
+            | "daemon_disconnected"
+            | "daemon_stopped"
+            | "mission_check_in"
+            | "mission_done"
+            | "mission_paused"
+            | "goal_failed"
+            | "loss_forecast"
+            | "ship_immobile"
+            | "target_opportunity"
+            | "target_switch"
+    )
+}
+
 /// Follows the daemon's log and hands what is new in it to everybody who sees the ship. `tell` hears for each of them
 /// how that goes, the first time and whenever it changes. Sends on the normal `every` cadence and immediately (paced
 /// by at least 3 s) when a new player ship enters `list_ships`.
@@ -979,18 +998,7 @@ pub async fn show_ship(
                 current_players = ids;
             }
             if let Some(record) = Record::of(&line) {
-                if matches!(
-                    record.name.as_str(),
-                    "copilot_order"
-                        | "daemon_disconnected"
-                        | "daemon_stopped"
-                        | "mission_done"
-                        | "goal_failed"
-                        | "loss_forecast"
-                        | "ship_immobile"
-                        | "target_opportunity"
-                        | "target_switch"
-                ) {
+                if is_urgent_news_record(record.name.as_str()) {
                     has_urgent_news = true;
                 }
                 ship.take(record);
@@ -2069,5 +2077,65 @@ mod tests {
         assert!(!report.contains("200.0"), "latest must replace older trip_heat_ship snapshot");
         assert!(report.contains("\"name\":\"route_obstacle_replan\""));
         assert!(report.contains("\"name\":\"route_plan_fallback\""));
+    }
+
+    #[test]
+    fn mission_check_in_and_mission_paused_are_shared_in_now_and_marked_urgent() {
+        let mut ship = Ship::default();
+        let check_in = serde_json::json!({
+            "kind": "decision",
+            "name": "mission_check_in",
+            "ts_ms": 1_800_000_010_000u64,
+            "seq": 10u64,
+            "payload": {
+                "goal_id": "haul-1",
+                "order_id": "ord-131-a",
+                "progress_s": 120,
+                "detail": "on track"
+            }
+        })
+        .to_string();
+        let paused = serde_json::json!({
+            "kind": "decision",
+            "name": "mission_paused",
+            "ts_ms": 1_800_000_020_000u64,
+            "seq": 11u64,
+            "payload": {
+                "goal_id": "haul-1",
+                "order_id": "ord-131-a",
+                "reason": "paused"
+            }
+        })
+        .to_string();
+
+        let rec_ci = Record::of(&check_in).expect("Record::of must accept decision/mission_check_in");
+        assert_eq!(rec_ci.topic, NOW);
+        assert!(is_urgent_news_record(&rec_ci.name));
+        assert!(ReceivedRecord::of(&check_in).is_some());
+        ship.take(rec_ci);
+
+        let rec_paused = Record::of(&paused).expect("Record::of must accept decision/mission_paused");
+        assert_eq!(rec_paused.topic, NOW);
+        assert!(is_urgent_news_record(&rec_paused.name));
+        assert!(ReceivedRecord::of(&paused).is_some());
+        ship.take(rec_paused);
+
+        let (_ts, report) = ship.report(NOW).expect("NOW report must contain shared mission decisions");
+        let lines: Vec<Value> = report
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid json line"))
+            .collect();
+        let ci_line = lines
+            .iter()
+            .find(|v| v["kind"] == "decision" && v["name"] == "mission_check_in")
+            .expect("NOW report must deliver decision/mission_check_in");
+        assert_eq!(ci_line["payload"]["order_id"], "ord-131-a");
+
+        let paused_line = lines
+            .iter()
+            .find(|v| v["kind"] == "decision" && v["name"] == "mission_paused")
+            .expect("NOW report must deliver decision/mission_paused");
+        assert_eq!(paused_line["payload"]["order_id"], "ord-131-a");
+        assert_eq!(paused_line["payload"]["reason"], "paused");
     }
 }
