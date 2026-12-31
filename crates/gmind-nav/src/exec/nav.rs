@@ -28,7 +28,7 @@ use crate::safety::{
 use crate::step::Target;
 use anyhow::{Context, Result, bail, ensure};
 use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
-use ghost_world::leap::plan_shaded_transit;
+use ghost_world::route_opt::{FlightPlanRequest, plan_flight};
 use ghost_world::safety_filter::ChainState;
 use ghost_world::shapes::{Sphere, Vec3, add, cross, dot, norm, normalize, scale, sub};
 use gmind_client::GhostClient;
@@ -495,6 +495,96 @@ pub async fn fly_point_with_leap(
             return Ok(json!({"point": point, "multihop": legs}));
         }
         if !ctx.options.override_escape && !ctx.options.is_fleeing {
+            // For 4-12 km hops in overheating sunlight, prefer Leap immediately when an online
+            // Leap + booster is fitted (faster and cooler than crawling 4-12 km on engines).
+            if dist_m >= DRILL_LEAP_MIN_M && ctx.lookout.is_none() {
+                let (ext_k, overheat_k, sys_id) =
+                    if let Some(s) = ctx.seen.as_ref().filter(|s| s.overheat_at_k > 0.0) {
+                        (s.external_k, s.overheat_at_k, s.solar_system_id)
+                    } else if let Ok(t) = client.call("get_temperature", json!({})).await {
+                        (
+                            t["external"].as_f64().unwrap_or(0.0),
+                            t["overheat_at"].as_f64().unwrap_or(0.0),
+                            ship["solar_system_id"].as_u64().unwrap_or(0),
+                        )
+                    } else {
+                        (0.0, 0.0, 0)
+                    };
+                let hot_sun = if overheat_k <= 0.0 {
+                    false
+                } else {
+                    let sun_k = if ext_k >= ctx.limits.sunlit_k {
+                        Some(ext_k)
+                    } else {
+                        ctx.options
+                            .atlas
+                            .as_ref()
+                            .and_then(|at| at.predicted_sunlit_k(sys_id, point))
+                            .or_else(|| ctx.options.known_sunlit_k(sys_id, here_pos))
+                    };
+                    sun_k.is_some_and(|k| k >= overheat_k)
+                };
+                let fitted_leap_mps = if hot_sun {
+                    client
+                        .call("list_modules", json!({}))
+                        .await
+                        .ok()
+                        .and_then(|m| {
+                            let f = ghost_world::wire::parse_fitted_modules(&m);
+                            (f.has_online_leap && f.online_boosters > 0)
+                                .then_some(f.estimated_leap_speed_mps.max(200.0))
+                        })
+                } else {
+                    None
+                };
+                let has_leap = if let Some(leap_mps) = fitted_leap_mps {
+                    let sunlit_now = ext_k >= ctx.limits.sunlit_k;
+                    if let Some(s) = ctx.seen.as_ref().filter(|s| s.capacitor_capacity > 0.0) {
+                        capacitor_missing_mj(s, dist_m, leap_mps, ctx.options) <= 0.0
+                    } else if let Ok(v) = client.call("get_vitals", json!({})).await {
+                        let cap = v["capacitor"].as_f64().unwrap_or(0.0);
+                        let cap_max = v["capacitor_capacity"].as_f64().unwrap_or(0.0);
+                        cap_max <= 0.0
+                            || cap >= leap_resume_cap_mj(dist_m, leap_mps, cap_max.max(1.0), sunlit_now)
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                };
+                let has_leap = has_leap && {
+                    let snap = ctx.read(client).await?;
+                    let (_, chain) = evaluate_guard_chain(
+                        client,
+                        &snap,
+                        ctx.baseline_hull_damage,
+                        None,
+                        ctx.options,
+                    )
+                    .await;
+                    chain.is_closed()
+                };
+                if has_leap {
+                    let style = TravelStyle {
+                        min_leap_m: DRILL_LEAP_MIN_M,
+                        leap_into: true,
+                        plan_shaded: true,
+                        require_leap: false,
+                        leap_only: false,
+                    };
+                    let legs =
+                        travel_styled(client, &spot(point), gap_m, None, None, style, ctx).await?;
+                    let arrival = ctx.seen.as_ref();
+                    let external_k = arrival.map_or(0.0, |s| s.external_k);
+                    let shaded = arrival.is_some_and(|s| s.is_shaded(ctx.options.limits.sunlit_k));
+                    return Ok(json!({
+                        "point": point,
+                        "multihop": legs,
+                        "external_k": external_k,
+                        "shaded": shaded,
+                    }));
+                }
+            }
             let heat_check = crate::exec::route::check_short_sunlit_flight_heat_with_leap_hint(
                 client,
                 here_pos,
@@ -930,13 +1020,13 @@ pub async fn travel_point_multihop(
     travel_styled(client, &spot(destination), gap_m, None, None, style, ctx).await
 }
 
-/// Waits at an intermediate shade cooling stop until internal temperature falls to the stop's
-/// equilibrium/target floor (respecting binary-star shade ambient temperature), Shell heat grace
-/// clears, and capacitor recovers enough charge for the next leg.
+/// Waits at an intermediate shade cooling stop until internal temperature, heat grace, and
+/// capacitor reach the optimal partial-dwell targets computed by `route_opt::plan_flight`.
 pub async fn cool_at_transit_stop(
     client: &mut impl GhostClient,
     stop_point: Vec3,
     cool_target_k: f64,
+    target_grace: Option<f64>,
     next_cap_mj: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<()> {
@@ -992,18 +1082,20 @@ pub async fn cool_at_transit_stop(
             settled_in_sun = 0;
             // Respect binary-star shade ambient floor (`external_k + 25 K`) so cooling never waits
             // indefinitely below what the shadow can actually reach.
-            let cool_floor_k = (snap.external_k + 25.0)
-                .max(cool_target_k)
-                .min((snap.overheat_at_k - 30.0).max(50.0));
+            let cool_floor_k = (snap.external_k + 25.0).max(cool_target_k);
+            let grace_ready = !snap.heat_triggered
+                && target_grace.is_none_or(|g| snap.heat_grace <= g + 0.02);
             let cap_goal_mj = next_cap_mj.min(snap.capacitor_capacity * 0.95);
             let cap_ready = cap_goal_mj <= 0.0 || snap.capacitor >= cap_goal_mj;
-            let grace_ready = !snap.heat_triggered && snap.heat_grace <= 0.05;
-            if snap.internal_k <= cool_floor_k && cap_ready && grace_ready {
+            if snap.internal_k <= cool_floor_k && grace_ready && cap_ready {
                 return Ok(());
             }
             // Stop waiting if a warm hull's shade equilibrium plateaus above `cool_floor_k`
             // (< 0.5 K/s drop over 5 s once safely below overheat_at_k - 100 K).
-            if cap_ready && grace_ready && snap.internal_k <= (snap.overheat_at_k - 100.0).max(cool_floor_k) {
+            if grace_ready
+                && cap_ready
+                && snap.internal_k <= (snap.overheat_at_k - 100.0).max(cool_floor_k)
+            {
                 let now = tokio::time::Instant::now();
                 match cool_sample {
                     None => cool_sample = Some((snap.internal_k, now)),
@@ -1437,9 +1529,10 @@ async fn travel_styled_inner(
             let (ws, chain_state) =
                 evaluate_guard_chain(client, &snap, ctx.baseline_hull_damage, None, ctx.options)
                     .await;
-            // On the first hop of a long sunlit transit, reuse the already-built `WorldState`
-            // (zero extra RPCs on safe direct legs) to plan shade-to-shade cooling stops when a
-            // direct leg would reach the thermal warning ceiling (typically 450 K).
+            let live_shade_points = crate::exec::shade::exact_shade_points(&ws);
+            // Unified flight planner (`ghost_world::route_opt::plan_flight`): on hop 1 of a sunlit
+            // transit, plan direct or multi-hop partial-dwell routes over coupled `(T, g, C, salves)`
+            // using the Shell grace budget (`SAFE_PEAK_GRACE = 0.80`, ~72 s above 500 K, 0 injuries).
             if hops == 1 && style.plan_shaded && !snap.heat_immune {
                 let atlas_has_sunlight = ctx
                     .options
@@ -1459,100 +1552,91 @@ async fn travel_styled_inner(
                     let mut thermal = ws.thermal_model();
                     thermal.sunlit_external_k = sunlit_k_env;
                     if sunlit_k_env + thermal.flight_offset_k >= snap.overheat_at_k {
-                        let cool_target_k = if snap.is_shaded(sunlit_k) {
-                            (snap.external_k + 25.0).max(80.0)
-                        } else {
-                            80.0
-                        }
-                        .min((snap.overheat_at_k - 40.0).max(50.0));
-                        let candidates: Vec<Vec3> = crate::exec::shade::ways_into_shade(&ws)
-                            .into_iter()
+                        let candidates: Vec<Vec3> = live_shade_points
+                            .iter()
+                            .copied()
                             .filter(|&p| {
                                 ctx.options.check_destination(snap.solar_system_id, p).is_ok()
                                     && danger_at(p).is_none()
                             })
                             .collect();
-                        let plan = plan_shaded_transit(
-                            here,
+                        let goal_is_shade = crate::exec::route::is_known_atlas_shade(
+                            ctx.options.atlas.as_ref(),
+                            snap.solar_system_id,
                             destination,
-                            &candidates,
-                            &ws.ship_params,
-                            &thermal,
-                            snap.internal_k,
-                            snap.overheat_at_k,
-                            snap.heat_grace,
-                            snap.heat_triggered,
-                            cool_target_k,
-                            gap_m,
+                        ) || candidates
+                            .iter()
+                            .any(|&s| norm(sub(s, destination)) <= 700.0);
+                        let start_in_shade = snap.is_shaded(sunlit_k);
+                        let salves_aboard = if ws.thermal_salves > 0 {
+                            ws.thermal_salves
+                        } else {
+                            crate::safety::count_salves_quick(client).await
+                        };
+                        let req = FlightPlanRequest {
+                            start: here,
+                            goal: destination,
+                            goal_label: "destination",
+                            goal_in_shade: goal_is_shade,
+                            start_in_shade,
+                            candidate_shades: &candidates,
+                            external_temp_at: None,
+                            ship: &ws.ship_params,
+                            thermal: &thermal,
+                            initial_internal_k: snap.internal_k,
+                            initial_grace: snap.heat_grace,
+                            initial_heat_triggered: snap.heat_triggered,
+                            initial_shell_points: snap.shell_points,
+                            shell_points_cap: snap.shell_points_cap,
+                            overheat_at_k: snap.overheat_at_k,
+                            max_total_salves: salves_aboard,
+                            max_peak_grace: ghost_world::thermal::SAFE_PEAK_GRACE,
+                            max_shell_injuries: 0.0,
+                            desired_gap_m: gap_m,
+                            allow_leap: !ws.indoors,
+                            min_leap_m: ghost_world::safety_filter::BACKUP_LEAP_MIN_DISTANCE_M,
+                            escape_cap_reserve_mj: Some(ws.ship_params.cap_max_mj * 0.08),
+                        };
+                        let plan = plan_flight(&req);
+                        ctx.options.log_decision(
+                            "flight_plan",
+                            json!({
+                                "reachable": plan.reachable,
+                                "direct_safe": plan.direct_safe,
+                                "hops": plan.hops.len(),
+                                "cooling_stops": plan.hops.iter().filter(|h| h.is_cooling_stop).count(),
+                                "total_distance_m": plan.total_distance_m.round(),
+                                "total_flight_s": plan.total_flight_s.round(),
+                                "total_cooldown_s": plan.total_cooldown_s.round(),
+                                "peak_internal_k": plan.peak_internal_k.round(),
+                                "peak_grace": (plan.peak_grace * 100.0).round() / 100.0,
+                                "expected_shell_injuries": (plan.expected_shell_injuries * 10.0).round() / 10.0,
+                                "survives": plan.survives,
+                                "salves_needed": plan.total_salves_needed,
+                                "reason": plan.reason,
+                            }),
                         );
                         if !plan.reachable {
-                            let salves_aboard = if ws.thermal_salves > 0 {
-                                ws.thermal_salves
-                            } else {
-                                crate::safety::count_salves_quick(client).await
-                            };
-                            let direct_s = plan.legs.first().map_or_else(
-                                || {
-                                    let d = norm(sub(destination, here));
-                                    if ws.ship_params.has_online_leap
-                                        && ws.ship_params.online_boosters > 0
-                                        && d >= ghost_world::leap::MIN_LEAP_DISTANCE_M
-                                    {
-                                        ghost_world::leap::simulate_leap_leg(
-                                            &ws.ship_params,
-                                            d,
-                                            gap_m,
-                                            0.8,
-                                            false,
-                                        )
-                                        .total_flight_s
-                                            + 2.0
-                                    } else {
-                                        d / ws.ship_params.cruise_speed_mps.max(25.0)
-                                    }
-                                },
-                                |leg| leg.flight_s,
-                            );
-                            let proj = ghost_world::thermal::predict_shell_heat_exposure(
-                                &thermal,
-                                snap.internal_k,
-                                snap.heat_grace,
-                                snap.heat_triggered,
-                                snap.overheat_at_k,
-                                direct_s,
-                                0,
-                                30.0,
-                                true,
-                            );
-                            let needed_salves = proj.salves_needed_zero_injury.max(1);
-                            if salves_aboard >= needed_salves {
-                                ctx.options.log_decision(
-                                    "shaded_transit_salve_carry",
-                                    json!({
-                                        "direct_s": direct_s.round(),
-                                        "direct_peak_k": plan.direct_peak_k.round(),
-                                        "salves_aboard": salves_aboard,
-                                        "needed_salves": needed_salves,
-                                    }),
-                                );
-                            } else {
-                                return Err(NoWay(plan.reason).into());
-                            }
-                        } else if !plan.direct_safe {
-                            let stops = plan.legs.iter().filter(|l| l.is_cooling_stop).count();
-                            ctx.options.log_decision(
-                                "shaded_transit_plan",
-                                json!({
-                                    "legs": plan.legs.len(),
-                                    "cooling_stops": stops,
-                                    "direct_peak_k": plan.direct_peak_k.round(),
-                                    "reason": plan.reason,
-                                }),
-                            );
+                            return Err(NoWay(plan.reason).into());
+                        }
+                        if plan.start_dwell_s > 0.5 && start_in_shade {
+                            let target_k = plan
+                                .start_dwell_target_temp_k
+                                .unwrap_or((snap.external_k + 25.0).max(50.0));
+                            cool_at_transit_stop(
+                                client,
+                                here,
+                                target_k,
+                                plan.start_dwell_target_grace,
+                                plan.start_dwell_target_cap_mj,
+                                ctx,
+                            )
+                            .await?;
+                        }
+                        if plan.hops.len() > 1 {
+                            let stops = plan.hops.iter().filter(|l| l.is_cooling_stop).count();
                             let mut total_hops = 0usize;
                             let mut total_leaps = 0usize;
-                            // Pace the sub-leg start so the parent `evaluate_guard_chain` plus
-                            // the child `travel` startup do not burst over the game's rate limit.
                             crate::exec::pace::wait_out(
                                 client,
                                 crate::exec::pace::up_to(
@@ -1561,8 +1645,7 @@ async fn travel_styled_inner(
                                 ),
                             )
                             .await;
-                            for idx in 0..plan.legs.len() {
-                                let leg = &plan.legs[idx];
+                            for leg in &plan.hops {
                                 if leg.is_cooling_stop {
                                     let leg_done = Box::pin(travel(
                                         client,
@@ -1577,19 +1660,19 @@ async fn travel_styled_inner(
                                         leg_done["hops"].as_u64().unwrap_or(0) as usize;
                                     total_leaps +=
                                         leg_done["leaps_used"].as_u64().unwrap_or(0) as usize;
-                                    let next_cap_mj = plan
-                                        .legs
-                                        .get(idx + 1)
-                                        .map(|next| next.cap_used_mj * 1.15)
-                                        .unwrap_or(0.0);
-                                    cool_at_transit_stop(
-                                        client,
-                                        leg.to,
-                                        cool_target_k,
-                                        next_cap_mj,
-                                        ctx,
-                                    )
-                                    .await?;
+                                    if leg.cooldown_s > 0.5 || leg.dwell_target_cap_mj > 0.0 {
+                                        let target_k =
+                                            leg.dwell_target_temp_k.unwrap_or(80.0);
+                                        cool_at_transit_stop(
+                                            client,
+                                            leg.to,
+                                            target_k,
+                                            leg.dwell_target_grace,
+                                            leg.dwell_target_cap_mj,
+                                            ctx,
+                                        )
+                                        .await?;
+                                    }
                                 } else {
                                     let mut done = Box::pin(travel(
                                         client,
@@ -3346,7 +3429,6 @@ mod tests {
 
 
     #[tokio::test(start_paused = true)]
-    #[ignore = "tracked in cq #47: sunlit multi-hop cooling stops abort on ChainState::Open before Leap and plan_shaded_transit requires online_boosters > 0"]
     async fn sunlit_multihop_travel_plans_cooling_stops_across_rocks_and_arrives_below_warning_temp() {
         // 420 km sunlit flight at 666 K (starter Leap ~2.1 km/s, ~200 s direct) with two rocks
         // along the corridor (140 km and 280 km, both within 300 km live view). Direct flight
@@ -3355,8 +3437,7 @@ mod tests {
         let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
         game.sun_k = 666.0;
         game.sunny_k = 100.0;
-        game.leap_mps = 2_100.0;
-        game.gear.retain(|(_, name)| *name != "Leap Twin Booster");
+        game.set_leap_speed(2_100.0);
         game.rock = Some(([500_000.0, 0.0, 140_000.0], 200.0));
         game.others = vec![("rock-mid-2", [500_000.0, 0.0, 280_000.0], 200.0)];
         let options = RunOptions::default();
@@ -3377,7 +3458,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    #[ignore = "tracked in cq #47: sunlit multi-hop cooling stops abort on ChainState::Open before Leap and plan_shaded_transit requires online_boosters > 0"]
     async fn sunlit_multihop_travel_with_no_usable_shade_chain_refuses_before_departing() {
         // 420 km sunlit flight at 666 K (starter Leap ~2.1 km/s) with no reachable rock or atlas
         // shade anywhere in range. Direct flight exceeds the 72 s grace budget, so travel must
@@ -3385,8 +3465,7 @@ mod tests {
         let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
         game.sun_k = 666.0;
         game.sunny_k = 100.0;
-        game.leap_mps = 2_100.0;
-        game.gear.retain(|(_, name)| *name != "Leap Twin Booster");
+        game.set_leap_speed(2_100.0);
         game.rock = Some(([9e9, 0.0, 0.0], 60.0));
         game.others.clear();
         let options = RunOptions::default();
@@ -3395,8 +3474,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            err.to_string().contains("no safe shade chain"),
-            "expected pre-departure shade-chain refusal, got: {err:#}"
+            err.to_string().contains("shade chain") || err.to_string().contains("exceeds"),
+            "expected pre-departure plan refusal, got: {err:#}"
         );
         assert!(
             game.flown_from.is_empty(),
@@ -3438,5 +3517,67 @@ mod tests {
             "sunlit obstacle bounce must break out after <= 3 legs instead of burning 8 hops (leaps={}, err={msg})",
             game.engaged.len()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hot_sun_midrange_hop_falls_back_to_engines_when_capacitor_cannot_cover_leap() {
+        // 5 km in 666 K sun from 300 K with no shade near: with low capacitor (10 or 22 MJ of
+        // 250 MJ) fly_point_with_leap must fall back to sublight engines and arrive instead of
+        // failing with 'no capacitor-feasible shade chain'; with 40 or 250 MJ it still arrives
+        // via Leap.
+        for (cap_mj, expect_leap) in [(10.0, false), (22.0, false), (40.0, true), (250.0, true)] {
+            let start = [500_000.0, 0.0, 0.0];
+            let goal = [500_000.0, 0.0, 5_000.0];
+            let mut game = LeapGame::new(start, goal, 0.0);
+            game.sun_k = 666.0;
+            game.sunny_k = 300.0;
+            game.capacitor_mj = cap_mj;
+            // Distant rock (20 km off-axis) gives a backup shade without shading start or goal.
+            game.rock = Some(([500_000.0, 20_000.0, 0.0], 200.0));
+            game.others.clear();
+            let options = RunOptions::default();
+            let mut ctx = ExecContext::new(0.0, &options);
+            let res = fly_point_with_leap(&mut game, goal, 500.0, false, &mut ctx).await;
+            assert!(
+                res.is_ok(),
+                "cap={cap_mj} MJ: expected arrival, got {res:?}"
+            );
+            assert!(
+                norm(sub(game.position, goal)) <= 700.0,
+                "cap={cap_mj} MJ: did not arrive at goal: dist={:.0} m",
+                norm(sub(game.position, goal))
+            );
+            if expect_leap {
+                assert!(
+                    !game.engaged.is_empty(),
+                    "cap={cap_mj} MJ: expected Leap engagement"
+                );
+            } else {
+                assert!(
+                    game.engaged.is_empty(),
+                    "cap={cap_mj} MJ: expected sublight engine fallback, not Leap"
+                );
+            }
+        }
+        // Even with zero shade occluders anywhere in view, 10, 22, 40, and 250 MJ fall back to
+        // engines instead of aborting on an open safety chain in the sun.
+        for cap_mj in [10.0, 22.0, 40.0, 250.0] {
+            let start = [500_000.0, 0.0, 0.0];
+            let goal = [500_000.0, 0.0, 5_000.0];
+            let mut game = LeapGame::new(start, goal, 0.0);
+            game.sun_k = 666.0;
+            game.sunny_k = 300.0;
+            game.capacitor_mj = cap_mj;
+            game.rock = Some(([9e9, 0.0, 0.0], 60.0));
+            game.others.clear();
+            let options = RunOptions::default();
+            let mut ctx = ExecContext::new(0.0, &options);
+            let res = fly_point_with_leap(&mut game, goal, 500.0, false, &mut ctx).await;
+            assert!(
+                res.is_ok() && game.engaged.is_empty() && norm(sub(game.position, goal)) <= 700.0,
+                "no-shade cap={cap_mj} MJ: expected sublight arrival, got res={res:?}, leaps={}",
+                game.engaged.len()
+            );
+        }
     }
 }

@@ -2205,6 +2205,7 @@ async fn fly_way(
                             client,
                             refusal.shade_pt,
                             cool_floor_k,
+                            None,
                             0.0,
                             ctx,
                         )

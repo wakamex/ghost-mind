@@ -3368,7 +3368,6 @@ async fn session_logs_and_serves_trip_heat_ship_and_leap_ship_params_consistentl
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "tracked in cq #48: hot-sun 5 km hop fits inside 0.80 grace on sublight without 450 K cutoff until Leap preference or plan_flight (#44) lands"]
 async fn replay_lookback_656_shade_departure_rescue_to_shade_and_escape_leap_agreement() {
     // Replays the 2:26-2:28 PM EST 666 K sunlit travel incident (Look-back 656 Fixes 1-4 & 6):
     // 1. Open-space 11.1 km travel from 20 K shade in a 666 K system without Leap is refused

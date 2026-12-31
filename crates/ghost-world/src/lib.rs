@@ -11,6 +11,7 @@ pub mod hunter;
 pub mod lead;
 pub mod leap;
 pub mod rendezvous;
+pub mod route_opt;
 pub mod safety_filter;
 pub mod scout;
 pub mod shadow;
@@ -45,9 +46,12 @@ pub use hunter::{Hunter, HunterLook, HunterOrder, HunterShip};
 pub use lead::Course;
 pub use leap::{
     DEFAULT_CAP_RECHARGE_MW, DEFAULT_ESCAPE_LEAP_DISTANCE_M, LeapLegKinematics, LeapShipParams,
-    ShadedTransitLeg, ShadedTransitPlan, SunlitLegCost, cap_recharge_wait_s,
-    escape_leap_cap_reserve_mj, estimate_leg_cost, leap_hold_left_s, leap_ramp,
-    plan_shaded_transit, simulate_leap_leg,
+    SunlitLegCost, cap_recharge_wait_s, escape_leap_cap_reserve_mj, estimate_leg_cost,
+    leap_hold_left_s, leap_ramp, simulate_leap_leg,
+};
+pub use route_opt::{
+    FlightHop, FlightPlan, FlightPlanRequest, RoutePhysics, RouteState, plan_flight,
+    plan_optimal_partial_dwell_chain,
 };
 pub use rendezvous::{Rendezvous, RendezvousLook, RendezvousOrder};
 pub use safety_filter::{

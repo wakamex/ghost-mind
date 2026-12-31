@@ -1,0 +1,2097 @@
+//! Continuous partial-dwell shade-chain flight planner over coupled `(T, g, C, salves, shell)` states.
+//!
+//! Single unified flight planner for `ghost-world` and `gmind`:
+//! - Plans both Leap and sublight legs at any distance, with optional per-point external
+//!   temperature sampling (e.g. `ShadowScene::external_temp_k` for large structure shadows).
+//! - Uses A*-ordered Pareto label setting with exact `O(1)` componentwise + wait-dominance
+//!   pruning across coupled exponential temperature `T`, piecewise-linear latched heat grace `g`
+//!   (with high-temperature star-heat grace acceleration via `grace_fill_rate_per_s`), and
+//!   constant-rate capacitor recharge `C`, followed by continuous coordinate/pairwise dwell
+//!   refinement on the winning stop sequence.
+//! - Uses `point_flight_heat_legs` (`align` + `leap hold` at `leap_offset_k` + `leap coast` at
+//!   `idle_offset_k` + residual sublight engine tail `<= 400 m`) so planned thermal exposure
+//!   matches live execution.
+//! - Deliberately spends the Shell heat grace budget (up to `SAFE_PEAK_GRACE = 0.80`, ~72 s above
+//!   500 K with 0 Shell injuries, refilled only in shade) and reports expected Shell injuries and
+//!   survival before departing.
+
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::atlas::SystemAtlas;
+use crate::leap::{
+    DEFAULT_CAP_RECHARGE_MW, LeapLegKinematics, LeapShipParams, MIN_LEAP_DISTANCE_M,
+    THERMAL_SALVE_DURATION_S, escape_leap_cap_reserve_mj, simulate_leap_leg,
+};
+use crate::safety_filter::{
+    BACKUP_LEAP_MIN_DISTANCE_M, DEFAULT_COVER_RADIUS_M, SafetyCalibration,
+};
+use crate::shapes::{Vec3, add, norm, scale, sub};
+use crate::thermal::{
+    HEAT_GRACE_DRAIN_S, HEAT_GRACE_FILL_S, HeatOffsetMode, LEAP_INTO_RESIDUAL_TAIL_M,
+    SAFE_PEAK_GRACE, SHADOW_TEMP_K, SHIP_CRITICAL_TEMP_K, ThermalModel, TripHeatLeg,
+    grace_fill_rate_per_s, point_flight_heat_legs, predict_temp_after, seconds_to_temp,
+};
+
+/// Temperature (K) above which `grace_fill_rate_per_s` accelerates above the constant
+/// `1 / HEAT_GRACE_FILL_S` plateau, switching edge/dwell integration from closed-form to 1 s steps.
+const HIGH_TEMP_GRACE_STEP_K: f64 = 660.0;
+
+#[inline]
+fn vec_dist(a: Vec3, b: Vec3) -> f64 {
+    norm(sub(a, b))
+}
+
+/// Coupled continuous thermal + grace + capacitor + shell-injury state at a route node.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RouteState {
+    pub time_s: f64,
+    pub temp_k: f64,
+    pub grace: f64,
+    pub cap_mj: f64,
+    pub heat_triggered: bool,
+    pub shell_injuries: f64,
+}
+
+impl RouteState {
+    pub fn new(time_s: f64, temp_k: f64, grace: f64, cap_mj: f64) -> Self {
+        Self {
+            time_s,
+            temp_k,
+            grace,
+            cap_mj,
+            heat_triggered: false,
+            shell_injuries: 0.0,
+        }
+    }
+}
+
+/// Immutable physics parameters shared across all transitions in one planning query.
+#[derive(Debug, Clone, Copy)]
+pub struct RoutePhysics {
+    pub sunlit_external_k: f64,
+    pub flight_offset_k: f64,
+    pub leap_offset_k: f64,
+    pub idle_offset_k: f64,
+    pub sunlit_eq_k: f64,
+    pub shade_eq_k: f64,
+    pub tau_heat_s: f64,
+    pub tau_cool_s: f64,
+    pub overheat_at_k: f64,
+    pub critical_temp_ceiling_k: f64,
+    pub grace_cap: f64,
+    pub max_shell_injuries: f64,
+    pub initial_shell_points: f64,
+    pub shell_points_cap: f64,
+    pub cap_max_mj: f64,
+    pub cap_recharge_mw: f64,
+}
+
+impl RoutePhysics {
+    pub fn from_models(
+        thermal: &ThermalModel,
+        ship: &LeapShipParams,
+        overheat_at_k: f64,
+        grace_cap: f64,
+        cap_recharge_mw: f64,
+    ) -> Self {
+        Self {
+            sunlit_external_k: thermal.sunlit_external_k,
+            flight_offset_k: thermal.flight_offset_k,
+            leap_offset_k: thermal.leap_offset_k,
+            idle_offset_k: thermal.idle_offset_k,
+            sunlit_eq_k: thermal.sunlit_external_k + thermal.flight_offset_k,
+            shade_eq_k: SHADOW_TEMP_K + thermal.idle_offset_k,
+            tau_heat_s: thermal.tau_heat_s.max(1.0),
+            tau_cool_s: thermal.tau_cool_s.max(1.0),
+            overheat_at_k: overheat_at_k.max(100.0),
+            critical_temp_ceiling_k: SHIP_CRITICAL_TEMP_K - 100.0,
+            grace_cap: grace_cap.clamp(0.0, SAFE_PEAK_GRACE),
+            max_shell_injuries: 0.0,
+            initial_shell_points: 0.0,
+            shell_points_cap: 100.0,
+            cap_max_mj: ship.cap_max_mj.max(1.0),
+            cap_recharge_mw: if cap_recharge_mw > 0.0 {
+                cap_recharge_mw.max(0.25)
+            } else {
+                DEFAULT_CAP_RECHARGE_MW
+            },
+        }
+    }
+
+    pub fn with_shell_budget(
+        mut self,
+        initial_shell_points: f64,
+        shell_points_cap: f64,
+        max_shell_injuries: f64,
+    ) -> Self {
+        self.initial_shell_points = initial_shell_points.max(0.0);
+        self.shell_points_cap = shell_points_cap.max(1.0);
+        self.max_shell_injuries = max_shell_injuries.max(0.0);
+        self
+    }
+
+    #[inline]
+    fn offset_for_mode(&self, mode: HeatOffsetMode) -> f64 {
+        match mode {
+            HeatOffsetMode::Idle => self.idle_offset_k,
+            HeatOffsetMode::Sublight => self.flight_offset_k,
+            HeatOffsetMode::Leap | HeatOffsetMode::Cast => self.leap_offset_k,
+            HeatOffsetMode::Custom(v) => v.max(0.0),
+        }
+    }
+
+    #[inline]
+    fn grace_allowed(&self, peak_grace: f64, st_grace: f64) -> bool {
+        if self.max_shell_injuries > 0.0 {
+            return true;
+        }
+        let allowed = if st_grace > self.grace_cap {
+            (1.0_f64 - 1e-4).max(st_grace)
+        } else {
+            self.grace_cap
+        };
+        peak_grace <= allowed + 1e-6
+    }
+
+    #[inline]
+    fn injuries_allowed(&self, shell_injuries: f64) -> bool {
+        shell_injuries <= self.max_shell_injuries + 1e-6
+            && self.initial_shell_points + shell_injuries < self.shell_points_cap - 1e-6
+    }
+
+    /// Integrates `(temp_k, grace, heat_triggered, shell_injuries, peak_temp_k, peak_grace)` over
+    /// one constant-equilibrium thermal segment of `duration_s`, consuming `salve_rem_s` first
+    /// whenever `temp_k >= overheat_at_k`. Uses O(1) closed-form integration whenever temperature
+    /// stays in the constant-grace plateau (`<= 660 K`) and untriggered, and exact 1 s stepping
+    /// above `660 K` or when injuries can accrue.
+    #[allow(clippy::too_many_arguments)]
+    fn advance_segment(
+        &self,
+        mut temp_k: f64,
+        mut grace: f64,
+        mut triggered: bool,
+        mut injuries: f64,
+        mut peak_temp_k: f64,
+        mut peak_grace: f64,
+        eq_k: f64,
+        duration_s: f64,
+        salve_rem_s: &mut f64,
+        cal: &SafetyCalibration,
+    ) -> Option<(f64, f64, bool, f64, f64, f64)> {
+        let dt_total = duration_s.max(0.0);
+        if dt_total <= 0.0 {
+            return Some((temp_k, grace, triggered, injuries, peak_temp_k, peak_grace));
+        }
+        let tau = if eq_k >= temp_k {
+            self.tau_heat_s
+        } else {
+            self.tau_cool_s
+        };
+        let end_temp = predict_temp_after(temp_k, eq_k, dt_total, tau);
+        let seg_peak_temp = temp_k.max(end_temp);
+        if seg_peak_temp >= self.critical_temp_ceiling_k {
+            return None;
+        }
+
+        // Fast exact closed-form path when temperature stays <= 660 K and untriggered.
+        if !triggered && seg_peak_temp <= HIGH_TEMP_GRACE_STEP_K {
+            let (cool_s, hot_s) = if temp_k >= self.overheat_at_k && end_temp >= self.overheat_at_k
+            {
+                (0.0, dt_total)
+            } else if temp_k < self.overheat_at_k && end_temp <= self.overheat_at_k {
+                (dt_total, 0.0)
+            } else if temp_k < self.overheat_at_k {
+                let tc = seconds_to_temp(temp_k, eq_k, self.overheat_at_k, tau);
+                let tc = if tc.is_finite() { tc.clamp(0.0, dt_total) } else { dt_total };
+                (tc, (dt_total - tc).max(0.0))
+            } else {
+                // Cooling down across overheat_at_k.
+                let th = seconds_to_temp(temp_k, eq_k, self.overheat_at_k, tau);
+                let th = if th.is_finite() { th.clamp(0.0, dt_total) } else { 0.0 };
+                let used_imm = (*salve_rem_s).min(th);
+                *salve_rem_s = (*salve_rem_s - used_imm).max(0.0);
+                let unshielded_hot = (th - used_imm).max(0.0);
+                let g_peak = grace + unshielded_hot / HEAT_GRACE_FILL_S;
+                if g_peak < 1.0 {
+                    peak_grace = peak_grace.max(g_peak);
+                    let cool_after = (dt_total - th).max(0.0);
+                    let g_end = (g_peak - cool_after / HEAT_GRACE_DRAIN_S).max(0.0);
+                    return Some((
+                        end_temp,
+                        g_end,
+                        false,
+                        injuries,
+                        peak_temp_k.max(seg_peak_temp),
+                        peak_grace,
+                    ));
+                }
+                // Would cross grace >= 1.0 -> fall through to exact 1 s integrator below.
+                (f64::NAN, f64::NAN)
+            };
+            if cool_s.is_finite() {
+                let g_mid = (grace - cool_s / HEAT_GRACE_DRAIN_S).max(0.0);
+                let used_imm = (*salve_rem_s).min(hot_s);
+                *salve_rem_s = (*salve_rem_s - used_imm).max(0.0);
+                let unshielded_hot = (hot_s - used_imm).max(0.0);
+                let g_after = g_mid + unshielded_hot / HEAT_GRACE_FILL_S;
+                if g_after < 1.0 {
+                    peak_grace = peak_grace.max(g_after);
+                    return Some((
+                        end_temp,
+                        g_after,
+                        false,
+                        injuries,
+                        peak_temp_k.max(seg_peak_temp),
+                        peak_grace,
+                    ));
+                }
+            }
+        }
+
+        // Exact 1 s numerical stepping for > 660 K star-heat acceleration or active injuries.
+        let steps = dt_total.ceil().max(1.0) as usize;
+        let dt = dt_total / (steps as f64);
+        let decay_heat = (-dt / self.tau_heat_s).exp();
+        let decay_cool = (-dt / self.tau_cool_s).exp();
+        let inv_drain = dt / HEAT_GRACE_DRAIN_S;
+        for _ in 0..steps {
+            let decay = if eq_k >= temp_k { decay_heat } else { decay_cool };
+            temp_k = eq_k + (temp_k - eq_k) * decay;
+            peak_temp_k = peak_temp_k.max(temp_k);
+            if temp_k >= self.critical_temp_ceiling_k {
+                return None;
+            }
+            if temp_k >= self.overheat_at_k {
+                if *salve_rem_s > 0.0 {
+                    *salve_rem_s = (*salve_rem_s - dt).max(0.0);
+                } else {
+                    let rate = grace_fill_rate_per_s(temp_k, self.overheat_at_k, HEAT_GRACE_FILL_S);
+                    grace = (grace + rate * dt).min(1.0);
+                    if grace >= 1.0 {
+                        triggered = true;
+                    }
+                    if triggered {
+                        injuries += cal.injury_rate_pts_per_s(temp_k, self.overheat_at_k) * dt;
+                    }
+                }
+            } else {
+                grace = (grace - inv_drain).max(0.0);
+                if grace <= 0.0 {
+                    triggered = false;
+                }
+                if triggered {
+                    if *salve_rem_s > 0.0 {
+                        *salve_rem_s = (*salve_rem_s - dt).max(0.0);
+                    } else {
+                        injuries += cal.injury_rate_pts_per_s(temp_k, self.overheat_at_k) * dt;
+                    }
+                }
+            }
+            peak_grace = peak_grace.max(grace);
+        }
+        Some((temp_k, grace, triggered, injuries, peak_temp_k, peak_grace))
+    }
+
+    /// Exact shade dwell transition for `dwell_s >= 0`.
+    /// Returns `None` if cooling down from `> overheat_at_k` violates the grace or injury budget.
+    pub fn dwell_in_shade(&self, st: RouteState, dwell_s: f64) -> Option<RouteState> {
+        let w = dwell_s.max(0.0);
+        let cap_mj = (st.cap_mj + self.cap_recharge_mw * w).min(self.cap_max_mj);
+        let mut salve_rem = 0.0;
+        let cal = SafetyCalibration::default();
+        let (temp_k, grace, heat_triggered, shell_injuries, _peak_k, peak_grace) = self
+            .advance_segment(
+                st.temp_k,
+                st.grace,
+                st.heat_triggered,
+                st.shell_injuries,
+                st.temp_k,
+                st.grace,
+                self.shade_eq_k,
+                w,
+                &mut salve_rem,
+                &cal,
+            )?;
+        if !self.grace_allowed(peak_grace, st.grace) || !self.injuries_allowed(shell_injuries) {
+            return None;
+        }
+        Some(RouteState {
+            time_s: st.time_s + w,
+            temp_k,
+            grace,
+            cap_mj,
+            heat_triggered,
+            shell_injuries,
+        })
+    }
+
+    /// Exact sunlit flight edge transition across a single constant-sunlight flight duration.
+    ///
+    /// Returns `(arrival_state, peak_grace_including_goal_cool_tail)` or `None` if capacitor,
+    /// temperature ceiling, grace cap, or Shell injury budget is violated.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fly_sunlit_edge(
+        &self,
+        st: RouteState,
+        flight_s: f64,
+        cap_used_mj: f64,
+        req_cap_after_mj: f64,
+        salves_on_edge: u32,
+        arrives_in_shade: bool,
+        check_terminal_cool_tail: bool,
+    ) -> Option<(RouteState, f64)> {
+        let seg = [TripHeatLeg {
+            external_k: Some(self.sunlit_external_k),
+            seconds: flight_s.max(0.0),
+            offset: HeatOffsetMode::Sublight,
+            starts_cast: false,
+            is_landing: false,
+            label: None,
+        }];
+        let (arr, _peak_k, peak_g) = self.fly_heat_legs(
+            st,
+            &seg,
+            cap_used_mj,
+            req_cap_after_mj,
+            salves_on_edge,
+            arrives_in_shade,
+            check_terminal_cool_tail,
+        )?;
+        Some((arr, peak_g))
+    }
+
+    /// Multi-segment flight edge transition over ordered `TripHeatLeg`s (for example
+    /// `point_flight_heat_legs` splitting align, Leap hold at `leap_offset_k`, coast at
+    /// `idle_offset_k`, and engine tail at `flight_offset_k`, or sampled ShadowScene sub-legs).
+    ///
+    /// Returns `(arrival_state, peak_internal_k, peak_grace)` or `None` if infeasible.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fly_heat_legs(
+        &self,
+        st: RouteState,
+        legs: &[TripHeatLeg],
+        cap_used_mj: f64,
+        req_cap_after_mj: f64,
+        salves_on_edge: u32,
+        arrives_in_shade: bool,
+        check_terminal_cool_tail: bool,
+    ) -> Option<(RouteState, f64, f64)> {
+        let cap_after = st.cap_mj - cap_used_mj;
+        if cap_after + 1e-6 < req_cap_after_mj {
+            return None;
+        }
+        let cal = SafetyCalibration::default();
+        let mut temp_k = st.temp_k;
+        let mut grace = st.grace;
+        let mut triggered = st.heat_triggered;
+        let mut injuries = st.shell_injuries;
+        let mut peak_temp_k = st.temp_k;
+        let mut peak_grace = st.grace;
+        let mut total_dt = 0.0;
+        let mut salve_rem_s = (salves_on_edge as f64) * THERMAL_SALVE_DURATION_S;
+
+        for leg in legs {
+            let dt = leg.seconds.max(0.0);
+            if dt <= 0.0 {
+                continue;
+            }
+            let ext_k = leg.external_k.unwrap_or(self.sunlit_external_k);
+            let eq_k = ext_k + self.offset_for_mode(leg.offset);
+            let res = self.advance_segment(
+                temp_k,
+                grace,
+                triggered,
+                injuries,
+                peak_temp_k,
+                peak_grace,
+                eq_k,
+                dt,
+                &mut salve_rem_s,
+                &cal,
+            )?;
+            (temp_k, grace, triggered, injuries, peak_temp_k, peak_grace) = res;
+            total_dt += dt;
+            if !self.grace_allowed(peak_grace, st.grace) || !self.injuries_allowed(injuries) {
+                return None;
+            }
+        }
+
+        if check_terminal_cool_tail && arrives_in_shade && (temp_k > self.overheat_at_k || triggered)
+        {
+            let t_tail = if temp_k > self.overheat_at_k {
+                let t = seconds_to_temp(temp_k, self.shade_eq_k, self.overheat_at_k, self.tau_cool_s);
+                if t.is_finite() { t.max(0.0) } else { 0.0 }
+            } else {
+                0.0
+            };
+            let drain_tail = if triggered {
+                t_tail + HEAT_GRACE_DRAIN_S * grace.clamp(0.0, 1.0)
+            } else {
+                t_tail
+            };
+            if drain_tail > 0.0 {
+                let (_, _, _, tail_inj, _, tail_peak_g) = self.advance_segment(
+                    temp_k,
+                    grace,
+                    triggered,
+                    injuries,
+                    peak_temp_k,
+                    peak_grace,
+                    self.shade_eq_k,
+                    drain_tail,
+                    &mut salve_rem_s,
+                    &cal,
+                )?;
+                if !self.grace_allowed(tail_peak_g, st.grace) || !self.injuries_allowed(tail_inj) {
+                    return None;
+                }
+                peak_grace = peak_grace.max(tail_peak_g);
+                injuries = tail_inj;
+            }
+        }
+
+        Some((
+            RouteState {
+                time_s: st.time_s + total_dt,
+                temp_k,
+                grace,
+                cap_mj: cap_after.max(0.0),
+                heat_triggered: triggered,
+                shell_injuries: injuries,
+            },
+            peak_temp_k,
+            peak_grace,
+        ))
+    }
+
+    /// Exact `O(1)` componentwise + wait-dominance check at a shade node.
+    ///
+    /// Returns `true` iff `l1` dominates `l2` (either directly or after dwelling some valid
+    /// `w in [0, l2.time_s - l1.time_s]` in shade).
+    pub fn wait_dominates(&self, l1: RouteState, l2: RouteState, allow_wait: bool) -> bool {
+        if l1.time_s > l2.time_s + 1e-6 {
+            return false;
+        }
+        if l1.shell_injuries > l2.shell_injuries + 1e-5 {
+            return false;
+        }
+        if l1.heat_triggered && !l2.heat_triggered {
+            return false;
+        }
+        // Fast path: direct componentwise dominance.
+        if l1.temp_k <= l2.temp_k + 1e-5
+            && l1.grace <= l2.grace + 1e-5
+            && l1.cap_mj >= l2.cap_mj - 1e-5
+        {
+            return true;
+        }
+        if !allow_wait {
+            return false;
+        }
+        let dt_slack = (l2.time_s - l1.time_s).max(0.0);
+        if dt_slack <= 1e-6 {
+            return false;
+        }
+        if l2.cap_mj > self.cap_max_mj + 1e-5 {
+            return false;
+        }
+        let w_c = if l1.cap_mj >= l2.cap_mj - 1e-5 {
+            0.0
+        } else {
+            (l2.cap_mj - l1.cap_mj) / self.cap_recharge_mw
+        };
+        let w_t = if l1.temp_k <= l2.temp_k + 1e-5 {
+            0.0
+        } else if l2.temp_k <= self.shade_eq_k + 1e-5 {
+            return false;
+        } else {
+            let t = seconds_to_temp(l1.temp_k, self.shade_eq_k, l2.temp_k, self.tau_cool_s);
+            if t.is_finite() { t.max(0.0) } else { return false }
+        };
+        let w0 = w_c.max(w_t);
+        if w0 > dt_slack + 1e-6 {
+            return false;
+        }
+        for w in [w0, dt_slack] {
+            if let Some(s) = self.dwell_in_shade(l1, w)
+                && s.temp_k <= l2.temp_k + 1e-4
+                && s.cap_mj >= l2.cap_mj - 1e-4
+                && s.grace <= l2.grace + 1e-5
+                && s.shell_injuries <= l2.shell_injuries + 1e-5
+                && (!s.heat_triggered || l2.heat_triggered)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Exact minimum continuous dwell `w >= 0` at a shade node so that taking the specified
+    /// outgoing `TripHeatLeg` sequence is feasible.
+    #[allow(clippy::too_many_arguments)]
+    pub fn min_feasible_dwell_for_legs(
+        &self,
+        st: RouteState,
+        legs: &[TripHeatLeg],
+        cap_used_mj: f64,
+        req_cap_after_mj: f64,
+        salves_on_edge: u32,
+        arrives_in_shade: bool,
+        check_terminal_cool_tail: bool,
+    ) -> Option<f64> {
+        let req_cap_before = cap_used_mj + req_cap_after_mj;
+        if req_cap_before > self.cap_max_mj + 1e-5 {
+            return None;
+        }
+        let w_cap = if st.cap_mj >= req_cap_before - 1e-6 {
+            0.0
+        } else {
+            (req_cap_before - st.cap_mj) / self.cap_recharge_mw
+        };
+
+        if let Some(d_st) = self.dwell_in_shade(st, w_cap)
+            && self
+                .fly_heat_legs(
+                    d_st,
+                    legs,
+                    cap_used_mj,
+                    req_cap_after_mj,
+                    salves_on_edge,
+                    arrives_in_shade,
+                    check_terminal_cool_tail,
+                )
+                .is_some()
+        {
+            return Some(w_cap);
+        }
+
+        let t_cool_near = if st.temp_k > self.shade_eq_k + 5.0 {
+            let t = seconds_to_temp(st.temp_k, self.shade_eq_k, self.shade_eq_k + 2.0, self.tau_cool_s);
+            if t.is_finite() { t.max(0.0) } else { 300.0 }
+        } else {
+            0.0
+        };
+        let hi_bound = w_cap.max(t_cool_near + HEAT_GRACE_DRAIN_S + 20.0).min(900.0);
+        let d_hi = self.dwell_in_shade(st, hi_bound)?;
+        self.fly_heat_legs(
+            d_hi,
+            legs,
+            cap_used_mj,
+            req_cap_after_mj,
+            salves_on_edge,
+            arrives_in_shade,
+            check_terminal_cool_tail,
+        )?;
+
+        let mut lo = w_cap;
+        let mut hi = hi_bound;
+        for _ in 0..16 {
+            let mid = 0.5 * (lo + hi);
+            let ok = self.dwell_in_shade(st, mid).is_some_and(|d_mid| {
+                self.fly_heat_legs(
+                    d_mid,
+                    legs,
+                    cap_used_mj,
+                    req_cap_after_mj,
+                    salves_on_edge,
+                    arrives_in_shade,
+                    check_terminal_cool_tail,
+                )
+                .is_some()
+            });
+            if ok {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        Some(hi)
+    }
+}
+
+/// Request for the unified flight planner [`plan_flight`].
+pub struct FlightPlanRequest<'a> {
+    pub start: Vec3,
+    pub goal: Vec3,
+    pub goal_label: &'a str,
+    pub goal_in_shade: bool,
+    pub start_in_shade: bool,
+    /// Candidate intermediate shade points (live visible occluders + Atlas remembered shades).
+    pub candidate_shades: &'a [Vec3],
+    /// Optional per-point external temperature sampler (e.g. `ShadowScene::external_temp_k`) for
+    /// exact shadow evaluation along sublight edges around large structures.
+    pub external_temp_at: Option<&'a dyn Fn(Vec3) -> f64>,
+    pub ship: &'a LeapShipParams,
+    pub thermal: &'a ThermalModel,
+    pub initial_internal_k: f64,
+    pub initial_grace: f64,
+    pub initial_heat_triggered: bool,
+    pub initial_shell_points: f64,
+    pub shell_points_cap: f64,
+    pub overheat_at_k: f64,
+    pub max_total_salves: u32,
+    pub max_peak_grace: f64,
+    /// Maximum new Shell injuries tolerated on this flight (`0.0` by default = zero injuries).
+    pub max_shell_injuries: f64,
+    pub desired_gap_m: f64,
+    pub allow_leap: bool,
+    pub min_leap_m: f64,
+    /// Optional capacitor reserve (MJ) kept after each Leap hop (`None` = `escape_leap_cap_reserve_mj`).
+    pub escape_cap_reserve_mj: Option<f64>,
+}
+
+/// One hop inside a unified [`FlightPlan`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlightHop {
+    pub from: Vec3,
+    pub to: Vec3,
+    pub destination_label: String,
+    pub is_cooling_stop: bool,
+    pub uses_leap: bool,
+    pub distance_m: f64,
+    pub flight_s: f64,
+    pub start_internal_k: f64,
+    pub peak_internal_k: f64,
+    pub peak_grace: f64,
+    pub expected_shell_injuries: f64,
+    pub cap_used_mj: f64,
+    pub salves_needed: u32,
+    /// Optimal partial dwell (s) at `to` before departing on the next hop (`0.0` on final hop).
+    pub cooldown_s: f64,
+    /// Target internal temperature (K) at the end of the dwell at `to` (`None` on final hop).
+    pub dwell_target_temp_k: Option<f64>,
+    /// Target heat grace at the end of the dwell at `to` (`None` on final hop).
+    pub dwell_target_grace: Option<f64>,
+    /// Minimum capacitor (MJ) needed before leaving `to` (`0.0` on final hop).
+    pub dwell_target_cap_mj: f64,
+    pub kinematics: Option<LeapLegKinematics>,
+}
+
+/// Result of [`plan_flight`]: exact path, timing, thermal peak, expected Shell injuries, and survival.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlightPlan {
+    pub reachable: bool,
+    pub direct_safe: bool,
+    /// Initial dwell (s) required at `start` (when starting in shade hot or low on capacitor).
+    pub start_dwell_s: f64,
+    pub start_dwell_target_temp_k: Option<f64>,
+    pub start_dwell_target_grace: Option<f64>,
+    pub start_dwell_target_cap_mj: f64,
+    pub hops: Vec<FlightHop>,
+    pub total_distance_m: f64,
+    pub total_flight_s: f64,
+    pub total_cooldown_s: f64,
+    pub total_salves_needed: u32,
+    pub peak_internal_k: f64,
+    pub peak_grace: f64,
+    pub expected_shell_injuries: f64,
+    pub survives: bool,
+    pub direct_peak_k: f64,
+    pub direct_peak_grace: f64,
+    pub direct_expected_injuries: f64,
+    pub max_single_leg_m: f64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone)]
+struct EdgeInfo {
+    to: usize,
+    uses_leap: bool,
+    distance_m: f64,
+    flight_s: f64,
+    cap_used_mj: f64,
+    req_cap_after_mj: f64,
+    dest_in_shade: bool,
+    legs: Vec<TripHeatLeg>,
+    kin: Option<LeapLegKinematics>,
+}
+
+#[derive(Debug, Clone)]
+struct LabelRecord {
+    node: usize,
+    state: RouteState,
+    salves_used: u32,
+    parent_label: Option<usize>,
+    edge_idx: usize,
+    dwell_before_edge_s: f64,
+    salves_on_edge: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OpenEntry {
+    f_score: f64,
+    label_idx: usize,
+}
+
+impl PartialEq for OpenEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.f_score.to_bits() == other.f_score.to_bits() && self.label_idx == other.label_idx
+    }
+}
+impl Eq for OpenEntry {}
+impl Ord for OpenEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .f_score
+            .total_cmp(&self.f_score)
+            .then_with(|| other.label_idx.cmp(&self.label_idx))
+    }
+}
+impl PartialOrd for OpenEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Builds the exact `TripHeatLeg` sequence, kinematics, and capacitor burn for one candidate edge
+/// `(from -> to)` in [`plan_flight`].
+#[allow(clippy::too_many_arguments)]
+fn build_edge(
+    from: Vec3,
+    to: Vec3,
+    to_idx: usize,
+    dest_in_shade: bool,
+    gap_m: f64,
+    force_sublight: bool,
+    req: &FlightPlanRequest<'_>,
+    phys: &RoutePhysics,
+    esc_reserve: f64,
+) -> EdgeInfo {
+    let d = vec_dist(from, to);
+    let can_leap = !force_sublight
+        && req.allow_leap
+        && req.ship.has_online_leap
+        && req.ship.online_boosters > 0
+        && req.ship.leap_speed_mps > 200.0;
+    let cruise = req.ship.cruise_speed_mps.max(25.0);
+    let hot_short_leap = d >= req.min_leap_m.max(BACKUP_LEAP_MIN_DISTANCE_M)
+        && phys.sunlit_eq_k >= phys.overheat_at_k
+        && predict_temp_after(
+            phys.shade_eq_k.max(50.0),
+            phys.sunlit_eq_k,
+            d / cruise,
+            phys.tau_heat_s,
+        ) >= phys.overheat_at_k;
+    let uses_leap = can_leap && (d >= MIN_LEAP_DISTANCE_M || hot_short_leap);
+
+    let (legs, kin, cap_used_mj) = if uses_leap {
+        let legs = point_flight_heat_legs(
+            req.ship,
+            d,
+            gap_m,
+            Some(phys.sunlit_external_k),
+            true,
+            LEAP_INTO_RESIDUAL_TAIL_M,
+            None,
+        );
+        let tail_m = LEAP_INTO_RESIDUAL_TAIL_M.min(d * 0.25);
+        let leap_d = (d - tail_m).max(0.0);
+        let kin = simulate_leap_leg(req.ship, leap_d, 0.0, 0.2, false);
+        let cap_used = kin.cap_used_mj;
+        (legs, Some(kin), cap_used)
+    } else if let Some(sample_ext) = req.external_temp_at {
+        // Sample real shadow/sunlight along the sublight path (e.g. Creche shadow geometry).
+        let run_m = (d - gap_m.max(0.0)).max(0.0);
+        let total_s = if run_m > 0.0 { run_m / cruise + 2.0 } else { 0.0 };
+        let samples = (run_m / 150.0).ceil().clamp(1.0, 40.0) as usize;
+        let seg_s = total_s / (samples as f64);
+        let delta = sub(to, from);
+        let mut legs = Vec::with_capacity(samples);
+        for i in 0..samples {
+            let t = (i as f64 + 0.5) / (samples as f64);
+            let pt = add(from, scale(delta, t));
+            let ext_k = sample_ext(pt);
+            legs.push(TripHeatLeg {
+                external_k: Some(ext_k),
+                seconds: seg_s,
+                offset: HeatOffsetMode::Sublight,
+                starts_cast: false,
+                is_landing: false,
+                label: None,
+            });
+        }
+        (legs, None, 0.0)
+    } else {
+        let legs = point_flight_heat_legs(
+            req.ship,
+            d,
+            gap_m,
+            Some(phys.sunlit_external_k),
+            false,
+            0.0,
+            None,
+        );
+        (legs, None, 0.0)
+    };
+
+    let flight_s: f64 = legs.iter().map(|l| l.seconds.max(0.0)).sum();
+    let req_cap_after_mj = if uses_leap { esc_reserve } else { 0.0 };
+
+    EdgeInfo {
+        to: to_idx,
+        uses_leap,
+        distance_m: d,
+        flight_s,
+        cap_used_mj,
+        req_cap_after_mj,
+        dest_in_shade,
+        legs,
+        kin,
+    }
+}
+
+/// Refines continuous dwell times `w_1, ..., w_{k-1}` along a fixed winning stop sequence
+/// using coordinate minimization and pairwise redistribution.
+fn refine_continuous_dwells(
+    phys: &RoutePhysics,
+    initial: RouteState,
+    path_edges: &[(&EdgeInfo, u32)],
+    dwells: &mut [f64],
+) {
+    let eval_chain = |dw: &[f64]| -> Option<f64> {
+        let mut st = initial;
+        for (i, (edge, salves)) in path_edges.iter().enumerate() {
+            if i > 0 {
+                st = phys.dwell_in_shade(st, dw[i - 1])?;
+            }
+            let is_last = i + 1 == path_edges.len();
+            let (nxt, _, _) = phys.fly_heat_legs(
+                st,
+                &edge.legs,
+                edge.cap_used_mj,
+                edge.req_cap_after_mj,
+                *salves,
+                edge.dest_in_shade,
+                is_last,
+            )?;
+            st = nxt;
+        }
+        Some(st.time_s)
+    };
+
+    if dwells.is_empty() || eval_chain(dwells).is_none() {
+        return;
+    }
+
+    for _pass in 0..3 {
+        let mut improved = false;
+        for i in 0..dwells.len() {
+            let cur = dwells[i];
+            if cur <= 0.05 {
+                continue;
+            }
+            let mut trial = dwells.to_vec();
+            trial[i] = 0.0;
+            if eval_chain(&trial).is_some() {
+                dwells[i] = 0.0;
+                improved = true;
+                continue;
+            }
+            let mut lo = 0.0;
+            let mut hi = cur;
+            for _ in 0..14 {
+                let mid = 0.5 * (lo + hi);
+                trial[i] = mid;
+                if eval_chain(&trial).is_some() {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            if hi + 0.02 < cur {
+                dwells[i] = hi;
+                improved = true;
+            }
+        }
+        for i in 0..dwells.len().saturating_sub(1) {
+            let Some(mut best_t) = eval_chain(dwells) else { continue };
+            for delta in [-15.0_f64, -5.0, -2.0, 2.0, 5.0, 15.0] {
+                let ni = (dwells[i] + delta).max(0.0);
+                let mut trial = dwells.to_vec();
+                trial[i] = ni;
+                let hi_j = (dwells[i + 1] + 60.0).min(500.0);
+                trial[i + 1] = hi_j;
+                if eval_chain(&trial).is_none() {
+                    continue;
+                }
+                let mut lo = 0.0;
+                let mut hi = hi_j;
+                for _ in 0..14 {
+                    let mid = 0.5 * (lo + hi);
+                    trial[i + 1] = mid;
+                    if eval_chain(&trial).is_some() {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                trial[i + 1] = hi;
+                if let Some(t) = eval_chain(&trial)
+                    && t + 0.05 < best_t
+                {
+                    best_t = t;
+                    dwells[i] = ni;
+                    dwells[i + 1] = hi;
+                    improved = true;
+                }
+            }
+        }
+        if !improved {
+            break;
+        }
+    }
+}
+
+/// Simulates a single direct edge without aborting on grace/injury ceilings so callers always get
+/// accurate `direct_peak_k`, `direct_peak_grace`, and `direct_expected_injuries` diagnostics.
+fn simulate_direct_unbounded(
+    phys: &RoutePhysics,
+    initial: RouteState,
+    edge: &EdgeInfo,
+    arrives_in_shade: bool,
+) -> (f64, f64, f64, bool) {
+    let mut unbounded = *phys;
+    unbounded.max_shell_injuries = f64::INFINITY;
+    unbounded.shell_points_cap = f64::INFINITY;
+    unbounded.critical_temp_ceiling_k = 100_000.0;
+    if let Some((arr, peak_k, peak_g)) = unbounded.fly_heat_legs(
+        initial,
+        &edge.legs,
+        0.0,
+        0.0,
+        0,
+        arrives_in_shade,
+        true,
+    ) {
+        let new_inj = (arr.shell_injuries - initial.shell_injuries).max(0.0);
+        let survives = peak_k < phys.critical_temp_ceiling_k
+            && phys.initial_shell_points + new_inj < phys.shell_points_cap;
+        (peak_k, peak_g, new_inj, survives)
+    } else {
+        (phys.critical_temp_ceiling_k, 1.0, phys.shell_points_cap, false)
+    }
+}
+
+/// Unified flight planner entry point for `ghost-world` and `gmind`.
+///
+/// Plans direct or multi-hop partial-dwell routes over coupled `(T, g, C, salves, shell)` states
+/// across both Leap and sublight distances. Minimizes `(total_salves_needed, total_time_s)`
+/// within `req.max_total_salves`, `req.max_peak_grace`, and `req.max_shell_injuries`.
+pub fn plan_flight(req: &FlightPlanRequest<'_>) -> FlightPlan {
+    let direct_d = vec_dist(req.start, req.goal);
+    let phys = RoutePhysics::from_models(
+        req.thermal,
+        req.ship,
+        req.overheat_at_k,
+        req.max_peak_grace,
+        DEFAULT_CAP_RECHARGE_MW,
+    )
+    .with_shell_budget(
+        req.initial_shell_points,
+        req.shell_points_cap,
+        req.max_shell_injuries,
+    );
+    let mut full_cap_ship = req.ship.clone();
+    full_cap_ship.cap_mj = req.ship.cap_max_mj.max(req.ship.cap_mj);
+    let can_leap = req.allow_leap
+        && req.ship.has_online_leap
+        && req.ship.online_boosters > 0
+        && req.ship.leap_speed_mps > 200.0;
+    let max_single_leg_m = if can_leap {
+        full_cap_ship.max_endurance_distance_m(0.10)
+    } else {
+        f64::INFINITY
+    };
+    let esc_reserve = req
+        .escape_cap_reserve_mj
+        .unwrap_or_else(|| escape_leap_cap_reserve_mj(req.ship));
+
+    let initial_state = RouteState {
+        time_s: 0.0,
+        temp_k: req.initial_internal_k,
+        grace: req.initial_grace.clamp(0.0, 1.0),
+        cap_mj: req.ship.cap_mj.clamp(0.0, req.ship.cap_max_mj.max(req.ship.cap_mj)),
+        heat_triggered: req.initial_heat_triggered,
+        shell_injuries: 0.0,
+    };
+
+    // Direct leg baseline diagnostics (always computed even if direct is infeasible).
+    let mut direct_edge = build_edge(
+        req.start,
+        req.goal,
+        1,
+        req.goal_in_shade,
+        req.desired_gap_m,
+        false,
+        req,
+        &phys,
+        esc_reserve,
+    );
+    // If the ship is in open sunlight without enough capacitor to Leap the direct leg, fall back
+    // to evaluating direct sublight engines when they still fit the grace budget.
+    if direct_edge.uses_leap
+        && !req.start_in_shade
+        && initial_state.cap_mj < direct_edge.cap_used_mj + direct_edge.req_cap_after_mj
+    {
+        let sublight_edge = build_edge(
+            req.start,
+            req.goal,
+            1,
+            req.goal_in_shade,
+            req.desired_gap_m,
+            true,
+            req,
+            &phys,
+            esc_reserve,
+        );
+        if phys
+            .fly_heat_legs(
+                initial_state,
+                &sublight_edge.legs,
+                0.0,
+                0.0,
+                0,
+                req.goal_in_shade,
+                true,
+            )
+            .is_some()
+        {
+            direct_edge = sublight_edge;
+        }
+    }
+    let (direct_peak_k, direct_peak_grace, direct_expected_injuries, _direct_survives) =
+        simulate_direct_unbounded(&phys, initial_state, &direct_edge, req.goal_in_shade);
+
+    // O(1) direct 0-salve 0-dwell fast path: by 3D triangle inequality plus per-hop overhead, if
+    // the direct edge is feasible immediately with 0 salves and 0 dwell, no multi-hop path is faster.
+    if let Some((arr_st, peak_k, peak_g)) = phys.fly_heat_legs(
+        initial_state,
+        &direct_edge.legs,
+        direct_edge.cap_used_mj,
+        direct_edge.req_cap_after_mj,
+        0,
+        req.goal_in_shade,
+        true,
+    ) {
+        let new_inj = (arr_st.shell_injuries - initial_state.shell_injuries).max(0.0);
+        let survives = peak_k < phys.critical_temp_ceiling_k
+            && phys.initial_shell_points + new_inj < phys.shell_points_cap;
+        let mode = if direct_edge.uses_leap { "Leap" } else { "sublight" };
+        let reason = format!(
+            "direct {mode} to {} ({:.1} km, {:.0} s, peak {:.0} K, grace {:.2}, {:.1} injuries, 0 salves)",
+            req.goal_label,
+            direct_d * 0.001,
+            direct_edge.flight_s,
+            peak_k,
+            peak_g,
+            new_inj,
+        );
+        return FlightPlan {
+            reachable: true,
+            direct_safe: true,
+            start_dwell_s: 0.0,
+            start_dwell_target_temp_k: None,
+            start_dwell_target_grace: None,
+            start_dwell_target_cap_mj: 0.0,
+            hops: vec![FlightHop {
+                from: req.start,
+                to: req.goal,
+                destination_label: req.goal_label.to_owned(),
+                is_cooling_stop: false,
+                uses_leap: direct_edge.uses_leap,
+                distance_m: direct_d,
+                flight_s: direct_edge.flight_s,
+                start_internal_k: initial_state.temp_k,
+                peak_internal_k: peak_k,
+                peak_grace: peak_g,
+                expected_shell_injuries: new_inj,
+                cap_used_mj: direct_edge.cap_used_mj,
+                salves_needed: 0,
+                cooldown_s: 0.0,
+                dwell_target_temp_k: None,
+                dwell_target_grace: None,
+                dwell_target_cap_mj: 0.0,
+                kinematics: direct_edge.kin,
+            }],
+            total_distance_m: direct_d,
+            total_flight_s: direct_edge.flight_s,
+            total_cooldown_s: 0.0,
+            total_salves_needed: 0,
+            peak_internal_k: peak_k,
+            peak_grace: peak_g,
+            expected_shell_injuries: new_inj,
+            survives,
+            direct_peak_k,
+            direct_peak_grace,
+            direct_expected_injuries,
+            max_single_leg_m,
+            reason,
+        };
+    }
+
+    // Build deduplicated node list: 0 = start, 1..k = intermediate shades, goal_idx = goal.
+    let mut nodes: Vec<(Vec3, String, bool)> = Vec::with_capacity(req.candidate_shades.len() + 2);
+    nodes.push((req.start, "start".to_owned(), req.start_in_shade));
+    for (idx, &sh) in req.candidate_shades.iter().enumerate() {
+        if !sh.iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        if vec_dist(sh, req.start) < 250.0 || vec_dist(sh, req.goal) < 250.0 {
+            continue;
+        }
+        if nodes.iter().skip(1).any(|(prev, _, _)| vec_dist(*prev, sh) < 250.0) {
+            continue;
+        }
+        nodes.push((sh, format!("shade_{idx}"), true));
+    }
+    let goal_idx = nodes.len();
+    nodes.push((req.goal, req.goal_label.to_owned(), req.goal_in_shade));
+    let n = nodes.len();
+
+    // Precompute capacitor-feasible directed edges + reverse adjacency for admissible A* heuristic.
+    let max_d_bound = if max_single_leg_m.is_finite() {
+        max_single_leg_m * 1.15 + 15_000.0
+    } else {
+        f64::INFINITY
+    };
+    let mut adj: Vec<Vec<EdgeInfo>> = vec![Vec::new(); n];
+    let mut rev_adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    for u in 0..n {
+        if u == goal_idx {
+            continue;
+        }
+        let max_cap_from_u = if u == 0 && !req.start_in_shade {
+            initial_state.cap_mj
+        } else {
+            phys.cap_max_mj
+        };
+        for v in 1..n {
+            if u == v {
+                continue;
+            }
+            let d = vec_dist(nodes[u].0, nodes[v].0);
+            if d < 1.0 || (can_leap && d > max_d_bound) {
+                continue;
+            }
+            let gap_v = if v == goal_idx { req.desired_gap_m } else { 150.0 };
+            let mut edge = build_edge(
+                nodes[u].0,
+                nodes[v].0,
+                v,
+                nodes[v].2,
+                gap_v,
+                false,
+                req,
+                &phys,
+                esc_reserve,
+            );
+            if edge.cap_used_mj + edge.req_cap_after_mj > max_cap_from_u + 1e-5 {
+                if edge.uses_leap {
+                    edge = build_edge(
+                        nodes[u].0,
+                        nodes[v].0,
+                        v,
+                        nodes[v].2,
+                        gap_v,
+                        true,
+                        req,
+                        &phys,
+                        esc_reserve,
+                    );
+                } else {
+                    continue;
+                }
+            }
+            let fl = edge.flight_s;
+            adj[u].push(edge);
+            rev_adj[v].push((u, fl));
+        }
+    }
+
+    // Backward Dijkstra on pure flight time for exact admissible A* heuristic h(v).
+    let mut h_time = vec![f64::INFINITY; n];
+    {
+        let mut bheap = BinaryHeap::new();
+        h_time[goal_idx] = 0.0;
+        bheap.push(OpenEntry {
+            f_score: 0.0,
+            label_idx: goal_idx,
+        });
+        while let Some(OpenEntry {
+            f_score: d,
+            label_idx: v,
+        }) = bheap.pop()
+        {
+            if d > h_time[v] {
+                continue;
+            }
+            for &(u, w) in &rev_adj[v] {
+                let nd = d + w;
+                if nd < h_time[u] {
+                    h_time[u] = nd;
+                    bheap.push(OpenEntry {
+                        f_score: nd,
+                        label_idx: u,
+                    });
+                }
+            }
+        }
+    }
+
+    if !h_time[0].is_finite() {
+        return FlightPlan {
+            reachable: false,
+            direct_safe: false,
+            start_dwell_s: 0.0,
+            start_dwell_target_temp_k: None,
+            start_dwell_target_grace: None,
+            start_dwell_target_cap_mj: 0.0,
+            hops: Vec::new(),
+            total_distance_m: direct_d,
+            total_flight_s: 0.0,
+            total_cooldown_s: 0.0,
+            total_salves_needed: 0,
+            peak_internal_k: direct_peak_k,
+            peak_grace: direct_peak_grace,
+            expected_shell_injuries: direct_expected_injuries,
+            survives: false,
+            direct_peak_k,
+            direct_peak_grace,
+            direct_expected_injuries,
+            max_single_leg_m,
+            reason: format!(
+                "no capacitor-feasible shade chain to {} ({:.1} km direct across {} candidate shades)",
+                req.goal_label,
+                direct_d * 0.001,
+                n.saturating_sub(2),
+            ),
+        };
+    }
+
+    const MAX_LABELS_PER_BUDGET: usize = 20_000;
+
+    for salve_budget in 0..=req.max_total_salves {
+        let mut labels: Vec<LabelRecord> = Vec::with_capacity(256);
+        let s_stride = (salve_budget as usize) + 1;
+        let mut fronts: Vec<Vec<usize>> = vec![Vec::new(); n * s_stride];
+        let mut open = BinaryHeap::new();
+
+        labels.push(LabelRecord {
+            node: 0,
+            state: initial_state,
+            salves_used: 0,
+            parent_label: None,
+            edge_idx: 0,
+            dwell_before_edge_s: 0.0,
+            salves_on_edge: 0,
+        });
+        fronts[0].push(0);
+        open.push(OpenEntry {
+            f_score: h_time[0],
+            label_idx: 0,
+        });
+
+        let mut winning_label: Option<usize> = None;
+        let mut best_goal_time = f64::INFINITY;
+        let mut hit_label_cap = false;
+
+        while let Some(OpenEntry { f_score, label_idx }) = open.pop() {
+            if labels.len() >= MAX_LABELS_PER_BUDGET {
+                hit_label_cap = true;
+                break;
+            }
+            if f_score > best_goal_time + 1e-6 {
+                break;
+            }
+            let cur = labels[label_idx].clone();
+            if cur.node == goal_idx {
+                winning_label = Some(label_idx);
+                break;
+            }
+            if !f_score.is_finite() {
+                continue;
+            }
+            let allow_wait_here = nodes[cur.node].2;
+            let f_slot = cur.node * s_stride + (cur.salves_used as usize);
+            let dominated = fronts[f_slot].iter().any(|&other_idx| {
+                other_idx != label_idx
+                    && phys.wait_dominates(labels[other_idx].state, cur.state, allow_wait_here)
+            });
+            if dominated {
+                continue;
+            }
+
+            let rem_salves = salve_budget - cur.salves_used;
+            for (edge_idx, edge) in adj[cur.node].iter().enumerate() {
+                let h_next = h_time[edge.to];
+                if !h_next.is_finite() {
+                    continue;
+                }
+                if cur.state.time_s + edge.flight_s + h_next >= best_goal_time - 1e-6 {
+                    continue;
+                }
+                let is_goal = edge.to == goal_idx;
+
+                for salves_on_edge in 0..=rem_salves {
+                    let mut cand_dwells: [f64; 3] = [0.0; 3];
+                    let mut n_cands: usize;
+                    if !allow_wait_here {
+                        cand_dwells[0] = 0.0;
+                        n_cands = 1;
+                    } else {
+                        let Some(w_min) = phys.min_feasible_dwell_for_legs(
+                            cur.state,
+                            &edge.legs,
+                            edge.cap_used_mj,
+                            edge.req_cap_after_mj,
+                            salves_on_edge,
+                            edge.dest_in_shade,
+                            is_goal,
+                        ) else {
+                            continue;
+                        };
+                        if cur.state.time_s + w_min + edge.flight_s + h_next
+                            >= best_goal_time - 1e-6
+                        {
+                            continue;
+                        }
+                        cand_dwells[0] = w_min;
+                        n_cands = 1;
+
+                        if !is_goal
+                            && let Some(dep_min) = phys.dwell_in_shade(cur.state, w_min)
+                            && let Some((arr_min, _, _)) = phys.fly_heat_legs(
+                                dep_min,
+                                &edge.legs,
+                                edge.cap_used_mj,
+                                edge.req_cap_after_mj,
+                                salves_on_edge,
+                                edge.dest_in_shade,
+                                false,
+                            )
+                            && arr_min.grace > 0.05
+                        {
+                            for tg in [500.0_f64, 260.0] {
+                                if dep_min.temp_k > tg + 5.0 && tg > phys.shade_eq_k + 2.0 {
+                                    let wt = seconds_to_temp(
+                                        cur.state.temp_k,
+                                        phys.shade_eq_k,
+                                        tg,
+                                        phys.tau_cool_s,
+                                    );
+                                    if wt.is_finite()
+                                        && wt > w_min + 2.0
+                                        && cur.state.time_s + wt + edge.flight_s + h_next
+                                            < best_goal_time - 1e-6
+                                    {
+                                        cand_dwells[n_cands] = wt;
+                                        n_cands += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    for &w in &cand_dwells[..n_cands] {
+                        let Some(dep_state) = (if w <= 0.0 {
+                            Some(cur.state)
+                        } else {
+                            phys.dwell_in_shade(cur.state, w)
+                        }) else {
+                            continue;
+                        };
+                        let Some((arr_state, _, _)) = phys.fly_heat_legs(
+                            dep_state,
+                            &edge.legs,
+                            edge.cap_used_mj,
+                            edge.req_cap_after_mj,
+                            salves_on_edge,
+                            edge.dest_in_shade,
+                            is_goal,
+                        ) else {
+                            continue;
+                        };
+
+                        let f_next = arr_state.time_s + h_next;
+                        if f_next >= best_goal_time - 1e-6 {
+                            continue;
+                        }
+                        if is_goal {
+                            best_goal_time = arr_state.time_s;
+                        }
+
+                        let next_salves = cur.salves_used + salves_on_edge;
+                        let next_slot = edge.to * s_stride + (next_salves as usize);
+                        let allow_wait_next = !is_goal;
+                        if fronts[next_slot].iter().any(|&ex_idx| {
+                            phys.wait_dominates(labels[ex_idx].state, arr_state, allow_wait_next)
+                        }) {
+                            continue;
+                        }
+                        fronts[next_slot].retain(|&ex_idx| {
+                            !phys.wait_dominates(arr_state, labels[ex_idx].state, allow_wait_next)
+                        });
+
+                        let new_idx = labels.len();
+                        labels.push(LabelRecord {
+                            node: edge.to,
+                            state: arr_state,
+                            salves_used: next_salves,
+                            parent_label: Some(label_idx),
+                            edge_idx,
+                            dwell_before_edge_s: w,
+                            salves_on_edge,
+                        });
+                        fronts[next_slot].push(new_idx);
+                        open.push(OpenEntry {
+                            f_score: f_next,
+                            label_idx: new_idx,
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(win_idx) = winning_label {
+            let mut chain_labels = Vec::new();
+            let mut cur_i = win_idx;
+            while let Some(p) = labels[cur_i].parent_label {
+                chain_labels.push(cur_i);
+                cur_i = p;
+            }
+            chain_labels.reverse();
+
+            let start_dwell_s = chain_labels
+                .first()
+                .map_or(0.0, |&li| labels[li].dwell_before_edge_s.max(0.0));
+            let launch_state = if start_dwell_s > 0.0 {
+                phys.dwell_in_shade(initial_state, start_dwell_s)
+                    .unwrap_or(initial_state)
+            } else {
+                initial_state
+            };
+
+            let mut path_nodes = Vec::with_capacity(chain_labels.len() + 1);
+            path_nodes.push(0usize);
+            let mut path_edges: Vec<(&EdgeInfo, u32)> = Vec::with_capacity(chain_labels.len());
+            let mut dwells = Vec::with_capacity(chain_labels.len().saturating_sub(1));
+            for (idx, &li) in chain_labels.iter().enumerate() {
+                let rec = &labels[li];
+                let prev_node = path_nodes[idx];
+                path_nodes.push(rec.node);
+                if idx > 0 {
+                    dwells.push(rec.dwell_before_edge_s);
+                }
+                path_edges.push((&adj[prev_node][rec.edge_idx], rec.salves_on_edge));
+            }
+
+            refine_continuous_dwells(&phys, launch_state, &path_edges, &mut dwells);
+
+            let mut hops = Vec::with_capacity(path_edges.len());
+            let mut st = launch_state;
+            let mut total_distance_m = 0.0;
+            let mut total_flight_s = 0.0;
+            let mut total_cooldown_s = start_dwell_s;
+            let mut total_salves_needed = 0u32;
+            let mut overall_peak_k = initial_state.temp_k;
+            let mut overall_peak_grace = initial_state.grace;
+
+            for (i, (edge, salves)) in path_edges.iter().enumerate() {
+                let u = path_nodes[i];
+                let v = path_nodes[i + 1];
+                let is_last = i + 1 == path_edges.len();
+                let dep_st = st;
+                let (arr_st, hop_peak_k, hop_peak_g) = phys
+                    .fly_heat_legs(
+                        dep_st,
+                        &edge.legs,
+                        edge.cap_used_mj,
+                        edge.req_cap_after_mj,
+                        *salves,
+                        edge.dest_in_shade,
+                        is_last,
+                    )
+                    .expect("refined optimal flight path must remain feasible");
+
+                let dwell_after = if !is_last { dwells[i] } else { 0.0 };
+                let (dwell_target_temp_k, dwell_target_grace, dwell_target_cap_mj) = if !is_last {
+                    let next_edge = path_edges[i + 1].0;
+                    let after_dwell = phys
+                        .dwell_in_shade(arr_st, dwell_after)
+                        .expect("refined shade dwell must remain feasible");
+                    st = after_dwell;
+                    let req_next_cap = next_edge.cap_used_mj + next_edge.req_cap_after_mj;
+                    (
+                        Some(after_dwell.temp_k),
+                        Some(after_dwell.grace),
+                        after_dwell.cap_mj.max(req_next_cap),
+                    )
+                } else {
+                    (None, None, 0.0)
+                };
+
+                let hop_injuries = (arr_st.shell_injuries - dep_st.shell_injuries).max(0.0);
+                total_distance_m += edge.distance_m;
+                total_flight_s += edge.flight_s;
+                total_cooldown_s += dwell_after;
+                total_salves_needed += *salves;
+                overall_peak_k = overall_peak_k.max(hop_peak_k);
+                overall_peak_grace = overall_peak_grace.max(hop_peak_g);
+
+                hops.push(FlightHop {
+                    from: nodes[u].0,
+                    to: nodes[v].0,
+                    destination_label: nodes[v].1.clone(),
+                    is_cooling_stop: !is_last,
+                    uses_leap: edge.uses_leap,
+                    distance_m: edge.distance_m,
+                    flight_s: edge.flight_s,
+                    start_internal_k: dep_st.temp_k,
+                    peak_internal_k: hop_peak_k,
+                    peak_grace: hop_peak_g,
+                    expected_shell_injuries: hop_injuries,
+                    cap_used_mj: edge.cap_used_mj,
+                    salves_needed: *salves,
+                    cooldown_s: dwell_after,
+                    dwell_target_temp_k,
+                    dwell_target_grace,
+                    dwell_target_cap_mj,
+                    kinematics: edge.kin.clone(),
+                });
+            }
+
+            let expected_shell_injuries: f64 =
+                hops.iter().map(|h| h.expected_shell_injuries).sum();
+            let survives = overall_peak_k < phys.critical_temp_ceiling_k
+                && phys.initial_shell_points + expected_shell_injuries < phys.shell_points_cap;
+            let direct_safe = hops.len() == 1 && start_dwell_s <= 0.0 && total_salves_needed == 0;
+            let reason = if hops.len() == 1 {
+                format!(
+                    "optimal 1-hop route to {} ({:.1} km, {:.0} s flight + {:.0} s start dwell, peak {:.0} K, grace {:.2}, {:.1} injuries, {} salves)",
+                    req.goal_label,
+                    total_distance_m * 0.001,
+                    total_flight_s,
+                    total_cooldown_s,
+                    overall_peak_k,
+                    overall_peak_grace,
+                    expected_shell_injuries,
+                    total_salves_needed,
+                )
+            } else {
+                format!(
+                    "optimal {}-hop partial-dwell route to {} ({:.1} km, {:.0} s flight + {:.0} s shade dwell = {:.0} s total, peak {:.0} K, grace {:.2}, {:.1} injuries, {} salves)",
+                    hops.len(),
+                    req.goal_label,
+                    total_distance_m * 0.001,
+                    total_flight_s,
+                    total_cooldown_s,
+                    total_flight_s + total_cooldown_s,
+                    overall_peak_k,
+                    overall_peak_grace,
+                    expected_shell_injuries,
+                    total_salves_needed,
+                )
+            };
+
+            let first_req_cap = path_edges
+                .first()
+                .map_or(0.0, |(e, _)| e.cap_used_mj + e.req_cap_after_mj);
+            return FlightPlan {
+                reachable: true,
+                direct_safe,
+                start_dwell_s,
+                start_dwell_target_temp_k: (start_dwell_s > 0.0).then_some(launch_state.temp_k),
+                start_dwell_target_grace: (start_dwell_s > 0.0).then_some(launch_state.grace),
+                start_dwell_target_cap_mj: if start_dwell_s > 0.0 {
+                    launch_state.cap_mj.max(first_req_cap)
+                } else {
+                    0.0
+                },
+                hops,
+                total_distance_m,
+                total_flight_s,
+                total_cooldown_s,
+                total_salves_needed,
+                peak_internal_k: overall_peak_k,
+                peak_grace: overall_peak_grace,
+                expected_shell_injuries,
+                survives,
+                direct_peak_k,
+                direct_peak_grace,
+                direct_expected_injuries,
+                max_single_leg_m,
+                reason,
+            };
+        }
+
+        if hit_label_cap {
+            return FlightPlan {
+                reachable: false,
+                direct_safe: false,
+                start_dwell_s: 0.0,
+                start_dwell_target_temp_k: None,
+                start_dwell_target_grace: None,
+                start_dwell_target_cap_mj: 0.0,
+                hops: Vec::new(),
+                total_distance_m: direct_d,
+                total_flight_s: 0.0,
+                total_cooldown_s: 0.0,
+                total_salves_needed: 0,
+                peak_internal_k: direct_peak_k,
+                peak_grace: direct_peak_grace,
+                expected_shell_injuries: direct_expected_injuries,
+                survives: false,
+                direct_peak_k,
+                direct_peak_grace,
+                direct_expected_injuries,
+                max_single_leg_m,
+                reason: format!(
+                    "partial-dwell search hit label cap ({MAX_LABELS_PER_BUDGET}) at salve budget {salve_budget} for {}",
+                    req.goal_label
+                ),
+            };
+        }
+    }
+
+    FlightPlan {
+        reachable: false,
+        direct_safe: false,
+        start_dwell_s: 0.0,
+        start_dwell_target_temp_k: None,
+        start_dwell_target_grace: None,
+        start_dwell_target_cap_mj: 0.0,
+        hops: Vec::new(),
+        total_distance_m: direct_d,
+        total_flight_s: 0.0,
+        total_cooldown_s: 0.0,
+        total_salves_needed: 0,
+        peak_internal_k: direct_peak_k,
+        peak_grace: direct_peak_grace,
+        expected_shell_injuries: direct_expected_injuries,
+        survives: false,
+        direct_peak_k,
+        direct_peak_grace,
+        direct_expected_injuries,
+        max_single_leg_m,
+        reason: format!(
+            "no safe shade chain to {} within {} salves and grace {:.2} ({:.1} km direct, direct peak {:.0} K, grace {:.2} across {} candidate shades)",
+            req.goal_label,
+            req.max_total_salves,
+            phys.grace_cap,
+            direct_d * 0.001,
+            direct_peak_k,
+            direct_peak_grace,
+            n.saturating_sub(2),
+        ),
+    }
+}
+
+/// Convenience wrapper over [`plan_flight`] taking a [`SystemAtlas`] directly (matching the
+/// December 18 `plan_optimal_partial_dwell_chain` entry point).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_optimal_partial_dwell_chain(
+    start: Vec3,
+    goal: Vec3,
+    goal_label: &str,
+    goal_in_shade: bool,
+    system_atlas: &SystemAtlas,
+    ship: &LeapShipParams,
+    thermal: &ThermalModel,
+    initial_internal_k: f64,
+    initial_grace: f64,
+    overheat_at_k: f64,
+    max_total_salves: u32,
+    max_peak_grace: f64,
+    desired_gap_m: f64,
+) -> FlightPlan {
+    let shades: Vec<Vec3> = system_atlas.safe_shades();
+    let has_cover = goal_in_shade
+        || shades
+            .iter()
+            .any(|&s| vec_dist(goal, s) <= DEFAULT_COVER_RADIUS_M);
+    if !has_cover {
+        let direct_d = vec_dist(start, goal);
+        return FlightPlan {
+            reachable: false,
+            direct_safe: false,
+            start_dwell_s: 0.0,
+            start_dwell_target_temp_k: None,
+            start_dwell_target_grace: None,
+            start_dwell_target_cap_mj: 0.0,
+            hops: Vec::new(),
+            total_distance_m: direct_d,
+            total_flight_s: 0.0,
+            total_cooldown_s: 0.0,
+            total_salves_needed: 0,
+            peak_internal_k: initial_internal_k,
+            peak_grace: initial_grace,
+            expected_shell_injuries: 0.0,
+            survives: false,
+            direct_peak_k: initial_internal_k,
+            direct_peak_grace: initial_grace,
+            direct_expected_injuries: 0.0,
+            max_single_leg_m: ship.max_endurance_distance_m(0.10),
+            reason: format!(
+                "refused flight to {} ({:.1} km): no shade cover within 20 km of destination",
+                goal_label,
+                direct_d * 0.001,
+            ),
+        };
+    }
+
+    let start_in_shade = shades.iter().any(|&s| vec_dist(start, s) <= 2_000.0);
+    let goal_shaded = goal_in_shade || shades.iter().any(|&s| vec_dist(goal, s) <= 500.0);
+    let req = FlightPlanRequest {
+        start,
+        goal,
+        goal_label,
+        goal_in_shade: goal_shaded,
+        start_in_shade,
+        candidate_shades: &shades,
+        external_temp_at: None,
+        ship,
+        thermal,
+        initial_internal_k,
+        initial_grace,
+        initial_heat_triggered: false,
+        initial_shell_points: 0.0,
+        shell_points_cap: 100.0,
+        overheat_at_k,
+        max_total_salves,
+        max_peak_grace,
+        max_shell_injuries: 0.0,
+        desired_gap_m,
+        allow_leap: true,
+        min_leap_m: BACKUP_LEAP_MIN_DISTANCE_M,
+        escape_cap_reserve_mj: None,
+    };
+    plan_flight(&req)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::atlas::AtlasShade;
+
+    fn starter_ship() -> LeapShipParams {
+        LeapShipParams {
+            mass_kg: 1_750_000.0,
+            agility: 2.1,
+            cruise_speed_mps: 77.7,
+            leap_speed_mps: 2_078.0,
+            cap_mj: 257.2,
+            cap_max_mj: 257.2,
+            leap_cap_drain_mw: 2.0,
+            fuel_units: 750.0,
+            leap_fuel_rate_per_s: 0.029,
+            brake_decel_mps2: 0.0,
+            has_online_leap: true,
+            online_boosters: 2,
+        }
+    }
+
+    #[test]
+    fn wait_dominance_matches_brute_force_sweep_on_500_random_label_pairs() {
+        let thermal = ThermalModel {
+            sunlit_external_k: 672.8,
+            ..ThermalModel::default()
+        };
+        let ship = starter_ship();
+        let phys = RoutePhysics::from_models(&thermal, &ship, 500.0, SAFE_PEAK_GRACE, 0.75);
+
+        let mut seed: u64 = 0x5EED_CAFE_1234_5678;
+        let mut next_f = || -> f64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed & 0xFFFF_FFFF) as f64) / (u32::MAX as f64)
+        };
+
+        let mut agree = 0usize;
+        let mut tested = 0usize;
+        for _ in 0..500 {
+            let t1 = next_f() * 200.0;
+            let t2 = t1 + next_f() * 180.0;
+            let l1 = RouteState::new(
+                t1,
+                30.0 + next_f() * 620.0,
+                next_f() * 0.78,
+                20.0 + next_f() * 235.0,
+            );
+            let l2 = RouteState::new(
+                t2,
+                30.0 + next_f() * 620.0,
+                next_f() * 0.78,
+                20.0 + next_f() * 235.0,
+            );
+
+            let closed_form = phys.wait_dominates(l1, l2, true);
+            let dt = t2 - t1;
+            let mut brute = false;
+            for k in 0..=400 {
+                let w = dt * (k as f64) / 400.0;
+                if let Some(s) = phys.dwell_in_shade(l1, w)
+                    && s.temp_k <= l2.temp_k + 1e-4
+                    && s.cap_mj >= l2.cap_mj - 1e-4
+                    && s.grace <= l2.grace + 1e-5
+                {
+                    brute = true;
+                    break;
+                }
+            }
+            assert!(
+                !closed_form || brute,
+                "wait_dominates false positive: l1={l1:?} l2={l2:?}"
+            );
+            if closed_form == brute {
+                agree += 1;
+            }
+            tested += 1;
+        }
+        assert!(
+            agree >= tested - 3,
+            "closed-form wait_dominates agreed on only {agree}/{tested} random pairs"
+        );
+    }
+
+    #[test]
+    fn partial_dwell_spends_grace_above_500k_with_zero_injuries_and_plans_multi_hop() {
+        let thermal = ThermalModel {
+            sunlit_external_k: 672.8,
+            ..ThermalModel::default()
+        };
+        let ship = starter_ship();
+        let mut sys = SystemAtlas::default();
+        sys.solar_system_id = 100;
+        sys.system_name = "SYS-A".to_owned();
+        let pts = [
+            [120_000.0, 15_000.0, 0.0],
+            [180_000.0, 0.0, 0.0],
+            [200_000.0, 10_000.0, 0.0],
+            [240_000.0, -10_000.0, 0.0],
+        ];
+        for (i, p) in pts.iter().enumerate() {
+            sys.shades.push(AtlasShade {
+                point: *p,
+                occluder_ball_id: format!("s{i}"),
+                occluder_type_name: "Ingot".to_owned(),
+                external_k: 2.7,
+                verified_ms: 1_000_000,
+                notes: String::new(),
+            });
+        }
+        let plan = plan_optimal_partial_dwell_chain(
+            [0.0, 0.0, 0.0],
+            [360_000.0, 0.0, 0.0],
+            "Goal",
+            true,
+            &sys,
+            &ship,
+            &thermal,
+            60.0,
+            0.0,
+            500.0,
+            0,
+            SAFE_PEAK_GRACE,
+            500.0,
+        );
+        assert!(plan.reachable, "{}", plan.reason);
+        assert_eq!(plan.total_salves_needed, 0);
+        assert_eq!(plan.expected_shell_injuries, 0.0);
+        assert!(plan.survives);
+        assert!(
+            plan.peak_internal_k > 500.0,
+            "optimal 360 km starter route should deliberately spend grace above 500 K, got {:.1} K",
+            plan.peak_internal_k
+        );
+        assert!(plan.peak_grace <= SAFE_PEAK_GRACE + 1e-4);
+    }
+
+    #[test]
+    fn hot_ship_in_shade_at_grace_095_dwells_before_launching() {
+        let thermal = ThermalModel {
+            sunlit_external_k: 672.8,
+            ..ThermalModel::default()
+        };
+        let mut ship = starter_ship();
+        ship.cap_mj = 90.0;
+        let mut sys = SystemAtlas::default();
+        sys.solar_system_id = 100;
+        sys.system_name = "SYS-A".to_owned();
+        let start = [0.0, 0.0, 0.0];
+        let goal = [120_000.0, 0.0, 0.0];
+        sys.shades.push(AtlasShade {
+            point: [500.0, 0.0, 0.0],
+            occluder_ball_id: "start-shade".to_owned(),
+            occluder_type_name: "Ingot".to_owned(),
+            external_k: 2.7,
+            verified_ms: 1_000_000,
+            notes: String::new(),
+        });
+        sys.shades.push(AtlasShade {
+            point: goal,
+            occluder_ball_id: "goal-shade".to_owned(),
+            occluder_type_name: "Ingot".to_owned(),
+            external_k: 2.7,
+            verified_ms: 1_000_000,
+            notes: String::new(),
+        });
+
+        let plan = plan_optimal_partial_dwell_chain(
+            start,
+            goal,
+            "Goal",
+            true,
+            &sys,
+            &ship,
+            &thermal,
+            420.0,
+            0.95,
+            500.0,
+            0,
+            SAFE_PEAK_GRACE,
+            500.0,
+        );
+        assert!(plan.reachable, "expected start-shade dwell plan: {}", plan.reason);
+        assert!(plan.start_dwell_s > 20.0, "got {:.1} s", plan.start_dwell_s);
+        assert!(plan.hops[0].peak_grace <= SAFE_PEAK_GRACE + 1e-4);
+
+        let mut no_start_shade = sys.clone();
+        no_start_shade.shades.retain(|s| s.occluder_ball_id != "start-shade");
+        let plan_sunlit = plan_optimal_partial_dwell_chain(
+            start,
+            goal,
+            "Goal",
+            true,
+            &no_start_shade,
+            &ship,
+            &thermal,
+            420.0,
+            0.95,
+            500.0,
+            0,
+            SAFE_PEAK_GRACE,
+            500.0,
+        );
+        assert!(!plan_sunlit.reachable);
+    }
+
+    #[test]
+    fn high_temp_star_heat_uses_accelerated_grace_fill_rate() {
+        let thermal = ThermalModel {
+            sunlit_external_k: 900.0,
+            ..ThermalModel::default()
+        };
+        let ship = starter_ship();
+        let phys = RoutePhysics::from_models(&thermal, &ship, 500.0, SAFE_PEAK_GRACE, 0.75);
+        // At 800-870 K internal, grace fills faster than the 500-660 K constant 90 s plateau,
+        // so 55 s starting at 800 K must exceed SAFE_PEAK_GRACE (0.80) even though 55 / 90 = 0.61.
+        let st = RouteState::new(0.0, 800.0, 0.0, ship.cap_mj);
+        assert!(
+            phys.fly_sunlit_edge(st, 55.0, 0.0, 0.0, 0, true, true).is_none(),
+            "accelerated grace fill above 660 K must reject 55 s starting at 800 K"
+        );
+    }
+
+    #[test]
+    fn sublight_shadow_sampler_allows_creche_shaded_corridor() {
+        let thermal = ThermalModel {
+            sunlit_external_k: 666.0,
+            ..ThermalModel::default()
+        };
+        let ship = LeapShipParams {
+            has_online_leap: false,
+            online_boosters: 0,
+            ..starter_ship()
+        };
+        let sampler = |p: Vec3| if p[0] < 4_500.0 { 2.7 } else { 666.0 };
+        let req = FlightPlanRequest {
+            start: [0.0, 0.0, 0.0],
+            goal: [5_700.0, 0.0, 0.0],
+            goal_label: "Creche shade",
+            goal_in_shade: true,
+            start_in_shade: true,
+            candidate_shades: &[],
+            external_temp_at: Some(&sampler),
+            ship: &ship,
+            thermal: &thermal,
+            initial_internal_k: 10.0,
+            initial_grace: 0.0,
+            initial_heat_triggered: false,
+            initial_shell_points: 0.0,
+            shell_points_cap: 100.0,
+            overheat_at_k: 500.0,
+            max_total_salves: 0,
+            max_peak_grace: SAFE_PEAK_GRACE,
+            max_shell_injuries: 0.0,
+            desired_gap_m: 100.0,
+            allow_leap: false,
+            min_leap_m: BACKUP_LEAP_MIN_DISTANCE_M,
+            escape_cap_reserve_mj: Some(0.0),
+        };
+        let plan = plan_flight(&req);
+        assert!(plan.reachable && plan.direct_safe, "{plan:?}");
+        assert!(plan.peak_internal_k < 400.0, "got {:.1} K", plan.peak_internal_k);
+        assert_eq!(plan.expected_shell_injuries, 0.0);
+    }
+
+    #[test]
+    fn dec30_replays_plan_cleanly_within_grace_budget() {
+        // Replays of Dec 30 real flight distances/speeds/temperatures (5:15, 6:12, 7:06, 7:24,
+        // and 9:37 PM EST): all plan directly within the 72 s Shell grace budget with 0 injuries.
+        let sublight = LeapShipParams {
+            cruise_speed_mps: 78.0,
+            has_online_leap: false,
+            online_boosters: 0,
+            ..starter_ship()
+        };
+        let cases: [(&str, f64, f64, f64, bool, &LeapShipParams); 5] = [
+            ("5:15 PM 3.2 km shaded departure", 3_200.0, 100.0, 666.0, false, &sublight),
+            ("6:12 PM 2.2 km at 451.9 K", 2_208.0, 451.9, 681.0, false, &sublight),
+            ("7:06 PM 3.2 km Leap in 666 K", 3_230.0, 460.0, 666.2, true, &starter_ship()),
+            ("7:24 PM 5.7 km sublight from shade", 5_700.0, 100.0, 666.0, false, &sublight),
+            ("9:37 PM 3.0 km remaining at 450 K", 3_000.0, 450.0, 681.0, false, &sublight),
+        ];
+        for (label, dist_m, start_k, sun_k, allow_leap, ship) in cases {
+            let thermal = ThermalModel {
+                sunlit_external_k: sun_k,
+                ..ThermalModel::default()
+            };
+            let req = FlightPlanRequest {
+                start: [0.0, 0.0, 0.0],
+                goal: [dist_m, 0.0, 0.0],
+                goal_label: label,
+                goal_in_shade: true,
+                start_in_shade: start_k < 200.0,
+                candidate_shades: &[],
+                external_temp_at: None,
+                ship,
+                thermal: &thermal,
+                initial_internal_k: start_k,
+                initial_grace: 0.0,
+                initial_heat_triggered: false,
+                initial_shell_points: 0.0,
+                shell_points_cap: 100.0,
+                overheat_at_k: 500.0,
+                max_total_salves: 0,
+                max_peak_grace: SAFE_PEAK_GRACE,
+                max_shell_injuries: 0.0,
+                desired_gap_m: 100.0,
+                allow_leap,
+                min_leap_m: BACKUP_LEAP_MIN_DISTANCE_M,
+                escape_cap_reserve_mj: Some(0.0),
+            };
+            let plan = plan_flight(&req);
+            assert!(
+                plan.reachable
+                    && plan.direct_safe
+                    && plan.expected_shell_injuries <= 0.01
+                    && plan.peak_grace <= SAFE_PEAK_GRACE + 1e-4,
+                "{label}: expected direct 0-injury plan, got {plan:?}"
+            );
+        }
+    }
+}

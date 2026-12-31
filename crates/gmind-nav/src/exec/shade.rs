@@ -38,6 +38,11 @@ pub fn ways_into_shade(ws: &WorldState) -> Vec<Vec3> {
     shades(ws, |point, body| ws.way_into_shade(point, body)).into_iter().map(|shade| shade.point).collect()
 }
 
+/// Exact verified shade points (live occluder shadows + unshifted Atlas shade points), nearest first.
+pub fn exact_shade_points(ws: &WorldState) -> Vec<Vec3> {
+    known_shades(ws).into_iter().map(|shade| shade.point).collect()
+}
+
 fn shades(ws: &WorldState, place: impl Fn(Vec3, Option<&LiveOccluder>) -> Vec3) -> Vec<Shade> {
     let bodies = eligible_occluders(ws, &SafetyCalibration::default()).into_iter();
     let bodies = bodies.map(|(body, point, in_zone, _)| {
