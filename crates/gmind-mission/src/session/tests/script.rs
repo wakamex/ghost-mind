@@ -266,6 +266,8 @@ async fn interpreter_endless_loop_and_recursion_die_cleanly_while_daemon_finishe
             max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
+            check_in_every_s: None,
+            stuck_after_check_ins: None,
         allow_rights: routine_rights(),
         mode: ClaimMode::Normal,
     };
@@ -347,6 +349,8 @@ async fn lapsed_claim_reclaims_if_idle_and_ends_with_claim_lost_if_another_flew(
             max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
+            check_in_every_s: None,
+            stuck_after_check_ins: None,
         allow_rights: routine_rights(),
         mode: ClaimMode::Normal,
     };
@@ -595,6 +599,8 @@ impl ScriptTransport for FlakyCommsTransport {
             max_shell_injuries: opts.max_shell_injuries,
             on_stranger: opts.on_stranger.clone().map(Box::new),
             on_escape: opts.on_escape.clone().map(Box::new),
+            check_in_every_s: opts.check_in_every_s,
+            stuck_after_check_ins: opts.stuck_after_check_ins,
             allow_rights: self.inner.allow_rights.clone(),
             mode: self.inner.mode,
         };
@@ -1365,6 +1371,8 @@ async fn cancel_order_ends_active_and_background_orders_and_poll_distinguishes_u
             max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
+            check_in_every_s: None,
+            stuck_after_check_ins: None,
                     allow_rights: routine_rights(),
                     mode: ClaimMode::Normal,
                 },
@@ -1456,6 +1464,8 @@ async fn cancel_order_ends_active_and_background_orders_and_poll_distinguishes_u
             max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
+            check_in_every_s: None,
+            stuck_after_check_ins: None,
                     allow_rights: routine_rights(),
                     mode: ClaimMode::Normal,
                 },
@@ -1549,6 +1559,8 @@ async fn owner_takeover_sets_owner_held_visible_in_see_ship_until_explicit_hand_
             max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
+            check_in_every_s: None,
+            stuck_after_check_ins: None,
                     allow_rights: routine_rights(),
                     mode: ClaimMode::Normal,
                 },
@@ -1580,6 +1592,8 @@ async fn owner_takeover_sets_owner_held_visible_in_see_ship_until_explicit_hand_
             max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
+            check_in_every_s: None,
+            stuck_after_check_ins: None,
                     allow_rights: routine_rights(),
                     mode: ClaimMode::Normal,
                 },
@@ -1622,6 +1636,8 @@ async fn owner_takeover_sets_owner_held_visible_in_see_ship_until_explicit_hand_
             max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
+            check_in_every_s: None,
+            stuck_after_check_ins: None,
                     allow_rights: routine_rights(),
                     mode: ClaimMode::Normal,
                 },
@@ -1766,6 +1782,8 @@ async fn beside_script_ipc_answers_see_ship_and_heartbeat_and_thermal_pause_resu
             max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
+            check_in_every_s: None,
+            stuck_after_check_ins: None,
             allow_rights: vec![],
             mode: crate::script_ipc::ClaimMode::Normal,
         },
@@ -1778,6 +1796,7 @@ async fn beside_script_ipc_answers_see_ship_and_heartbeat_and_thermal_pause_resu
         Some(&ship_snap),
         None,
         Some(&RunOptions::default()),
+        None,
     );
 
     let see_resp: ScriptResponse =
@@ -1936,6 +1955,8 @@ async fn script_learns_ship_lost_cancels_order_and_never_runs_on_respawned_hull(
             max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
+            check_in_every_s: None,
+            stuck_after_check_ins: None,
             allow_rights: vec![],
             mode: crate::script_ipc::ClaimMode::Normal,
         },
@@ -2145,6 +2166,8 @@ async fn cancel_order_aborts_plotted_cast_and_holds_pending_cast_goes_on_until_t
             max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
+            check_in_every_s: None,
+            stuck_after_check_ins: None,
                 allow_rights: vec![],
                 mode: crate::script_ipc::ClaimMode::Normal,
             },
@@ -2212,6 +2235,8 @@ async fn cancel_order_aborts_plotted_cast_and_holds_pending_cast_goes_on_until_t
             max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
+            check_in_every_s: None,
+            stuck_after_check_ins: None,
                 allow_rights: vec![],
                 mode: crate::script_ipc::ClaimMode::Normal,
             },
@@ -2468,6 +2493,8 @@ async fn fly_order_is_accepted_during_slow_non_goal_step_without_ipc_timeout() {
             max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
+            check_in_every_s: None,
+            stuck_after_check_ins: None,
                         allow_rights: vec![],
                         mode: ClaimMode::Normal,
                     },
@@ -2552,6 +2579,8 @@ async fn script_see_sections_and_call_trip_detail_preserve_json_payload() {
         max_shell_injuries: None,
         on_stranger: None,
         on_escape: None,
+        check_in_every_s: None,
+        stuck_after_check_ins: None,
         allow_rights: vec![],
         mode: ClaimMode::Normal,
     };
@@ -2608,6 +2637,8 @@ async fn session_fuel_gating_and_advisory_honor_mission_fuel_overrides() {
                 max_shell_injuries: None,
                 on_stranger: None,
                 on_escape: None,
+                check_in_every_s: None,
+                stuck_after_check_ins: None,
                 allow_rights: vec![],
                 mode: ClaimMode::Normal,
             },
@@ -2638,6 +2669,8 @@ async fn session_fuel_gating_and_advisory_honor_mission_fuel_overrides() {
                 max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
+            check_in_every_s: None,
+            stuck_after_check_ins: None,
                 allow_rights: vec![],
                 mode: ClaimMode::Normal,
             },
@@ -2684,6 +2717,8 @@ async fn session_fuel_gating_and_advisory_honor_mission_fuel_overrides() {
                 max_shell_injuries: None,
                 on_stranger: None,
                 on_escape: None,
+                check_in_every_s: None,
+                stuck_after_check_ins: None,
                 allow_rights: vec![],
                 mode: ClaimMode::Normal,
             },
@@ -2725,6 +2760,8 @@ async fn session_fuel_gating_and_advisory_honor_mission_fuel_overrides() {
                 max_shell_injuries: None,
                 on_stranger: None,
                 on_escape: None,
+                check_in_every_s: None,
+                stuck_after_check_ins: None,
                 allow_rights: vec![],
                 mode: ClaimMode::Normal,
             },
@@ -4451,6 +4488,8 @@ async fn script_fly_max_shell_injuries_option_controls_injury_budget_without_ext
                 max_shell_injuries: Some(-2.0),
                 on_stranger: None,
                 on_escape: None,
+                check_in_every_s: None,
+                stuck_after_check_ins: None,
                 allow_rights: vec![],
                 mode: ClaimMode::Normal,
             },
@@ -4462,4 +4501,747 @@ async fn script_fly_max_shell_injuries_option_controls_injury_budget_without_ext
         "negative max_shell_injuries must be refused: {neg_resp:?}"
     );
     let _ = std::fs::remove_dir_all(&dir_neg);
+}
+
+#[derive(Debug)]
+struct RecordingCheckInResponder {
+    reports: Arc<std::sync::Mutex<Vec<crate::script_ipc::CheckInReport>>>,
+    reply: std::sync::Mutex<Option<std::result::Result<Option<crate::script_ipc::CheckInReply>, String>>>,
+}
+
+impl RecordingCheckInResponder {
+    fn new(reply: std::result::Result<Option<crate::script_ipc::CheckInReply>, String>) -> Self {
+        Self {
+            reports: Arc::new(std::sync::Mutex::new(Vec::new())),
+            reply: std::sync::Mutex::new(Some(reply)),
+        }
+    }
+}
+
+impl gmind_spec::run_options::CheckInResponder for RecordingCheckInResponder {
+    fn check_in<'a>(
+        &'a self,
+        report: crate::script_ipc::CheckInReport,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = anyhow::Result<Option<crate::script_ipc::CheckInReply>>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.reports.lock().unwrap().push(report);
+        let res = self
+            .reply
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or(Ok(None));
+        Box::pin(async move {
+            match res {
+                Ok(v) => Ok(v),
+                Err(msg) => anyhow::bail!("{msg}"),
+            }
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn coordinator_check_in_ends_stuck_safely_and_continues_without_answer() {
+    // Part 1: Coordinator mission using the REAL 2-minute (120 s) default cadence and 3-check-in
+    // default stuck threshold (None/None) ends as stuck after 3 flat check-ins on a zero-fuel
+    // hull whose capacitor is pinned at 100 MJ and flies the sunlit ship physically into shade.
+    let (dir, mut config) = in_folder("check_in_stuck_safe");
+    let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+    let log_path = dir.join("ship.ndjson");
+    let here = [100_000.0, 0.0, 0.0];
+    let shade = [100_000.0, 2_000.0, 0.0];
+    let mut inner = LeapGame::new(here, shade, 40.0);
+    // Sunlit (420 K > sunlit_k 200 K) so the ship is unshaded and Timer 1 stuck recovery flies
+    // it to shade, while below overheat_at (500 K) so thermal escape does not preempt check-ins.
+    inner.sun_k = 420.0;
+    let mut sun = gmind_testgame::Sunlight::of(420.0, here, 320.0);
+    sun.shades = vec![(shade, 700.0)];
+    let mut atlas = ghost_world::Atlas::default();
+    let sys = atlas.system_mut(inner.system_id());
+    sys.record_stars(&[[0.0; 3]], 1_000);
+    sys.frostline_m = Some(sun.frostline_m);
+    sys.record_verified_shade(ghost_world::AtlasShade {
+        point: shade,
+        occluder_ball_id: "rock-shade".into(),
+        occluder_type_name: "Asteroid".into(),
+        external_k: 2.7,
+        verified_ms: 1_700_000_000_000,
+        notes: "test shade".into(),
+    });
+    let atlas_path = dir.join("atlas.json");
+    atlas.save(&atlas_path).unwrap();
+    config.atlas_path = Some(atlas_path);
+    inner.sunlight = Some(sun);
+    inner.capacitor_mj = 100.0;
+    inner.fuel_kg = 0.0; // zero fuel -> RechargeCap is not a planned wait
+    let signals = Arc::clone(&inner.signals);
+    let mut game = StalledTravelClient {
+        inner,
+        stalled_dest: [1e12, 1e12, 1e12],
+        stalled_flight: false,
+        slow_capacitor: Some((100.0, Instant::now())),
+    };
+
+    let responder = Arc::new(RecordingCheckInResponder::new(Ok(Some(
+        crate::script_ipc::CheckInReply::CarryOn,
+    ))));
+    let reports_ref = Arc::clone(&responder.reports);
+
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let log_sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+    let daemon_log = log_sink.clone();
+    let daemon = async {
+        let mut options = RunOptions::by(LocalOverlay::default());
+        options.log = Some(daemon_log);
+        options.atlas = Some(atlas);
+        options.check_in = Some(responder);
+        let stack = StackWatch::new(config.stack_file.clone());
+        let mut session = Session::begin(
+            &mut game,
+            Some(&config),
+            stack,
+            &options,
+            0,
+            signals,
+            LeaseHeartbeat::new(),
+        )
+        .await;
+        tokio::select! {
+            _ = session.run() => {}
+            _ = stop_rx => {}
+        }
+        session.state.save().unwrap();
+        session.state
+    };
+    let client_side = async {
+        let fly = ScriptRequest::Fly {
+            script_id: "remote:npub1coord:job-stuck".into(),
+            claim_seq: None,
+            order_id: "remote:npub1coord:job-stuck#1".into(),
+            steps: crate::step::parse_mission_str(r#"[{"do": "recharge", "to": 240.0}]"#).unwrap(),
+            requires: Default::default(),
+            when_attacked: None,
+            max_death_chance: None,
+            avoid_zones: Vec::new(),
+            override_escape: false,
+            fuel_reserve_kg: None,
+            return_casts: None,
+            max_shell_injuries: None,
+            on_stranger: None,
+            on_escape: None,
+            check_in_every_s: None,
+            stuck_after_check_ins: None,
+            allow_rights: routine_rights(),
+            mode: ClaimMode::Normal,
+        };
+        let resp = ipc
+            .round_trip("ci-stuck-fly", fly, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert!(matches!(resp, ScriptResponse::Accepted { .. }), "{resp:?}");
+        // Report flat remaining work (42.0) that never drops across the default 3 check-ins (2 min each).
+        let prog = ScriptRequest::Progress {
+            script_id: "remote:npub1coord:job-stuck".into(),
+            claim_seq: None,
+            counts: std::collections::BTreeMap::from([("left".to_owned(), 42.0)]),
+        };
+        let presp = ipc
+            .round_trip("ci-stuck-prog", prog, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(matches!(presp, ScriptResponse::ProgressOk { .. }), "{presp:?}");
+
+        let deadline = Instant::now() + Duration::from_secs(600);
+        let mut poll_seq = 0u64;
+        let outcome = loop {
+            poll_seq += 1;
+            let poll = ScriptRequest::Poll {
+                script_id: "remote:npub1coord:job-stuck".into(),
+                claim_seq: None,
+                order_id: "remote:npub1coord:job-stuck#1".into(),
+            };
+            match ipc
+                .round_trip(&format!("ci-poll-{poll_seq}"), poll, Duration::from_secs(5))
+                .await
+                .unwrap()
+            {
+                ScriptResponse::Outcome { outcome, .. } => break outcome,
+                ScriptResponse::Pending { .. } => {
+                    if Instant::now() >= deadline {
+                        let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
+                        let reps = reports_ref.lock().unwrap().clone();
+                        panic!("timed out waiting for stuck outcome; reports={reps:?}\nlog={log_text}");
+                    }
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+                other => panic!("unexpected poll response: {other:?}"),
+            }
+        };
+        // Give the daemon virtual time to fly the sunlit ship 2 km into shade after stuck termination.
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        let _ = stop_tx.send(());
+        outcome
+    };
+    let (_state, outcome) = tokio::join!(daemon, client_side);
+    assert!(!outcome.done);
+    assert_eq!(outcome.reason, "stuck", "{outcome:?}");
+    assert!(outcome.text.contains("3 check-ins"), "{outcome:?}");
+    assert!(
+        game.inner
+            .sunlight
+            .as_ref()
+            .is_some_and(|s| s.shaded(game.inner.position))
+            || norm(sub(game.inner.position, shade)) < 800.0,
+        "ship must move to shade after Timer 1 stuck termination: pos={:?}",
+        game.inner.position
+    );
+    let sent_reports = reports_ref.lock().unwrap().clone();
+    assert_eq!(
+        sent_reports.len(),
+        3,
+        "expected 3 coordinator check-ins (baseline left=42 at 120s, flat=1 at 240s, flat=2 at 360s) before stuck at 480s: {sent_reports:?}"
+    );
+    assert!(sent_reports.iter().all(|r| r.remaining == Some(42.0) && r.check_in_every_s == 120.0 && r.stuck_after_check_ins == 3));
+    log_sink.flush();
+    let raw = std::fs::read_to_string(&log_path).unwrap();
+    let failed_msgs: Vec<Value> = raw
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|r| r["kind"] == "decision" && r["name"] == "goal_failed")
+        .collect();
+    assert_eq!(failed_msgs.len(), 1, "{failed_msgs:?}");
+    assert_eq!(failed_msgs[0]["payload"]["reason"], json!("stuck"));
+    assert_eq!(failed_msgs[0]["payload"]["stuck"], json!(true));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Part 2: Coordinator gives no answer (error) during a planned wait (recharging with fuel) ->
+    // check-ins report wait_until_ms, log answered=false, and the mission finishes cleanly as Done.
+    let (dir2, config2) = in_folder("check_in_no_answer_planned_wait");
+    let ipc2 = ScriptIpcPaths::from_status_file(&config2.status_file);
+    let log_path2 = dir2.join("ship.ndjson");
+    let mut game2 = LeapGame::new(shade, [shade[0], shade[1] + 1_000.0, 0.0], 40.0);
+    game2.capacitor_mj = 100.0;
+    game2.fuel_kg = 500.0; // fuel aboard -> RechargeCap is a planned wait with stated end time
+    let silent_responder = Arc::new(RecordingCheckInResponder::new(Err(
+        "coordinator unreachable".to_owned(),
+    )));
+    let silent_reports = Arc::clone(&silent_responder.reports);
+
+    let (stop_tx2, stop_rx2) = oneshot::channel::<()>();
+    let log_sink2 = crate::telemetry::LogSink::spawn(&log_path2, "test").unwrap();
+    let daemon_log2 = log_sink2.clone();
+    let daemon2 = async {
+        let mut options = RunOptions::by(LocalOverlay::default());
+        options.log = Some(daemon_log2);
+        options.check_in = Some(silent_responder);
+        let signals = Arc::clone(&game2.signals);
+        let stack = StackWatch::new(config2.stack_file.clone());
+        let mut session = Session::begin(
+            &mut game2,
+            Some(&config2),
+            stack,
+            &options,
+            0,
+            signals,
+            LeaseHeartbeat::new(),
+        )
+        .await;
+        tokio::select! {
+            _ = session.run() => {}
+            _ = stop_rx2 => {}
+        }
+        session.state.save().unwrap();
+    };
+    let client_side2 = async {
+        let fly = ScriptRequest::Fly {
+            script_id: "remote:npub1coord:job-wait".into(),
+            claim_seq: None,
+            order_id: "remote:npub1coord:job-wait#1".into(),
+            steps: crate::step::parse_mission_str(r#"[{"do": "recharge", "to": 140.0}]"#).unwrap(),
+            requires: Default::default(),
+            when_attacked: None,
+            max_death_chance: None,
+            avoid_zones: Vec::new(),
+            override_escape: false,
+            fuel_reserve_kg: None,
+            return_casts: None,
+            max_shell_injuries: None,
+            on_stranger: None,
+            on_escape: None,
+            check_in_every_s: Some(3.0),
+            stuck_after_check_ins: Some(2),
+            allow_rights: routine_rights(),
+            mode: ClaimMode::Normal,
+        };
+        let resp = ipc2
+            .round_trip("ci-wait-fly", fly, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert!(matches!(resp, ScriptResponse::Accepted { .. }), "{resp:?}");
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut poll_seq = 0u64;
+        let outcome = loop {
+            poll_seq += 1;
+            let poll = ScriptRequest::Poll {
+                script_id: "remote:npub1coord:job-wait".into(),
+                claim_seq: None,
+                order_id: "remote:npub1coord:job-wait#1".into(),
+            };
+            match ipc2
+                .round_trip(&format!("ci-wait-poll-{poll_seq}"), poll, Duration::from_secs(5))
+                .await
+                .unwrap()
+            {
+                ScriptResponse::Outcome { outcome, .. } => break outcome,
+                ScriptResponse::Pending { .. } => {
+                    assert!(Instant::now() < deadline, "timed out waiting for planned wait completion");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                other => panic!("unexpected poll response: {other:?}"),
+            }
+        };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let _ = stop_tx2.send(());
+        outcome
+    };
+    let (_, outcome2) = tokio::join!(daemon2, client_side2);
+    assert!(outcome2.done, "planned wait with silent coordinator must finish as Done: {outcome2:?}");
+    let wait_reports = silent_reports.lock().unwrap().clone();
+    assert!(
+        wait_reports.len() >= 3,
+        "expected >= 3 check-ins during 20 s planned wait (every 3 s), got {wait_reports:?}"
+    );
+    assert!(
+        wait_reports.iter().any(|r| r.wait_until_ms.is_some() && r.remaining.is_none()),
+        "planned wait check-ins must report wait_until_ms instead of remaining: {wait_reports:?}"
+    );
+    assert!(wait_reports.iter().all(|r| r.flat_check_ins == 0));
+
+    // Part 2b: Slow progress (passive 2 MJ/s recharge across 5+ check-ins with stuck_after=2)
+    // is never ended as stuck and finishes cleanly as Done even when coordinator gives Ok(None).
+    let (dir_slow, config_slow) = in_folder("check_in_slow_progress");
+    let ipc_slow = ScriptIpcPaths::from_status_file(&config_slow.status_file);
+    let mut game_slow = LeapGame::new(shade, [shade[0], shade[1] + 1_000.0, 0.0], 40.0);
+    game_slow.capacitor_mj = 100.0;
+    game_slow.fuel_kg = 0.0;
+    let slow_responder = Arc::new(RecordingCheckInResponder::new(Ok(None)));
+    let slow_reports = Arc::clone(&slow_responder.reports);
+    let (stop_tx_s, stop_rx_s) = oneshot::channel::<()>();
+    let daemon_slow = async {
+        let mut options = RunOptions::by(LocalOverlay::default());
+        options.check_in = Some(slow_responder);
+        let signals = Arc::clone(&game_slow.signals);
+        let stack = StackWatch::new(config_slow.stack_file.clone());
+        let mut session = Session::begin(
+            &mut game_slow,
+            Some(&config_slow),
+            stack,
+            &options,
+            0,
+            signals,
+            LeaseHeartbeat::new(),
+        )
+        .await;
+        tokio::select! {
+            _ = session.run() => {}
+            _ = stop_rx_s => {}
+        }
+        session.state.save().unwrap();
+    };
+    let client_slow = async {
+        let fly = ScriptRequest::Fly {
+            script_id: "remote:npub1coord:job-slow".into(),
+            claim_seq: None,
+            order_id: "remote:npub1coord:job-slow#1".into(),
+            steps: crate::step::parse_mission_str(r#"[{"do": "recharge", "to": 120.0}]"#).unwrap(),
+            requires: Default::default(),
+            when_attacked: None,
+            max_death_chance: None,
+            avoid_zones: Vec::new(),
+            override_escape: false,
+            fuel_reserve_kg: None,
+            return_casts: None,
+            max_shell_injuries: None,
+            on_stranger: None,
+            on_escape: None,
+            check_in_every_s: Some(2.0),
+            stuck_after_check_ins: Some(2),
+            allow_rights: routine_rights(),
+            mode: ClaimMode::Normal,
+        };
+        let resp = ipc_slow
+            .round_trip("ci-slow-fly", fly, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert!(matches!(resp, ScriptResponse::Accepted { .. }), "{resp:?}");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut poll_seq = 0u64;
+        let outcome = loop {
+            poll_seq += 1;
+            let poll = ScriptRequest::Poll {
+                script_id: "remote:npub1coord:job-slow".into(),
+                claim_seq: None,
+                order_id: "remote:npub1coord:job-slow#1".into(),
+            };
+            match ipc_slow
+                .round_trip(&format!("ci-slow-poll-{poll_seq}"), poll, Duration::from_secs(5))
+                .await
+                .unwrap()
+            {
+                ScriptResponse::Outcome { outcome, .. } => break outcome,
+                ScriptResponse::Pending { .. } => {
+                    assert!(Instant::now() < deadline, "timed out waiting for slow progress completion");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                other => panic!("unexpected poll response: {other:?}"),
+            }
+        };
+        let _ = stop_tx_s.send(());
+        outcome
+    };
+    let (_, outcome_slow) = tokio::join!(daemon_slow, client_slow);
+    assert!(outcome_slow.done, "slow progress must never trip stuck: {outcome_slow:?}");
+    let slow_reps = slow_reports.lock().unwrap().clone();
+    assert!(slow_reps.len() >= 3, "expected >= 3 check-ins during slow progress: {slow_reps:?}");
+    assert!(slow_reps.iter().all(|r| r.flat_check_ins == 0), "{slow_reps:?}");
+    let _ = std::fs::remove_dir_all(&dir_slow);
+
+    // Part 3: Mission JSON check-in override parsing & validation.
+    let parsed = crate::mission::parse_mission_doc_str(
+        r#"{"format": 1, "check_in_every_s": 45.0, "stuck_after_check_ins": 5, "steps": [{"do": "shade"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(parsed.check_in_every_s, Some(45.0));
+    assert_eq!(parsed.stuck_after_check_ins, Some(5));
+    assert!(
+        crate::mission::parse_mission_doc_str(
+            r#"{"format": 1, "check_in_every_s": 0.0, "steps": [{"do": "shade"}]}"#,
+        )
+        .is_err()
+    );
+    assert!(
+        crate::mission::parse_mission_doc_str(
+            r#"{"format": 1, "stuck_after_check_ins": 0, "steps": [{"do": "shade"}]}"#,
+        )
+        .is_err()
+    );
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+struct StalledTravelClient {
+    inner: LeapGame,
+    stalled_dest: [f64; 3],
+    stalled_flight: bool,
+    slow_capacitor: Option<(f64, Instant)>,
+}
+
+impl gmind_client::GhostClient for StalledTravelClient {
+    type Beside = <LeapGame as gmind_client::GhostClient>::Beside;
+
+    async fn beside(&self) -> anyhow::Result<Self::Beside> {
+        self.inner.beside().await
+    }
+
+    async fn call(&mut self, command: &str, params: Value) -> anyhow::Result<Value> {
+        if command == "fly_to"
+            && let (Some(x), Some(y), Some(z)) = (
+                params["x"].as_f64(),
+                params["y"].as_f64(),
+                params["z"].as_f64(),
+            )
+        {
+            if norm(sub([x, y, z], self.stalled_dest)) < 50_000.0 {
+                // Simulate a ship pinned against an obstacle during a delegated travel step:
+                // fly_to is accepted and speed reads > 0 so travel stays inside MachineWork::beside,
+                // while position never advances toward far_dest.
+                self.stalled_flight = true;
+                return Ok(json!({"ok": true}));
+            }
+            self.stalled_flight = false;
+        } else if command == "stop" {
+            self.stalled_flight = false;
+        }
+        let mut res = self.inner.call(command, params).await?;
+        if self.stalled_flight {
+            if command == "get_ship_state" {
+                res["speed"] = json!(5.0);
+            } else if command == "get_flight_input" {
+                res["guided"]["flight"] = json!("fly_to");
+            }
+        }
+        if command == "get_vitals"
+            && let Some((base, started)) = self.slow_capacitor
+        {
+            let cap = (base + started.elapsed().as_secs_f64() * 0.1).min(239.0);
+            res["capacitor"] = json!(cap);
+        }
+        Ok(res)
+    }
+
+    async fn call_batch(
+        &mut self,
+        commands: &[(&str, Value)],
+    ) -> anyhow::Result<Vec<anyhow::Result<Value>>> {
+        let mut out = self.inner.call_batch(commands).await?;
+        for ((cmd, _), res) in commands.iter().zip(out.iter_mut()) {
+            if let Ok(val) = res {
+                if self.stalled_flight {
+                    if *cmd == "get_ship_state" {
+                        val["speed"] = json!(5.0);
+                    } else if *cmd == "get_flight_input" {
+                        val["guided"]["flight"] = json!("fly_to");
+                    }
+                }
+                if *cmd == "get_vitals"
+                    && let Some((base, started)) = self.slow_capacitor
+                {
+                    let cap = (base + started.elapsed().as_secs_f64() * 0.1).min(239.0);
+                    val["capacitor"] = json!(cap);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn try_claim(&mut self, controller_id: &str, ttl_seconds: u32) -> anyhow::Result<Value> {
+        self.inner.try_claim(controller_id, ttl_seconds).await
+    }
+
+    async fn release(&mut self) -> anyhow::Result<()> {
+        self.inner.release().await
+    }
+
+    async fn wait_event(
+        &mut self,
+        names: &[&str],
+        timeout: Duration,
+    ) -> anyhow::Result<Option<Value>> {
+        self.inner.wait_event(names, timeout).await
+    }
+
+    fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+        self.inner.kept()
+    }
+
+    fn since_landing(&self) -> Option<Duration> {
+        self.inner.since_landing()
+    }
+
+    fn recent_events(&self, name: &str, within: Duration) -> Option<Vec<Value>> {
+        self.inner.recent_events(name, within)
+    }
+
+    fn set_harmless(&self, ships: std::collections::HashSet<String>) {
+        self.inner.set_harmless(ships);
+    }
+
+    fn is_in_front(&self) -> Option<bool> {
+        self.inner.is_in_front()
+    }
+
+    fn holds_lease(&self) -> bool {
+        self.inner.holds_lease()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn coordinator_check_in_aborts_stalled_delegated_travel_inside_beside_and_flies_to_shade() {
+    let (dir, mut config) = in_folder("check_in_delegated_travel_stuck");
+    let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+    let log_path = dir.join("ship.ndjson");
+    let here = [100_000.0, 0.0, 0.0];
+    let shade = [100_000.0, 2_000.0, 0.0];
+    let far_dest = [100_000.0, 200_000.0, 0.0];
+
+    let mut inner = LeapGame::new(here, shade, 40.0);
+    inner.sun_k = 420.0;
+    let mut sun = gmind_testgame::Sunlight::of(420.0, here, 320.0);
+    sun.shades = vec![(shade, 700.0)];
+    let mut atlas = ghost_world::Atlas::default();
+    let sys = atlas.system_mut(inner.system_id());
+    sys.record_stars(&[[0.0; 3]], 1_000);
+    sys.frostline_m = Some(sun.frostline_m);
+    sys.record_verified_shade(ghost_world::AtlasShade {
+        point: shade,
+        occluder_ball_id: "rock-shade".into(),
+        occluder_type_name: "Asteroid".into(),
+        external_k: 2.7,
+        verified_ms: 1_700_000_000_000,
+        notes: "test shade".into(),
+    });
+    let atlas_path = dir.join("atlas.json");
+    atlas.save(&atlas_path).unwrap();
+    config.atlas_path = Some(atlas_path);
+    inner.sunlight = Some(sun);
+    let signals = Arc::clone(&inner.signals);
+
+    let log_sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+    let mut client = crate::telemetry::LoggingClient::new(
+        StalledTravelClient {
+            inner,
+            stalled_dest: far_dest,
+            stalled_flight: false,
+            slow_capacitor: None,
+        },
+        Some(log_sink.clone()),
+    );
+
+    let responder = Arc::new(RecordingCheckInResponder::new(Ok(Some(
+        crate::script_ipc::CheckInReply::CarryOn,
+    ))));
+    let reports_ref = Arc::clone(&responder.reports);
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+    let daemon = async {
+        let mut options = RunOptions::by(LocalOverlay::default());
+        options.log = Some(log_sink.clone());
+        options.atlas = Some(atlas);
+        options.check_in = Some(responder);
+        let stack = StackWatch::new(config.stack_file.clone());
+        let mut session = Session::begin(
+            &mut client,
+            Some(&config),
+            stack,
+            &options,
+            0,
+            signals,
+            LeaseHeartbeat::new(),
+        )
+        .await;
+        tokio::select! {
+            _ = session.run() => {}
+            _ = stop_rx => {}
+        }
+        session.state.save().unwrap();
+        session.state
+    };
+
+    let client_side = async {
+        let fly = ScriptRequest::Fly {
+            script_id: "remote:npub1coord:delegated-travel".into(),
+            claim_seq: None,
+            order_id: "remote:npub1coord:delegated-travel#1".into(),
+            steps: crate::step::parse_mission_str(&format!(
+                r#"[{{"do": "travel", "point": [{}, {}, {}], "leap": false}}]"#,
+                far_dest[0], far_dest[1], far_dest[2]
+            ))
+            .unwrap(),
+            requires: Default::default(),
+            when_attacked: None,
+            max_death_chance: None,
+            avoid_zones: Vec::new(),
+            override_escape: false,
+            fuel_reserve_kg: None,
+            return_casts: None,
+            max_shell_injuries: None,
+            on_stranger: None,
+            on_escape: None,
+            check_in_every_s: Some(15.0),
+            stuck_after_check_ins: Some(3),
+            allow_rights: routine_rights(),
+            mode: ClaimMode::Normal,
+        };
+        let resp = ipc
+            .round_trip("ci-beside-fly", fly, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert!(matches!(resp, ScriptResponse::Accepted { .. }), "{resp:?}");
+
+        // Send a Progress update while the delegated Travel step is executing inside beside.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let prog = ScriptRequest::Progress {
+            script_id: "remote:npub1coord:delegated-travel".into(),
+            claim_seq: None,
+            counts: std::collections::BTreeMap::from([("notes".to_owned(), 1.0)]),
+        };
+        let presp = ipc
+            .round_trip("ci-beside-prog", prog, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(matches!(presp, ScriptResponse::ProgressOk { .. }), "{presp:?}");
+
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut poll_seq = 0u64;
+        let outcome = loop {
+            poll_seq += 1;
+            let poll = ScriptRequest::Poll {
+                script_id: "remote:npub1coord:delegated-travel".into(),
+                claim_seq: None,
+                order_id: "remote:npub1coord:delegated-travel#1".into(),
+            };
+            match ipc
+                .round_trip(&format!("ci-beside-poll-{poll_seq}"), poll, Duration::from_secs(5))
+                .await
+                .unwrap()
+            {
+                ScriptResponse::Outcome { outcome, .. } => break outcome,
+                ScriptResponse::Pending { .. } => {
+                    if Instant::now() >= deadline {
+                        let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
+                        let reps = reports_ref.lock().unwrap().clone();
+                        panic!(
+                            "timed out waiting for delegated travel stuck outcome; reports={reps:?}\nlog={log_text}"
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+                other => panic!("unexpected poll response: {other:?}"),
+            }
+        };
+        // Allow virtual time for shade recovery flight after stuck cancellation.
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        let _ = stop_tx.send(());
+        outcome
+    };
+
+    let (_state, outcome) = tokio::join!(daemon, client_side);
+    assert!(!outcome.done, "{outcome:?}");
+    assert_eq!(outcome.reason, "stuck", "{outcome:?}");
+    assert!(outcome.text.contains("3 check-ins"), "{outcome:?}");
+
+    let sent_reports = reports_ref.lock().unwrap().clone();
+    assert_eq!(
+        sent_reports.len(),
+        2,
+        "expected 2 non-stuck check-ins (flat=1 at 15s, flat=2 at 30s) inside beside before stuck at 45s: {sent_reports:?}"
+    );
+    assert!(
+        sent_reports.iter().all(|r| {
+            r.remaining_unit.as_deref() == Some("m_left")
+                && r.remaining.unwrap_or(0.0) > 190_000.0
+                && r.check_in_every_s == 15.0
+                && r.stuck_after_check_ins == 3
+        }),
+        "{sent_reports:?}"
+    );
+
+    log_sink.flush();
+    let raw = std::fs::read_to_string(&log_path).unwrap();
+    let final_pos = client.inner().inner.position;
+    assert!(
+        client
+            .inner()
+            .inner
+            .sunlight
+            .as_ref()
+            .is_some_and(|s| s.shaded(final_pos))
+            || norm(sub(final_pos, shade)) < 800.0,
+        "ship must move into shade after delegated travel stuck abort: pos={final_pos:?}\nlog={raw}"
+    );
+    let failed_msgs: Vec<Value> = raw
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|r| r["kind"] == "decision" && r["name"] == "goal_failed")
+        .collect();
+    assert_eq!(failed_msgs.len(), 1, "must emit exactly one goal_failed: {failed_msgs:?}");
+    assert_eq!(failed_msgs[0]["payload"]["reason"], json!("stuck"));
+    assert_eq!(failed_msgs[0]["payload"]["stuck"], json!(true));
+    let _ = std::fs::remove_dir_all(&dir);
 }

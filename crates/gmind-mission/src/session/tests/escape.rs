@@ -2844,6 +2844,8 @@ async fn orphaned_cast_on_reconnect_is_aborted_and_holds_steps_until_gone() {
         max_shell_injuries: None,
         on_stranger: None,
         on_escape: None,
+        check_in_every_s: None,
+        stuck_after_check_ins: None,
         allow_attack_player: false,
         cancelling: false,
         was_home: false,

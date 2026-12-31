@@ -427,7 +427,7 @@ impl LogSink {
                     *position = (crate::resolve::parse_vec3(&result["position"]), result["solar_system_id"].as_u64());
                 }
             }
-            self.activity_poll(at, name, result);
+            self.activity_poll_with_args(at, name, args, result);
         }
         // Skip copying large game replies when the worker is saturated.
         if self.tx.capacity() <= CRITICAL_RESERVE {

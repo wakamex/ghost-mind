@@ -80,6 +80,13 @@ pub(crate) struct MachineWork<'a> {
     pub step_mismatch: &'a mut crate::session::StepMismatchTracker,
     /// Latest cached `list_modules` snapshot for diagnosing thruster/beam mismatches.
     pub cached_modules: Option<&'a Value>,
+    /// Latest cached `list_cargo` snapshot for Timer 1 harvest progress measurement.
+    pub cached_cargo: Option<&'a Value>,
+    /// Latest cached `list_industry` snapshot for Timer 1 craft wait measurement.
+    pub cached_industry: Option<&'a Value>,
+    /// Shared Timer 1 coordinator check-in runtime so check-ins and stuck detection run during
+    /// delegated steps as well as main loop ticks.
+    pub check_in: &'a mut crate::check_in::CheckInRuntime,
 }
 
 /// Validates and enqueues a `ScriptRequest::Fly` order (whose `requires` are already satisfied or
@@ -108,6 +115,8 @@ pub(crate) fn accept_script_fly_state(
     max_shell_injuries: Option<f64>,
     on_stranger: Option<crate::policy_fn::PolicyFn>,
     on_escape: Option<crate::policy_fn::PolicyFn>,
+    check_in_every_s: Option<f64>,
+    stuck_after_check_ins: Option<u32>,
     allow_rights: Vec<crate::step::Right>,
     mode: crate::script_ipc::ClaimMode,
 ) -> (crate::script_ipc::ScriptResponse, bool) {
@@ -192,6 +201,13 @@ pub(crate) fn accept_script_fly_state(
             format!("invalid max_shell_injuries: expected finite >= 0.0, got {inj}"),
             0,
         );
+        record_outcome_tracked(&mut state.order_outcomes, &mut state.pruned_order_ids, outcome.clone());
+        return (ScriptResponse::Outcome { outcome, claim_seq }, true);
+    }
+    if let Err(err) =
+        crate::script_ipc::validate_check_in_settings(check_in_every_s, stuck_after_check_ins)
+    {
+        let outcome = OrderOutcome::refused(&order_id, "invalid_step", format!("{err:#}"), 0);
         record_outcome_tracked(&mut state.order_outcomes, &mut state.pruned_order_ids, outcome.clone());
         return (ScriptResponse::Outcome { outcome, claim_seq }, true);
     }
@@ -408,6 +424,8 @@ pub(crate) fn accept_script_fly_state(
     goal.max_shell_injuries = max_shell_injuries;
     goal.on_stranger = on_stranger;
     goal.on_escape = on_escape;
+    goal.check_in_every_s = check_in_every_s;
+    goal.stuck_after_check_ins = stuck_after_check_ins;
     goal.allow_attack_player = allow_rights.contains(&crate::step::Right::AttackPlayer);
     if options.log.is_some() {
         goal.execution_id = Some(crate::telemetry::unique_id());
@@ -448,6 +466,7 @@ pub(crate) fn service_beside_script_ipc(
     see_ship: Option<&Value>,
     under_way: Option<&mut Option<UnderWay>>,
     options: Option<&RunOptions>,
+    mut check_in: Option<&mut crate::check_in::CheckInRuntime>,
 ) -> bool {
     use crate::script_ipc::{OrderOutcome, ScriptRequest, ScriptResponse};
     let envelopes = ipc.drain_beside_requests();
@@ -471,13 +490,16 @@ pub(crate) fn service_beside_script_ipc(
                     text: "ship snapshot not yet available".to_owned(),
                 },
             },
-            ScriptRequest::Heartbeat { script_id, claim_seq, .. } => {
+            ScriptRequest::Heartbeat { script_id, claim_seq, sleep } => {
                 if let Some(claim) = state.script_claim.as_mut()
                     && claim.script_id == script_id
                     && claim_seq.is_none_or(|s| s == claim.claim_seq)
                 {
                     claim.last_seen_ms = current_ms;
                     dirty = true;
+                    if let Some(ci) = check_in.as_deref_mut() {
+                        ci.record_script_sleep(&script_id, sleep, eff_opts.log.as_ref());
+                    }
                     ScriptResponse::HeartbeatOk { claim_seq: Some(claim.claim_seq) }
                 } else if state.evicted_scripts.contains(&script_id) {
                     ScriptResponse::Evicted {
@@ -514,6 +536,9 @@ pub(crate) fn service_beside_script_ipc(
                             continue;
                         }
                     }
+                    if let Some(ci) = check_in.as_deref_mut() {
+                        ci.record_script_progress(&script_id, &counts);
+                    }
                     if let Some(log) = &eff_opts.log {
                         log.write(
                             "operation",
@@ -533,6 +558,9 @@ pub(crate) fn service_beside_script_ipc(
                 text: format!("stuck({reason}) deferred to main daemon tick"),
             },
             ScriptRequest::Release { script_id, claim_seq } => {
+                if let Some(ci) = check_in.as_deref_mut() {
+                    ci.clear_script(&script_id, eff_opts.log.as_ref());
+                }
                 if let Some(claim) = &state.script_claim
                     && claim.script_id == script_id
                     && claim_seq.is_none_or(|seq| seq == claim.claim_seq)
@@ -557,9 +585,14 @@ pub(crate) fn service_beside_script_ipc(
                 max_shell_injuries,
                 on_stranger,
                 on_escape,
+                check_in_every_s,
+                stuck_after_check_ins,
                 allow_rights,
                 mode,
             } => {
+                if let Some(ci) = check_in.as_deref_mut() {
+                    ci.clear_script_sleep(&script_id, eff_opts.log.as_ref());
+                }
                 let (resp, changed) = accept_script_fly_state(
                     state,
                     eff_opts,
@@ -580,6 +613,8 @@ pub(crate) fn service_beside_script_ipc(
                     max_shell_injuries,
                     on_stranger.map(|b| *b),
                     on_escape.map(|b| *b),
+                    check_in_every_s,
+                    stuck_after_check_ins,
                     allow_rights,
                     mode,
                 );
@@ -693,6 +728,9 @@ pub(crate) fn service_beside_script_ipc(
                 }
             }
             ScriptRequest::EvictPrefix { prefix, reason, text } => {
+                if let Some(ci) = check_in.as_deref_mut() {
+                    ci.clear_script_prefix(&prefix, eff_opts.log.as_ref());
+                }
                 if state
                     .script_claim
                     .as_ref()
@@ -961,7 +999,7 @@ impl MachineWork<'_> {
     pub async fn beside<T>(self, step: impl Future<Output = T>, other: Option<&impl GhostClient>) -> Flown<T> {
         let Self {
             operations, state, failures, slots, stack, status, mut outcome, flying, flying_is_script, world, wants_fuel, daemon, recipes, refusals,
-            options, signals, stacks, script_ipc, see_ship, step_mismatch, cached_modules,
+            options, signals, stacks, script_ipc, see_ship, step_mismatch, cached_modules, cached_cargo, cached_industry, check_in,
         } = self;
         let mut step = pin!(step);
         // The step looks out for other ships itself, and a job goes on wherever the ship goes.
@@ -1083,9 +1121,11 @@ impl MachineWork<'_> {
                             see_ship.as_ref(),
                             Some(&mut under_way),
                             Some(options),
+                            Some(&mut *check_in),
                         );
                     }
                     operations.sync(&mut state.goals, options.log.as_ref(), false);
+                    let live_fw = options.log.as_ref().map(|log| log.flight_watch());
                     if let Some(log) = &options.log {
                         let now = now_ms();
                         operations.sample_beside(
@@ -1095,12 +1135,13 @@ impl MachineWork<'_> {
                             options.limits.sunlit_k,
                             now,
                         );
-                        if let Some(goal) = state.goals.iter().find(|g| g.id == flying) {
-                            let fw = log.flight_watch();
+                        if let Some(goal) = state.goals.iter().find(|g| g.id == flying)
+                            && let Some(fw) = live_fw.as_ref()
+                        {
                             let last_err = failures.get(flying).map(|f| f.error.as_str());
                             if let Some(payload) = step_mismatch.observe_beside(
                                 goal,
-                                &fw,
+                                fw,
                                 now,
                                 options.limits.sunlit_k,
                                 operations.is_waiting(flying),
@@ -1113,6 +1154,32 @@ impl MachineWork<'_> {
                                 options.log_decision("step_mismatch", payload);
                             }
                         }
+                    }
+                    // Timer 1: tick coordinator check-ins and stuck detection during delegated steps.
+                    check_in.reap_in_flight(options).await;
+                    check_in.evaluate_and_dispatch(
+                        &state.goals,
+                        &world,
+                        false,
+                        cached_cargo,
+                        cached_industry,
+                        live_fw.as_ref(),
+                        options,
+                    );
+                    let now_clock = check_in.clock_ms();
+                    let in_leap_or_cast = signals.needs_answers()
+                        || world.ws.cast_plotted
+                        || live_fw.as_ref().is_some_and(|w| {
+                            w.leap_active
+                                || w.cast_plotted
+                                || w.cast_under_way
+                                || w.cast_busy_until_ms > now_clock
+                        });
+                    if !in_leap_or_cast && check_in.has_pending_stuck(flying) {
+                        if under_way.as_ref().is_some_and(|u| u.order.win.goal_id == flying) {
+                            under_way = None;
+                        }
+                        break None;
                     }
                     if !changes.is_empty() {
                         look_at = Instant::now();

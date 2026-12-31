@@ -1055,7 +1055,16 @@ pub async fn watch_shields_file(config: &Path, roster: &Path, to: &[String], fil
 /// Validates a remote [`ScriptRequest`] before sending or before handing it to the local daemon.
 pub fn validate_remote_script_request(req: &ScriptRequest) -> Result<()> {
     match req {
-        ScriptRequest::Fly { steps, .. } => {
+        ScriptRequest::Fly {
+            steps,
+            check_in_every_s,
+            stuck_after_check_ins,
+            ..
+        } => {
+            gmind_mission::script_ipc::validate_check_in_settings(
+                *check_in_every_s,
+                *stuck_after_check_ins,
+            )?;
             lint_steps(steps.clone(), LintOptions { strict: true }).refuse_errors()?;
             Ok(())
         }
@@ -1292,6 +1301,8 @@ impl ScriptTransport for CommsScriptTransport {
                 max_shell_injuries: opts.max_shell_injuries,
                 on_stranger: opts.on_stranger.clone().map(Box::new),
                 on_escape: opts.on_escape.clone().map(Box::new),
+                check_in_every_s: opts.check_in_every_s,
+                stuck_after_check_ins: opts.stuck_after_check_ins,
                 allow_rights: self.allow_rights.clone(),
                 mode: self.mode,
             };
@@ -2155,6 +2166,8 @@ mod tests {
             max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
+            check_in_every_s: None,
+            stuck_after_check_ins: None,
             // Even if caller claims AttackPlayer, owner Cockpit refuses because [[shares]] lacks it.
             allow_rights: vec![Right::AttackPlayer],
             mode: ClaimMode::Normal,
@@ -2182,6 +2195,8 @@ mod tests {
             max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
+            check_in_every_s: None,
+            stuck_after_check_ins: None,
             allow_rights: Vec::new(),
             mode: ClaimMode::Normal,
         };
@@ -2307,6 +2322,8 @@ mod tests {
             max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
+            check_in_every_s: None,
+            stuck_after_check_ins: None,
             allow_rights: Vec::new(),
             mode: ClaimMode::Normal,
         };

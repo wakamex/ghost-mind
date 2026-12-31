@@ -6,6 +6,7 @@ use crate::gun_power::GunPower;
 use crate::overlay::{AvoidZone, LocalOverlay, avoided};
 use crate::resolve::parse_vec3;
 use crate::safety::{SafetyLimits, SafetySnapshot};
+use crate::script_ipc::{CheckInReply, CheckInReport};
 use crate::stack_file::StackManifestCache;
 use crate::step::{MissionStep, ModuleTarget, Step};
 use crate::telemetry::LogSink;
@@ -672,6 +673,15 @@ pub const LAID_CAST_BESIDE_M: f64 = 500.0;
 pub const LAID_CAST_FORMS_S: f64 = 7.2;
 pub const LONGEST_LOOK_M: f64 = 50_000.0;
 
+/// Coordinator check-in channel used during coordinator missions. Returning `Ok(None)` or `Err(_)`
+/// means no answer arrived and the mission continues undisturbed.
+pub trait CheckInResponder: Send + Sync + fmt::Debug {
+    fn check_in<'a>(
+        &'a self,
+        report: CheckInReport,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Option<CheckInReply>>> + Send + 'a>>;
+}
+
 /// Options controlling mission execution.
 #[derive(Debug, Clone)]
 pub struct RunOptions {
@@ -729,6 +739,8 @@ pub struct RunOptions {
     pub signals: Option<Arc<EventSignals>>,
     /// Messages with the peers on the roster of gmind comms, for a step that agrees on something with another ship.
     pub messenger: Option<Arc<dyn crate::spar::Messenger>>,
+    /// Optional coordinator check-in responder called periodically during coordinator missions.
+    pub check_in: Option<Arc<dyn CheckInResponder>>,
     /// What the task that keeps the writer lease tells of it: that it was claimed anew, or is lost.
     pub heartbeat: Arc<LeaseHeartbeat>,
     /// Optional external timed collision/octree detour hook (`--detour-hook CMD`).
@@ -861,6 +873,7 @@ impl Default for RunOptions {
             control_file: None,
             signals: None,
             messenger: None,
+            check_in: None,
             heartbeat: Arc::default(),
             detour_hook: None,
             stack_file: None,

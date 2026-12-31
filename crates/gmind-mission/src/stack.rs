@@ -145,6 +145,10 @@ pub struct StackedMissionSummary {
     pub on_stranger: Option<crate::policy_fn::PolicyFn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_escape: Option<crate::policy_fn::PolicyFn>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_in_every_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stuck_after_check_ins: Option<u32>,
     pub step_count: usize,
 }
 
@@ -514,6 +518,8 @@ pub(crate) fn merge_mission_stack(
             max_shell_injuries: sm.mission.max_shell_injuries,
             on_stranger: sm.mission.on_stranger.clone(),
             on_escape: sm.mission.on_escape.clone(),
+            check_in_every_s: sm.mission.check_in_every_s,
+            stuck_after_check_ins: sm.mission.stuck_after_check_ins,
             step_count: sm.mission.steps.len(),
         });
     }

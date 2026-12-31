@@ -645,6 +645,8 @@ fn step_mismatch_tracker_alerts_once_per_parked_episode_and_checks_mining_beam()
         max_shell_injuries: None,
         on_stranger: None,
         on_escape: None,
+        check_in_every_s: None,
+        stuck_after_check_ins: None,
         allow_attack_player: false,
         cancelling: false,
         was_home: false,

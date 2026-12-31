@@ -131,13 +131,27 @@ pub fn is_module_work_step(step: &str) -> bool {
 
 #[derive(Default, Clone)]
 pub struct FlightWatch {
+    pub position: Option<[f64; 3]>,
+    pub solar_system_id: Option<u64>,
     pub speed_mps: Option<f64>,
     pub max_speed_mps: Option<f64>,
     pub external_k: Option<f64>,
+    pub internal_k: Option<f64>,
     pub in_space: bool,
     pub has_ship: Option<bool>,
     pub last_ship_poll_ms: u64,
     pub cast_busy_until_ms: u64,
+    pub cast_plotted: bool,
+    pub cast_under_way: bool,
+    pub cast_phase_left_s: Option<f64>,
+    pub casts_completed: u64,
+    pub leap_active: bool,
+    pub flight_target: Option<[f64; 3]>,
+    pub flight_target_arrival_m: f64,
+    pub flight_target_seq: u64,
+    pub latest_cargo: Option<Arc<Value>>,
+    pub latest_industry: Option<Arc<Value>>,
+    pub mining_active: bool,
     pub module_work_until_ms: u64,
     pub creche_stage: Option<String>,
     pub shield_up: bool,
@@ -145,13 +159,22 @@ pub struct FlightWatch {
     pub docked: bool,
     pub planned_wait_active: bool,
     pub planned_wait_reason: Option<&'static str>,
+    pub planned_wait_started_ms: Option<u64>,
+    pub planned_wait_max_ms: Option<u64>,
+}
+
+struct PlannedWaitEntry {
+    token: u64,
+    reason: &'static str,
+    started_ms: u64,
+    max_ms: Option<u64>,
 }
 
 #[derive(Default)]
 pub struct Health {
     activity: Mutex<Activity>,
     flight: Mutex<FlightWatch>,
-    planned_wait_reasons: Mutex<Vec<(u64, &'static str)>>,
+    planned_wait_reasons: Mutex<Vec<PlannedWaitEntry>>,
     planned_wait_seq: AtomicU64,
     connected: AtomicBool,
     ever_connected: AtomicBool,
@@ -226,6 +249,10 @@ impl LogSink {
     // Long-running executors can own the main loop for minutes. Keep these readings current between ticks.
     #[doc(hidden)]
     pub fn activity_poll(&self, at: u64, name: &str, reply: &Value) {
+        self.activity_poll_with_args(at, name, &Value::Null, reply);
+    }
+
+    pub(super) fn activity_poll_with_args(&self, at: u64, name: &str, args: &Value, reply: &Value) {
         let at_ms = at / 1000;
         match name {
             "get_ship_state" => {
@@ -241,26 +268,109 @@ impl LogSink {
                         .get("ball_id")
                         .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
                 if let Ok(mut w) = self.source.health.flight.try_lock() {
-                    w.speed_mps = reply["speed"].as_f64();
-                    w.max_speed_mps = reply["max_speed"].as_f64();
+                    let pos = crate::resolve::parse_vec3(&reply["position"]);
+                    let sys = reply["solar_system_id"].as_u64();
+                    if let (Some(prev_sys), Some(new_sys)) = (w.solar_system_id, sys)
+                        && prev_sys != new_sys
+                    {
+                        w.casts_completed = w.casts_completed.saturating_add(1);
+                        w.flight_target = None;
+                        w.cast_plotted = false;
+                        w.cast_under_way = false;
+                    }
+                    if pos.is_some() {
+                        w.position = pos;
+                    }
+                    if sys.is_some() {
+                        w.solar_system_id = sys;
+                    }
+                    let speed = reply["speed"].as_f64();
+                    let max_speed = reply["max_speed"].as_f64();
+                    w.speed_mps = speed;
+                    w.max_speed_mps = max_speed;
+                    w.leap_active = reply["leap_active"].as_bool() == Some(true)
+                        || reply["leaping"].as_bool() == Some(true)
+                        || matches!(
+                            (speed, max_speed),
+                            (Some(s), Some(ms)) if ms > 1.0 && s > ms * 1.5
+                        );
                     w.in_space = reply["in_space"].as_bool().unwrap_or(true);
                     w.has_ship = Some(has_ship);
                     w.last_ship_poll_ms = at_ms;
                 }
             }
+            "fly_to" => {
+                if let (Some(x), Some(y), Some(z)) = (
+                    args["x"].as_f64(),
+                    args["y"].as_f64(),
+                    args["z"].as_f64(),
+                ) && x.is_finite()
+                    && y.is_finite()
+                    && z.is_finite()
+                    && let Ok(mut w) = self.source.health.flight.try_lock()
+                {
+                    let next = [x, y, z];
+                    let arrival_m = args["distance"]
+                        .as_f64()
+                        .filter(|d| d.is_finite() && *d >= 0.0)
+                        .unwrap_or(100.0)
+                        .max(100.0);
+                    let advance_seq = match w.flight_target {
+                        None => true,
+                        Some(prev) => {
+                            let shift = ghost_world::shapes::norm(ghost_world::shapes::sub(prev, next));
+                            shift > 500.0
+                                && w.position.is_some_and(|p| {
+                                    ghost_world::shapes::norm(ghost_world::shapes::sub(p, prev))
+                                        <= w.flight_target_arrival_m + 1_000.0
+                                })
+                        }
+                    };
+                    if advance_seq {
+                        w.flight_target_seq = w.flight_target_seq.saturating_add(1);
+                    }
+                    w.flight_target = Some(next);
+                    w.flight_target_arrival_m = arrival_m;
+                }
+            }
+            "stop" | "dock" => {
+                if let Ok(mut w) = self.source.health.flight.try_lock() {
+                    w.flight_target = None;
+                    w.leap_active = false;
+                }
+            }
             "get_cast_status" => {
-                let busy = ghost_world::cast::parse_cast_status(reply)
-                    .is_some_and(|c| c.under_way() || c.phase_left_s.is_some_and(|s| s > 0.0))
+                let parsed = ghost_world::cast::parse_cast_status(reply);
+                let under_way = parsed.as_ref().is_some_and(|c| c.under_way())
                     || reply["charging"].as_bool() == Some(true)
-                    || reply["plotted"].as_bool() == Some(true)
                     || reply["in_transit"].as_bool() == Some(true);
-                if busy && let Ok(mut w) = self.source.health.flight.try_lock() {
-                    w.cast_busy_until_ms = w.cast_busy_until_ms.max(at_ms.saturating_add(25_000));
+                let plotted = parsed.as_ref().is_some_and(|c| c.plotted)
+                    || reply["plotted"].as_bool() == Some(true);
+                let phase_left_s = parsed
+                    .as_ref()
+                    .and_then(|c| c.phase_left_s)
+                    .filter(|s| s.is_finite() && *s > 0.0);
+                let busy = under_way || plotted || phase_left_s.is_some();
+                if let Ok(mut w) = self.source.health.flight.try_lock() {
+                    w.cast_plotted = plotted;
+                    w.cast_under_way = under_way;
+                    w.cast_phase_left_s = phase_left_s;
+                    if busy {
+                        let extra_ms = phase_left_s
+                            .map(|s| ((s.clamp(5.0, 300.0) + 15.0) * 1_000.0) as u64)
+                            .unwrap_or(25_000);
+                        w.cast_busy_until_ms = w.cast_busy_until_ms.max(at_ms.saturating_add(extra_ms));
+                    }
                 }
             }
             "cast_plot" | "cast_commit" | "deploy_cast" | "jump" => {
                 if let Ok(mut w) = self.source.health.flight.try_lock() {
                     w.cast_busy_until_ms = w.cast_busy_until_ms.max(at_ms.saturating_add(30_000));
+                    if name == "cast_plot" {
+                        w.cast_plotted = true;
+                    } else {
+                        w.cast_under_way = true;
+                    }
                 }
             }
             "install_module"
@@ -287,17 +397,34 @@ impl LogSink {
                 }
             }
             "get_temperature" => {
-                if let Some(ext_k) = reply["external"]
+                let ext_k = reply["external"]
                     .as_f64()
-                    .or_else(|| reply["external_k"].as_f64())
+                    .or_else(|| reply["external_k"].as_f64());
+                let int_k = reply["internal"]
+                    .as_f64()
+                    .or_else(|| reply["internal_k"].as_f64());
+                if (ext_k.is_some() || int_k.is_some())
                     && let Ok(mut w) = self.source.health.flight.try_lock()
                 {
-                    w.external_k = Some(ext_k);
+                    if let Some(v) = ext_k {
+                        w.external_k = Some(v);
+                    }
+                    if let Some(v) = int_k {
+                        w.internal_k = Some(v);
+                    }
                 }
             }
             "get_beam_state" => {
                 if let Some(firing) = reply["firing"].as_bool() {
                     self.activity(|a| a.mining = firing);
+                    if let Ok(mut w) = self.source.health.flight.try_lock() {
+                        w.mining_active = firing;
+                    }
+                }
+            }
+            "list_cargo" => {
+                if let Ok(mut w) = self.source.health.flight.try_lock() {
+                    w.latest_cargo = Some(Arc::new(reply.clone()));
                 }
             }
             "list_abilities" => {
@@ -312,6 +439,9 @@ impl LogSink {
             "list_industry" => {
                 let machines = crate::industry_types::parse_industry_slots(reply);
                 self.activity(|a| a.machines(&machines));
+                if let Ok(mut w) = self.source.health.flight.try_lock() {
+                    w.latest_industry = Some(Arc::new(reply.clone()));
+                }
             }
             _ => {}
         }
@@ -341,6 +471,13 @@ impl LogSink {
                     } else {
                         30_000
                     };
+                    if matches!(name, "cast_completed" | "gate_jump" | "cast_arrived" | "jumped") {
+                        w.casts_completed = w.casts_completed.saturating_add(1);
+                        w.cast_plotted = false;
+                        w.cast_under_way = false;
+                        w.cast_phase_left_s = None;
+                        w.flight_target = None;
+                    }
                     w.cast_busy_until_ms = w.cast_busy_until_ms.max(at_ms.saturating_add(window_ms));
                 }
             }
@@ -357,8 +494,9 @@ impl LogSink {
 
     pub fn planned_wait_for(&self, reason: &'static str) -> PlannedWaitGuard {
         let token = self.source.health.planned_wait_seq.fetch_add(1, Ordering::AcqRel);
+        let started_ms = crate::daemon_core::now_ms();
         if let Ok(mut stack) = self.source.health.planned_wait_reasons.lock() {
-            stack.push((token, reason));
+            stack.push(PlannedWaitEntry { token, reason, started_ms, max_ms: None });
         }
         PlannedWaitGuard { log: self.clone(), token, wait_id: None, reason }
     }
@@ -372,8 +510,9 @@ impl LogSink {
         max_ms: Option<u64>,
     ) -> PlannedWaitGuard {
         let token = self.source.health.planned_wait_seq.fetch_add(1, Ordering::AcqRel);
+        let started_ms = crate::daemon_core::now_ms();
         if let Ok(mut stack) = self.source.health.planned_wait_reasons.lock() {
-            stack.push((token, reason));
+            stack.push(PlannedWaitEntry { token, reason, started_ms, max_ms });
         }
         let wait_id = unique_id();
         let mut payload = json!({
@@ -393,7 +532,11 @@ impl LogSink {
         let mut w = self.source.health.flight.lock().map(|w| w.clone()).unwrap_or_default();
         if let Ok(stack) = self.source.health.planned_wait_reasons.lock() {
             w.planned_wait_active = !stack.is_empty();
-            w.planned_wait_reason = stack.last().map(|(_, r)| *r);
+            if let Some(entry) = stack.last() {
+                w.planned_wait_reason = Some(entry.reason);
+                w.planned_wait_started_ms = Some(entry.started_ms);
+                w.planned_wait_max_ms = entry.max_ms;
+            }
         }
         w
     }
@@ -665,7 +808,7 @@ pub struct PlannedWaitGuard {
 impl Drop for PlannedWaitGuard {
     fn drop(&mut self) {
         if let Ok(mut stack) = self.log.source.health.planned_wait_reasons.lock()
-            && let Some(pos) = stack.iter().rposition(|(t, _)| *t == self.token)
+            && let Some(pos) = stack.iter().rposition(|e| e.token == self.token)
         {
             stack.remove(pos);
         }

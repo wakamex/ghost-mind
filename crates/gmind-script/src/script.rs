@@ -61,6 +61,8 @@ pub struct FlyOptions {
     pub max_shell_injuries: Option<f64>,
     pub on_stranger: Option<PolicyFn>,
     pub on_escape: Option<PolicyFn>,
+    pub check_in_every_s: Option<f64>,
+    pub stuck_after_check_ins: Option<u32>,
 }
 
 /// Result of a heartbeat sent by a sleeping or active script.
@@ -171,6 +173,8 @@ impl ScriptTransport for LocalDaemonTransport {
                 max_shell_injuries: opts.max_shell_injuries,
                 on_stranger: opts.on_stranger.clone().map(Box::new),
                 on_escape: opts.on_escape.clone().map(Box::new),
+                check_in_every_s: opts.check_in_every_s,
+                stuck_after_check_ins: opts.stuck_after_check_ins,
                 allow_rights: self.allow_rights.clone(),
                 mode: self.mode,
             };
@@ -1377,11 +1381,27 @@ fn parse_fly_payload(
                 opts.on_escape = resolve_policy_option("on_escape", value, script_source, script_args)
                     .map_err(|msg| ("invalid_step", msg))?;
             }
+            "check_in_every_s" => {
+                let secs: Option<f64> = serde_json::from_value(value.clone())
+                    .map_err(|e| ("invalid_step", format!("invalid check_in_every_s: {e}")))?;
+                if let Err(err) = gmind_spec::script_ipc::validate_check_in_settings(secs, None) {
+                    return Err(("invalid_step", format!("{err:#}")));
+                }
+                opts.check_in_every_s = secs;
+            }
+            "stuck_after_check_ins" => {
+                let count: Option<u32> = serde_json::from_value(value.clone())
+                    .map_err(|e| ("invalid_step", format!("invalid stuck_after_check_ins: {e}")))?;
+                if let Err(err) = gmind_spec::script_ipc::validate_check_in_settings(None, count) {
+                    return Err(("invalid_step", format!("{err:#}")));
+                }
+                opts.stuck_after_check_ins = count;
+            }
             other => {
                 return Err((
                     "invalid_step",
                     format!(
-                        "unknown fly() option `{other}`; valid options: requires, when_attacked, max_death_chance, avoid_zones, override_escape, fuel_reserve_kg, return_casts, max_shell_injuries, on_stranger, on_escape"
+                        "unknown fly() option `{other}`; valid options: requires, when_attacked, max_death_chance, avoid_zones, override_escape, fuel_reserve_kg, return_casts, max_shell_injuries, on_stranger, on_escape, check_in_every_s, stuck_after_check_ins"
                     ),
                 ));
             }
@@ -1466,9 +1486,13 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
             max_shell_injuries,
             on_stranger,
             on_escape,
+            check_in_every_s,
+            stuck_after_check_ins,
         ) = match val {
             Value::Array(steps) => (
                 Value::Array(steps),
+                Value::Null,
+                Value::Null,
                 Value::Null,
                 Value::Null,
                 Value::Null,
@@ -1506,6 +1530,8 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
                 let max_shell_injuries = map.remove("max_shell_injuries").unwrap_or(Value::Null);
                 let on_stranger = map.remove("on_stranger").unwrap_or(Value::Null);
                 let on_escape = map.remove("on_escape").unwrap_or(Value::Null);
+                let check_in_every_s = map.remove("check_in_every_s").unwrap_or(Value::Null);
+                let stuck_after_check_ins = map.remove("stuck_after_check_ins").unwrap_or(Value::Null);
                 (
                     steps,
                     requires,
@@ -1518,6 +1544,8 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
                     max_shell_injuries,
                     on_stranger,
                     on_escape,
+                    check_in_every_s,
+                    stuck_after_check_ins,
                 )
             }
             _ => bail!("{} must be a JSON step list or object with `steps`", path.display()),
@@ -1536,6 +1564,8 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
             ("max_shell_injuries", max_shell_injuries),
             ("on_stranger", on_stranger),
             ("on_escape", on_escape),
+            ("check_in_every_s", check_in_every_s),
+            ("stuck_after_check_ins", stuck_after_check_ins),
         ] {
             if !val.is_null() {
                 args.insert(key.to_owned(), val);

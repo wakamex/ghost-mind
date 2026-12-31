@@ -89,6 +89,13 @@ pub struct Mission {
     /// Optional mission-supplied Python function run on the ship to decide escapes.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_policy_fn")]
     pub on_escape: Option<PolicyFn>,
+    /// Optional coordinator check-in interval in seconds (default 120 s = 2 minutes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_in_every_s: Option<f64>,
+    /// Optional number of consecutive check-ins with no progress (outside planned waits)
+    /// before gmind brings the ship to a safe place and ends the mission as stuck (default 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stuck_after_check_ins: Option<u32>,
     #[serde(deserialize_with = "deserialize_steps")]
     #[schemars(with = "Vec<Step>")]
     pub steps: Vec<MissionStep>,
@@ -112,6 +119,8 @@ impl Mission {
             max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
+            check_in_every_s: None,
+            stuck_after_check_ins: None,
             steps,
         }
     }
@@ -250,6 +259,10 @@ pub fn parse_mission_doc_str(input: &str) -> Result<Mission> {
             on_stranger: Option<PolicyFn>,
             #[serde(default, deserialize_with = "deserialize_opt_policy_fn")]
             on_escape: Option<PolicyFn>,
+            #[serde(default)]
+            check_in_every_s: Option<f64>,
+            #[serde(default)]
+            stuck_after_check_ins: Option<u32>,
             steps: Vec<Value>,
         }
 
@@ -276,6 +289,10 @@ pub fn parse_mission_doc_str(input: &str) -> Result<Mission> {
         {
             bail!("mission max_shell_injuries must be finite and >= 0.0, got {inj}");
         }
+        crate::script_ipc::validate_check_in_settings(
+            raw.check_in_every_s,
+            raw.stuck_after_check_ins,
+        )?;
         let steps = parse_mission_values(&raw.steps)?;
         return Ok(Mission {
             format: raw.format,
@@ -292,6 +309,8 @@ pub fn parse_mission_doc_str(input: &str) -> Result<Mission> {
             max_shell_injuries: raw.max_shell_injuries,
             on_stranger: raw.on_stranger,
             on_escape: raw.on_escape,
+            check_in_every_s: raw.check_in_every_s,
+            stuck_after_check_ins: raw.stuck_after_check_ins,
             steps,
         });
     }

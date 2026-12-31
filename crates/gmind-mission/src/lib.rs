@@ -10,6 +10,7 @@ pub use gmind_spec::GIT_SHA;
 pub use gmind_spec::BUILD_TARGET;
 
 pub mod arbiter;
+pub mod check_in;
 pub mod daemon;
 mod dry_run;
 pub use gmind_spec::duel;

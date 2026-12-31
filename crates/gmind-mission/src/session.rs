@@ -1032,9 +1032,8 @@ struct Session<'a, G: GhostClient> {
     /// Cached `see("ship")` payload from the latest observe tick, served during active steps,
     /// escape casts, and respawn/loading waits so read-only `see("ship")` calls never time out.
     last_see_ship: Option<Value>,
-    /// Active script `sleep(seconds, reason=..., until=...)` currently logged via `wait_entered`
-    /// so repeated keepalive heartbeats do not duplicate `wait_entered` and end cleanly with `wait_exited`.
-    active_script_sleep: Option<(String, Option<String>, Option<String>)>,
+    /// Timer 1 check-in runtime state (boxed to keep `Session` stack frames compact in debug builds).
+    check_in: Box<crate::check_in::CheckInRuntime>,
     /// Deferred `goal_failed` for a script's most recent failed order (`script_id -> (goal_id,
     /// reason_code, error_text, payload)`). Held until the script either calls `stuck(...)`
     /// (merging into one message carrying both the order reason code and the script's own reason),
@@ -1727,6 +1726,8 @@ struct Aboard {
     leap: Option<LeapUnderWay>,
     fitted: Fitted,
     machines: HashMap<String, IndustrySlot>,
+    /// Raw latest `list_industry` payload (for job `seconds_left` in planned-wait check-ins).
+    raw_industry: Option<Value>,
     /// Why the last look at the machines was refused.
     machines_refused: Option<String>,
     /// The tick of the last look at the machines.
@@ -2170,7 +2171,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             hold_stuck: HoldStuckTracker::default(),
             step_mismatch: StepMismatchTracker::default(),
             last_see_ship: None,
-            active_script_sleep: None,
+            check_in: Box::new(crate::check_in::CheckInRuntime::new()),
             pending_script_failure: HashMap::new(),
             rejoin_modules_pending: rejoin_after_drop,
             rejoin_shield_pending: rejoin_after_drop,
@@ -2260,7 +2261,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     async fn go_on(&mut self) -> Result<DaemonReport> {
         loop {
-            if let Some(report) = self.step_once().await? {
+            if let Some(report) = Box::pin(self.step_once()).await? {
                 return Ok(report);
             }
         }
@@ -2334,6 +2335,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         self.last_see_ship.as_ref(),
                         None,
                         Some(&self.options),
+                        Some(&mut self.check_in),
                     );
                 }
             }
@@ -2394,6 +2396,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         gmind_spec::run_options::on_heap(|| self.hold_place(&mut tick)).await;
         gmind_spec::run_options::on_heap(|| self.watch_immobile(&tick)).await;
         self.watch_step_mismatch(&tick, is_parking, feral_fighting);
+        Box::pin(self.watch_check_in(&tick, is_parking)).await;
         self.watch_shield(&mut tick);
         self.hold_refused(&mut tick);
         self.log_mode(&tick.world);
@@ -2783,52 +2786,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         false,
                     ));
                 }
-                let mut record_sleep =
-                    |sid: &str, sleep_opt: Option<crate::script_ipc::ScriptSleepInfo>| {
-                        if let Some(info) = sleep_opt {
-                            let key = (sid.to_owned(), info.reason.clone(), info.until.clone());
-                            if self.active_script_sleep.as_ref() != Some(&key) {
-                                if let Some((prev_sid, prev_r, _)) = self.active_script_sleep.take()
-                                    && let Some(log) = &self.options.log
-                                {
-                                    let mut exit = json!({"scope": "script", "script_id": prev_sid});
-                                    if let Some(r) = prev_r {
-                                        exit["reason"] = json!(r);
-                                    }
-                                    log.write("operation", "wait_exited", exit);
-                                }
-                                if let Some(log) = &self.options.log {
-                                    let mut payload = json!({
-                                        "scope": "script",
-                                        "script_id": sid,
-                                        "expected_duration_ms": (info.max_s.max(0.0) * 1000.0).round() as u64,
-                                    });
-                                    if let Some(r) = info.reason.as_deref() {
-                                        payload["reason"] = json!(r);
-                                    }
-                                    if let Some(u) = info.until.as_deref() {
-                                        payload["until"] = json!(u);
-                                    }
-                                    log.write("operation", "wait_entered", payload);
-                                }
-                                self.active_script_sleep = Some(key);
-                            }
-                        } else if let Some((prev_sid, prev_r, _)) =
-                            self.active_script_sleep.take_if(|(s, _, _)| s == sid)
-                            && let Some(log) = &self.options.log
-                        {
-                            let mut exit = json!({"scope": "script", "script_id": prev_sid});
-                            if let Some(r) = prev_r {
-                                exit["reason"] = json!(r);
-                            }
-                            log.write("operation", "wait_exited", exit);
-                        }
-                    };
                 if let Some(claim) = &mut self.state.script_claim {
                     if claim.script_id == script_id {
                         claim.last_seen_ms = current_ms;
                         let seq = claim.claim_seq;
-                        record_sleep(&script_id, sleep);
+                        self.check_in.record_script_sleep(
+                            &script_id,
+                            sleep,
+                            self.options.log.as_ref(),
+                        );
                         return Ok((ScriptResponse::HeartbeatOk { claim_seq: Some(seq) }, true));
                     }
                     if !claim.is_lapsed(current_ms, CLAIM_LAPSE_MS) {
@@ -2846,7 +2812,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 }
                 if let Some(prev_seq) = claim_seq {
                     if prev_seq == self.state.claim_epoch {
-                        record_sleep(&script_id, sleep);
+                        self.check_in.record_script_sleep(
+                            &script_id,
+                            sleep,
+                            self.options.log.as_ref(),
+                        );
                         self.state.script_claim = Some(ScriptClaim {
                             script_id,
                             claim_seq: prev_seq,
@@ -2894,6 +2864,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         ));
                     }
                 }
+                self.check_in.record_script_progress(&script_id, &counts);
                 if let Some(log) = &self.options.log {
                     log.write(
                         "operation",
@@ -2908,16 +2879,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 Ok((ScriptResponse::ProgressOk { claim_seq: resp_seq }, changed))
             }
             ScriptRequest::Release { script_id, claim_seq } => {
-                if let Some((prev_sid, prev_r, _)) =
-                    self.active_script_sleep.take_if(|(sid, _, _)| sid == &script_id)
-                    && let Some(log) = &self.options.log
-                {
-                    let mut exit = json!({"scope": "script", "script_id": prev_sid});
-                    if let Some(r) = prev_r {
-                        exit["reason"] = json!(r);
-                    }
-                    log.write("operation", "wait_exited", exit);
-                }
+                self.check_in.clear_script(&script_id, self.options.log.as_ref());
                 if let Some((goal_id, _, _, payload)) = self.pending_script_failure.remove(&script_id) {
                     self.status.last_event = Some(format!("goal_failed: {goal_id}"));
                     self.options.log_decision("goal_failed", payload.clone());
@@ -3005,6 +2967,130 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
     }
 
+    /// Brings the ship to a safe place when ending a stuck mission (seeking shade or escaping
+    /// sunlight when unshaded in space, raising shield at rest when lowered, or stopping motion).
+    async fn get_ship_safe(
+        &mut self,
+        world: &ArbiterWorld,
+        cause: &str,
+        lowered_shield: bool,
+    ) -> &'static str {
+        let shaded = world.snap.is_shaded(self.options.limits.sunlit_k);
+        let shield_down = self
+            .polls
+            .cached_abilities()
+            .is_some_and(|ab| shield::has_shield(ab) && !shield::is_up(ab));
+        if world.snap.in_space && !world.ws.docked && !shaded {
+            self.seek_shade = Some(cause.to_owned());
+            if world.snap.overheat_at_k > 0.0
+                && world.snap.external_k >= world.snap.overheat_at_k
+            {
+                self.escape.leave_sunlight = true;
+                "escape_sunlight"
+            } else {
+                "seek_shade"
+            }
+        } else if (lowered_shield || self.options.overlay.shield_at_rest) && shield_down {
+            self.set_raise_shield(cause.to_owned());
+            "raise_shield"
+        } else if world.snap.in_space && !world.ws.docked && world.snap.speed >= 0.5 {
+            let _ = self.client.call("stop", json!({})).await;
+            "stop"
+        } else {
+            "already_safe"
+        }
+    }
+
+    /// Ends a coordinator mission flagged as stuck by Timer 1: drops any in-flight step, brings
+    /// the ship to a safe place, records a `"stuck"` `OrderOutcome`, and emits one `goal_failed`
+    /// decision with the concrete reason.
+    async fn end_goal_as_stuck(
+        &mut self,
+        goal_id: &str,
+        stuck_reason: &str,
+        world: &ArbiterWorld,
+    ) {
+        use crate::script_ipc::{OrderOutcome, record_outcome_tracked};
+
+        let Some(pos) = self.state.goals.iter().position(|g| g.id == goal_id) else {
+            self.check_in.tracker.remove(goal_id);
+            return;
+        };
+        let goal = self.state.goals.remove(pos);
+        self.check_in.tracker.remove(&goal.id);
+        self.cancel_removed_under_way();
+        let lowered_shield = goal_lowered_shield(&goal);
+        self.operations.fail(&goal.id, stuck_reason);
+        if let Some(outcome) = &mut self.outcome {
+            outcome.give_up(&goal, stuck_reason);
+        }
+        self.failures.remove(&goal.id);
+        if !goal.background {
+            self.check_orphan_cast = true;
+            self.orphan_cast_from_cancel = true;
+        }
+        if let Some(sid) = goal.script_id.as_deref() {
+            self.pending_script_failure.remove(sid);
+            self.check_in.script_progress_left.remove(sid);
+            if !goal.background {
+                self.state.refresh_script_claim_after_order(sid);
+            }
+        }
+        if let Some(oid) = goal.order_id.as_deref() {
+            let outcome = OrderOutcome::failed(oid, stuck_reason, goal.steps_done() as i64);
+            record_outcome_tracked(
+                &mut self.state.order_outcomes,
+                &mut self.state.pruned_order_ids,
+                outcome,
+            );
+        }
+        let safe_action = self.get_ship_safe(world, stuck_reason, lowered_shield).await;
+        let payload = json!({
+            "goal_id": goal.id,
+            "order_id": goal.order_id,
+            "script_id": goal.script_id,
+            "reason": "stuck",
+            "error": stuck_reason,
+            "stuck": true,
+            "safe_action": safe_action,
+            "step": goal.steps_done(),
+        });
+        self.status.last_event = Some(format!("goal_failed: {}", goal.id));
+        self.options.log_decision("goal_failed", payload.clone());
+        self.tell_hooks("goal_failed", &payload);
+        self.save();
+    }
+
+    /// Timer 1: periodic coordinator check-ins (default every 2 minutes) and stuck detection
+    /// (default after 3 flat check-ins outside planned waits). Never blocks the flight loop and
+    /// continues undisturbed when the coordinator does not answer.
+    async fn watch_check_in(&mut self, tick: &Tick, is_parking: bool) {
+        // 1. Reap any completed non-blocking check-in reply (no answer or error means carry on).
+        self.check_in.reap_in_flight(&self.options).await;
+
+        // 2. Evaluate due check-ins across active coordinator goals.
+        let live_fw = self.options.log.as_ref().map(|log| log.flight_watch());
+        self.check_in.evaluate_and_dispatch(
+            &self.state.goals,
+            &tick.world,
+            is_parking,
+            self.polls.cached_cargo(),
+            self.ship.raw_industry.as_ref(),
+            live_fw.as_ref(),
+            &self.options,
+        );
+
+        // 3. Drain any queued or deferred stuck terminations once a Leap or plotted cast has finished.
+        let in_leap_or_cast =
+            self.ship.leap.is_some() || self.cast_plotted || tick.world.ws.cast_plotted;
+        if !in_leap_or_cast && !self.check_in.pending_stuck.is_empty() {
+            let pending = std::mem::take(&mut self.check_in.pending_stuck);
+            for (gid, why) in pending {
+                Box::pin(self.end_goal_as_stuck(&gid, &why, &tick.world)).await;
+            }
+        }
+    }
+
     /// Drops an in-flight `under_way` task if its goal was removed from `self.state.goals`
     /// (for example by `--replace`, owner stack takeover, or share revocation).
     fn cancel_removed_under_way(&mut self) {
@@ -3068,12 +3154,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         false,
                     );
                 }
-                if let Some((prev_sid, prev_r, _)) =
-                    self.active_script_sleep.take_if(|(sid, _, _)| sid == &script_id)
+                self.check_in.script_progress_left.remove(&script_id);
+                if let Some(prev) =
+                    self.check_in.active_script_sleep.take_if(|cur| cur.script_id == script_id)
                     && let Some(log) = &self.options.log
                 {
-                    let mut exit = json!({"scope": "script", "script_id": prev_sid});
-                    if let Some(r) = prev_r {
+                    let mut exit = json!({"scope": "script", "script_id": prev.script_id});
+                    if let Some(r) = prev.reason {
                         exit["reason"] = json!(r);
                     }
                     log.write("operation", "wait_exited", exit);
@@ -3120,30 +3207,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     self.state.script_claim = None;
                 }
                 // Get the ship safe when ending a stuck mission.
-                let shaded = world.snap.is_shaded(self.options.limits.sunlit_k);
-                let shield_down = self
-                    .polls
-                    .cached_abilities()
-                    .is_some_and(|ab| shield::has_shield(ab) && !shield::is_up(ab));
-                let safe_action = if world.snap.in_space && !world.ws.docked && !shaded {
-                    self.seek_shade = Some(format!("script stuck ({script_id}): {reason}"));
-                    if world.snap.overheat_at_k > 0.0
-                        && world.snap.external_k >= world.snap.overheat_at_k
-                    {
-                        self.escape.leave_sunlight = true;
-                        "escape_sunlight"
-                    } else {
-                        "seek_shade"
-                    }
-                } else if (lowered_shield || self.options.overlay.shield_at_rest) && shield_down {
-                    self.set_raise_shield(format!("script stuck ({script_id}): {reason}"));
-                    "raise_shield"
-                } else if world.snap.in_space && !world.ws.docked && world.snap.speed >= 0.5 {
-                    let _ = self.client.call("stop", json!({})).await;
-                    "stop"
-                } else {
-                    "already_safe"
-                };
+                let safe_action = self
+                    .get_ship_safe(
+                        world,
+                        &format!("script stuck ({script_id}): {reason}"),
+                        lowered_shield,
+                    )
+                    .await;
                 // Emit exactly one failure message with the script's own reason for the dispatcher.
                 // If an order of this script just failed before stuck() ran, merge its reason code
                 // into this single message instead of emitting two goal_failed notices.
@@ -3195,12 +3265,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     let _ = self.state.evict_script_claim(&reason, &text);
                     changed = true;
                 }
-                if let Some((prev_sid, prev_r, _)) =
-                    self.active_script_sleep.take_if(|(sid, _, _)| sid.starts_with(&prefix))
+                self.check_in.script_progress_left.retain(|sid, _| !sid.starts_with(&prefix));
+                if let Some(prev) =
+                    self.check_in.active_script_sleep.take_if(|cur| cur.script_id.starts_with(&prefix))
                     && let Some(log) = &self.options.log
                 {
-                    let mut exit = json!({"scope": "script", "script_id": prev_sid});
-                    if let Some(r) = prev_r {
+                    let mut exit = json!({"scope": "script", "script_id": prev.script_id});
+                    if let Some(r) = prev.reason {
                         exit["reason"] = json!(r);
                     }
                     log.write("operation", "wait_exited", exit);
@@ -3389,17 +3460,19 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 max_shell_injuries,
                 on_stranger,
                 on_escape,
+                check_in_every_s,
+                stuck_after_check_ins,
                 allow_rights,
                 mode,
             } => {
                 // Starting a new order supersedes any prior failed order of this script.
                 self.pending_script_failure.remove(&script_id);
-                if let Some((prev_sid, prev_r, _)) =
-                    self.active_script_sleep.take_if(|(sid, _, _)| sid == &script_id)
+                if let Some(prev) =
+                    self.check_in.active_script_sleep.take_if(|cur| cur.script_id == script_id)
                     && let Some(log) = &self.options.log
                 {
-                    let mut exit = json!({"scope": "script", "script_id": prev_sid});
-                    if let Some(r) = prev_r {
+                    let mut exit = json!({"scope": "script", "script_id": prev.script_id});
+                    if let Some(r) = prev.reason {
                         exit["reason"] = json!(r);
                     }
                     log.write("operation", "wait_exited", exit);
@@ -3486,6 +3559,18 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         format!("invalid max_shell_injuries: expected finite >= 0.0, got {inj}"),
                         0,
                     );
+                    record_outcome_tracked(
+                        &mut self.state.order_outcomes,
+                        &mut self.state.pruned_order_ids,
+                        outcome.clone(),
+                    );
+                    return (ScriptResponse::Outcome { outcome, claim_seq }, true);
+                }
+                if let Err(err) = crate::script_ipc::validate_check_in_settings(
+                    check_in_every_s,
+                    stuck_after_check_ins,
+                ) {
+                    let outcome = OrderOutcome::refused(&order_id, "invalid_step", format!("{err:#}"), 0);
                     record_outcome_tracked(
                         &mut self.state.order_outcomes,
                         &mut self.state.pruned_order_ids,
@@ -3781,6 +3866,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 goal.max_shell_injuries = max_shell_injuries;
                 goal.on_stranger = on_stranger;
                 goal.on_escape = on_escape;
+                goal.check_in_every_s = check_in_every_s;
+                goal.stuck_after_check_ins = stuck_after_check_ins;
                 goal.allow_attack_player = allow_rights.contains(&crate::step::Right::AttackPlayer);
                 if self.options.log.is_some() {
                     goal.execution_id = Some(crate::telemetry::unique_id());
@@ -6083,6 +6170,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             if let Ok(machines) = machines {
                 self.ship.machines_tick = self.ticks;
                 self.ship.machines = parse_industry_slots(&machines);
+                self.ship.raw_industry = Some(machines);
                 book_jobs_gone(&mut self.state, &self.ship.machines, &self.options);
             }
         }
@@ -10486,6 +10574,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     self.last_see_ship.as_ref(),
                     None,
                     Some(&self.options),
+                    Some(&mut self.check_in),
                 );
             }
         }
@@ -11225,6 +11314,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                     see_ship_snap.as_ref(),
                                     None,
                                     Some(&self.options),
+                                    Some(&mut self.check_in),
                                 );
                             }
                         }
@@ -11261,6 +11351,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
             see_ship: see_ship_snap,
             step_mismatch: &mut self.step_mismatch,
             cached_modules: self.polls.cached_modules(),
+            cached_cargo: self.polls.cached_cargo(),
+            cached_industry: self.ship.raw_industry.as_ref(),
+            check_in: &mut self.check_in,
         };
         let flown = gmind_spec::run_options::on_heap(|| work.beside(step, other.as_ref())).await;
         if !self.state.drop_after_refine.is_empty() {
@@ -11284,6 +11377,18 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 res
             }
             None => {
+                if let Some(stuck_reason) = self.check_in.take_pending_stuck(&win.goal_id) {
+                    self.stop_own_flight().await;
+                    let mut stuck_world = tick.world.clone();
+                    if let Ok(fresh_snap) =
+                        crate::safety::read_safety_snapshot(self.client, &self.options.limits).await
+                    {
+                        stuck_world.snap = fresh_snap;
+                    }
+                    Box::pin(self.end_goal_as_stuck(&win.goal_id, &stuck_reason, &stuck_world))
+                        .await;
+                    return Err(anyhow::anyhow!("{stuck_reason}"));
+                }
                 let is_cancelling = self
                     .state
                     .goals

@@ -21,6 +21,11 @@ use std::time::Duration;
 
 /// How long a script may fall silent with no order under way before its claim lapses (5 minutes).
 pub const CLAIM_LAPSE_MS: u64 = 5 * 60 * 1_000;
+/// Default interval between coordinator mission check-ins (2 minutes).
+pub const DEFAULT_CHECK_IN_EVERY_S: f64 = 120.0;
+/// Default number of consecutive check-ins with no progress (outside planned waits) before
+/// gmind brings the ship to a safe place and ends the mission as stuck.
+pub const DEFAULT_STUCK_AFTER_CHECK_INS: u32 = 3;
 /// Maximum stored terminal outcomes retained in `daemon_state.json` (oldest evicted beyond cap).
 pub const MAX_STORED_OUTCOMES: usize = 2_000;
 /// Maximum pruned `order_id` tombstones retained so polls can distinguish "daemon never had it"
@@ -441,6 +446,63 @@ pub struct ScriptSleepInfo {
     pub max_s: f64,
 }
 
+/// Validates mission-level check-in timer overrides.
+pub fn validate_check_in_settings(
+    check_in_every_s: Option<f64>,
+    stuck_after_check_ins: Option<u32>,
+) -> Result<()> {
+    if let Some(secs) = check_in_every_s
+        && (!secs.is_finite() || secs <= 0.0)
+    {
+        bail!("check_in_every_s must be finite and > 0.0, got {secs}");
+    }
+    if let Some(count) = stuck_after_check_ins
+        && count == 0
+    {
+        bail!("stuck_after_check_ins must be >= 1, got 0");
+    }
+    Ok(())
+}
+
+/// Periodic progress report emitted by gmind during a coordinator mission (default every 2 minutes).
+/// Carries either one number for what is left to do (`remaining`) or the stated Unix-ms end time
+/// of an active planned wait (`wait_until_ms`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckInReport {
+    pub goal_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_id: Option<String>,
+    pub step: usize,
+    pub total_steps: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_until_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_reason: Option<String>,
+    pub flat_check_ins: u32,
+    pub stuck_after_check_ins: u32,
+    pub check_in_every_s: f64,
+    pub at_ms: u64,
+}
+
+/// Optional coordinator answer to a mission check-in (`None` or an error means carry on).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum CheckInReply {
+    CarryOn,
+    Switch {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_job: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}
+
 /// One request written by `gmind run` into `<daemon_dir>/script_ipc/requests/<req_id>.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -471,6 +533,10 @@ pub enum ScriptRequest {
         on_stranger: Option<Box<PolicyFn>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on_escape: Option<Box<PolicyFn>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        check_in_every_s: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stuck_after_check_ins: Option<u32>,
         #[serde(default)]
         allow_rights: Vec<Right>,
         #[serde(default)]

@@ -558,6 +558,12 @@ pub struct ActiveGoal {
     /// Optional mission-supplied Python override function run on the ship to decide escapes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_escape: Option<PolicyFn>,
+    /// Optional coordinator check-in interval in seconds (default 120 s = 2 minutes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_in_every_s: Option<f64>,
+    /// Optional number of consecutive flat check-ins before ending the mission as stuck (default 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stuck_after_check_ins: Option<u32>,
     /// True when this goal holds permission to engage players (`Right::AttackPlayer`, plus
     /// `Right::Fire` for remote co-pilots, or an owner-authored local stack mission). Governs
     /// whether `on_stranger`/`on_escape` may execute `PolicyDecision::Fight`.
@@ -3167,6 +3173,8 @@ pub fn mission_to_active_goal(
         max_shell_injuries: None,
         on_stranger: None,
         on_escape: None,
+        check_in_every_s: None,
+        stuck_after_check_ins: None,
         allow_attack_player: false,
         cancelling: false,
         was_home: false,
@@ -3217,6 +3225,8 @@ pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str) -> Option<ActiveGoal>
         max_shell_injuries: sm.mission.max_shell_injuries,
         on_stranger: sm.mission.on_stranger.clone(),
         on_escape: sm.mission.on_escape.clone(),
+        check_in_every_s: sm.mission.check_in_every_s,
+        stuck_after_check_ins: sm.mission.stuck_after_check_ins,
         allow_attack_player,
         ..goal
     })
@@ -4856,6 +4866,8 @@ pub(crate) mod tests {
             max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
+            check_in_every_s: None,
+            stuck_after_check_ins: None,
             allow_attack_player: false,
             cancelling: false,
             was_home: false,
