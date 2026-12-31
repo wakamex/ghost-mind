@@ -175,9 +175,20 @@ impl<'a> ExecContext<'a> {
         client: &mut impl GhostClient,
         doing: &str,
     ) -> Result<SafetySnapshot> {
-        let options = self.options;
-        check_stop_only(client, options, doing).await?;
+        check_stop_only(client, self.options, doing).await?;
         let snap = self.read(client).await?;
+        self.finish_look(client, &snap, doing).await?;
+        Ok(snap)
+    }
+
+    /// Runs the post-read safety checks and maintenance portion of [`Self::look`] on an already-read snapshot.
+    pub async fn finish_look(
+        &mut self,
+        client: &mut impl GhostClient,
+        snap: &SafetySnapshot,
+        doing: &str,
+    ) -> Result<()> {
+        let options = self.options;
         // Always-on reactive slug evasion during blocking mission steps (mining, travel, waits).
         if snap.in_space && !snap.cannot_move() {
             let now = crate::daemon::now_ms();
@@ -188,7 +199,7 @@ impl<'a> ExecContext<'a> {
                 ..ghost_world::safety_filter::WorldState::default()
             };
             let cloaked = options.signals.as_ref().is_some_and(|s| s.is_cloaked());
-            if let Some(dodge) = self.dodge.evaluate(&snap, &ws, &self.limits, now, false, cloaked, false)
+            if let Some(dodge) = self.dodge.evaluate(snap, &ws, &self.limits, now, false, cloaked, false)
                 && dodge.mode == "reactive"
             {
                 let [x, y, z] = dodge.point;
@@ -199,12 +210,12 @@ impl<'a> ExecContext<'a> {
         }
         // Only now, since the look tells whether an attack that the game has told of is a danger.
         check_signals(client, options, &self.limits, doing, true).await?;
-        verify_snapshot(client, &snap, self.baseline_hull_damage, &self.limits, options, &format!("aborted while {doing}")).await?;
-        look_after(client, &snap, options).await;
+        verify_snapshot(client, snap, self.baseline_hull_damage, &self.limits, options, &format!("aborted while {doing}")).await?;
+        look_after(client, snap, options).await;
         if !self.unarmed {
-            power_gun(client, &snap, options, self.drills).await;
+            power_gun(client, snap, options, self.drills).await;
         }
-        Ok(snap)
+        Ok(())
     }
 
     /// Reads how the ship and its company are.

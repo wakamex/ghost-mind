@@ -1,11 +1,15 @@
 //! Where the ship finds shade, and the way there.
 
 use crate::exec::ExecContext;
+use crate::exec::gate::check_stop_only;
 use crate::exec::nav::{NoWay, TRAVEL_MAX_M, fly_into_shade, fly_point};
 use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, up_to};
 use crate::resolve::{SHADE_GAP_M, compute_anti_sun_shade_point};
 use crate::runner::RunOptions;
-use crate::safety::{CRAFT_VERIFIED_SHADE_K, SHADE_STANDOFF_M, SafetySnapshot, build_live_world_state, see_company};
+use crate::safety::{
+    CRAFT_PARKED_SPEED_MPS, CRAFT_VERIFIED_SHADE_K, SHADE_STANDOFF_M, SafetySnapshot,
+    build_live_world_state, see_company,
+};
 use anyhow::Result;
 use ghost_world::safety_filter::{LiveOccluder, SafetyCalibration, WorldState, eligible_occluders};
 use ghost_world::shapes::{Vec3, norm, sub};
@@ -82,6 +86,15 @@ pub async fn preview(
     json!({"action": "fly_to_shade", "shade_point": point, "behind": behind.flatten(), "flight_distance_m": way_m})
 }
 
+/// Whether the ship is already at rest in verified shade (with a known positive external
+/// temperature below `CRAFT_VERIFIED_SHADE_K`), so a `shade` step needs no flight.
+pub fn is_at_rest_in_shade(snap: &SafetySnapshot) -> bool {
+    snap.in_space
+        && snap.speed < CRAFT_PARKED_SPEED_MPS
+        && snap.external_k > 0.0
+        && snap.external_k < CRAFT_VERIFIED_SHADE_K
+}
+
 /// Brings the ship into the shade that [`find_shade`] finds, `clearance_m` behind a body. When it finds no way there, or
 /// stands in the sun there after all, it goes on to the next.
 pub async fn seek_shade(
@@ -98,7 +111,17 @@ pub async fn seek_shade(
     let mut why = "the ship knows of none that it can go to".to_owned();
     let mut saw_hot_sun = false;
     for flights in 0..MAX_FLIGHTS {
-        let snap = ctx.look(client, DOING).await?;
+        let snap = if flights == 0 {
+            check_stop_only(client, options, DOING).await?;
+            let snap = ctx.read(client).await?;
+            if is_at_rest_in_shade(&snap) {
+                return Ok(rests(&snap, 0));
+            }
+            ctx.finish_look(client, &snap, DOING).await?;
+            snap
+        } else {
+            ctx.look(client, DOING).await?
+        };
         saw_hot_sun |= !snap.is_shaded(sunlit_k);
         let accept_k = if saw_hot_sun { sunlit_k } else { CRAFT_VERIFIED_SHADE_K };
         let mut shade = None;

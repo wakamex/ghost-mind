@@ -1520,6 +1520,65 @@ mod flight_tests {
     }
 
     #[tokio::test]
+    async fn shade_step_succeeds_immediately_when_already_at_rest_in_shade_with_stranger_nearby() {
+        let mut client = MockClient::new();
+        seed_safe_space(&mut client);
+        client.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 15.0, "overheat_at": 500.0}),
+        );
+        client.set_default(
+            "list_ships",
+            json!({"ships": [{"ball_id": "other-1", "npc": false, "pilot_name": "NearbyPilot", "distance": 2_300.0}]}),
+        );
+
+        let steps = parse_mission_str(r#"[{"do": "shade"}]"#).unwrap();
+
+        // Direct step execution (as in daemon / script_ipc) succeeds immediately with 0 flights.
+        let report_steps = run_steps(&mut client, &steps, &RunOptions::default())
+            .await
+            .expect("shade step must succeed when already at rest in shade with a stranger nearby");
+        assert_eq!(report_steps.steps.len(), 1);
+        assert_eq!(report_steps.steps[0].detail["shaded"], json!(true));
+        assert_eq!(report_steps.steps[0].detail["flights"], json!(0));
+        assert!(!client.history().iter().any(|c| c.command == "fly_to"));
+
+        // Unknown external temperature (0 K fallback) must not count as verified shade.
+        client.set_default(
+            "get_temperature",
+            json!({"internal": 15.0, "overheat_at": 500.0}),
+        );
+        let err_unknown = run_steps(&mut client, &steps, &RunOptions::default())
+            .await
+            .unwrap_err();
+        assert!(format!("{err_unknown:#}").contains("NearbyPilot"), "{err_unknown:#}");
+        assert!(!client.history().iter().any(|c| c.command == "fly_to"));
+
+        // If the ship is still moving (not at rest), nearby player danger is still enforced.
+        client.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 15.0, "overheat_at": 500.0}),
+        );
+        client.set_default(
+            "get_ship_state",
+            json!({
+                "in_space": true,
+                "ball_id": "self-1",
+                "ship_name": "Starter",
+                "type_name": "Reflex",
+                "solar_system_id": 1,
+                "position": [10_000.0, 0.0, 0.0],
+                "speed": 15.0
+            }),
+        );
+        let err = run_steps(&mut client, &steps, &RunOptions::default())
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("NearbyPilot"), "{err:#}");
+        assert!(!client.history().iter().any(|c| c.command == "fly_to"));
+    }
+
+    #[tokio::test]
     async fn aborts_and_stops_when_ship_is_targeted_mid_flight() {
         let mut client = MockClient::new();
         seed_safe_space(&mut client);
