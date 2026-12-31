@@ -6175,7 +6175,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 self.escape.from_someone = false;
                 self.escape.from_a_player = false;
                 self.escape.salves_only = false;
-                self.escape.cool_sample = None;
+                self.escape.grace_sample = None;
                 self.escape.stalled_shade_point = None;
                 self.escape_route = None;
                 self.ordered_flight = None;
@@ -7844,6 +7844,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             if is_first
                 && failed.is_none()
                 && !goal.override_escape
+                && !self.escape.active
                 && !self.heat_checked.contains(&(goal.id.clone(), cursor))
             {
                 self.heat_checked.insert((goal.id.clone(), cursor));
@@ -8094,6 +8095,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         && world.snap.external_k >= world.snap.overheat_at_k)
                         || world.snap.heat_triggered
                         || world.snap.heat_grace > 0.0;
+                    let cool_floor_k = (world.snap.external_k + 25.0)
+                        .max(50.0)
+                        .min((world.snap.overheat_at_k - 100.0).max(50.0));
+                    let can_cool_in_shade = world.snap.is_shaded(self.options.limits.sunlit_k)
+                        && (world.snap.internal_k > cool_floor_k
+                            || world.snap.heat_grace > 0.0
+                            || world.snap.heat_triggered);
                     if failed.is_none() && !trip_legs.is_empty() && (check_non_cast_legs || has_cast_leg) {
                         let legs_to_check: Vec<_> = if check_non_cast_legs {
                             trip_legs
@@ -8117,7 +8125,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                     && dest_cooler_or_shade
                                     && th.landings.iter().all(|l| l.can_start_cast)
                                     && th.peak_k < crit_ceiling;
-                                if !safe_escape_to_cooler {
+                                let feasible_after_shade_cool = can_cool_in_shade && {
+                                    let mut cooled = th_ship;
+                                    cooled.internal_k = cool_floor_k;
+                                    cooled.heat_grace = 0.0;
+                                    cooled.heat_triggered = false;
+                                    ghost_world::thermal::trip_heat(&cooled, &legs_to_check)
+                                        .is_ok_and(|c| c.refused.is_none())
+                                };
+                                if !safe_escape_to_cooler && !feasible_after_shade_cool {
                                     failed = Some((
                                         goal.id.clone(),
                                         format!("too_hot: planned trip refused by trip_heat: {reason}"),
@@ -8155,10 +8171,25 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                 world.ws.thermal_salves,
                             )
                         {
-                            failed = Some((
-                                goal.id.clone(),
-                                refusal.format_error("planned sunlit mission legs"),
-                            ));
+                            let feasible_after_shade_cool = can_cool_in_shade
+                                && crate::exec::route::evaluate_sublight_heat_exposure_with_model(
+                                    total_sublight_m,
+                                    cool_floor_k,
+                                    &ship_tm,
+                                    world.snap.overheat_at_k,
+                                    0.0,
+                                    false,
+                                    world.snap.heat_immune,
+                                    cruise_mps,
+                                    world.ws.thermal_salves,
+                                )
+                                .is_none();
+                            if !feasible_after_shade_cool {
+                                failed = Some((
+                                    goal.id.clone(),
+                                    refusal.format_error("planned sunlit mission legs"),
+                                ));
+                            }
                         }
                     }
                 }

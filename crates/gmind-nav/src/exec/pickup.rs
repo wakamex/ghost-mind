@@ -376,6 +376,15 @@ pub async fn approach_object_for_harvest(
         return Ok(());
     }
     travel_near(client, ball_id, fly_gap_m, ctx).await?;
+    crate::exec::route::check_sunlit_object_approach(
+        client,
+        ball_id,
+        fly_gap_m,
+        arrive_range_m,
+        "harvest approach",
+        ctx,
+    )
+    .await?;
 
     let mut backed_off = false;
     let mut throttle_retries = 0u8;

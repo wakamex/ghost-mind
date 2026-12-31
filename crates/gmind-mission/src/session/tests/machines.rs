@@ -1163,7 +1163,9 @@ async fn the_next_order_follows_an_answer_that_took_long_at_once() {
 async fn the_printer_goes_on_while_the_ship_cools_down_in_shade() {
     let (mut game, _) = game_with_far_shade();
     game.printer.borrow_mut().job_s = Some(2.0);
-    game.ship.internal_k = 480.0;
+    // Keep internal_k above overheat in shade so EscapeMode holds in thermal Cooldown while
+    // verifying that the printer continues to run and collect outputs.
+    game.ship.internal_k = 505.0;
     let (_, log) = watch_game(&mut game, "print_and_cool", 120, Some(&prints(5))).await;
     let escape = escapes(&log).remove(0);
     let (in_shade_s, printer) = (game.released[0].0, game.printer.borrow());

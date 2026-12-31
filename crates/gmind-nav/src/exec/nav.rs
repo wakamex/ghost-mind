@@ -2040,9 +2040,9 @@ async fn travel_styled_inner(
                         active_plan_safe = plan.survives
                             && plan.expected_shell_injuries <= 0.01
                             && plan.peak_grace <= ghost_world::thermal::SAFE_PEAK_GRACE + 1e-4;
-                        if let Ok(mut pf) = ctx.options.planned_flight.lock() {
+                        let planned_path = {
                             let first_hop = plan.hops.first();
-                            *pf = Some(ghost_world::PlannedFlightPath {
+                            ghost_world::PlannedFlightPath {
                                 goal: first_hop.map_or(destination, |h| h.to),
                                 goal_in_shade: first_hop
                                     .map_or(goal_is_shade, |h| h.is_cooling_stop || goal_is_shade),
@@ -2060,21 +2060,72 @@ async fn travel_styled_inner(
                                 } else {
                                     0.0
                                 },
-                            });
+                            }
+                        };
+                        if let Ok(mut pf) = ctx.options.planned_flight.lock() {
+                            *pf = Some(planned_path.clone());
                         }
-                        if plan.start_dwell_s > 0.5 && start_in_shade {
-                            let target_k = plan
-                                .start_dwell_target_temp_k
-                                .unwrap_or((snap.external_k + 25.0).max(50.0));
-                            cool_at_transit_stop(
-                                client,
-                                here,
-                                target_k,
-                                plan.start_dwell_target_grace,
-                                plan.start_dwell_target_cap_mj,
-                                ctx,
-                            )
-                            .await?;
+                        if start_in_shade {
+                            let cool_floor_k = (snap.external_k + 25.0)
+                                .max(50.0)
+                                .min((snap.overheat_at_k - 100.0).max(50.0));
+                            let mut target_k = if plan.start_dwell_s > 0.5 {
+                                Some(plan.start_dwell_target_temp_k.unwrap_or(cool_floor_k))
+                            } else {
+                                None
+                            };
+                            // `plan_flight` checks one-way arrival, whereas in-flight
+                            // `PlannedFlightPath::live_remaining` checks the round-trip back to
+                            // shade for sunlit destinations; cool in shade beforehand when a
+                            // cooler start avoids an immediate mid-flight retreat abort.
+                            if !planned_path.goal_in_shade
+                                && !snap.heat_immune
+                                && thermal.sunlit_external_k > sunlit_k
+                            {
+                                let cal = ghost_world::safety_filter::SafetyCalibration::default();
+                                let mut probe_ws = ws.clone();
+                                probe_ws.external_k = thermal.sunlit_external_k;
+                                probe_ws.sunlit_external_k = thermal.sunlit_external_k;
+                                probe_ws.heat_grace = 0.0;
+                                probe_ws.heat_triggered = false;
+                                probe_ws.cap_mj = probe_ws.cap_mj.max(plan.start_dwell_target_cap_mj);
+                                let start_k = target_k.unwrap_or(snap.internal_k);
+                                // Match `evaluate_safety_filter`'s round-trip injury guard
+                                // (`backup_strictly_safer` aborts on `!survives` or
+                                // `new_shell_injuries > 0.05`), leaving 15 K of alignment margin.
+                                let live_ok = |ws_base: &ghost_world::WorldState, k: f64| {
+                                    let mut w = ws_base.clone();
+                                    w.internal_k = k;
+                                    let live = planned_path.live_remaining(&w, &cal);
+                                    live.survives && live.new_shell_injuries <= 0.01
+                                };
+                                if start_k > cool_floor_k + 1.0
+                                    && !live_ok(&probe_ws, start_k)
+                                    && live_ok(&probe_ws, cool_floor_k)
+                                {
+                                    let (mut lo, mut hi) = (cool_floor_k, start_k);
+                                    for _ in 0..12 {
+                                        let mid = 0.5 * (lo + hi);
+                                        if live_ok(&probe_ws, mid) {
+                                            lo = mid;
+                                        } else {
+                                            hi = mid;
+                                        }
+                                    }
+                                    target_k = Some((lo - 15.0).max(cool_floor_k));
+                                }
+                            }
+                            if let Some(cool_k) = target_k {
+                                cool_at_transit_stop(
+                                    client,
+                                    here,
+                                    cool_k,
+                                    plan.start_dwell_target_grace.or(Some(0.0)),
+                                    plan.start_dwell_target_cap_mj,
+                                    ctx,
+                                )
+                                .await?;
+                            }
                         }
                         if plan.hops.len() > 1 {
                             let stops = plan.hops.iter().filter(|l| l.is_cooling_stop).count();
@@ -2200,8 +2251,28 @@ async fn travel_styled_inner(
             if leap_id.is_none() {
                 log_sublight_leg(ctx.options, &snap, leg_target, why_not);
             }
-        } else if norm(sub(leg_target, here)) >= effective_min_leap_m {
-            log_sublight_leg(ctx.options, &snap, leg_target, "no room to Leap past what is in the way");
+        } else {
+            if hops == 1
+                && style.plan_shaded
+                && !snap.heat_immune
+                && snap.is_shaded(sunlit_k)
+                && dangerous_sun_now
+                && dist > gap_m
+            {
+                crate::exec::route::check_sunlit_flight_heat_over(
+                    client,
+                    here,
+                    Some(destination),
+                    (dist - gap_m).max(0.0),
+                    "sunlit sublight travel",
+                    false,
+                    ctx,
+                )
+                .await?;
+            }
+            if norm(sub(leg_target, here)) >= effective_min_leap_m {
+                log_sublight_leg(ctx.options, &snap, leg_target, "no room to Leap past what is in the way");
+            }
         }
 
         if style.require_leap && leap_id.is_none() && dist >= effective_min_leap_m {

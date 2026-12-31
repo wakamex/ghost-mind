@@ -5794,6 +5794,204 @@ async fn closed_hall_580m_inside_giant_hollow_is_detected_indoors_while_far_outs
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn heat_escape_resumes_non_flight_step_when_shell_heat_clears_and_sunlit_flight_still_checks_heat() {
+    // 1. A ship that fled from heat into shade resumes a non-flying step as soon as
+    //    heat_triggered is false, heat_grace is 0, and internal_k < overheat_at_k, without
+    //    waiting to deep-cool down to 50 K.
+    let start = [1.5e10, 0.0, 0.0];
+    let shade = [1.5e10, 20_000.0, 0.0];
+    let dir = temp_dir("heat_escape_shell_clear");
+    let mut sunlight = gmind_testgame::Sunlight::of(681.0, start, 540.0);
+    sunlight.grace = 0.50;
+    sunlight.injures = true;
+    sunlight.shades = vec![(shade, 700.0)];
+
+    let mut atlas = ghost_world::Atlas::default();
+    let sys = atlas.system_mut(SYS_A);
+    sys.record_stars(&[[0.0; 3]], 1_000);
+    sys.frostline_m = Some(sunlight.frostline_m);
+    sys.shades.push(ghost_world::atlas::AtlasShade {
+        point: shade,
+        occluder_ball_id: "rock-shade".into(),
+        occluder_type_name: "Asteroid".into(),
+        external_k: 2.7,
+        verified_ms: 1_000,
+        notes: String::new(),
+    });
+    atlas.save(&dir.join("atlas.json")).unwrap();
+
+    let non_flight = json!([{"do": "set_module_online", "module": "Leap", "online": true}]).to_string();
+    put_all_on_stack(&dir, &[("non_flight", non_flight)]);
+    let mut game = LeapGame::new(start, shade, 0.0);
+    game.sunlight = Some(sunlight);
+    game.mock.set_default("set_module_online", json!({"ok": true}));
+    game.may_wait_s = f64::INFINITY;
+    // 70 s is long enough to Leap to shade (~12 s), cool below 500 K (~6 s), drain heat_grace
+    // from ~0.69 to 0 (~31 s), and finish the non-flight step while still well above 100 K,
+    // whereas deep-cooling to 50 K (tau=48 s, ~128 s total) would still be held in Cooldown.
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 70, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let sun_end = game.sunlight.unwrap();
+    assert!(
+        !escapes(&log).is_empty(),
+        "hot sunlit ship must enter heat escape: {:?}",
+        escapes(&log)
+    );
+    assert!(sun_end.shaded(game.position), "ship must end in shade: {:?}", game.position);
+    assert!(
+        !sun_end.injures && sun_end.grace <= 0.0 && sun_end.internal_k < 500.0,
+        "Shell heat effect must be over below overheat: k={:.1} grace={:.2} injures={}",
+        sun_end.internal_k,
+        sun_end.grace,
+        sun_end.injures
+    );
+    assert!(
+        sun_end.internal_k > 100.0,
+        "non-flight step must complete while still warm (above 100 K), not after deep-cooling to 50 K: {:.1} K",
+        sun_end.internal_k
+    );
+    assert_eq!(
+        named(&log, "mission_done").len(),
+        1,
+        "non-flight step must complete once Shell heat effect ends: {log:?}"
+    );
+    let mode_events = named(&log, "mode");
+    assert!(
+        mode_events.iter().any(|m| m["from"] == "Escape" && m["to"] != "Escape"),
+        "expected Escape to resolve back to normal mode: {mode_events:?}"
+    );
+
+    // 2. A hot ship without Leap that escapes into shade and then has an 8.2 km engine route
+    //    through 681 K sun waits in shade to cool enough for the route, flies through the sun,
+    //    finishes the mission, and takes 0 Shell injuries.
+    let near_shade = [1.5e10, 1_000.0, 0.0];
+    let route_dest = [1.5e10, 9_200.0, 0.0];
+    let dir_route = temp_dir("heat_escape_then_engine_route");
+    let mut sun_route = gmind_testgame::Sunlight::of(681.0, start, 520.0);
+    sun_route.grace = 0.40;
+    // Shade at route_dest keeps the ship cool during trailing session ticks after mission_done,
+    // while leaving route_dest out of atlas_route so pre-flight checks treat the leg as sunlit.
+    sun_route.shades = vec![(near_shade, 700.0), (route_dest, 700.0)];
+    let mut atlas_route = ghost_world::Atlas::default();
+    let sys_route = atlas_route.system_mut(SYS_A);
+    sys_route.record_stars(&[[0.0; 3]], 1_000);
+    sys_route.frostline_m = Some(sun_route.frostline_m);
+    sys_route.record_verified_shade(
+        serde_json::from_value(json!({"point": near_shade, "external_k": 2.7, "verified_ms": 1_000}))
+            .unwrap(),
+    );
+    atlas_route.save(&dir_route.join("atlas.json")).unwrap();
+    let route_mission = json!([{"do": "route", "point": route_dest, "gap": 50}]).to_string();
+    put_all_on_stack(&dir_route, &[("sunlit_route", route_mission)]);
+    let mut game_route = LeapGame::new(start, route_dest, 0.0);
+    game_route.sunlight = Some(sun_route);
+    let bare = json!({"ship_powered": true, "modules": []});
+    game_route.mock.set_default("list_modules", bare.clone());
+    game_route.mock.set_default("list_abilities", bare.clone());
+    game_route.may_wait_s = f64::INFINITY;
+    let (_, log_route) = Box::pin(watch_session(&mut game_route, &dir_route, 260, None))
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir_route);
+    assert!(
+        !escapes(&log_route).is_empty(),
+        "hot sunlit ship must escape into shade first: {:?}",
+        escapes(&log_route)
+    );
+    assert!(
+        named(&log_route, "goal_failed").is_empty(),
+        "post-escape engine route feasible after shade cooling must not fail too_hot: {:?}",
+        named(&log_route, "goal_failed")
+    );
+    assert_eq!(
+        named(&log_route, "mission_done").len(),
+        1,
+        "post-escape engine route must cool in shade and complete: {log_route:?}"
+    );
+    assert!(
+        norm(sub(game_route.position, route_dest)) <= 100.0,
+        "ship must arrive at engine route destination, ended at {:?}",
+        game_route.position
+    );
+    assert_eq!(
+        game_route.sunlight.unwrap().injuries.floor(),
+        0.0,
+        "post-escape engine route must cool enough to take 0 Shell injuries"
+    );
+
+    // 3. Starting from shade while still warm (460 K, heat_triggered=false, heat_grace=0.0):
+    //    (a) a 12 km sublight flight into 681 K sun without Leap (infeasible even from cold) is
+    //        still refused too_hot by its own pre-flight check before leaving shade;
+    let dir2 = temp_dir("warm_shade_sunlit_sublight");
+    atlas.save(&dir2.join("atlas.json")).unwrap();
+    let sunlit_sublight_dest = [1.5e10, 32_000.0, 0.0];
+    let sublight_mission = json!([{"do": "travel", "point": sunlit_sublight_dest, "gap": 50}]).to_string();
+    put_all_on_stack(&dir2, &[("sunlit_sublight", sublight_mission)]);
+    let mut sun2 = gmind_testgame::Sunlight::of(681.0, start, 460.0);
+    sun2.shades = vec![(shade, 700.0)];
+    let mut game2 = LeapGame::new(shade, sunlit_sublight_dest, 0.0);
+    game2.sunlight = Some(sun2);
+    game2.mock.set_default("list_modules", bare.clone());
+    game2.mock.set_default("list_abilities", bare);
+    game2.may_wait_s = f64::INFINITY;
+    let (_, log2) = Box::pin(watch_session(&mut game2, &dir2, 20, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir2);
+    let failed2 = named(&log2, "goal_failed");
+    assert!(
+        failed2.iter().any(|f| {
+            let err = f["error"].as_str().unwrap_or_default();
+            err.contains("too_hot") || err.contains("no safe shade chain")
+        }),
+        "infeasible warm-in-shade sublight flight into 681 K sun must be refused by its heat check: {failed2:?}"
+    );
+    assert!(
+        game2.flown_from.is_empty(),
+        "refused warm-in-shade sublight flight must not leave shade"
+    );
+
+    //    (b) a Leap flight into 681 K sun from warm shade (460 K, grace=0, triggered=false) plans
+    //        a cooling dwell in shade (`start_dwell_s > 0.5`) before leaving.
+    let sunlit_leap_dest = [1.5e10, 20_000.0 + 190_000.0, 0.0];
+    let mut ship_params = ghost_world::safety_filter::WorldState::default().ship_params;
+    ship_params.leap_speed_mps = 2_078.0;
+    let thermal = ghost_world::thermal::ThermalModel {
+        sunlit_external_k: 681.0,
+        tau_heat_s: 48.0,
+        tau_cool_s: 48.0,
+        ..ghost_world::thermal::ThermalModel::default()
+    };
+    let plan = ghost_world::route_opt::plan_flight(&ghost_world::route_opt::FlightPlanRequest {
+        start: shade,
+        goal: sunlit_leap_dest,
+        goal_label: "sunlit_dest",
+        goal_in_shade: false,
+        start_in_shade: true,
+        candidate_shades: &[shade],
+        shadows: None,
+        ship: &ship_params,
+        thermal: &thermal,
+        initial_internal_k: 460.0,
+        initial_grace: 0.0,
+        initial_heat_triggered: false,
+        initial_shell_points: 0.0,
+        shell_points_cap: 100.0,
+        overheat_at_k: 500.0,
+        max_total_salves: 0,
+        max_peak_grace: ghost_world::thermal::SAFE_PEAK_GRACE,
+        max_shell_injuries: 0.0,
+        desired_gap_m: 1_000.0,
+        allow_leap: true,
+        min_leap_m: ghost_world::safety_filter::BACKUP_LEAP_MIN_DISTANCE_M,
+        escape_cap_reserve_mj: Some(ship_params.cap_max_mj * 0.08),
+    });
+    assert!(
+        plan.reachable && plan.start_dwell_s > 0.5,
+        "warm-in-shade sunlit Leap must plan a pre-departure cooling dwell in shade: {plan:?}"
+    );
+}
+
 
 
 

@@ -459,7 +459,7 @@ async fn fly_planned_excluding(
                         ctx.options,
                     )
                     .await;
-                    if let Some(refusal) = evaluate_sublight_heat_exposure_with_model(
+                    if let Some(mut refusal) = evaluate_sublight_heat_exposure_with_model(
                         sunlit_m,
                         snap.internal_k,
                         &thermal,
@@ -470,36 +470,78 @@ async fn fly_planned_excluding(
                         cruise,
                         salves,
                     ) {
-                        let allow_sunlit_escape_to_shade = !snap.is_shaded(ctx.limits.sunlit_k)
-                            && dest_is_known_shade
-                            && refusal_survives_to_shade(
-                                &thermal,
+                        let mut cooled_safe = false;
+                        if snap.is_shaded(ctx.limits.sunlit_k)
+                            && let Some(cool_target_k) = shade_cool_target_for_sublight_leg(
+                                sunlit_m,
                                 snap.internal_k,
+                                snap.external_k,
+                                snap.overheat_at_k,
                                 snap.heat_grace,
                                 snap.heat_triggered,
-                                snap.overheat_at_k,
-                                refusal.travel_s,
+                                snap.heat_immune,
+                                &thermal,
+                                cruise,
                                 salves,
-                            );
-                        if !allow_sunlit_escape_to_shade {
-                            ctx.options.log_decision(
-                                "route_too_hot",
-                                json!({
-                                    "phase": "pre_departure",
-                                    "remaining_m": refusal.distance_m.round(),
-                                    "cruise_mps": refusal.cruise_mps.round(),
-                                    "remaining_s": refusal.travel_s.round(),
-                                    "sunlit_k": refusal.sunlit_k_env.round(),
-                                    "internal_k": refusal.internal_k.round(),
-                                    "peak_k": refusal.peak_k.round(),
-                                    "peak_grace": (refusal.peak_grace * 100.0).round() / 100.0,
-                                    "overheat_at_k": refusal.overheat_at_k.round(),
-                                }),
-                            );
-                            return Err(crate::exec::nav::NoWay(
-                                refusal.format_error_with_leap("planned sunlit route", false),
                             )
-                            .into());
+                        {
+                            crate::exec::nav::cool_at_transit_stop(
+                                client,
+                                here,
+                                cool_target_k,
+                                Some(0.0),
+                                0.0,
+                                ctx,
+                            )
+                            .await?;
+                            let after_cool = ctx.read(client).await?;
+                            match evaluate_sublight_heat_exposure_with_model(
+                                sunlit_m,
+                                after_cool.internal_k,
+                                &thermal,
+                                after_cool.overheat_at_k,
+                                after_cool.heat_grace,
+                                after_cool.heat_triggered,
+                                after_cool.heat_immune,
+                                cruise,
+                                salves,
+                            ) {
+                                None => cooled_safe = true,
+                                Some(still_hot) => refusal = still_hot,
+                            }
+                        }
+                        if !cooled_safe {
+                            let allow_sunlit_escape_to_shade = !snap.is_shaded(ctx.limits.sunlit_k)
+                                && dest_is_known_shade
+                                && refusal_survives_to_shade(
+                                    &thermal,
+                                    snap.internal_k,
+                                    snap.heat_grace,
+                                    snap.heat_triggered,
+                                    snap.overheat_at_k,
+                                    refusal.travel_s,
+                                    salves,
+                                );
+                            if !allow_sunlit_escape_to_shade {
+                                ctx.options.log_decision(
+                                    "route_too_hot",
+                                    json!({
+                                        "phase": "pre_departure",
+                                        "remaining_m": refusal.distance_m.round(),
+                                        "cruise_mps": refusal.cruise_mps.round(),
+                                        "remaining_s": refusal.travel_s.round(),
+                                        "sunlit_k": refusal.sunlit_k_env.round(),
+                                        "internal_k": refusal.internal_k.round(),
+                                        "peak_k": refusal.peak_k.round(),
+                                        "peak_grace": (refusal.peak_grace * 100.0).round() / 100.0,
+                                        "overheat_at_k": refusal.overheat_at_k.round(),
+                                    }),
+                                );
+                                return Err(crate::exec::nav::NoWay(
+                                    refusal.format_error_with_leap("planned sunlit route", false),
+                                )
+                                .into());
+                            }
                         }
                     }
                 }
@@ -1685,6 +1727,124 @@ pub async fn check_short_sunlit_flight_heat_with_leap_hint(
     check_sunlit_flight_heat_over(client, here, Some(dest), dist_m, label, has_online_leap, ctx).await
 }
 
+/// Computes the warmest shade starting temperature (at or above the shade ambient floor) from
+/// which `sunlit_m` is feasible without Shell injury, or `None` if infeasible even from cold.
+#[allow(clippy::too_many_arguments)]
+pub fn shade_cool_target_for_sublight_leg(
+    sunlit_m: f64,
+    internal_k: f64,
+    external_k: f64,
+    overheat_at_k: f64,
+    heat_grace: f64,
+    heat_triggered: bool,
+    heat_immune: bool,
+    thermal: &ghost_world::thermal::ThermalModel,
+    cruise_mps: f64,
+    salves: u32,
+) -> Option<f64> {
+    let cool_floor_k = (external_k + 25.0)
+        .max(50.0)
+        .min((overheat_at_k - 100.0).max(50.0));
+    if internal_k <= cool_floor_k && heat_grace <= 0.0 && !heat_triggered {
+        return None;
+    }
+    if evaluate_sublight_heat_exposure_with_model(
+        sunlit_m,
+        cool_floor_k,
+        thermal,
+        overheat_at_k,
+        0.0,
+        false,
+        heat_immune,
+        cruise_mps,
+        salves,
+    )
+    .is_some()
+    {
+        return None;
+    }
+    let mut lo = cool_floor_k;
+    let mut hi = internal_k.max(cool_floor_k);
+    for _ in 0..12 {
+        let mid = 0.5 * (lo + hi);
+        if evaluate_sublight_heat_exposure_with_model(
+            sunlit_m,
+            mid,
+            thermal,
+            overheat_at_k,
+            0.0,
+            false,
+            heat_immune,
+            cruise_mps,
+            salves,
+        )
+        .is_none()
+        {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some((lo - 5.0).max(cool_floor_k))
+}
+
+/// Checks (and cools in shade first when feasible) before an unplanned guided approach to `ball_id`
+/// from the current position. Skips with zero extra RPCs when no atlas or local sunlight is known.
+pub async fn check_sunlit_object_approach(
+    client: &mut impl GhostClient,
+    ball_id: &str,
+    fly_gap_m: f64,
+    arrive_range_m: f64,
+    label: &str,
+    ctx: &mut ExecContext<'_>,
+) -> Result<()> {
+    if ctx.options.override_escape
+        || ctx.options.is_fleeing
+        || ctx.limits.allow_hot_salved_step
+    {
+        return Ok(());
+    }
+    let has_sun_context = ctx.options.atlas.is_some()
+        || ctx
+            .options
+            .last_sunlit_k
+            .lock()
+            .ok()
+            .is_some_and(|g| g.is_some());
+    if !has_sun_context {
+        return Ok(());
+    }
+    let Ok(ship) = client.call("get_ship_state", json!({})).await else {
+        return Ok(());
+    };
+    let Some(here) = crate::resolve::parse_vec3(&ship["position"]) else {
+        return Ok(());
+    };
+    let Ok(dir) = client.call("get_direction", json!({"ball_id": ball_id})).await else {
+        return Ok(());
+    };
+    let Some(dist_m) = dir["distance"]
+        .as_f64()
+        .or_else(|| dir["centre_distance"].as_f64())
+    else {
+        return Ok(());
+    };
+    if dist_m <= arrive_range_m {
+        return Ok(());
+    }
+    let dest = crate::resolve::place_told(&dir, here).map(|b| b.center);
+    check_sunlit_flight_heat_over(
+        client,
+        here,
+        dest,
+        (dist_m - fly_gap_m).max(0.0),
+        label,
+        false,
+        ctx,
+    )
+    .await
+}
+
 /// The same check for a flight of `dist_m` whose end may be unknown. Such a flight counts as sunlit all the way.
 pub async fn check_sunlit_flight_heat_over(
     client: &mut impl GhostClient,
@@ -1817,7 +1977,7 @@ pub async fn check_sunlit_flight_heat_over(
     let salves = crate::safety::count_salves_quick(client).await;
     let way = dest.map_or(Way::Unknown, |dest| Way::Straight(here, dest));
     let sunlit_m = sunlit_part_m(client, way, dist_m, solar_system_id, started_in_shade, ctx.options).await;
-    let Some(refusal) = evaluate_sublight_heat_exposure_with_model(
+    let Some(mut refusal) = evaluate_sublight_heat_exposure_with_model(
         sunlit_m,
         internal_k,
         &thermal,
@@ -1830,6 +1990,45 @@ pub async fn check_sunlit_flight_heat_over(
     ) else {
         return Ok(());
     };
+    if started_in_shade
+        && let Some(cool_target_k) = shade_cool_target_for_sublight_leg(
+            sunlit_m,
+            internal_k,
+            external_k,
+            overheat_at_k,
+            heat_grace,
+            heat_triggered,
+            heat_immune,
+            &thermal,
+            cruise_mps,
+            salves,
+        )
+    {
+        crate::exec::nav::cool_at_transit_stop(
+            client,
+            here,
+            cool_target_k,
+            Some(0.0),
+            0.0,
+            ctx,
+        )
+        .await?;
+        let after = ctx.read(client).await?;
+        let Some(still_hot) = evaluate_sublight_heat_exposure_with_model(
+            sunlit_m,
+            after.internal_k,
+            &thermal,
+            after.overheat_at_k,
+            after.heat_grace,
+            after.heat_triggered,
+            after.heat_immune,
+            cruise_mps,
+            salves,
+        ) else {
+            return Ok(());
+        };
+        refusal = still_hot;
+    }
     // Look-back 656 Fix 4: when the ship already stands in overheating sun and is flying to a
     // known verified shade, allow the sublight rescue if it finishes before Shell injury instead
     // of leaving the ship stopped in sunlight, unless an online Leap can make the 4+ km hop
@@ -4109,5 +4308,107 @@ mod tests {
             );
             assert!(norm(sub(game.inner.ship.position, goal)) <= 100.0);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn warm_in_shade_planned_sunlit_route_cools_before_departing_and_takes_no_injuries() {
+        // A warm ship resting in 2.7 K shade (460 K, grace=0, triggered=false) beside a
+        // non-enclosing large structure (`gap > 0`, `route_enclosing == false`) whose next step is
+        // a planned 8.2 km engine route through 681 K sun must wait in shade until cool enough
+        // instead of failing `route_too_hot` pre-departure, then fly the planned route with 0 Shell
+        // injuries.
+        let shade = [1.5e10, 0.0, 0.0];
+        let mid = [1.5e10, 4_100.0, 0.0];
+        let dest = [1.5e10, 8_200.0, 0.0];
+        let mut sunlight = gmind_testgame::Sunlight::of(681.0, shade, 460.0);
+        sunlight.shades = vec![(shade, 700.0)];
+
+        let mut game = LeapGame::new(shade, dest, 0.0);
+        let mut atlas = ghost_world::Atlas::default();
+        let sys = atlas.system_mut(game.system_id());
+        sys.record_stars(&[[0.0; 3]], 1_000);
+        sys.frostline_m = Some(sunlight.frostline_m);
+        sys.record_verified_shade(
+            serde_json::from_value(json!({"point": shade, "external_k": 2.7, "verified_ms": 1_000}))
+                .unwrap(),
+        );
+
+        // Answer only `surroundings` queries (reject `saved_site:true`) so `plan()` runs with
+        // `structure.enclosing == false` and exercises `fly_planned`'s pre-departure heat check.
+        let dir = tempfile::tempdir().unwrap();
+        let ans_json = serde_json::to_string(&way(&[mid, dest])).unwrap();
+        std::fs::write(dir.path().join("answers"), format!("{ans_json}\n")).unwrap();
+        let asked = dir.path().join("asked");
+        let script = format!(
+            r#"cd {} && q=$(cat) && case "$q" in *'"surroundings":{{'*) printf '%s\n' "$q" >> asked && sed -n "$(wc -l < asked | tr -d ' ')p" answers ;; *) exit 1 ;; esac"#,
+            dir.path().display()
+        );
+        let hook = WaypointDetourHook {
+            command: vec!["sh".into(), "-c".into(), script],
+            timeout: Duration::from_secs(5),
+        };
+        let mut opts = RunOptions { detour_hook: Some(hook), ..RunOptions::default() };
+        opts.atlas = Some(atlas);
+        opts.poll_interval = Duration::from_secs(1);
+
+        game.sunlight = Some(sunlight);
+        game.may_wait_s = f64::INFINITY;
+        game.mock.set_default(
+            "list_collision_objects",
+            json!({"objects": [{
+                "ball_id": "hull",
+                "type_name": "Structure",
+                "boxes": 40,
+                "pieces": 40,
+                "radius": 200.0,
+                "gap": 100.0
+            }]}),
+        );
+        game.mock.set_default(
+            "get_collision_shapes",
+            json!({
+                "objects": [{
+                    "ball_id": "hull",
+                    "type_name": "Structure",
+                    "spheres": [],
+                    "boxes": [],
+                    "faces": []
+                }],
+                "truncated": false,
+                "next_skip_triangles": 0
+            }),
+        );
+        game.mock.set_default("list_nearby", json!({"objects": [], "entries": []}));
+
+        let flown = fly_route(&mut game, dest, 100.0, &mut ExecContext::new(0.0, &opts))
+            .await
+            .expect("warm-in-shade planned sunlit route must cool in shade first and then fly");
+        assert_eq!(
+            flown["waypoints"].as_u64(),
+            Some(2),
+            "expected planned 2-waypoint route to run, got {flown:?}"
+        );
+        let asked_raw = std::fs::read_to_string(&asked).unwrap_or_default();
+        assert!(
+            !asked_raw.trim().is_empty(),
+            "test must exercise plan() with surroundings (route_enclosing == false)"
+        );
+        assert!(
+            norm(sub(game.position, dest)) <= 120.0,
+            "ship must reach route destination, ended at {:?}",
+            game.position
+        );
+        let sun_end = game.sunlight.unwrap();
+        assert_eq!(
+            sun_end.injuries.floor(),
+            0.0,
+            "cooled-in-shade planned sunlit route must take 0 Shell injuries (peak {:.1} K)",
+            sun_end.peak_k
+        );
+        assert!(
+            game.time_s > 130.0,
+            "ship must have waited in shade to cool before flying 8.2 km (elapsed {:.1} s)",
+            game.time_s
+        );
     }
 }

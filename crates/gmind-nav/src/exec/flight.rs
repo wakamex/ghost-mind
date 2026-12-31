@@ -466,6 +466,15 @@ async fn fly_object_guided_fallback(
 ) -> Result<SafetySnapshot> {
     let mut ctx = ExecContext::new(baseline_hull_damage, options);
     Box::pin(travel_near(client, ball_id, gap_m, &mut ctx)).await?;
+    crate::exec::route::check_sunlit_object_approach(
+        client,
+        ball_id,
+        gap_m,
+        gap_m,
+        "guided object approach",
+        &mut ctx,
+    )
+    .await?;
     if check_arrived {
         steer_to_object_checked(client, ball_id, gap_m, baseline_hull_damage, options).await
     } else {

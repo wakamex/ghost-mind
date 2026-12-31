@@ -1230,10 +1230,11 @@ pub struct EscapeMode {
     /// stays latched across active missions and raised shields until shade/cold space is reached.
     pub off_target_sunlight: bool,
     /// Set when this escape involved overheating or hot sunlight, so shade cooldown waits until
-    /// the hull cools near shade ambient equilibrium (or cooling flattens out) before resuming.
+    /// the hull is below overheat and the Shell's heat effect has cleared before resuming.
     pub from_heat: bool,
-    /// Previous `(internal_k, now_ms)` sample used to detect when shade cooling has plateaued.
-    pub cool_sample: Option<(f64, u64)>,
+    /// Previous `(heat_grace, now_ms)` sample while cooling below overheat in shade with
+    /// `heat_triggered == false`, so a frozen/static grace reading cannot hold cooldown forever.
+    pub grace_sample: Option<(f64, u64)>,
     /// True on ticks where a heat-only escape above the 800 K cast limit has no shade or motion
     /// escape available and can only wrap Thermal Salves, so helpful steps (Thermal Salve craft,
     /// jettison, short flights) are not blocked.
@@ -1363,11 +1364,12 @@ pub(crate) fn escape_needed(world: &ArbiterWorld, base_hull: f64, limits: &Safet
     }
     let is_hot = is_hot(&world.snap, limits);
     let cal = SafetyCalibration::default();
-    let planned_flight_safe = world.ws.planned_flight.as_ref().is_some_and(|p| {
-        let live = p.live_remaining(&world.ws, &cal);
-        live.within_grace_budget
-            || (p.goal_in_shade && live.survives && live.new_shell_injuries <= 0.01)
-    });
+    let planned_flight_safe = world.snap.speed >= AT_REST_MPS
+        && world.ws.planned_flight.as_ref().is_some_and(|p| {
+            let live = p.live_remaining(&world.ws, &cal);
+            live.within_grace_budget
+                || (p.goal_in_shade && live.survives && live.new_shell_injuries <= 0.01)
+        });
     match &world.chain_state {
         ChainState::Open { contact: SafetyContact::Cover, plan: None, .. } => {
             let can_cast = should_cast_for_escape(&world.ws, None, world.has_cast_gear, false);
@@ -1494,7 +1496,7 @@ impl EscapeMode {
                         ..
                     }
                 );
-            self.cool_sample = None;
+            self.grace_sample = None;
             let is_recov = options.auto_resume && (!drops_mission || steps_aside || world.is_held_still());
             if !self.active {
                 self.active = true;
@@ -2165,7 +2167,7 @@ impl EscapeMode {
                 self.has_fled = false;
                 (self.from_someone, self.from_a_player) = (false, false);
                 self.from_heat = false;
-                self.cool_sample = None;
+                self.grace_sample = None;
                 self.fleeing_balls.clear();
                 (self.gun_out, self.stepped_aside) = (false, false);
                 let contact_label = self
@@ -2249,39 +2251,43 @@ impl EscapeMode {
                 self.from_heat = true;
             }
             let shaded = world.snap.is_shaded(options.limits.sunlit_k);
-            let deep_cool = self.from_heat && self.recoverable && shaded;
-            let cool_target_k = if deep_cool {
-                // Cool in shade near ambient equilibrium before resuming a step that may fly back
-                // into sunlight.
-                (world.snap.external_k + 25.0)
-                    .max(50.0)
-                    .min((world.snap.overheat_at_k - 100.0).max(50.0))
-            } else {
-                world.snap.overheat_at_k
-            };
-            let mut plateaued = false;
-            if deep_cool && world.snap.internal_k <= world.snap.overheat_at_k - 100.0 {
-                match self.cool_sample {
+            // Hold a recoverable heat escape in shade only until the ship is below overheat and
+            // the Shell's heat effect is over; how cool a sunlit flight must start is decided by
+            // pre-flight heat checks and `plan_flight`.
+            let below_overheat = world.snap.overheat_at_k <= 0.0
+                || world.snap.internal_k < world.snap.overheat_at_k;
+            let mut grace_stalled = false;
+            if self.from_heat
+                && self.recoverable
+                && shaded
+                && below_overheat
+                && !world.snap.heat_triggered
+                && world.snap.heat_grace > 0.0
+            {
+                match self.grace_sample {
                     None => {
-                        self.cool_sample = Some((world.snap.internal_k, world.now_ms));
+                        self.grace_sample = Some((world.snap.heat_grace, world.now_ms));
                     }
-                    Some((prev_k, prev_ms)) => {
-                        let dt_ms = world.now_ms.saturating_sub(prev_ms);
-                        if dt_ms >= 5_000 {
-                            let drop_per_s =
-                                (prev_k - world.snap.internal_k) / (dt_ms as f64 / 1000.0);
-                            if drop_per_s < 0.5 {
-                                plateaued = true;
+                    Some((prev_grace, prev_ms)) => {
+                        if world.now_ms.saturating_sub(prev_ms) >= 5_000 {
+                            if prev_grace - world.snap.heat_grace < 0.01 {
+                                grace_stalled = true;
                             } else {
-                                self.cool_sample = Some((world.snap.internal_k, world.now_ms));
+                                self.grace_sample = Some((world.snap.heat_grace, world.now_ms));
                             }
                         }
                     }
                 }
             } else {
-                self.cool_sample = None;
+                self.grace_sample = None;
             }
-            let cool = world.snap.internal_k <= cool_target_k || plateaued;
+            let shell_heat_over = !world.snap.heat_triggered
+                && (world.snap.heat_grace <= 0.0 || grace_stalled);
+            let cool = if self.from_heat && self.recoverable && shaded {
+                below_overheat && shell_heat_over
+            } else {
+                below_overheat
+            };
             // A ship that still coasts may only be passing through a shade.
             let stays = world.snap.speed < AT_REST_MPS || ends_anywhere;
             let not_cooling_in_shade = !shaded
@@ -2295,7 +2301,7 @@ impl EscapeMode {
                 self.has_fled = false;
                 (self.from_someone, self.from_a_player) = (false, false);
                 self.from_heat = false;
-                self.cool_sample = None;
+                self.grace_sample = None;
                 self.fleeing_balls.clear();
                 (self.gun_out, self.stepped_aside) = (false, false);
                 let drop_fg = !self.recoverable;
@@ -2306,17 +2312,24 @@ impl EscapeMode {
                     .unwrap_or_else(|| "Safety".into());
                 return EscapeTick::Resolved { drop_foreground: drop_fg, contact_label };
             }
-            // Once cooled to target inside shade during a heat escape (or on a stale non-combat
-            // escape flight), brake inside that shade instead of coasting out the far side back
-            // into sunlight.
+            // Once cooled below overheat with the Shell's heat effect over inside shade during a
+            // heat escape whose flight target would carry the ship back out of this shade (or on a
+            // stale non-combat escape flight), brake inside this shade instead of coasting out the
+            // far side back into sunlight.
             let stale_shade_coast = self
                 .last_escape_fly
                 .is_some_and(|(_, issued_ms)| world.now_ms.saturating_sub(issued_ms) >= 30_000);
+            let escape_fly_leaves_this_shade = self.last_escape_fly.is_some_and(|(target, _)| {
+                world
+                    .snap
+                    .position
+                    .is_some_and(|pos| norm(sub(target, pos)) > 1_500.0)
+            });
             if shaded
                 && !self.from_someone
                 && world.snap.aggressors.is_empty()
                 && world.snap.speed >= AT_REST_MPS
-                && ((self.from_heat && world.snap.internal_k <= cool_target_k)
+                && ((self.from_heat && cool && escape_fly_leaves_this_shade)
                     || (cool && stale_shade_coast))
             {
                 self.clear_escape_fly();
@@ -2326,10 +2339,23 @@ impl EscapeMode {
                 goal_id: "P0:safety".into(),
                 resource: ResourceSlot::HullMotion,
                 command: ShipCommand::Stop,
-                reason: format!(
-                    "cooling in shade ({:.0} K -> {:.0} K)",
-                    world.snap.internal_k, cool_target_k
-                ),
+                reason: if !below_overheat {
+                    format!(
+                        "cooling in shade ({:.0} K -> <{:.0} K)",
+                        world.snap.internal_k, world.snap.overheat_at_k
+                    )
+                } else if !cool {
+                    format!(
+                        "waiting for Shell heat effect to clear in shade (grace {:.0}%, triggered={})",
+                        world.snap.heat_grace * 100.0,
+                        world.snap.heat_triggered
+                    )
+                } else {
+                    format!(
+                        "braking in shade ({:.1} m/s, {:.0} K)",
+                        world.snap.speed, world.snap.internal_k
+                    )
+                },
             };
             let need_stop = self.last_escape_fly.is_none()
                 && world.snap.throttle.is_none_or(|t| t.abs() > 0.01);
@@ -5329,9 +5355,14 @@ pub(crate) mod tests {
         };
         assert_eq!(flies(&world), Some(true), "hot in the sun");
         // It has come to rest in the shade of something else, and is still hot inside.
-        (world.snap.external_k, world.snap.speed, world.snap.heat_triggered) = (2.7, 0.0, true);
-        for (at_s, internal_k, still_flies) in [(60, 478.0, Some(false)), (90, 371.0, Some(false)), (300, 20.0, None)] {
-            (world.now_ms, world.snap.internal_k, world.ws.internal_k) = (at_s * 1_000, internal_k, internal_k);
+        (world.snap.external_k, world.snap.speed) = (2.7, 0.0);
+        for (at_s, internal_k, triggered, still_flies) in [
+            (60, 478.0, true, Some(false)),
+            (90, 371.0, true, Some(false)),
+            (300, 20.0, false, None),
+        ] {
+            (world.now_ms, world.snap.internal_k, world.ws.internal_k, world.snap.heat_triggered) =
+                (at_s * 1_000, internal_k, internal_k, triggered);
             assert_eq!(flies(&world), still_flies, "{internal_k} K inside");
         }
     }
@@ -6578,63 +6609,76 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn heat_escape_cools_to_shade_floor_or_plateau_instead_of_resolving_at_400k() {
+    fn heat_escape_resolves_once_shell_heat_effect_ends_below_overheat() {
         let opts = RunOptions::default();
         let mut esc = EscapeMode::default();
         let mut snap = ship_at_rest();
         snap.overheat_at_k = 500.0;
         snap.external_k = 666.0;
         snap.internal_k = 505.0;
+        snap.heat_grace = 0.85;
+        snap.heat_triggered = true;
         let mut world = world_of(snap);
         world.ws.atlas_shades.push([5_000.0, 0.0, 0.0]);
-        let shade_chain = chain(&world.ws, &RiskEnvelope::default(), &SafetyCalibration::default());
-        world.chain_state = shade_chain.clone();
+        world.chain_state =
+            chain(&world.ws, &RiskEnvelope::default(), &SafetyCalibration::default());
         world.now_ms = 1_000;
 
-        // 1. Trigger recoverable heat escape in 666 K sunlight at 460 K.
+        // 1. Trigger recoverable heat escape in 666 K sunlight at 505 K with Shell heat active.
         assert!(matches!(esc.tick(&world, 0.0, &opts), EscapeTick::Active { .. }));
         assert!(esc.from_heat && esc.recoverable, "heat escape must latch from_heat and recoverable");
 
-        // 2. Ship enters 2.7 K shade and cools to 400 K, then 200 K: must STAY in cooldown!
+        // 2. Ship enters 2.7 K shade at rest, but still at/above overheat (500 K): stays in Cooldown.
         world.snap.external_k = 2.7;
         world.ws.external_k = 2.7;
-        world.snap.internal_k = 400.0;
-        world.ws.internal_k = 400.0;
-        let hold_chain = chain(&world.ws, &RiskEnvelope::default(), &SafetyCalibration::default());
-        world.chain_state = hold_chain.clone();
+        world.snap.internal_k = 500.0;
+        world.ws.internal_k = 500.0;
+        world.snap.heat_grace = 0.0;
+        world.ws.heat_grace = 0.0;
+        world.snap.heat_triggered = false;
+        world.ws.heat_triggered = false;
+        world.chain_state =
+            chain(&world.ws, &RiskEnvelope::default(), &SafetyCalibration::default());
         world.now_ms = 10_000;
         assert!(
             matches!(esc.tick(&world, 0.0, &opts), EscapeTick::Active { ref contact_label, .. } if contact_label == "Cooldown"),
-            "heat escape must not resolve at 400 K"
+            "heat escape must stay in Cooldown while at overheat (500 K)"
         );
-        world.snap.internal_k = 200.0;
+
+        // 3. Below overheat (460 K) while heat_triggered is still true: stays in Cooldown.
+        world.snap.internal_k = 460.0;
+        world.ws.internal_k = 460.0;
+        world.snap.heat_triggered = true;
+        world.ws.heat_triggered = true;
+        world.snap.heat_grace = 0.0;
+        world.ws.heat_grace = 0.0;
+        world.now_ms = 15_000;
+        assert!(
+            matches!(esc.tick(&world, 0.0, &opts), EscapeTick::Active { ref contact_label, .. } if contact_label == "Cooldown"),
+            "heat escape must stay in Cooldown while heat_triggered is true"
+        );
+
+        // 4. Below overheat (460 K) with heat_triggered false but heat_grace > 0: stays in Cooldown.
+        world.snap.heat_triggered = false;
+        world.ws.heat_triggered = false;
+        world.snap.heat_grace = 0.25;
+        world.ws.heat_grace = 0.25;
         world.now_ms = 20_000;
         assert!(
             matches!(esc.tick(&world, 0.0, &opts), EscapeTick::Active { ref contact_label, .. } if contact_label == "Cooldown"),
-            "heat escape must keep cooling at 200 K while dropping quickly"
+            "heat escape must stay in Cooldown while heat_grace > 0"
         );
 
-        // 3. Reaches shade cool floor (50 K): resolves cleanly and resets from_heat.
-        world.snap.internal_k = 50.0;
-        world.now_ms = 35_000;
-        assert!(matches!(esc.tick(&world, 0.0, &opts), EscapeTick::Resolved { .. }));
+        // 5. Below overheat (460 K) with heat_triggered false and heat_grace == 0: resolves at once
+        //    without waiting to deep-cool to 50 K.
+        world.snap.heat_grace = 0.0;
+        world.ws.heat_grace = 0.0;
+        world.now_ms = 25_000;
+        assert!(
+            matches!(esc.tick(&world, 0.0, &opts), EscapeTick::Resolved { drop_foreground: false, .. }),
+            "heat escape must resolve as soon as below overheat with heat_triggered=false and heat_grace=0"
+        );
         assert!(!esc.from_heat);
-
-        // 4. Warm hull whose idle equilibrium plateaus at 120 K resolves once cooling slows
-        //    below 0.5 K/s over 5 s instead of hanging forever.
-        world.chain_state = shade_chain;
-        world.snap.external_k = 666.0;
-        world.snap.internal_k = 505.0;
-        world.now_ms = 100_000;
-        assert!(matches!(esc.tick(&world, 0.0, &opts), EscapeTick::Active { .. }));
-        world.chain_state = hold_chain;
-        world.snap.external_k = 2.7;
-        world.snap.internal_k = 120.0;
-        world.now_ms = 120_000;
-        assert!(matches!(esc.tick(&world, 0.0, &opts), EscapeTick::Active { .. }));
-        world.snap.internal_k = 119.0; // 0.2 K/s < 0.5 K/s over 5 s
-        world.now_ms = 125_000;
-        assert!(matches!(esc.tick(&world, 0.0, &opts), EscapeTick::Resolved { .. }));
     }
 
     /// Print steps for the ship's printer, each for a job of its own.
