@@ -1451,9 +1451,8 @@ async fn monitor_guided_flight_outcome(
                 && let Some(rem_m) = distance_m
             {
                 let entered = *sun_entered_at.get_or_insert_with(Instant::now);
-                let warning_k = (snap.overheat_at_k - options.limits.overheat_margin_k).max(100.0);
                 let confirmed = entered.elapsed() >= Duration::from_secs(5)
-                    || snap.internal_k >= (warning_k - 150.0).max(100.0);
+                    || snap.internal_k >= (snap.overheat_at_k - 100.0).max(100.0);
                 if confirmed {
                     if let Some(refusal) = crate::exec::route::check_sun_edge_infeasible_opts(
                         client,
@@ -1521,20 +1520,21 @@ async fn monitor_guided_flight_outcome(
                                 "sunlit_k": refusal.sunlit_k_env.round(),
                                 "internal_k": refusal.internal_k.round(),
                                 "peak_k": refusal.peak_k.round(),
-                                "warning_k": refusal.warning_k.round(),
+                                "peak_grace": (refusal.peak_grace * 100.0).round() / 100.0,
                                 "overheat_at_k": refusal.overheat_at_k.round(),
                                 "retreat_in_shade": retreat_in_shade,
                                 "retreat_hits": retreat_hits,
                             }),
                         );
                         return Err(NoWay(format!(
-                            "too_hot: remaining sunlit guided flight ({:.0} m at {:.0} m/s, ~{:.0} s) in {:.0} K sunlight would reach {:.0} K (warning {:.0} K, overheat {:.0} K) from {:.0} K; {retreat_note} (max safe sunlit leg from cold is {:.0} m; carry at least {} Thermal Salve(s))",
+                            "too_hot: remaining sunlit guided flight ({:.0} m at {:.0} m/s, ~{:.0} s) in {:.0} K sunlight would reach {:.0} K (grace {:.2} > {:.2}, overheat {:.0} K) from {:.0} K; {retreat_note} (max safe sunlit leg from cold is {:.0} m; carry at least {} Thermal Salve(s))",
                             refusal.remaining_m,
                             refusal.cruise_mps,
                             refusal.remaining_s,
                             refusal.sunlit_k_env,
                             refusal.peak_k,
-                            refusal.warning_k,
+                            refusal.peak_grace,
+                            ghost_world::thermal::SAFE_PEAK_GRACE,
                             refusal.overheat_at_k,
                             refusal.internal_k,
                             refusal.max_safe_cold_m,

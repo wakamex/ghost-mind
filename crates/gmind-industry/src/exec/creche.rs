@@ -1454,7 +1454,6 @@ pub async fn leave(
                 snap.heat_triggered,
                 snap.heat_immune,
                 cruise_mps,
-                ctx.limits.overheat_margin_k,
                 salves,
             ) {
                 if has_leap {

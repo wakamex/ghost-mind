@@ -341,6 +341,9 @@ pub struct LocalOverlay {
     pub max_death_chance: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_shell_injuries: Option<f64>,
+    /// Deprecated and ignored: thermal safety now uses the coupled Shell heat-grace budget
+    /// (`SAFE_PEAK_GRACE = 0.80`) rather than a fixed sub-overheat temperature margin. Kept only
+    /// so existing local `overlay.toml` files parse without error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_overheat_margin_k: Option<f64>,
     /// While the Leap is not ready to get the ship away, distance decides about other players. When
@@ -613,11 +616,6 @@ impl LocalOverlay {
             && shell >= 0.0
         {
             base.max_shell_injuries = base.max_shell_injuries.min(shell);
-        }
-        if let Some(margin) = self.min_overheat_margin_k
-            && margin.is_finite()
-        {
-            base.overheat_margin_k = base.overheat_margin_k.max(margin);
         }
         if let Some(parked_ok) = self.parked_ok {
             base.keep_distance |= !parked_ok;
@@ -1168,8 +1166,9 @@ radius_m = 25000.0
         let tightened = overlay.tighten_limits(SafetyLimits::default());
         assert_eq!(tightened.player_clearance_m, 40_000.0);
         assert_eq!(tightened.max_shell_injuries, 15.0);
-        // 10 K is looser than default 50 K margin, so default 50 K must be preserved.
-        assert_eq!(tightened.overheat_margin_k, 50.0);
+        // A looser max_shell_injuries (80 > default 30) must preserve the default 30.
+        let loose_shell: LocalOverlay = toml::from_str("max_shell_injuries = 80.0\n").unwrap();
+        assert_eq!(loose_shell.tighten_limits(SafetyLimits::default()).max_shell_injuries, 30.0);
         assert_eq!(tightened.cast_clearance_m, 2_500.0);
         for (asked, clearance_m) in [("4000.0", 4_000.0), ("1000.0", 2_500.0), ("inf", 2_500.0), ("nan", 2_500.0)] {
             let overlay: LocalOverlay = toml::from_str(&format!("min_cast_clearance_m = {asked}")).unwrap();

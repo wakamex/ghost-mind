@@ -1150,7 +1150,7 @@ impl LeapGame {
             rock: None,
             rock_hull: None,
             tells_hull: true,
-            sunny_k: 480.0,
+            sunny_k: 505.0,
             sun_k: 560.0,
             shade_k: 2.7,
             keyed_s: None,

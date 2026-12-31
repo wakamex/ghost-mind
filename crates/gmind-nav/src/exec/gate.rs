@@ -963,18 +963,24 @@ pub fn evaluate_step_safety(
     }
     let salved_heat_bypass = limits.allow_hot_salved_step
         && snapshot.internal_k < ghost_world::thermal::SHIP_CRITICAL_TEMP_K - 100.0
-        && (snapshot.heat_immune || snapshot.heat_grace < 0.5);
-    let at_overheat_margin = !salved_heat_bypass && snapshot.is_at_sunlit_overheat_margin(limits);
-    if at_overheat_margin {
+        && (snapshot.heat_immune || snapshot.heat_grace < ghost_world::thermal::SAFE_PEAK_GRACE);
+    let at_grace_budget = !salved_heat_bypass
+        && !snapshot.is_shaded(limits.sunlit_k)
+        && !snapshot.heat_immune
+        && (snapshot.heat_triggered
+            || snapshot.heat_grace >= ghost_world::thermal::SAFE_PEAK_GRACE);
+    if at_grace_budget {
         reasons.push(format!(
-            "internal temperature {:.1} K reached warning margin ({:.1} K below overheat {:.1} K) in sunlight",
-            snapshot.internal_k, limits.overheat_margin_k, snapshot.overheat_at_k
+            "Shell heat grace {:.0}% reached {:.0}% budget at {:.1} K in sunlight",
+            snapshot.heat_grace * 100.0,
+            ghost_world::thermal::SAFE_PEAK_GRACE * 100.0,
+            snapshot.internal_k
         ));
     }
 
     // Consult the shared Predictive Safety Filter chain for Contacts 1 (thermal grace / extreme
     // heat) and 4 (Rift Strain and Feral Corruption) so running steps obey the same physical
-    // envelope as the daemon loop.
+    // envelope as the daemon loop (with no fixed 450 K cutoff).
     let avoid = overlay.map(|ov| ov.avoid_zones.as_slice()).unwrap_or(&[]);
     let mut ws = snapshot.to_world_state(avoid);
     if let Some(atlas) = atlas
@@ -1000,7 +1006,7 @@ pub fn evaluate_step_safety(
             contact: SafetyContact::Heat,
             plan: Some(_),
             reason,
-        } if !salved_heat_bypass && !at_overheat_margin && !snapshot.is_shaded(limits.sunlit_k) => {
+        } if !salved_heat_bypass && !at_grace_budget && !snapshot.is_shaded(limits.sunlit_k) => {
             reasons.push(reason);
         }
         _ => {}

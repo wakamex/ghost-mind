@@ -43,9 +43,6 @@ pub const DEFAULT_CAST_HEAT_OFFSET_K: f64 = 50.0;
 /// Default external temperature threshold above which a ship is treated as sunlit (K).
 pub const DEFAULT_SUNLIT_THRESHOLD_K: f64 = 50.0;
 
-/// Default temperature buffer below `overheat_at` where return-to-shade begins (K).
-pub const DEFAULT_THERMAL_SAFETY_MARGIN_K: f64 = 50.0;
-
 /// Maximum safe internal ship temperature for engaging Leap travel (K).
 /// Above this ceiling, Leap's added heat plus sunlight can push the ship into the 1,500 K
 /// critical band where hull integrity drops rapidly; seek nearby shade at cruise first.
@@ -287,8 +284,6 @@ pub struct ThermalModel {
     pub sunlit_external_k: f64,
     /// External temperature threshold above which the ship is treated as sunlit (K).
     pub sunlit_threshold_k: f64,
-    /// Temperature buffer below `overheat_at` where return-to-shade should begin (K).
-    pub safety_margin_k: f64,
 }
 
 fn default_leap_offset_k() -> f64 {
@@ -310,7 +305,6 @@ impl Default for ThermalModel {
             cast_offset_k: DEFAULT_CAST_HEAT_OFFSET_K,
             sunlit_external_k: 666.4,
             sunlit_threshold_k: DEFAULT_SUNLIT_THRESHOLD_K,
-            safety_margin_k: DEFAULT_THERMAL_SAFETY_MARGIN_K,
         }
     }
 }
@@ -440,35 +434,6 @@ pub fn star_external_temp_k(stars: &[(f64, f64, f64)]) -> f64 {
     } else {
         sum_pow4.powf(0.25).max(SHADOW_TEMP_K)
     }
-}
-
-/// Output of `heat_leash`: remaining sunlit time/distance budget and return-to-shade trigger.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct HeatLeash {
-    /// True when the ship's current external temperature indicates direct sunlight.
-    pub currently_sunlit: bool,
-    /// External temperature assumed for the sunlit budget (live external when sunlit, else model reference).
-    pub assumed_external_k: f64,
-    /// Internal equilibrium temperature under `assumed_external_k` in active flight (K).
-    pub equilibrium_k: f64,
-    /// Soft safety ceiling (`overheat_at - safety_margin_k`) targeted by the leash (K).
-    pub margin_k: f64,
-    /// Seconds until internal temperature reaches `overheat_at` under sunlit flight.
-    pub seconds_to_overheat: f64,
-    /// Seconds until internal temperature reaches `margin_k` under sunlit flight.
-    pub seconds_to_margin: f64,
-    /// Seconds required to cover `dist_to_shade_m` at `speed_m_s`.
-    pub return_seconds: f64,
-    /// Total remaining one-way sunlit distance before reaching `margin_k` (m).
-    pub max_one_way_m: f64,
-    /// Out-and-back sunlit radius from shade before reaching `margin_k` (m).
-    pub max_round_trip_radius_m: f64,
-    /// Additional outbound-and-return distance available from the current position (m).
-    pub remaining_excursion_m: f64,
-    /// True if returning straight to shade now arrives at or below `margin_k`.
-    pub can_reach_shade_safely: bool,
-    /// True when currently sunlit and return travel time meets or exceeds `seconds_to_margin`.
-    pub return_now: bool,
 }
 
 /// Predicts internal temperature after `dt_s` seconds under constant equilibrium `equilibrium_k`.
@@ -684,83 +649,6 @@ pub fn forecast_heat_loss(
         death_s,
         cast_possible,
     })
-}
-
-/// Evaluates the ship's thermal safety envelope ("Heat Leash").
-///
-/// When currently sunlit (`external_k >= model.sunlit_threshold_k`), uses live `external_k`.
-/// When parked in shade, projects the excursion envelope against `model.sunlit_external_k`.
-pub fn heat_leash(
-    internal_k: f64,
-    external_k: f64,
-    overheat_at_k: f64,
-    speed_m_s: f64,
-    dist_to_shade_m: f64,
-    model: &ThermalModel,
-) -> HeatLeash {
-    let currently_sunlit = external_k >= model.sunlit_threshold_k;
-    let assumed_external_k = if currently_sunlit {
-        external_k
-    } else {
-        model.sunlit_external_k
-    };
-    let equilibrium_k = assumed_external_k + model.flight_offset_k;
-    let margin_k = (overheat_at_k - model.safety_margin_k).max(0.0);
-
-    let seconds_to_overheat =
-        seconds_to_temp(internal_k, equilibrium_k, overheat_at_k, model.tau_heat_s);
-    let seconds_to_margin = seconds_to_temp(internal_k, equilibrium_k, margin_k, model.tau_heat_s);
-
-    let dist = dist_to_shade_m.max(0.0);
-    let speed = speed_m_s.max(0.0);
-
-    let return_seconds = if dist <= 0.0 {
-        0.0
-    } else if speed > 0.0 {
-        dist / speed
-    } else {
-        f64::INFINITY
-    };
-
-    let max_one_way_m = if speed > 0.0 {
-        if seconds_to_margin.is_finite() {
-            seconds_to_margin * speed
-        } else {
-            f64::INFINITY
-        }
-    } else {
-        0.0
-    };
-
-    let max_round_trip_radius_m = if max_one_way_m.is_finite() {
-        0.5 * max_one_way_m
-    } else {
-        f64::INFINITY
-    };
-
-    let remaining_excursion_m = if max_one_way_m.is_finite() {
-        (0.5 * (max_one_way_m - dist)).max(0.0)
-    } else {
-        f64::INFINITY
-    };
-
-    let can_reach_shade_safely = return_seconds <= seconds_to_margin;
-    let return_now = currently_sunlit && return_seconds >= seconds_to_margin;
-
-    HeatLeash {
-        currently_sunlit,
-        assumed_external_k,
-        equilibrium_k,
-        margin_k,
-        seconds_to_overheat,
-        seconds_to_margin,
-        return_seconds,
-        max_one_way_m,
-        max_round_trip_radius_m,
-        remaining_excursion_m,
-        can_reach_shade_safely,
-        return_now,
-    }
 }
 
 /// Estimates the median Newton time constant `tau` (seconds) from consecutive `(ts_s, internal_k, external_k)`
@@ -1587,8 +1475,8 @@ mod tests {
             2_600.0,
         );
         assert!(
-            peak_into_k < 450.0,
-            "LeapLeg::into 800 m tail must stay below 450 K warning: {peak_into_k:.1} K"
+            peak_into_k < 500.0,
+            "LeapLeg::into 800 m tail must stay below 500 K overheat: {peak_into_k:.1} K"
         );
         assert!(
             peak_long_tail_k > 490.0,
@@ -1613,45 +1501,11 @@ mod tests {
         let m = ThermalModel::default();
         // Starting from 10 K internal in 666.4 K sunlight (T_eq = 686.4 K), tau = 45.0 s:
         // 45 * ln((686.4 - 10) / (686.4 - 500)) = 58.00 s.
-        let leash = heat_leash(10.0, 666.4, 500.0, 78.0, 0.0, &m);
-        assert!(leash.currently_sunlit);
-        assert!((leash.seconds_to_overheat - 58.0).abs() < 0.2);
-        // To 450 K safety margin: 45 * ln((686.4 - 10) / (686.4 - 450)) = 47.3 s.
-        assert!((leash.seconds_to_margin - 47.3).abs() < 0.3);
-        // At 78 m/s thrust, safe round-trip radius from shade is ~1.84 km.
-        assert!((leash.max_round_trip_radius_m - 1845.0).abs() < 40.0);
-        assert!(leash.can_reach_shade_safely);
-        assert!(!leash.return_now);
-    }
-
-    #[test]
-    fn leap_speed_covers_46km_wreck_field_within_budget() {
-        let m = ThermalModel::default();
-        let leash = heat_leash(10.0, 2.7, 500.0, 1302.0, 0.0, &m);
-        assert!(!leash.currently_sunlit);
-        // One-way sunlit distance at 1,302 m/s before 450 K margin is ~61.6 km (> 46 km wreck field).
-        assert!(leash.max_one_way_m > 55_000.0);
-        assert!(leash.max_round_trip_radius_m > 28_000.0);
+        let t_over = seconds_to_temp(10.0, 686.4, 500.0, m.tau_heat_s);
+        assert!((t_over - 58.0).abs() < 0.2);
         // After a 30 s Leap in 666.4 K sunlight from 10 K, internal temp reaches ~339 K.
         let t_arrival = predict_temp_after(10.0, 686.4, 30.0, m.tau_heat_s);
         assert!((t_arrival - 339.0).abs() < 3.0);
-    }
-
-    #[test]
-    fn return_now_triggers_when_shade_distance_exceeds_margin_time() {
-        let m = ThermalModel::default();
-        // At 350 K internal, seconds to 450 K margin is 45 * ln(336.4 / 236.4) = 15.88 s.
-        // At 78 m/s, 1,500 m to shade requires 19.23 s -> must return now.
-        let leash = heat_leash(350.0, 666.4, 500.0, 78.0, 1500.0, &m);
-        assert!(leash.return_now);
-        assert!(!leash.can_reach_shade_safely);
-        assert_eq!(leash.remaining_excursion_m, 0.0);
-
-        // At 800 m to shade (10.26 s < 15.88 s), still safe with ~219 m extra excursion.
-        let safe = heat_leash(350.0, 666.4, 500.0, 78.0, 800.0, &m);
-        assert!(!safe.return_now);
-        assert!(safe.can_reach_shade_safely);
-        assert!(safe.remaining_excursion_m > 180.0 && safe.remaining_excursion_m < 260.0);
     }
 
     #[test]

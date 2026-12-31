@@ -1759,7 +1759,22 @@ async fn a_harvest_goes_on_with_what_it_has_after_an_escape_and_after_a_restart(
             let status = crate::daemon::read_daemon_status(&dir.join("daemon.status.json")).unwrap().unwrap();
             assert_eq!(status.state, "ready_for_swap");
         } else {
-            game.later.extend([(110.0, (|game| game.sunny_k = 470.0) as Change), (140.0, |game| game.sunny_k = 200.0)]);
+            game.later.extend([
+                (110.0, (|game| {
+                    game.sunny_k = 505.0;
+                    game.mock.set_default(
+                        "get_shell_status",
+                        json!({"shell_points": 2.0, "shell_points_cap": 100.0, "heat": {"grace": 0.85, "triggered": false}}),
+                    );
+                }) as Change),
+                (140.0, |game| {
+                    game.sunny_k = 200.0;
+                    game.mock.set_default(
+                        "get_shell_status",
+                        json!({"shell_points": 2.0, "shell_points_cap": 100.0, "heat": {"grace": 0.0, "triggered": false}}),
+                    );
+                }),
+            ]);
         }
         let (state, log) = Box::pin(watch_session(&mut game, &dir, 500, None)).await.unwrap();
         let why = (named(&log, "goal_error"), escapes(&log));

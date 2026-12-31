@@ -1342,9 +1342,10 @@ pub(crate) fn escape_needed(world: &ArbiterWorld, base_hull: f64, limits: &Safet
     }
 }
 
-/// Whether the ship stands in sunlight hot enough to overheat it and has reached the warning margin.
+/// Whether the ship is actively overheating or building Shell heat grace in sunlight without
+/// active Thermal Salve immunity (with no fixed sub-overheat margin).
 fn is_hot(snap: &SafetySnapshot, limits: &SafetyLimits) -> bool {
-    snap.is_at_sunlit_overheat_margin(limits)
+    snap.is_sunlit_overheating(limits)
 }
 
 /// Whether the best the ship can do from here is to fly into shade where nobody was met lately.
@@ -1425,13 +1426,7 @@ impl EscapeMode {
                     "Inflight".into(),
                     match is_attacked {
                         true => "it has been attacked".into(),
-                        false if is_hot(&world.snap, &options.limits) => {
-                            format!("it is {:.0} K hot inside, in the sun", world.snap.internal_k)
-                        }
-                        false => format!(
-                            "idle in {:.0} K sunlight (overheat at {:.0} K)",
-                            world.snap.external_k, world.snap.overheat_at_k
-                        ),
+                        false => format!("it is {:.0} K hot inside, in the sun", world.snap.internal_k),
                     },
                     Some(best_backup.clone()),
                     is_attacked,
@@ -2160,20 +2155,23 @@ impl EscapeMode {
                     reason: "waiting for the end of the Leap".into(),
                 };
             }
-            let margin_k = options.limits.overheat_margin_k.max(50.0);
-            if world.snap.internal_k > world.snap.overheat_at_k - margin_k {
+            if world.snap.overheat_at_k > 0.0
+                && (world.snap.heat_grace > 0.0
+                    || world.snap.heat_triggered
+                    || world.snap.internal_k >= world.snap.overheat_at_k)
+            {
                 self.from_heat = true;
             }
             let shaded = world.snap.is_shaded(options.limits.sunlit_k);
             let deep_cool = self.from_heat && self.recoverable && shaded;
             let cool_target_k = if deep_cool {
-                // Cool in shade near ambient equilibrium ("as far as it pays") before resuming a
-                // step that may fly back into sunlight, rather than resolving at overheat_at_k - 50 K.
+                // Cool in shade near ambient equilibrium before resuming a step that may fly back
+                // into sunlight.
                 (world.snap.external_k + 25.0)
                     .max(50.0)
                     .min((world.snap.overheat_at_k - 100.0).max(50.0))
             } else {
-                world.snap.overheat_at_k - 50.0
+                world.snap.overheat_at_k
             };
             let mut plateaued = false;
             if deep_cool && world.snap.internal_k <= world.snap.overheat_at_k - 100.0 {
@@ -4649,10 +4647,10 @@ pub(crate) mod tests {
         };
         let limits = SafetyLimits::default();
         for (internal_k, has_cast_gear, thermal_salves, is_needed) in [
-            (440.0, true, 1, false),
-            (460.0, false, 0, false),
-            (460.0, false, 1, true),
-            (460.0, true, 0, true),
+            (460.0, true, 1, false),
+            (505.0, false, 0, false),
+            (505.0, false, 1, true),
+            (505.0, true, 0, true),
         ] {
             (world.snap.internal_k, world.ws.internal_k) = (internal_k, internal_k);
             (world.has_cast_gear, world.ws.thermal_salves) = (has_cast_gear, thermal_salves);
@@ -5117,7 +5115,7 @@ pub(crate) mod tests {
     fn hot_world() -> ArbiterWorld {
         world_of(crate::safety::snapshot_from_values(
             &json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
-            &json!({"external": 620.0, "internal": 470.0, "overheat_at": 500.0}),
+            &json!({"external": 620.0, "internal": 505.0, "overheat_at": 500.0}),
             &json!({"shell_points": 5.0, "shell_points_cap": 100.0}),
             &json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
             &json!({"ships": []}),
@@ -5158,7 +5156,7 @@ pub(crate) mod tests {
         let mut world = hot_world();
         let best_backup = evaluate_backup_decision(&world.ws).1.unwrap();
         world.chain_state = ChainState::Closed { best_backup, reason: String::new() };
-        for (hull_damage, why) in [(0.0, "it is 470 K hot inside, in the sun"), (26.0, "it has been attacked")] {
+        for (hull_damage, why) in [(0.0, "it is 505 K hot inside, in the sun"), (26.0, "it has been attacked")] {
             world.snap.hull_damage = hull_damage;
             let tick = EscapeMode::default().tick(&world, 0.0, &RunOptions::default());
             let EscapeTick::Active { reason, .. } = tick else { panic!("{tick:?}") };
@@ -5205,8 +5203,8 @@ pub(crate) mod tests {
         world.ws.occluders.clear();
         world.ws.thermal_salves = 5;
         world.ws.heat_immune = false;
-        world.snap.internal_k = 459.0;
-        world.snap.external_k = 500.0;
+        world.snap.internal_k = 505.0;
+        world.snap.external_k = 520.0;
         world.snap.overheat_at_k = 500.0;
         world.now_ms = now_ms();
         world.chain_state = ChainState::Open {
@@ -5265,9 +5263,10 @@ pub(crate) mod tests {
             "464.8 K sunlight cannot reach 500 K overheat and must not trigger escape"
         );
 
-        // 2. In overheating 520 K sunlight with ChainState::Closed(Hold) and no known shade,
+        // 2. In overheating 520 K sunlight at 505 K inside with ChainState::Closed(Hold) and no known shade,
         // EscapeMode resolves cleanly instead of locking in "hold safe stop (Inflight)" and blocking shade missions.
         world.snap.external_k = 520.0;
+        world.snap.internal_k = 505.0;
         let mut escape = EscapeMode::default();
         let tick = escape.tick(&world, 0.0, &RunOptions::default());
         assert!(matches!(tick, EscapeTick::Resolved { drop_foreground: false, .. }), "{tick:?}");
@@ -5756,7 +5755,7 @@ pub(crate) mod tests {
         assert_eq!(goes(&mut EscapeMode::default(), &others, &laser), FAR);
         // A ship that is too hot in the sun leaves as fast as it can, and one without casting gear Leaps as it did.
         let mut hot = chased(60.0, 0.0, 250.0);
-        (hot.snap.external_k, hot.snap.internal_k, hot.ws.external_k, hot.ws.internal_k) = (560.0, 460.0, 560.0, 460.0);
+        (hot.snap.external_k, hot.snap.internal_k, hot.ws.external_k, hot.ws.internal_k) = (560.0, 505.0, 560.0, 505.0);
         assert_eq!(goes(&mut EscapeMode::default(), &hot, &laser), CAST);
         let without = ArbiterWorld { has_cast_gear: false, ..chased(60.0, 0.0, 250.0) };
         let (casts, leaps_m) = goes(&mut EscapeMode::default(), &without, &laser);
@@ -6398,7 +6397,7 @@ pub(crate) mod tests {
         let mut snap = ship_at_rest();
         snap.overheat_at_k = 500.0;
         snap.external_k = 666.0;
-        snap.internal_k = 460.0;
+        snap.internal_k = 505.0;
         let mut world = world_of(snap);
         world.ws.atlas_shades.push([5_000.0, 0.0, 0.0]);
         let shade_chain = chain(&world.ws, &RiskEnvelope::default(), &SafetyCalibration::default());
@@ -6438,7 +6437,7 @@ pub(crate) mod tests {
         //    below 0.5 K/s over 5 s instead of hanging forever.
         world.chain_state = shade_chain;
         world.snap.external_k = 666.0;
-        world.snap.internal_k = 460.0;
+        world.snap.internal_k = 505.0;
         world.now_ms = 100_000;
         assert!(matches!(esc.tick(&world, 0.0, &opts), EscapeTick::Active { .. }));
         world.chain_state = hold_chain;
@@ -6804,7 +6803,7 @@ pub(crate) mod tests {
         let opts = RunOptions { auto_escape: true, ..RunOptions::default() };
         let snap = crate::safety::snapshot_from_values(
             &json!({"in_space": true, "ball_id": "self", "position": [100_000.0, 0.0, 0.0], "speed": 0.0}),
-            &json!({"external": 650.0, "internal": 462.5, "overheat_at": 500.0}),
+            &json!({"external": 650.0, "internal": 505.0, "overheat_at": 500.0}),
             &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
             &json!({"hull_hp": 1_000.0, "hull_damage": 120.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}),
             &json!({"ships": []}),
@@ -7217,7 +7216,7 @@ pub(crate) mod tests {
             world.snap.position = Some(pos);
             world.snap.speed = speed;
             world.snap.external_k = 666.0;
-            world.snap.internal_k = 462.0;
+            world.snap.internal_k = 505.0;
             world.snap.overheat_at_k = 500.0;
             world.ws.pos = pos;
             world.ws.atlas_shades = vec![shade_a, shade_b];

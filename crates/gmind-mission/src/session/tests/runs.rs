@@ -49,7 +49,13 @@ async fn many_short_steps_ask_no_more_than_the_game_answers() {
 
 #[tokio::test(start_paused = true)]
 async fn a_run_gets_the_ship_out_of_danger_and_goes_on_unless_someone_attacked_it() {
-    const HOT: (f64, Change) = (20.0, |game| game.sunny_k = 470.0);
+    const HOT: (f64, Change) = (20.0, |game| {
+        game.sunny_k = 505.0;
+        game.mock.set_default(
+            "get_shell_status",
+            json!({"shell_points": 2.0, "shell_points_cap": 100.0, "heat": {"grace": 0.85, "triggered": false}}),
+        );
+    });
     const HIT: (f64, f64) = (20.0, 26.0);
     type By = fn(&mut RunOptions);
     let (goes_on, ends, stops): (By, By, By) =
@@ -60,7 +66,7 @@ async fn a_run_gets_the_ship_out_of_danger_and_goes_on_unless_someone_attacked_i
     for (tag, by, later, hits, why, in_shade) in [
         ("heat", goes_on, vec![HOT], vec![], None, false),
         ("heat, beside a neighbour", goes_on, vec![HOT], vec![], None, false),
-        ("heat, no resume", ends, vec![HOT], vec![], Some("displaced by escape Inflight"), true),
+        ("heat, no resume", ends, vec![HOT], vec![], Some("displaced by escape Heat"), true),
         ("heat, stop only", stops, vec![HOT], vec![], Some("stopped in danger: "), false),
         ("hit", goes_on, vec![], vec![HIT], Some("displaced by escape Hit"), true),
         ("hit, stop only", stops, vec![], vec![HIT], Some("stopped in danger: "), false),
@@ -71,7 +77,13 @@ async fn a_run_gets_the_ship_out_of_danger_and_goes_on_unless_someone_attacked_i
             game.players = vec![neighbour];
         }
         // It gets cooler again once the ship has got away.
-        game.later.push((60.0, |game| game.sunny_k = 300.0));
+        game.later.push((35.0, |game| {
+            game.sunny_k = 300.0;
+            game.mock.set_default(
+                "get_shell_status",
+                json!({"shell_points": 2.0, "shell_points_cap": 100.0, "heat": {"grace": 0.0, "triggered": false}}),
+            );
+        }));
         let mut options = RunOptions::default();
         by(&mut options);
         let ended = run(&mut game, &mission, options).await;
@@ -97,22 +109,39 @@ async fn a_run_says_what_happens_as_it_happens() {
     heard();
     let options = || RunOptions { tell: Some(listen), ..RunOptions::default() };
     let mut game = game_in_sunlight(777.0);
-    game.later = vec![(20.0, |game| game.sunny_k = 470.0), (60.0, |game| game.sunny_k = 300.0)];
+    game.later = vec![
+        (20.0, |game| {
+            game.sunny_k = 505.0;
+            game.mock.set_default(
+                "get_shell_status",
+                json!({"shell_points": 2.0, "shell_points_cap": 100.0, "heat": {"grace": 0.85, "triggered": false}}),
+            );
+        }),
+        (35.0, |game| {
+            game.sunny_k = 300.0;
+            game.mock.set_default(
+                "get_shell_status",
+                json!({"shell_points": 2.0, "shell_points_cap": 100.0, "heat": {"grace": 0.0, "triggered": false}}),
+            );
+        }),
+    ];
     let mission = json!([
         {"do": "wait", "seconds": 5, "reason": "hold_in_shade", "until": "timer_elapsed"}, {"do": "travel", "point": [501_505.0, 0.0, -60_000.0], "shade": false}
     ]);
     run(&mut game, &mission, options()).await.unwrap();
-    assert_eq!(
-        heard(),
-        [
-            "run: wait is done.",
-            "run: this did not work and is tried again: aborted during multi-hop travel: internal temperature 470.0 K \
-             reached warning margin (50.0 K below overheat 500.0 K) in sunlight",
-            "The ship is in danger, so getting away goes first: it is 470 K hot inside, in the sun.",
-            "The ship is out of danger.",
-            "run: travel is done.",
-        ]
+    let said = heard();
+    assert_eq!(said.len(), 5, "{said:?}");
+    assert_eq!(said[0], "run: wait is done.");
+    assert!(
+        said[1].starts_with("run: this did not work and is tried again: aborted during multi-hop travel: Shell heat grace"),
+        "{said:?}"
     );
+    assert!(
+        said[2].starts_with("The ship is in danger, so getting away goes first:"),
+        "{said:?}"
+    );
+    assert_eq!(said[3], "The ship is out of danger.");
+    assert_eq!(said[4], "run: travel is done.");
 
     let mut game = game_in_sunlight(777.0);
     game.hits = vec![(20.0, 26.0)];
@@ -190,13 +219,19 @@ fn game_without_shade(sunny_k: f64) -> LeapGame {
 
 #[tokio::test(start_paused = true)]
 async fn in_a_sun_without_shade_the_missions_keep_the_ship_until_it_gets_hot() {
-    const HOT: (f64, Change) = (10.0, |game| game.sunny_k = 470.0);
+    const HOT: (f64, Change) = (10.0, |game| {
+        game.sunny_k = 505.0;
+        game.mock.set_default(
+            "get_shell_status",
+            json!({"shell_points": 2.0, "shell_points_cap": 100.0, "heat": {"grace": 0.85, "triggered": false}}),
+        );
+    });
     let mission = json!([{"do": "travel", "point": [501_505.0, 3_000.0, 0.0]}, {"do": "wait", "seconds": 30, "reason": "hold_in_shade", "until": "timer_elapsed"}]);
     for (tag, later, can_cast, why) in [
         ("cool", vec![], false, None),
         ("cool, with cast gear", vec![], true, None),
         // Nothing helps, so the mission ends.
-        ("hot", vec![HOT], false, Some("internal temperature 470.0 K reached warning margin")),
+        ("hot", vec![HOT], false, Some("Shell heat grace")),
         ("hot, with cast gear", vec![HOT], true, Some("cast closer first")),
     ] {
         let mut game = game_without_shade(200.0);
@@ -224,13 +259,6 @@ async fn in_a_sun_without_shade_the_missions_keep_the_ship_until_it_gets_hot() {
         let told = ["mission_done", "goal_failed", "heat_guard"].map(|name| named(&log, name).len());
         assert_eq!(told, [usize::from(why.is_none()), usize::from(why.is_some()), 1], "{tag}");
     }
-    // The caller can set what is hot.
-    let mut game = game_without_shade(200.0);
-    game.fit_cast_gear();
-    game.later = vec![(10.0, |game| game.sunny_k = 300.0)];
-    let limits = SafetyLimits { overheat_margin_k: 250.0, ..SafetyLimits::default() };
-    let why = run_fails(&mut game, &mission, RunOptions { limits, ..RunOptions::default() }).await;
-    assert_eq!(game.casts.len(), 1, "{why}");
 }
 
 #[tokio::test(start_paused = true)]

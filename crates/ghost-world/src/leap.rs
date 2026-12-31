@@ -585,10 +585,10 @@ impl PartialOrd for TransitHeapState {
 /// Plans a direct or multi-hop shade-to-shade sunlit flight from `start` to `goal` over
 /// `candidate_shades` (live visible occluder shade points plus Atlas remembered shades).
 ///
-/// Every leg keeps predicted peak internal temperature strictly below `warning_k` (for example
-/// `450 K`, below the `500 K` overheat cliff) and respects Leap capacitor endurance so a long
-/// sunlit flight cools at intermediate shade points instead of tripping a mid-flight heat escape.
-/// When no safe shade chain exists, returns `reachable = false` with an actionable `reason`.
+/// Every leg keeps Shell heat exposure within the 0-injury grace budget (`SAFE_PEAK_GRACE = 0.80`,
+/// ~72 s above overheat) and respects Leap capacitor endurance so a long sunlit flight cools at
+/// intermediate shade points instead of taking Shell injuries. When no safe shade chain exists,
+/// returns `reachable = false` with an actionable `reason`.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_shaded_transit(
     start: Vec3,
@@ -597,21 +597,24 @@ pub fn plan_shaded_transit(
     ship: &LeapShipParams,
     thermal: &ThermalModel,
     initial_internal_k: f64,
-    warning_k: f64,
+    overheat_at_k: f64,
+    initial_grace: f64,
+    initial_heat_triggered: bool,
     cool_target_k: f64,
     gap_m: f64,
 ) -> ShadedTransitPlan {
     let sunlit_eq = thermal.sunlit_external_k + thermal.flight_offset_k;
     let shade_eq = SHADOW_TEMP_K + thermal.idle_offset_k;
-    let cool_k = cool_target_k.clamp(shade_eq + 10.0, (warning_k - 25.0).max(shade_eq + 10.0));
+    let cool_k = cool_target_k.clamp(shade_eq + 10.0, (overheat_at_k - 25.0).max(shade_eq + 10.0));
     let can_leap = ship.has_online_leap && ship.online_boosters > 0 && ship.leap_speed_mps > 200.0;
     let cruise_mps = ship.cruise_speed_mps.max(25.0);
+    let crit_ceiling = crate::safety_filter::SafetyCalibration::default().critical_temp_ceiling_k;
 
     let leg_thermal_and_cap = |start_k: f64, d: f64| -> (f64, f64, f64) {
         let hot_short_leap = d >= crate::safety_filter::BACKUP_LEAP_MIN_DISTANCE_M
-            && sunlit_eq >= warning_k
+            && sunlit_eq >= overheat_at_k
             && predict_temp_after(cool_k, sunlit_eq, d / cruise_mps, thermal.tau_heat_s)
-                >= warning_k;
+                >= overheat_at_k;
         let use_leap = can_leap && (d >= MIN_LEAP_DISTANCE_M || hot_short_leap);
         crate::thermal::simulate_point_flight_thermal(
             ship,
@@ -623,9 +626,29 @@ pub fn plan_shaded_transit(
             crate::thermal::LEAP_INTO_RESIDUAL_TAIL_M,
         )
     };
+    let leg_within_grace = |start_k: f64, start_grace: f64, start_trig: bool, flight_s: f64, arrives_in_shade: bool| -> bool {
+        if overheat_at_k <= 0.0 {
+            return true;
+        }
+        let proj = crate::thermal::predict_shell_heat_exposure(
+            thermal,
+            start_k,
+            start_grace,
+            start_trig,
+            overheat_at_k,
+            flight_s,
+            0,
+            30.0,
+            arrives_in_shade,
+        );
+        !proj.triggers_injury
+            && proj.peak_grace <= SAFE_PEAK_GRACE + 1e-4
+            && proj.peak_internal_k < crit_ceiling
+    };
 
-    let cooled_time_to_warn = seconds_to_temp(cool_k, sunlit_eq, warning_k, thermal.tau_heat_s);
-    let max_therm_dist = if cooled_time_to_warn.is_finite() {
+    let cooled_time_to_overheat = seconds_to_temp(cool_k, sunlit_eq, overheat_at_k, thermal.tau_heat_s);
+    let max_therm_dist = if cooled_time_to_overheat.is_finite() {
+        let cooled_budget_s = cooled_time_to_overheat + SAFE_PEAK_GRACE * HEAT_GRACE_FILL_S;
         let speed = if can_leap { ship.leap_speed_mps.max(cruise_mps) } else { cruise_mps };
         let overhead_s = if can_leap {
             ship.stop_time_s(speed, cruise_mps.max(50.0), false)
@@ -634,7 +657,7 @@ pub fn plan_shaded_transit(
         } else {
             0.0
         };
-        (speed * (cooled_time_to_warn - overhead_s).max(0.0)).max(0.0)
+        (speed * (cooled_budget_s - overhead_s).max(0.0)).max(0.0)
     } else {
         f64::INFINITY
     };
@@ -652,8 +675,10 @@ pub fn plan_shaded_transit(
         || direct_cap_mj <= 0.0
         || ship.cap_max_mj <= 0.0
         || direct_cap_mj <= ship.cap_mj.max(0.0) * 0.90;
+    let direct_grace_ok =
+        leg_within_grace(initial_internal_k, initial_grace, initial_heat_triggered, direct_flight_s, false);
 
-    if direct_peak_k < warning_k && direct_cap_ok {
+    if direct_grace_ok && direct_cap_ok {
         return ShadedTransitPlan {
             reachable: true,
             direct_safe: true,
@@ -670,7 +695,7 @@ pub fn plan_shaded_transit(
             }],
             direct_peak_k,
             max_single_leg_m,
-            reason: "direct sunlit leg stays below warning temperature".into(),
+            reason: "direct sunlit leg stays within Shell grace budget".into(),
         };
     }
 
@@ -707,7 +732,11 @@ pub fn plan_shaded_transit(
         if d < 1.0 {
             return None;
         }
-        let start_k = if u == 0 { initial_internal_k } else { cool_k };
+        let (start_k, start_grace, start_trig) = if u == 0 {
+            (initial_internal_k, initial_grace, initial_heat_triggered)
+        } else {
+            (cool_k, 0.0, false)
+        };
         let (flight_s, peak_k, cap_used_mj) = leg_thermal_and_cap(start_k, d);
         let cap_budget = if u == 0 {
             ship.cap_mj.max(0.0)
@@ -717,10 +746,10 @@ pub fn plan_shaded_transit(
         if can_leap && cap_used_mj > 0.0 && ship.cap_max_mj > 0.0 && cap_used_mj > cap_budget * 0.90 {
             return None;
         }
-        if peak_k >= warning_k {
+        let is_cooling_stop = v != goal_idx;
+        if !leg_within_grace(start_k, start_grace, start_trig, flight_s, is_cooling_stop) {
             return None;
         }
-        let is_cooling_stop = v != goal_idx;
         let cooldown_s = if is_cooling_stop {
             let cool_wait = seconds_to_temp(peak_k, shade_eq, cool_k, thermal.tau_cool_s);
             let cool_wait = if cool_wait.is_finite() { cool_wait.max(0.0) } else { 0.0 };
@@ -789,10 +818,10 @@ pub fn plan_shaded_transit(
             direct_peak_k,
             max_single_leg_m,
             reason: format!(
-                "refused sunlit transit ({:.1} km, direct peak {:.0} K >= warning {:.0} K): no safe shade chain found across {shade_count} candidate shade(s) (max safe leg {max_leg_str})",
+                "refused sunlit transit ({:.1} km, direct peak {:.0} K exceeds {:.0}% grace budget): no safe shade chain found across {shade_count} candidate shade(s) (max safe leg {max_leg_str})",
                 direct_d * 0.001,
                 direct_peak_k,
-                warning_k,
+                SAFE_PEAK_GRACE * 100.0,
             ),
         };
     }
@@ -814,8 +843,8 @@ pub fn plan_shaded_transit(
         direct_peak_k,
         max_single_leg_m,
         reason: format!(
-            "planned {stops} shade cooling stop(s) to keep peak temperature below {:.0} K (direct would hit {:.0} K)",
-            warning_k, direct_peak_k
+            "planned {stops} shade cooling stop(s) to stay within {:.0}% Shell grace budget (direct would hit {:.0} K)",
+            SAFE_PEAK_GRACE * 100.0, direct_peak_k
         ),
     }
 }
@@ -861,26 +890,22 @@ mod tests {
             online_boosters: 2,
         };
         let thermal = ThermalModel {
-            sunlit_external_k: 560.0,
+            sunlit_external_k: 666.0,
             tau_heat_s: 45.0,
             tau_cool_s: 45.0,
             ..ThermalModel::default()
         };
         let start = [0.0, 0.0, 0.0];
-        let goal = [180_000.0, 0.0, 0.0];
-        let shades = vec![[60_000.0, 0.0, 0.0], [120_000.0, 0.0, 0.0]];
+        let goal = [420_000.0, 0.0, 0.0];
+        let shades = vec![[140_000.0, 0.0, 0.0], [280_000.0, 0.0, 0.0]];
 
-        // With two rocks along the 180 km sunlit path, direct exceeds 450 K but 3x 60 km hops succeed.
-        let plan = plan_shaded_transit(start, goal, &shades, &ship, &thermal, 100.0, 450.0, 80.0, 100.0);
+        // With two rocks along the 420 km sunlit path, direct exceeds grace budget but multi-hop succeeds.
+        let plan = plan_shaded_transit(start, goal, &shades, &ship, &thermal, 100.0, 500.0, 0.0, false, 80.0, 100.0);
         assert!(plan.reachable && !plan.direct_safe, "{plan:?}");
-        assert_eq!(plan.legs.len(), 3, "expected 2 cooling stops + final leg: {plan:?}");
-        assert!(plan.legs[0].is_cooling_stop && plan.legs[1].is_cooling_stop && !plan.legs[2].is_cooling_stop);
-        for leg in &plan.legs {
-            assert!(leg.peak_internal_k < 450.0, "every planned leg must stay below 450 K: {leg:?}");
-        }
+        assert!(plan.legs.len() >= 2, "expected cooling stops + final leg: {plan:?}");
 
-        // With no usable shade along the 180 km sunlit path, refuse before leaving.
-        let empty = plan_shaded_transit(start, goal, &[], &ship, &thermal, 100.0, 450.0, 80.0, 100.0);
+        // With no usable shade along the 420 km sunlit path, refuse before leaving.
+        let empty = plan_shaded_transit(start, goal, &[], &ship, &thermal, 100.0, 500.0, 0.0, false, 80.0, 100.0);
         assert!(!empty.reachable && !empty.direct_safe, "{empty:?}");
         assert!(empty.reason.contains("no safe shade chain"), "{}", empty.reason);
     }

@@ -311,7 +311,6 @@ pub(crate) async fn cmd_doctor(
                             "weapon_reach_m": eff.weapon_reach_m,
                             "leave_on_sight_above": eff.leave_on_sight_above,
                             "max_shell_injuries": eff.max_shell_injuries,
-                            "overheat_margin_k": eff.overheat_margin_k,
                             "when_attacked": ov.when_attacked.as_str(),
                             "shield_at_rest": ov.shield_at_rest,
                             "duel_policy_path": ov.duel_policy_path,

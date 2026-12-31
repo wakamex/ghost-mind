@@ -190,7 +190,6 @@ pub fn in_overheating_sunlight(
     (snap.overheat_at_k > 0.0 && snap.external_k >= snap.overheat_at_k)
         || snap.heat_grace > 0.0
         || snap.heat_triggered
-        || snap.is_at_sunlit_overheat_margin(limits)
 }
 
 /// Whether the ship was moved by a cast since `step_started` (solar system change, >= 50 km jump,

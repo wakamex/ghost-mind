@@ -433,7 +433,6 @@ async fn fly_planned_excluding(
                     snap.heat_triggered,
                     snap.heat_immune,
                     cruise,
-                    ctx.limits.overheat_margin_k,
                     0,
                 )
                 .is_some()
@@ -448,7 +447,6 @@ async fn fly_planned_excluding(
                         snap.heat_triggered,
                         snap.heat_immune,
                         cruise,
-                        ctx.limits.overheat_margin_k,
                         salves,
                     ) {
                         let allow_sunlit_escape_to_shade = !snap.is_shaded(ctx.limits.sunlit_k)
@@ -473,7 +471,7 @@ async fn fly_planned_excluding(
                                     "sunlit_k": refusal.sunlit_k_env.round(),
                                     "internal_k": refusal.internal_k.round(),
                                     "peak_k": refusal.peak_k.round(),
-                                    "warning_k": refusal.warning_k.round(),
+                                    "peak_grace": (refusal.peak_grace * 100.0).round() / 100.0,
                                     "overheat_at_k": refusal.overheat_at_k.round(),
                                 }),
                             );
@@ -1296,7 +1294,7 @@ pub struct SunEdgeRefusal {
     pub sunlit_k_env: f64,
     pub internal_k: f64,
     pub peak_k: f64,
-    pub warning_k: f64,
+    pub peak_grace: f64,
     pub overheat_at_k: f64,
     pub tau_heat_s: f64,
     pub flight_offset_k: f64,
@@ -1313,7 +1311,7 @@ pub struct SublightHeatRefusal {
     pub sunlit_k_env: f64,
     pub internal_k: f64,
     pub peak_k: f64,
-    pub warning_k: f64,
+    pub peak_grace: f64,
     pub overheat_at_k: f64,
     pub max_safe_cold_m: f64,
     pub needed_salves: u32,
@@ -1334,13 +1332,14 @@ impl SublightHeatRefusal {
             )
         };
         format!(
-            "too_hot: {label} ({:.0} m at {:.0} m/s, ~{:.0} s) in {:.0} K sunlight would reach {:.0} K (warning {:.0} K, overheat {:.0} K) from {:.0} K; max safe sunlit leg from cold is {:.0} m ({advice})",
+            "too_hot: {label} ({:.0} m at {:.0} m/s, ~{:.0} s) in {:.0} K sunlight would reach {:.0} K (grace {:.2} > {:.2}, overheat {:.0} K) from {:.0} K; max safe sunlit leg from cold is {:.0} m ({advice})",
             self.distance_m,
             self.cruise_mps,
             self.travel_s,
             self.sunlit_k_env,
             self.peak_k,
-            self.warning_k,
+            self.peak_grace,
+            ghost_world::thermal::SAFE_PEAK_GRACE,
             self.overheat_at_k,
             self.internal_k,
             self.max_safe_cold_m,
@@ -1414,7 +1413,8 @@ pub fn estimate_sunlit_external_k(
 
 /// Pure sublight sunlit heat feasibility check shared across pre-departure mission checks,
 /// `< 12 km` flight guards, and `creche_exit`. Returns `Some(refusal)` when `distance_m` at
-/// `cruise_mps` in `sunlit_k_env` reaches `warning_k` without enough Thermal Salves aboard.
+/// `cruise_mps` in `sunlit_k_env` exceeds the Shell grace budget (`SAFE_PEAK_GRACE = 0.80`) or
+/// causes injury without enough Thermal Salves aboard.
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_sublight_heat_exposure(
@@ -1426,7 +1426,6 @@ pub fn evaluate_sublight_heat_exposure(
     heat_triggered: bool,
     heat_immune: bool,
     cruise_mps: f64,
-    overheat_margin_k: f64,
     salves_aboard: u32,
 ) -> Option<SublightHeatRefusal> {
     let thermal = ghost_world::thermal::ThermalModel {
@@ -1442,7 +1441,6 @@ pub fn evaluate_sublight_heat_exposure(
         heat_triggered,
         heat_immune,
         cruise_mps,
-        overheat_margin_k,
         salves_aboard,
     )
 }
@@ -1457,10 +1455,12 @@ pub fn evaluate_sublight_heat_exposure_with_model(
     heat_triggered: bool,
     heat_immune: bool,
     cruise_mps: f64,
-    overheat_margin_k: f64,
     salves_aboard: u32,
 ) -> Option<SublightHeatRefusal> {
-    use ghost_world::thermal::{predict_shell_heat_exposure, predict_temp_after, seconds_to_temp};
+    use ghost_world::safety_filter::SafetyCalibration;
+    use ghost_world::thermal::{
+        HEAT_GRACE_FILL_S, SAFE_PEAK_GRACE, predict_shell_heat_exposure, seconds_to_temp,
+    };
 
     let sunlit_k_env = thermal.sunlit_external_k;
     if heat_immune || overheat_at_k <= 0.0 || distance_m <= END_M {
@@ -1470,18 +1470,9 @@ pub fn evaluate_sublight_heat_exposure_with_model(
     if sunlit_eq < overheat_at_k {
         return None;
     }
-    let warning_k = (overheat_at_k - overheat_margin_k).max(100.0);
     let cruise = cruise_mps.max(25.0);
     let travel_s = distance_m / cruise;
-    let peak_k = predict_temp_after(internal_k, sunlit_eq, travel_s, thermal.tau_heat_s);
-    if peak_k < warning_k {
-        return None;
-    }
-    let time_to_warn_s = if internal_k >= warning_k {
-        0.0
-    } else {
-        seconds_to_temp(internal_k, sunlit_eq, warning_k, thermal.tau_heat_s).min(travel_s)
-    };
+    let cal = SafetyCalibration::default();
     let proj = predict_shell_heat_exposure(
         thermal,
         internal_k,
@@ -1489,24 +1480,34 @@ pub fn evaluate_sublight_heat_exposure_with_model(
         heat_triggered,
         overheat_at_k,
         travel_s,
-        0,
+        salves_aboard,
         30.0,
         true,
     );
-    let margin_salves = ((travel_s - time_to_warn_s).max(0.0) / 30.0).ceil() as u32;
-    let needed_salves = proj.salves_needed_zero_injury.max(margin_salves).max(1);
-    if salves_aboard >= needed_salves {
+    let exceeds_budget = proj.triggers_injury
+        || proj.peak_grace > SAFE_PEAK_GRACE + 1e-4
+        || proj.peak_internal_k >= cal.critical_temp_ceiling_k;
+    if !exceeds_budget {
         return None;
     }
-    let max_safe_cold_m = seconds_to_temp(2.7, sunlit_eq, warning_k, thermal.tau_heat_s) * cruise;
+    let needed_salves = proj.salves_needed_zero_injury.max(1);
+    if salves_aboard >= needed_salves && proj.peak_internal_k < cal.critical_temp_ceiling_k {
+        return None;
+    }
+    let cold_to_overheat_s = seconds_to_temp(2.7, sunlit_eq, overheat_at_k, thermal.tau_heat_s);
+    let max_safe_cold_m = if cold_to_overheat_s.is_finite() {
+        (cold_to_overheat_s + SAFE_PEAK_GRACE * HEAT_GRACE_FILL_S * 0.75) * cruise
+    } else {
+        f64::INFINITY
+    };
     Some(SublightHeatRefusal {
         distance_m,
         cruise_mps: cruise,
         travel_s,
         sunlit_k_env,
         internal_k,
-        peak_k,
-        warning_k,
+        peak_k: proj.peak_internal_k,
+        peak_grace: proj.peak_grace,
         overheat_at_k,
         max_safe_cold_m,
         needed_salves,
@@ -1665,7 +1666,6 @@ async fn check_short_sunlit_flight_heat_inner(
         heat_triggered,
         heat_immune,
         cruise_mps,
-        ctx.limits.overheat_margin_k,
         0,
     )
     .is_none()
@@ -1682,7 +1682,6 @@ async fn check_short_sunlit_flight_heat_inner(
         heat_triggered,
         heat_immune,
         cruise_mps,
-        ctx.limits.overheat_margin_k,
         salves,
     ) else {
         return Ok(());
@@ -1716,7 +1715,7 @@ async fn check_short_sunlit_flight_heat_inner(
             "sunlit_k": refusal.sunlit_k_env.round(),
             "internal_k": refusal.internal_k.round(),
             "peak_k": refusal.peak_k.round(),
-            "warning_k": refusal.warning_k.round(),
+            "peak_grace": (refusal.peak_grace * 100.0).round() / 100.0,
             "max_safe_cold_m": refusal.max_safe_cold_m.round(),
             "needed_salves": refusal.needed_salves,
         }),
@@ -1852,9 +1851,12 @@ pub async fn check_sun_edge_infeasible_opts(
     shade_pt: Vec3,
     remaining_m: f64,
     options: &crate::runner::RunOptions,
-    limits: &crate::safety::SafetyLimits,
+    _limits: &crate::safety::SafetyLimits,
 ) -> Option<SunEdgeRefusal> {
-    use ghost_world::thermal::{predict_shell_heat_exposure, predict_temp_after, seconds_to_temp};
+    use ghost_world::safety_filter::SafetyCalibration;
+    use ghost_world::thermal::{
+        HEAT_GRACE_FILL_S, SAFE_PEAK_GRACE, predict_shell_heat_exposure, seconds_to_temp,
+    };
 
     if snap.heat_immune || snap.overheat_at_k <= 0.0 || remaining_m <= END_M {
         return None;
@@ -1865,21 +1867,10 @@ pub async fn check_sun_edge_infeasible_opts(
     if sunlit_eq < snap.overheat_at_k {
         return None;
     }
-    let warning_k = (snap.overheat_at_k - limits.overheat_margin_k).max(100.0);
     let cruise_mps = snap.max_speed.unwrap_or(50.0).max(snap.speed).max(25.0);
     let remaining_s = remaining_m / cruise_mps;
-    let peak_k = predict_temp_after(snap.internal_k, sunlit_eq, remaining_s, thermal.tau_heat_s);
-    if peak_k < warning_k {
-        return None;
-    }
-
-    let salves_aboard = crate::safety::count_salves_quick(client).await;
-    let time_to_warn_s = if snap.internal_k >= warning_k {
-        0.0
-    } else {
-        seconds_to_temp(snap.internal_k, sunlit_eq, warning_k, thermal.tau_heat_s).min(remaining_s)
-    };
-    let proj = predict_shell_heat_exposure(
+    let cal = SafetyCalibration::default();
+    let proj_no_salve = predict_shell_heat_exposure(
         &thermal,
         snap.internal_k,
         snap.heat_grace,
@@ -1890,15 +1881,23 @@ pub async fn check_sun_edge_infeasible_opts(
         30.0,
         true,
     );
-    let margin_salves = ((remaining_s - time_to_warn_s).max(0.0) / 30.0).ceil() as u32;
-    let needed_salves = proj.salves_needed_zero_injury.max(margin_salves).max(1);
-    if salves_aboard >= needed_salves {
+    if !proj_no_salve.triggers_injury
+        && proj_no_salve.peak_grace <= SAFE_PEAK_GRACE + 1e-4
+        && proj_no_salve.peak_internal_k < cal.critical_temp_ceiling_k
+    {
+        return None;
+    }
+
+    let salves_aboard = crate::safety::count_salves_quick(client).await;
+    let needed_salves = proj_no_salve.salves_needed_zero_injury.max(1);
+    if salves_aboard >= needed_salves && proj_no_salve.peak_internal_k < cal.critical_temp_ceiling_k
+    {
         options.log_decision(
             "route_salve_carry",
             json!({
                 "remaining_m": remaining_m.round(),
                 "remaining_s": remaining_s.round(),
-                "peak_k": peak_k.round(),
+                "peak_k": proj_no_salve.peak_internal_k.round(),
                 "salves_aboard": salves_aboard,
                 "needed_salves": needed_salves,
             }),
@@ -1906,7 +1905,12 @@ pub async fn check_sun_edge_infeasible_opts(
         return None;
     }
 
-    let max_safe_cold_m = seconds_to_temp(2.7, sunlit_eq, warning_k, thermal.tau_heat_s) * cruise_mps;
+    let cold_to_overheat_s = seconds_to_temp(2.7, sunlit_eq, snap.overheat_at_k, thermal.tau_heat_s);
+    let max_safe_cold_m = if cold_to_overheat_s.is_finite() {
+        (cold_to_overheat_s + SAFE_PEAK_GRACE * HEAT_GRACE_FILL_S * 0.75) * cruise_mps
+    } else {
+        f64::INFINITY
+    };
     Some(SunEdgeRefusal {
         shade_pt,
         remaining_m,
@@ -1914,8 +1918,8 @@ pub async fn check_sun_edge_infeasible_opts(
         remaining_s,
         sunlit_k_env,
         internal_k: snap.internal_k,
-        peak_k,
-        warning_k,
+        peak_k: proj_no_salve.peak_internal_k,
+        peak_grace: proj_no_salve.peak_grace,
         overheat_at_k: snap.overheat_at_k,
         tau_heat_s: thermal.tau_heat_s,
         flight_offset_k: thermal.flight_offset_k,
@@ -2066,32 +2070,37 @@ async fn fly_way(
                     .map_or(0, |evs| evs.len());
                 let shaded_snap = ctx.read(client).await?;
                 let retreat_in_shade = shaded_snap.is_shaded(ctx.limits.sunlit_k);
-                let sunlit_eq = refusal.sunlit_k_env + refusal.flight_offset_k;
                 let cool_floor_k = (shaded_snap.external_k + 25.0)
                     .max(50.0)
                     .min((shaded_snap.overheat_at_k - 100.0).max(50.0));
-                let peak_from_cool = ghost_world::thermal::predict_temp_after(
+                let cool_tm = ghost_world::thermal::ThermalModel {
+                    tau_heat_s: refusal.tau_heat_s,
+                    tau_cool_s: refusal.tau_heat_s,
+                    sunlit_external_k: refusal.sunlit_k_env,
+                    flight_offset_k: refusal.flight_offset_k,
+                    ..ghost_world::thermal::ThermalModel::default()
+                };
+                let proj_from_cool = ghost_world::thermal::predict_shell_heat_exposure(
+                    &cool_tm,
                     cool_floor_k,
-                    sunlit_eq,
+                    0.0,
+                    false,
+                    refusal.overheat_at_k,
                     refusal.remaining_s,
-                    refusal.tau_heat_s,
+                    0,
+                    30.0,
+                    true,
                 );
                 if !cooled_at_sun_edge
                     && retreat_in_shade
-                    && peak_from_cool < refusal.warning_k
+                    && !proj_from_cool.triggers_injury
+                    && proj_from_cool.peak_grace <= ghost_world::thermal::SAFE_PEAK_GRACE + 1e-4
                 {
-                    let safe_end_k = (refusal.warning_k - 15.0).max(cool_floor_k);
-                    let needed_start_k = sunlit_eq
-                        - (sunlit_eq - safe_end_k) * (refusal.remaining_s / refusal.tau_heat_s).exp();
-                    let target_cool_k = needed_start_k
-                        .max(cool_floor_k)
-                        .min((refusal.warning_k - 30.0).max(cool_floor_k));
-                    if shaded_snap.internal_k > target_cool_k {
+                    if shaded_snap.internal_k > cool_floor_k || shaded_snap.heat_grace > 0.05 {
                         crate::exec::nav::cool_at_transit_stop(
                             client,
                             refusal.shade_pt,
-                            target_cool_k,
-                            refusal.warning_k,
+                            cool_floor_k,
                             0.0,
                             ctx,
                         )
@@ -2099,13 +2108,20 @@ async fn fly_way(
                     }
                     cooled_at_sun_edge = true;
                     let after_cool = ctx.read(client).await?;
-                    let peak_now = ghost_world::thermal::predict_temp_after(
+                    let proj_now = ghost_world::thermal::predict_shell_heat_exposure(
+                        &cool_tm,
                         after_cool.internal_k,
-                        sunlit_eq,
+                        after_cool.heat_grace,
+                        after_cool.heat_triggered,
+                        refusal.overheat_at_k,
                         refusal.remaining_s,
-                        refusal.tau_heat_s,
+                        0,
+                        30.0,
+                        true,
                     );
-                    if peak_now < refusal.warning_k {
+                    if !proj_now.triggers_injury
+                        && proj_now.peak_grace <= ghost_world::thermal::SAFE_PEAK_GRACE + 1e-4
+                    {
                         continue;
                     }
                 }
@@ -2130,7 +2146,7 @@ async fn fly_way(
                         "sunlit_k": refusal.sunlit_k_env.round(),
                         "internal_k": refusal.internal_k.round(),
                         "peak_k": refusal.peak_k.round(),
-                        "warning_k": refusal.warning_k.round(),
+                        "peak_grace": (refusal.peak_grace * 100.0).round() / 100.0,
                         "overheat_at_k": refusal.overheat_at_k.round(),
                         "retreat_in_shade": retreat_in_shade,
                         "retreat_hits": retreat_hits,
@@ -2138,13 +2154,14 @@ async fn fly_way(
                     }),
                 );
                 return Err(crate::exec::nav::NoWay(format!(
-                    "too_hot: remaining sunlit route ({:.0} m at {:.0} m/s, ~{:.0} s) in {:.0} K sunlight would reach {:.0} K (warning {:.0} K, overheat {:.0} K) from {:.0} K; {retreat_note} (max safe sunlit leg from cold is {:.0} m; carry at least {} Thermal Salve(s) or fit an online Leap + Leap Booster)",
+                    "too_hot: remaining sunlit route ({:.0} m at {:.0} m/s, ~{:.0} s) in {:.0} K sunlight would reach {:.0} K (grace {:.2} > {:.2}, overheat {:.0} K) from {:.0} K; {retreat_note} (max safe sunlit leg from cold is {:.0} m; carry at least {} Thermal Salve(s) or fit an online Leap + Leap Booster)",
                     refusal.remaining_m,
                     refusal.cruise_mps,
                     refusal.remaining_s,
                     refusal.sunlit_k_env,
                     refusal.peak_k,
-                    refusal.warning_k,
+                    refusal.peak_grace,
+                    ghost_world::thermal::SAFE_PEAK_GRACE,
                     refusal.overheat_at_k,
                     refusal.internal_k,
                     refusal.max_safe_cold_m,
@@ -2318,9 +2335,8 @@ async fn fly_straight_leg(
                 && !sun_exposure_checked
             {
                 let entered = *sun_entered_at.get_or_insert_with(Instant::now);
-                let warning_k = (snap.overheat_at_k - ctx.limits.overheat_margin_k).max(100.0);
                 let confirmed = entered.elapsed() >= SUN_EDGE_CONFIRM
-                    || snap.internal_k >= (warning_k - 150.0).max(100.0);
+                    || snap.internal_k >= (snap.overheat_at_k - 100.0).max(100.0);
                 if confirmed {
                     let remaining_m = left_m + guard.remaining_after_leg_m;
                     if let Some(refusal) =
@@ -3018,7 +3034,7 @@ mod tests {
         let refusal = check_sun_edge_infeasible(&mut client, &snap, [0.0; 3], 15_000.0, &ctx)
             .await
             .expect("15 km sunlit leg at 77 m/s must be infeasible");
-        assert!(refusal.peak_k >= refusal.warning_k);
+        assert!(refusal.peak_grace > ghost_world::thermal::SAFE_PEAK_GRACE);
 
         // 1.5 km remaining in 666 K sun at 77 m/s (~19.5 s) from 80 K -> feasible!
         assert!(
@@ -3062,7 +3078,7 @@ mod tests {
                     let shaded = self.inner.ship.shaded();
                     if !shaded {
                         self.saw_sun = true;
-                        let internal = if self.cooled_in_shade { 90.0 } else { 360.0 };
+                        let internal = if self.cooled_in_shade { 90.0 } else { 505.0 };
                         return Ok(json!({
                             "external": self.inner.ship.sun_k,
                             "internal": internal,
@@ -3108,17 +3124,17 @@ mod tests {
             }
         }
 
-        // 2,100 m total leg (300 m shaded + 1,800 m sunlit at ~60 m/s = ~30 s in 666 K sun):
-        // infeasible from 360 K (peak ~518 K >= 450 K), feasible after cooling to ~60-90 K
-        // (peak ~374 K < 450 K).
-        let dest = add(START, [0.0, 2_100.0, 0.0]);
+        // 6,500 m total leg (300 m shaded + 6,200 m sunlit at ~60 m/s = ~103 s in 666 K sun):
+        // exceeds the 72 s Shell grace budget when starting hot (505 K), feasible after cooling
+        // in shade to ~60-90 K (0 injuries).
+        let dest = add(START, [0.0, 6_500.0, 0.0]);
         let (opts, _queries) = hook_that_says(vec![way(&[dest])]);
         let mut inner = ship_in_the_hull();
         inner.ship.rock = Some(([START[0] - 500.0, START[1], START[2]], 300.0));
         inner.ship.sun_k = 666.0;
-        inner.ship.sunny_k = 360.0;
+        inner.ship.sunny_k = 505.0;
         inner.ship.shade_k = 2.7;
-        inner.ship.ship.internal_k = 320.0;
+        inner.ship.ship.internal_k = 490.0;
         let mut game = CoolingCrecheGame {
             inner,
             saw_sun: false,
@@ -3361,7 +3377,7 @@ mod tests {
         // 2. When SunEdgeGuard retreats back to shade and collisions occur along the way back,
         //    the retreat asks the hook for a planned way back and reports the exact collision count.
         let wp1 = add(START, [0.0, 200.0, 0.0]);
-        let wp2 = add(START, [0.0, 8_000.0, 0.0]);
+        let wp2 = add(START, [0.0, 11_000.0, 0.0]);
         let back_wp = add(START, [50.0, 100.0, 0.0]);
         let (opts2, queries2) = hook_that_says(vec![
             way(&[wp1, wp2]),

@@ -41,7 +41,6 @@ use ghost_world::cast::{
 use ghost_world::leap::{LeapShipParams, simulate_leap_leg};
 use ghost_world::safety_filter::{ChainState, EXTREME_HEAT_EXTERNAL_K, SafetyCalibration, WorldState};
 use ghost_world::shapes::{Vec3, cross, dot, normalize, parse_id_string};
-use ghost_world::thermal::predict_temp_after;
 use ghost_world::wire::parse_abilities;
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
@@ -2019,12 +2018,28 @@ fn can_leap_aside(world: &WorldState, limits: &SafetyLimits, far_m: f64) -> bool
     world.ship_params.has_online_leap && stands_the_sun(world, limits, leap.total_flight_s)
 }
 
-/// Whether the ship can fly for this long and then turn for its cast before the sun makes it so hot that it has to break
-/// off.
-fn stands_the_sun(world: &WorldState, limits: &SafetyLimits, flies_s: f64) -> bool {
-    let outside_k = world.sunlit_external_k + SafetyCalibration::default().leap_heat_offset_k;
-    let hottest_k = predict_temp_after(world.internal_k, outside_k, flies_s + ASIDE_TURNS_S, world.tau_heat_s);
-    hottest_k < world.overheat_at_k - limits.overheat_margin_k
+/// Whether the ship can fly for this long and then turn for its cast within the Shell grace budget.
+fn stands_the_sun(world: &WorldState, _limits: &SafetyLimits, flies_s: f64) -> bool {
+    if world.overheat_at_k <= 0.0 {
+        return true;
+    }
+    let cal = SafetyCalibration::default();
+    let mut thermal = world.thermal_model();
+    thermal.flight_offset_k = cal.leap_heat_offset_k;
+    let proj = ghost_world::thermal::predict_shell_heat_exposure(
+        &thermal,
+        world.internal_k,
+        world.heat_grace,
+        world.heat_triggered,
+        world.overheat_at_k,
+        flies_s + ASIDE_TURNS_S,
+        0,
+        30.0,
+        false,
+    );
+    !proj.triggers_injury
+        && proj.peak_grace <= ghost_world::thermal::SAFE_PEAK_GRACE + 1e-4
+        && proj.peak_internal_k < cal.critical_temp_ceiling_k
 }
 
 /// A plotted cast that the ship is lined up for.

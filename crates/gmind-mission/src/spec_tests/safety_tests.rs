@@ -841,7 +841,14 @@ mod tests {
         let mut snap = safe_snapshot();
         snap.hull_damage = 42.0;
         snap.external_k = 620.0;
+        // 460 K with 0 heat grace does NOT abort (no fixed 450 K cutoff); only hull damage triggers.
         snap.internal_k = 460.0;
+        let below_grace = evaluate_inflight(&snap, 0.0, &limits);
+        assert!(!below_grace.is_safe());
+        assert_eq!(below_grace.reasons().len(), 1);
+        // Reaching the 80% Shell heat grace budget adds the sunlit heat abort reason.
+        snap.internal_k = 505.0;
+        snap.heat_grace = 0.85;
         let verdict = evaluate_inflight(&snap, 0.0, &limits);
         assert!(!verdict.is_safe());
         assert_eq!(verdict.reasons().len(), 2);
@@ -1761,48 +1768,33 @@ tier = "hunter"
 
 
     #[test]
-    fn sunlit_overheat_margin_ignores_sunlight_that_cannot_reach_overheat_limit() {
+    fn sunlit_overheating_checks_actual_overheat_and_grace_not_450k() {
         let limits = SafetyLimits::default();
-        // 465 K external -> max active-flight equilibrium 485 K < 500 K overheat: cannot overheat.
+        // 456 K internal in 666 K sun with grace 0 is NOT overheating (no fixed 450 K cutoff).
         let mut snap = safe_snapshot();
-        snap.external_k = 465.0;
-        snap.internal_k = 455.7;
+        snap.external_k = 666.0;
+        snap.internal_k = 456.0;
         snap.overheat_at_k = 500.0;
-        assert!(!snap.is_at_sunlit_overheat_margin(&limits));
+        assert!(!snap.is_sunlit_overheating(&limits));
         assert!(evaluate_inflight(&snap, 0.0, &limits).is_safe());
 
-        // 485 K external -> equilibrium 505 K >= 500 K overheat: warning margin at 450 K applies.
-        snap.external_k = 485.0;
-        assert!(snap.is_at_sunlit_overheat_margin(&limits));
-        assert!(!evaluate_inflight(&snap, 0.0, &limits).is_safe());
-
-        // Even at 465 K external, if internal temp nears 500 K or heat_grace rises (e.g. thermal
-        // weapon hit), warning triggers immediately.
-        snap.external_k = 465.0;
-        snap.internal_k = 496.0;
-        assert!(snap.is_at_sunlit_overheat_margin(&limits));
-        snap.internal_k = 455.7;
+        // Crossing overheat_at_k (500 K) or building heat_grace marks the ship overheating.
+        snap.internal_k = 505.0;
+        assert!(snap.is_sunlit_overheating(&limits));
+        snap.internal_k = 456.0;
         snap.heat_grace = 0.05;
-        assert!(snap.is_at_sunlit_overheat_margin(&limits));
+        assert!(snap.is_sunlit_overheating(&limits));
 
-        // Active Thermal Salve heat immunity suppresses the 450 K warning margin until hull-critical
-        // heat (>= MAX_SAFE_LEAP_INTERNAL_K), and re-arms immediately once immunity expires.
-        snap.external_k = 666.4;
-        snap.internal_k = 456.8;
-        snap.heat_grace = 0.0;
-        snap.heat_immune = true;
-        assert!(!snap.is_at_sunlit_overheat_margin(&limits));
+        // Active Thermal Salve heat immunity suppresses overheating until hull-critical heat.
         snap.internal_k = 620.0;
-        assert!(!snap.is_at_sunlit_overheat_margin(&limits));
+        snap.heat_immune = true;
+        assert!(!snap.is_sunlit_overheating(&limits));
         snap.internal_k = 1_050.0;
-        assert!(snap.is_at_sunlit_overheat_margin(&limits));
-        snap.internal_k = 456.8;
-        snap.heat_immune = false;
-        assert!(snap.is_at_sunlit_overheat_margin(&limits));
+        assert!(snap.is_sunlit_overheating(&limits));
     }
 
     #[tokio::test]
-    async fn wrap_salve_uses_cargo_salve_and_sets_short_heat_immunity_grace() {
+    async fn wrap_salve_uses_cargo_salve_when_heat_grace_builds() {
         let mut client = LeapGame::new([0.0; 3], [1.0, 0.0, 0.0], 0.0);
         client.mock.set_default(
             "list_cargo",
@@ -1813,13 +1805,14 @@ tier = "hunter"
         let options = gmind_spec::run_options::RunOptions::default();
         let mut snap = safe_snapshot();
         snap.external_k = 666.4;
-        snap.internal_k = 456.8;
+        snap.internal_k = 540.0;
+        snap.heat_grace = 0.55;
         snap.overheat_at_k = 500.0;
-        assert!(snap.is_at_sunlit_overheat_margin(&limits));
+        assert!(snap.is_sunlit_overheating(&limits));
         assert!(crate::exec::shell::wrap_salve(&mut client, &snap, &limits, &options).await);
         assert!(crate::exec::shell::just_salved(&mut client));
         snap.heat_immune = true;
-        assert!(!snap.is_at_sunlit_overheat_margin(&limits));
+        assert!(!snap.is_sunlit_overheating(&limits));
         // Already immune -> does not burn a second salve.
         assert!(!crate::exec::shell::wrap_salve(&mut client, &snap, &limits, &options).await);
         let used_count = client.mock.history().iter().filter(|c| c.command == "use_item").count();

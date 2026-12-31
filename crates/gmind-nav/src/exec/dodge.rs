@@ -196,13 +196,10 @@ impl DodgeOverlay {
         // 2. Random drunk-walk +/-45 deg weave beyond hull cutoff when moving inside a Railgun's reach.
         // Getting out of hot sunlight or cooling down from overheat grace always beats a preventive weave
         // (reactive dodging of an actual reported shot above still runs normally).
-        let hot_or_sunlit = snap.is_at_sunlit_overheat_margin(limits)
+        let hot_or_sunlit = snap.is_sunlit_overheating(limits)
             || snap.heat_grace > 0.0
             || snap.heat_triggered
-            || (!snap.is_shaded(limits.sunlit_k)
-                && (snap.external_k >= 350.0
-                    || snap.internal_k
-                        >= (snap.overheat_at_k - limits.overheat_margin_k - 50.0).max(350.0)));
+            || (!snap.is_shaded(limits.sunlit_k) && snap.external_k >= 350.0);
         if !ws.leaping
             && !ws.cast_plotted
             && !hot_or_sunlit

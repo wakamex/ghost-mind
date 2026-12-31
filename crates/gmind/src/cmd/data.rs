@@ -48,7 +48,6 @@ pub(crate) fn cmd_overlay(action: OverlayCommand) -> Result<()> {
                             "weapon_reach_m": effective.weapon_reach_m,
                             "leave_on_sight_above": effective.leave_on_sight_above,
                             "max_shell_injuries": effective.max_shell_injuries,
-                            "overheat_margin_k": effective.overheat_margin_k,
                         },
                         "overlay": overlay,
                     }))?
@@ -63,14 +62,13 @@ pub(crate) fn cmd_overlay(action: OverlayCommand) -> Result<()> {
             );
             println!(
                 "Effective tightened limits: player_clearance={:.0} m ({}), cast_clearance={:.0} m, \
-                 weapon_reach={:.0} m, leave_on_sight_above={}, max_shell={:.1}, overheat_margin={:.1} K",
+                 weapon_reach={:.0} m, leave_on_sight_above={}, max_shell={:.1}",
                 effective.player_clearance_m,
                 if effective.keep_distance { "at all times" } else { "while the Leap is not ready" },
                 effective.cast_clearance_m,
                 effective.weapon_reach_m,
                 effective.leave_on_sight_above,
-                effective.max_shell_injuries,
-                effective.overheat_margin_k
+                effective.max_shell_injuries
             );
             if !overlay.keep.is_empty() {
                 println!("Keeps in a full hold: {}", overlay.keep);

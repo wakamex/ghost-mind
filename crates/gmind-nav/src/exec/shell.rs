@@ -47,8 +47,8 @@ pub fn just_salved(client: &mut impl GhostClient) -> bool {
     last.is_some_and(|at| at.elapsed() < SHOWS_WITHIN)
 }
 
-/// Wraps a Thermal Salve mid-travel when the ship hits the sunlit overheat warning margin without
-/// active heat immunity (and before internal temperature reaches critical hull-damage heat).
+/// Wraps a Thermal Salve mid-travel when the ship builds significant Shell heat grace (`>= 0.5`)
+/// or triggers heat injury in sunlight without active heat immunity.
 /// Returns `true` when a salve was wrapped so the caller can treat the ship as heat-immune on the
 /// current tick.
 pub async fn wrap_salve(
@@ -57,7 +57,8 @@ pub async fn wrap_salve(
     limits: &SafetyLimits,
     options: &RunOptions,
 ) -> bool {
-    if !snap.is_at_sunlit_overheat_margin(limits)
+    if !snap.is_sunlit_overheating(limits)
+        || (!snap.heat_triggered && snap.heat_grace < 0.5)
         || snap.heat_immune
         || snap.internal_k >= ghost_world::thermal::MAX_SAFE_LEAP_INTERNAL_K
     {

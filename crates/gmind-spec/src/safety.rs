@@ -71,8 +71,6 @@ pub struct SafetyLimits {
     pub max_shell_injuries: f64,
     /// External temperature (K) at or above which the ship is treated as sunlit.
     pub sunlit_k: f64,
-    /// Margin below `overheat_at` (K) at which sunlit flight aborts and stops.
-    pub overheat_margin_k: f64,
     /// Optional character ID of our own pilot so second owned hulls (e.g. a parked crowned-Shell
     /// ship reporting `pilot_id == self_character_id` or `owner_id == self_character_id`) are
     /// never mistaken for another player.
@@ -164,7 +162,6 @@ impl Default for SafetyLimits {
             flees_locks: false,
             max_shell_injuries: ghost_world::safety_filter::DEFAULT_MAX_SHELL_INJURIES,
             sunlit_k: 300.0,
-            overheat_margin_k: ghost_world::thermal::DEFAULT_THERMAL_SAFETY_MARGIN_K,
             self_character_id: None,
             parked_ok: false,
             parked_ok_limit: None,
@@ -1009,34 +1006,19 @@ impl SafetySnapshot {
         self.external_k < sunlit_k
     }
 
-    /// Whether the ship is in sunlight hot enough to push internal temperature past
-    /// `overheat_at_k` (or is already overheating / building heat grace) AND has reached the
-    /// thermal warning margin (`overheat_at_k - limits.overheat_margin_k`), without active
-    /// Thermal Salve heat immunity.
-    ///
-    /// Sunlight whose active-flight equilibrium (`external_k + flight_offset_k`, 20 K) stays
-    /// strictly below `overheat_at_k` (for example 465 K outside vs 500 K overheat) cannot
-    /// overheat the hull on its own, so it must not abort travel or trigger an escape cast while
-    /// `internal_k < overheat_at_k - 5 K` and `heat_grace == 0`.
-    pub fn is_at_sunlit_overheat_margin(&self, limits: &SafetyLimits) -> bool {
+    /// Whether the ship is actively overheating or building Shell heat grace in sunlight without
+    /// active Thermal Salve heat immunity (used for salve wrapping and shield/dodge guards;
+    /// flight planning and safety preemption use the coupled grace budget `SAFE_PEAK_GRACE`).
+    pub fn is_sunlit_overheating(&self, limits: &SafetyLimits) -> bool {
         if self.is_shaded(limits.sunlit_k) {
             return false;
         }
         if self.heat_immune && self.internal_k < ghost_world::thermal::MAX_SAFE_LEAP_INTERNAL_K {
             return false;
         }
-        let heat_limit = (self.overheat_at_k - limits.overheat_margin_k).max(0.0);
-        if self.internal_k < heat_limit {
-            return false;
-        }
-        let flight_offset_k = self
-            .thermal_model
-            .map_or(ghost_world::thermal::DEFAULT_FLIGHT_HEAT_OFFSET_K, |m| m.flight_offset_k);
-        let sun_can_overheat = self.external_k + flight_offset_k >= self.overheat_at_k;
-        sun_can_overheat
-            || self.internal_k >= self.overheat_at_k - 5.0
+        self.heat_triggered
             || self.heat_grace > 0.0
-            || self.heat_triggered
+            || (self.overheat_at_k > 0.0 && self.internal_k >= self.overheat_at_k)
     }
 
     /// Returns this ship's `ThermalModel` at `sunlit_external_k`, falling back to starter-hull

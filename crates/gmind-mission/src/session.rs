@@ -5306,7 +5306,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             || snap.speed >= 200.0
             || (snap.all_players.is_empty()
                 && !self.escape.active
-                && !snap.is_at_sunlit_overheat_margin(&self.options.limits))
+                && !snap.is_sunlit_overheating(&self.options.limits))
         {
             return false;
         }
@@ -5897,7 +5897,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 || tick.world.now_ms.saturating_sub(self.escape.salve_used_ms) >= 20_000;
             if !snap.heat_immune
                 && tick.world.ws.thermal_salves > 0
-                && snap.is_at_sunlit_overheat_margin(&self.options.limits)
+                && snap.is_sunlit_overheating(&self.options.limits)
                 && salve_ready
             {
                 self.escape.salve_used_ms = tick.world.now_ms;
@@ -7762,40 +7762,21 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                     .and_then(|l| l.external_k)
                                     .is_some_and(|k| k < world.snap.external_k);
                             let th_ship = build_trip_heat_ship(world);
-                            if let Ok(th) = ghost_world::thermal::trip_heat(&th_ship, &legs_to_check) {
-                                let warning_k = (world.snap.overheat_at_k
-                                    - self.options.limits.overheat_margin_k)
-                                    .max(100.0);
-                                let warning_refusal = if th.refused.is_none()
-                                    && check_non_cast_legs
-                                    && !has_cast_leg
-                                    && !overheating_now
-                                    && total_sublight_m > 0.0
-                                    && world.ws.thermal_salves == 0
-                                    && !world.snap.heat_immune
-                                    && th.peak_k >= warning_k
-                                {
-                                    Some(format!(
-                                        "planned trip reaches {:.0} K internal (>= warning limit {:.0} K, overheat {:.0} K) with 0 Thermal Salves",
-                                        th.peak_k, warning_k, world.snap.overheat_at_k
-                                    ))
-                                } else {
-                                    None
-                                };
-                                if let Some(reason) = th.refused.or(warning_refusal) {
-                                    let crit_ceiling =
-                                        ghost_world::safety_filter::SafetyCalibration::default()
-                                            .critical_temp_ceiling_k;
-                                    let safe_escape_to_cooler = overheating_now
-                                        && dest_cooler_or_shade
-                                        && th.landings.iter().all(|l| l.can_start_cast)
-                                        && th.peak_k < crit_ceiling;
-                                    if !safe_escape_to_cooler {
-                                        failed = Some((
-                                            goal.id.clone(),
-                                            format!("too_hot: planned trip refused by trip_heat: {reason}"),
-                                        ));
-                                    }
+                            if let Ok(th) = ghost_world::thermal::trip_heat(&th_ship, &legs_to_check)
+                                && let Some(reason) = th.refused
+                            {
+                                let crit_ceiling =
+                                    ghost_world::safety_filter::SafetyCalibration::default()
+                                        .critical_temp_ceiling_k;
+                                let safe_escape_to_cooler = overheating_now
+                                    && dest_cooler_or_shade
+                                    && th.landings.iter().all(|l| l.can_start_cast)
+                                    && th.peak_k < crit_ceiling;
+                                if !safe_escape_to_cooler {
+                                    failed = Some((
+                                        goal.id.clone(),
+                                        format!("too_hot: planned trip refused by trip_heat: {reason}"),
+                                    ));
                                 }
                             }
                         }
@@ -7826,7 +7807,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                 world.snap.heat_triggered,
                                 world.snap.heat_immune,
                                 cruise_mps,
-                                self.options.limits.overheat_margin_k,
                                 world.ws.thermal_salves,
                             )
                         {

@@ -3677,7 +3677,6 @@ mod harvest_tests {
         let opts = RunOptions {
             limits: SafetyLimits {
                 sunlit_k: 600.0,
-                overheat_margin_k: 0.0,
                 parked_ok: true,
                 parked_ok_limit: Some(12),
                 ..SafetyLimits::default()
