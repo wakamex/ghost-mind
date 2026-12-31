@@ -425,6 +425,7 @@ fn ship_command_to_wire_calls(
         }
         ShipCommand::CastAbort => vec![("cast_abort", json!({}))],
         ShipCommand::CancelDocking => vec![("cancel_docking", json!({}))],
+        ShipCommand::Undock => vec![("undock", json!({}))],
         ShipCommand::UseConsumable { .. } => vec![("use_item", json!({"item_id": 1}))],
         ShipCommand::FlyToPoint {
             point,
@@ -495,6 +496,7 @@ fn command_label(cmd: &ShipCommand) -> &'static str {
         ShipCommand::SwitchGun { .. } => "SwitchGun",
         ShipCommand::CastAbort => "CastAbort",
         ShipCommand::CancelDocking => "CancelDocking",
+        ShipCommand::Undock => "Undock",
         ShipCommand::UseConsumable { .. } => "UseConsumable",
         ShipCommand::FlyToPoint {
             activate_leap: true,

@@ -476,6 +476,13 @@ impl CrecheGame {
         self.docked.is_some()
     }
 
+    /// Places the ship directly docked at `dock` (or undocked when `None`) without emitting
+    /// `dock_changed`, matching silent connector dockings at an Assembly.
+    pub fn set_docked(&mut self, dock: Option<usize>) {
+        self.way_in = None;
+        self.docked = dock.map(|d| (d, self.ship.time_s));
+    }
+
     /// Adds to a reading of the ship what only its outfit tells.
     fn complete(&self, command: &str, reading: &mut Value) {
         if command == "get_vitals"
@@ -609,8 +616,8 @@ impl CrecheGame {
                 objects.extend(self.inside.then(|| object("hull", self.hull_type, 15, 7_000)));
                 self.geometry(json!({"count": objects.len(), "objects": objects}))
             }
-            "get_collision_shapes" => {
-                assert_eq!((&args["ball_id"], &args["max_triangles"]), (&json!("hull"), &json!(100)));
+            "get_collision_shapes" if args["ball_id"] == "hull" => {
+                assert_eq!(args["max_triangles"], json!(100));
                 let place = |at: &Vec3| sub(*at, self.ship.position).map(f64::round);
                 let axes = [[4, 0, 0], [0, 4, 0], [0, 0, 4]];
                 let hull = self.outfit.iter().flat_map(|outfit| &outfit.hull);
@@ -619,6 +626,7 @@ impl CrecheGame {
                 let hull = json!({"ball_id": "hull", "type_name": self.hull_type, "boxes": boxes});
                 self.geometry(json!({"objects": [hull], "truncated": true}))
             }
+            "get_collision_shapes" => Ok(json!({"shapes": []})),
             "look_around" => {
                 // Only a thin look shows a wall close by, and only a wide one what the hull would graze.
                 let thin = args["width"] == 0.0;

@@ -102,6 +102,7 @@ pub enum ShipCommand {
     },
     CastAbort,
     CancelDocking,
+    Undock,
     UseConsumable {
         type_name: String,
     },
@@ -1633,16 +1634,7 @@ impl EscapeMode {
                 && world.now_ms >= self.cast_backoff_until_ms
                 && should_cast_for_escape(&world.ws, backup.as_ref(), world.has_cast_gear, has_aggressors);
 
-            // 2. Cancel active docking or conflicting cast plot.
-            if world.ws.docking_mode {
-                proposals.push(CommandProposal {
-                    priority: 0,
-                    goal_id: "P0:safety".into(),
-                    resource: ResourceSlot::HullMotion,
-                    command: ShipCommand::CancelDocking,
-                    reason: "cancel docking during safety escape".into(),
-                });
-            }
+            // 2. Abort conflicting cast plot before escape maneuvers.
             if world.ws.cast_plotted && !want_cast {
                 proposals.push(CommandProposal {
                     priority: 0,
@@ -1677,9 +1669,50 @@ impl EscapeMode {
             }
 
             // 4. Emit the fight-back (as the overlay's `when_attacked` says, against an attacker) or escape actuator
-            // command.
+            // command. If the ship is still docked or in docking mode, clear docking first without latching
+            // a fly target or issuing a cast that the game would refuse with `docked`.
             let opens_range = self.leaps_on || close_armed_attacker_needs_leap_first(&world.ws, has_aggressors);
-            if let Some((duel, target_ball_id, weapon_id)) = certified_duel {
+            let needs_motion_for_escape = if let Some((duel, _, _)) = &certified_duel {
+                let fight_min_m = duel.recommended_fight_min_m.max(LASER_KILL_RANGE_M);
+                fight_moves(world).is_some()
+                    || duel.action == DuelAction::OpenRange
+                    || duel.range_m < fight_min_m
+            } else if feral_fight.is_some() {
+                false
+            } else if want_cast {
+                true
+            } else if (self.rests_here && !self.leaps_on && !is_hot(&world.snap, &options.limits))
+                || stays_in_shade
+            {
+                false
+            } else {
+                opens_range
+                    || self.leaps_on
+                    || matches!(
+                        backup.as_ref().map(|b| &b.primitive),
+                        Some(BackupPrimitive::Shade { .. } | BackupPrimitive::AwayThenShade { .. })
+                    )
+                    || world.nearest_shade_point().is_some()
+            };
+            if world.ws.docked && needs_motion_for_escape {
+                self.clear_escape_fly();
+                proposals.push(CommandProposal {
+                    priority: 0,
+                    goal_id: "P0:safety".into(),
+                    resource: ResourceSlot::HullMotion,
+                    command: ShipCommand::Undock,
+                    reason: format!("undock before safety escape ({contact_label})"),
+                });
+            } else if world.ws.docking_mode {
+                self.clear_escape_fly();
+                proposals.push(CommandProposal {
+                    priority: 0,
+                    goal_id: "P0:safety".into(),
+                    resource: ResourceSlot::HullMotion,
+                    command: ShipCommand::CancelDocking,
+                    reason: "cancel docking during safety escape".into(),
+                });
+            } else if let Some((duel, target_ball_id, weapon_id)) = certified_duel {
                 let fight_min_m = duel.recommended_fight_min_m.max(LASER_KILL_RANGE_M);
                 let in_weapon_range = duel.range_m <= world.fitted_weapon_range_m
                     && duel
@@ -2115,6 +2148,8 @@ impl EscapeMode {
                         | ShipCommand::EscapeCast
                         | ShipCommand::EngageTarget { .. }
                         | ShipCommand::DeactivateLeap
+                        | ShipCommand::CancelDocking
+                        | ShipCommand::Undock
                 )
             });
             let above_cast_limit =
@@ -3096,6 +3131,19 @@ pub(crate) async fn execute_arbiter_command(
         }
         ShipCommand::CastAbort => client.call("cast_abort", json!({})).await,
         ShipCommand::CancelDocking => client.call("cancel_docking", json!({})).await,
+        ShipCommand::Undock => {
+            let res = match crate::exec::dock::undock(client, options).await {
+                Ok(res) => res,
+                Err(err) => {
+                    if crate::exec::dock::docked(client).await {
+                        return Err(err);
+                    }
+                    json!({"docked": false, "note": err.to_string()})
+                }
+            };
+            crate::exec::flight::wait_for_flight_unsuppressed(client, options).await;
+            Ok(res)
+        }
         ShipCommand::UseConsumable { type_name } => use_item(client, type_name).await,
         // The daemon loop flies the Leap itself (`LeapLeg`) once this has the ship turning.
         ShipCommand::FlyToPoint {
@@ -7550,5 +7598,105 @@ pub(crate) mod tests {
         // tick must report Blocked on id:501 (not start a second job on id:502).
         book_jobs_gone(&mut st, &world.industry, &RunOptions::default());
         assert!(matches!(st.goals[0].tick(&world), GoalTick::Blocked(ref r) if r.contains("id:501")));
+    }
+
+    #[test]
+    fn docked_escape_undocks_before_flying_or_casting_and_clears_latch() {
+        let shade_plan = |ws: &WorldState| {
+            let mut plan = evaluate_backup_decision(ws).1.unwrap();
+            plan.primitive = BackupPrimitive::Shade {
+                occluder_ball_id: "rock-1".into(),
+                point: [40_000.0, 0.0, 0.0],
+                use_leap: true,
+                from_atlas_fallback: false,
+                in_kill_zone: false,
+                despawnable: false,
+                undock_first: ws.docked,
+            };
+            plan
+        };
+        let opts = RunOptions::default();
+
+        // 1. Docked escape with a shade backup proposes Undock alone on HullMotion and leaves
+        //    last_escape_fly empty, so the very next tick after undocking flies immediately
+        //    without a 3-5 s debounce.
+        let mut world = hot_world();
+        world.ws.docked = true;
+        world.ws.thermal_salves = 0;
+        let best_backup = shade_plan(&world.ws);
+        world.chain_state = ChainState::Closed { best_backup, reason: String::new() };
+        let mut escape = EscapeMode::default();
+        let EscapeTick::Active { proposals, .. } = escape.tick(&world, 0.0, &opts) else {
+            panic!("expected active escape while docked in sun");
+        };
+        assert_eq!(
+            proposals.iter().map(|p| &p.command).collect::<Vec<_>>(),
+            vec![&ShipCommand::Undock],
+            "docked escape must undock first without issuing FlyToPoint or EscapeCast: {proposals:?}"
+        );
+        assert!(escape.last_escape_fly.is_none(), "Undock tick must not latch last_escape_fly");
+
+        world.ws.docked = false;
+        world.now_ms += 1_000;
+        let EscapeTick::Active { proposals, .. } = escape.tick(&world, 0.0, &opts) else {
+            panic!("expected active escape after undock");
+        };
+        assert!(
+            proposals.iter().any(|p| matches!(p.command, ShipCommand::FlyToPoint { .. })),
+            "tick immediately after undock must fly without waiting out debounce: {proposals:?}"
+        );
+
+        // 2. Docked escape that wants to cast also undocks first instead of casting while docked.
+        let mut cast_world = hot_world();
+        cast_world.ws.docked = true;
+        cast_world.has_cast_gear = true;
+        cast_world.ws.fuel_kg = 500.0;
+        cast_world.ws.occluders.clear();
+        cast_world.chain_state = ChainState::Open {
+            contact: SafetyContact::Heat,
+            plan: None,
+            reason: "hot in sun".into(),
+        };
+        let mut cast_escape = EscapeMode::default();
+        let EscapeTick::Active { proposals, .. } = cast_escape.tick(&cast_world, 0.0, &opts) else {
+            panic!("expected active cast escape while docked");
+        };
+        assert!(
+            proposals.iter().any(|p| matches!(p.command, ShipCommand::Undock))
+                && !proposals.iter().any(|p| matches!(p.command, ShipCommand::EscapeCast)),
+            "docked escape must undock before issuing EscapeCast: {proposals:?}"
+        );
+
+        // 3. Active docking_mode cancels docking first without latching last_escape_fly.
+        let mut approach_world = hot_world();
+        approach_world.ws.docking_mode = true;
+        approach_world.ws.thermal_salves = 0;
+        let best_backup = shade_plan(&approach_world.ws);
+        approach_world.chain_state = ChainState::Closed { best_backup, reason: String::new() };
+        let mut approach_escape = EscapeMode::default();
+        let EscapeTick::Active { proposals, .. } = approach_escape.tick(&approach_world, 0.0, &opts) else {
+            panic!("expected active escape in docking_mode");
+        };
+        assert_eq!(
+            proposals.iter().map(|p| &p.command).collect::<Vec<_>>(),
+            vec![&ShipCommand::CancelDocking],
+            "docking_mode escape must cancel docking first: {proposals:?}"
+        );
+        assert!(approach_escape.last_escape_fly.is_none());
+
+        // 4. Docked with Hold-only backup (no shade and no cast gear) uses salve without undocking.
+        let mut hold_world = hot_world();
+        hold_world.ws.docked = true;
+        hold_world.ws.thermal_salves = 1;
+        let best_backup = evaluate_backup_decision(&hold_world.ws).1.unwrap();
+        hold_world.chain_state = ChainState::Closed { best_backup, reason: String::new() };
+        let mut hold_escape = EscapeMode::default();
+        let EscapeTick::Active { proposals, .. } = hold_escape.tick(&hold_world, 0.0, &opts) else {
+            panic!("expected active hold escape while docked in sun");
+        };
+        assert!(
+            !proposals.iter().any(|p| matches!(p.command, ShipCommand::Undock)),
+            "Hold-only backup with no destination must not undock needlessly: {proposals:?}"
+        );
     }
 }

@@ -754,6 +754,12 @@ impl StaggeredPollCache {
         (self.cached_dock_status, self.cached_abilities) = (None, None);
     }
 
+    /// Forces the next 1 Hz tick batch to refresh `get_dock_status` and `list_abilities`
+    /// immediately (for example after undocking, cancelling docking, or a `docked` refusal).
+    pub fn forget_dock_status(&mut self) {
+        (self.cached_dock_status, self.cached_abilities) = (None, None);
+    }
+
     /// Has the next look into the hold come soon, after something that has changed what is in it.
     pub fn forget_hold(&mut self) {
         self.last_cargo_tick = None;

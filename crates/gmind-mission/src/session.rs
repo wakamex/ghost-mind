@@ -7342,7 +7342,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
             let orders = tick.orders.len();
             tick.orders.retain(|order| {
                 let keep = match order.resource {
-                    ResourceSlot::HullMotion => false,
+                    ResourceSlot::HullMotion => {
+                        can_cast && matches!(order.command, ShipCommand::Undock | ShipCommand::CancelDocking)
+                    }
                     // That of a mission goes out and tells by its failure what is in its way.
                     ResourceSlot::CastSlot => can_cast || !is_own(&order.goal_id),
                     _ => true,
@@ -8288,6 +8290,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 ShipCommand::EscapeCast => return Some("escape_cast"),
                 ShipCommand::FlyToPoint { into_shade: true, .. } => return Some("escape_shade"),
                 ShipCommand::FlyToPoint { into_shade: false, .. } => return Some("escape_away"),
+                ShipCommand::Undock => return Some("undock_escape"),
+                ShipCommand::CancelDocking => return Some("cancel_docking"),
                 ShipCommand::ExecuteStep { step, .. } if matches!(**step, Step::Undock { .. }) => {
                     return Some("undock_escape");
                 }
@@ -9326,9 +9330,17 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     "distance": dist,
                     "go_around": false,
                 });
-                if crate::exec::nav::order_flight(self.client, flight).await.is_ok() {
-                    route.current = Some(next);
-                    self.ordered_flight = Some((next_wp, false));
+                match crate::exec::nav::order_flight(self.client, flight).await {
+                    Ok(_) => {
+                        route.current = Some(next);
+                        self.ordered_flight = Some((next_wp, false));
+                    }
+                    Err(err) if crate::telemetry::operations::failure_code(&format!("{err:#}")) == "docked" => {
+                        self.polls.forget_dock_status();
+                        self.escape.clear_escape_fly();
+                        return;
+                    }
+                    Err(_) => {}
                 }
                 self.escape_route = Some(route);
             } else if world.snap.speed < 1.0 {
@@ -9625,6 +9637,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 }
             }
             ShipCommand::FlyToPoint { point, go_around, .. } => self.ordered_flight = Some((*point, *go_around)),
+            ShipCommand::Undock | ShipCommand::CancelDocking => {
+                self.polls.forget_dock_status();
+                self.escape.clear_escape_fly();
+            }
             ShipCommand::SetShipPower { powered: true } => {
                 self.polls.invalidate_modules();
                 self.ship.fitted.leap_id = None;
@@ -9728,6 +9744,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
         clear_goal_in_flight(&mut self.state.goals, &win.goal_id);
         if matches!(win.command, ShipCommand::EscapeCast) {
             self.escape.note_cast_failed(world.now_ms);
+        }
+        if crate::telemetry::operations::failure_code(error) == "docked" {
+            self.polls.forget_dock_status();
+            if win.goal_id == "P0:safety" {
+                self.escape.clear_escape_fly();
+                if matches!(win.command, ShipCommand::EscapeCast) {
+                    self.escape.cast_backoff_until_ms = 0;
+                }
+            }
         }
         if matches!(win.command, ShipCommand::EscapeCast)
             || matches!(

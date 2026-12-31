@@ -4373,6 +4373,201 @@ async fn shaded_ship_far_outside_creche_leaps_through_session_while_between_wall
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn escape_while_docked_undocks_first_and_flies_away() {
+    use gmind_testgame::creche_game::{CrecheGame, Dock};
+
+    fn failed_codes(log_path: &Path) -> Vec<String> {
+        std::fs::read_to_string(log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|ev| ev["kind"] == "operation" && ev["name"] == "action_failed")
+            .filter_map(|ev| ev["payload"]["failure_code"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    let start = [500_000.0, 0.0, 0.0];
+    let shade_rock = [500_000.0, 0.0, 61_000.0];
+    let make_dock_game = |lane: &'static str, inside: bool, hostile_now: bool| -> CrecheGame {
+        let mut ship = LeapGame::new(start, shade_rock, 0.0);
+        ship.rock = Some((shade_rock, 200.0));
+        ship.sunny_k = 300.0;
+        ship.sun_k = 300.0;
+        ship.cruise_mps = 120.0;
+        ship.set_leap_speed(6_500.0);
+        if hostile_now {
+            ship.players = vec![("Hostile", [500_000.0, 5_000.0, 0.0], [0.0, -50.0, 0.0])];
+            ship.attackers.push("Hostile");
+        }
+        let dock = Dock {
+            id: "assembly-1",
+            place: start,
+            lane,
+            ready: [1, 1],
+            closes: |_| true,
+            hold: Vec::new(),
+        };
+        let mut game = CrecheGame::new(ship, vec![dock]);
+        game.inside = inside;
+        game
+    };
+
+    // 1. Escape while already docked at an Assembly's connector, a port, or a Creche berth
+    //    must undock first, never fail with `docked`, and move away within seconds.
+    for (tag, lane, inside, min_dist_m) in [
+        ("assembly_connector", "connect", false, 25_000.0),
+        ("dock_port", "dock", false, 25_000.0),
+        ("creche_berth", "dock", true, 500.0),
+    ] {
+        let mut game = make_dock_game(lane, inside, true);
+        game.set_docked(Some(0));
+        let (dir, mut cfg) = in_folder(&format!("docked_escape_{tag}"));
+        cfg.tick_interval = Duration::from_secs(1);
+        cfg.max_ticks = 25;
+        let log_path = dir.join("watch.ndjson");
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+        let signals = Arc::clone(&game.ship.signals);
+        let options = RunOptions {
+            log: Some(sink.clone()),
+            ..RunOptions::by(LocalOverlay::default())
+        };
+        let mut client = LoggingClient::new(game, sink.clone());
+        Box::pin(run_arbiter_daemon_session(
+            &mut client,
+            &cfg,
+            &options,
+            0,
+            signals,
+            LeaseHeartbeat::new(),
+        ))
+        .await
+        .unwrap();
+        let game = client.into_inner();
+        sink.flush();
+        let codes = failed_codes(&log_path);
+        let _ = std::fs::remove_dir_all(&dir);
+        let moved_m = norm(sub(game.ship.position, start));
+        assert!(!game.is_docked(), "{tag}: ship remained docked during escape");
+        assert!(
+            moved_m >= min_dist_m,
+            "{tag}: ship moved only {moved_m:.0} m (expected >= {min_dist_m:.0} m)"
+        );
+        assert!(
+            !codes.iter().any(|c| c == "docked"),
+            "{tag}: fresh dock status must incur zero `docked` failures, got {codes:?}"
+        );
+    }
+
+    // 2. Silent Assembly connector docking (no `dock_changed` event) while `get_dock_status`
+    //    is cached as `docked: false`: even if the first order hits `docked`, the cache
+    //    invalidates immediately, the next tick undocks, and no two orders fail with `docked`
+    //    in a row.
+    struct SilentAssemblyDock {
+        inner: CrecheGame,
+        batch_calls: usize,
+        docked_once: bool,
+    }
+    impl GhostClient for SilentAssemblyDock {
+        type Beside = <CrecheGame as GhostClient>::Beside;
+        async fn beside(&self) -> Result<Self::Beside> {
+            self.inner.beside().await
+        }
+        async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+            self.inner.call(command, arguments).await
+        }
+        async fn call_batch(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
+            if !self.docked_once
+                && self.batch_calls >= 1
+                && calls.iter().any(|(cmd, _)| *cmd == "get_ship_state")
+            {
+                self.docked_once = true;
+                self.inner.set_docked(Some(0));
+                self.inner.ship.players =
+                    vec![("Hostile", [500_000.0, 5_000.0, 0.0], [0.0, -50.0, 0.0])];
+                self.inner.ship.attackers.push("Hostile");
+            }
+            if calls.iter().any(|(cmd, _)| *cmd == "get_dock_status") {
+                self.batch_calls += 1;
+            }
+            self.inner.call_batch(calls).await
+        }
+        fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+            self.inner.kept()
+        }
+        fn since_landing(&self) -> Option<Duration> {
+            self.inner.since_landing()
+        }
+        fn recent_events(&self, name: &str, within: Duration) -> Option<Vec<Value>> {
+            self.inner.recent_events(name, within)
+        }
+        fn set_harmless(&self, ships: HashSet<String>) {
+            self.inner.set_harmless(ships);
+        }
+        fn is_in_front(&self) -> Option<bool> {
+            self.inner.is_in_front()
+        }
+        fn holds_lease(&self) -> bool {
+            self.inner.holds_lease()
+        }
+        async fn try_claim(&mut self, controller_id: &str, ttl_seconds: u32) -> Result<Value> {
+            self.inner.try_claim(controller_id, ttl_seconds).await
+        }
+        async fn release(&mut self) -> Result<()> {
+            self.inner.release().await
+        }
+        async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {
+            self.inner.wait_event(names, timeout).await
+        }
+    }
+
+    let silent = SilentAssemblyDock {
+        inner: make_dock_game("connect", false, false),
+        batch_calls: 0,
+        docked_once: false,
+    };
+    let (dir, mut cfg) = in_folder("docked_escape_silent_assembly");
+    cfg.tick_interval = Duration::from_secs(1);
+    cfg.max_ticks = 25;
+    let log_path = dir.join("watch.ndjson");
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+    let signals = Arc::clone(&silent.inner.ship.signals);
+    let options = RunOptions {
+        log: Some(sink.clone()),
+        ..RunOptions::by(LocalOverlay::default())
+    };
+    let mut client = LoggingClient::new(silent, sink.clone());
+    Box::pin(run_arbiter_daemon_session(
+        &mut client,
+        &cfg,
+        &options,
+        0,
+        signals,
+        LeaseHeartbeat::new(),
+    ))
+    .await
+    .unwrap();
+    let silent = client.into_inner();
+    sink.flush();
+    let codes = failed_codes(&log_path);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(silent.docked_once, "test must trigger silent Assembly docking");
+    assert!(!silent.inner.is_docked(), "silent Assembly dock must undock and escape");
+    let moved_m = norm(sub(silent.inner.ship.position, start));
+    assert!(
+        moved_m >= 25_000.0,
+        "silent Assembly dock ship moved only {moved_m:.0} m (expected >= 25 km)"
+    );
+    assert!(
+        !codes.windows(2).any(|w| w[0] == "docked" && w[1] == "docked"),
+        "no two orders may fail with `docked` in a row, got {codes:?}"
+    );
+    assert!(
+        codes.iter().filter(|c| c.as_str() == "docked").count() <= 1,
+        "at most one stale-cache `docked` failure is allowed before undocking, got {codes:?}"
+    );
+}
+
 
 
 
