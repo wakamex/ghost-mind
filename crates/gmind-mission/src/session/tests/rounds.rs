@@ -760,6 +760,82 @@ async fn the_shield_comes_down_for_a_mission_once_nobody_around_could_harm_the_s
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_shield_step_already_in_requested_state_completes_without_blocking_on_lowering_danger() {
+    let close: Change = |game| {
+        let beside = add(game.position, [0.0, 0.0, 22_000.0]);
+        game.players = ["Raider", "Second", "Third"]
+            .map(|name| (name, beside, [0.0; 3]))
+            .into();
+    };
+    let gone: Change = |game| {
+        game.players.clear();
+    };
+    let mut odds: Value = serde_json::from_str(&fight_policy(0.05, 3_600)).unwrap();
+    odds["us_hull_hp"] = json!(2_100.0);
+    odds["ships"] = json!({"Feather": {"loss_as_flown": 0.02}});
+
+    // 1. Shield already down with nearby armed ships that would exceed max_death_chance during an
+    //    11.1 s drop -> Step::Shield { up: false } completes immediately without blocking.
+    {
+        let (mut game, _) = game_at_rest();
+        (game.shield, game.called) = (Some(Shield::down()), vec![("Raider", "Feather")]);
+        game.later = vec![(0.0, close)];
+        let lowers = json!([{"do": "shield", "up": false}]).to_string();
+        let log = watch_by_policy(&mut game, "shield_already_down", "defend", &odds.to_string(), 30, Some(&lowers)).await;
+        let held: Vec<Value> = named(&log, "held")
+            .iter()
+            .flat_map(|h| h["goals"].as_array().unwrap().clone())
+            .collect();
+        let done = told(&log, "mission_done");
+        let [(_, done_s)] = done[..] else {
+            let names: Vec<_> = log.iter().filter_map(|r| r["name"].as_str()).collect();
+            panic!("already-down shield must finish at once: held={held:?}, errs={:?}, log={names:?}", named(&log, "goal_error"));
+        };
+        assert!(done_s < 5.0, "expected immediate completion, took {done_s} s (held={held:?})");
+        assert!(held.is_empty(), "already-down shield must not be held by lowering danger: {held:?}");
+        assert_eq!(game.calls.get("deactivate_module").copied().unwrap_or(0), 0);
+    }
+
+    // 2. Shield actually up under the same threat -> lowering-danger check still holds it up until
+    //    the threat leaves at 40 s.
+    {
+        let (mut game, _) = game_at_rest();
+        (game.shield, game.called) = (Some(Shield::up()), vec![("Raider", "Feather")]);
+        game.later = vec![(0.0, close), (40.0, gone)];
+        let lowers = json!([{"do": "shield", "up": false}]).to_string();
+        let log = watch_by_policy(&mut game, "shield_up_still_held", "defend", &odds.to_string(), 80, Some(&lowers)).await;
+        let held: Vec<Value> = named(&log, "held")
+            .iter()
+            .flat_map(|h| h["goals"].as_array().unwrap().clone())
+            .collect();
+        let done = told(&log, "mission_done");
+        let [(_, done_s)] = done[..] else {
+            panic!("raised shield should finish once threat leaves: held={held:?}");
+        };
+        assert!((51.0..56.0).contains(&done_s), "expected hold until 40 s + 11.1 s drop, got {done_s} s");
+        assert!(
+            held.iter().any(|h| h.as_str().is_some_and(|s| s.contains("the ship could not leave for 11.1 s"))),
+            "expected lowering-danger hold when shield is up: {held:?}"
+        );
+    }
+
+    // 3. Shield already up -> Step::Shield { up: true } also completes immediately with 0 calls.
+    {
+        let (mut game, _) = game_at_rest();
+        (game.shield, game.called) = (Some(Shield::up()), vec![("Raider", "Feather")]);
+        game.later = vec![(0.0, close)];
+        let raises = json!([{"do": "shield", "up": true}]).to_string();
+        let log = watch_by_policy(&mut game, "shield_already_up", "defend", &odds.to_string(), 30, Some(&raises)).await;
+        let done = told(&log, "mission_done");
+        let [(_, done_s)] = done[..] else {
+            panic!("already-up shield must finish at once: errs={:?}", named(&log, "goal_error"));
+        };
+        assert!(done_s < 5.0, "expected immediate completion, took {done_s} s");
+        assert_eq!(game.calls.get("activate_module").copied().unwrap_or(0), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn shield_at_rest_raises_when_idle_and_lowers_before_moving_casting_or_repairing() {
     // 1. Default off: resting ship does not raise the shield.
     let (mut game, _) = game_at_rest();

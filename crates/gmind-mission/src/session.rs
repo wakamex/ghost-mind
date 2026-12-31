@@ -10590,6 +10590,19 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if let ShipCommand::ExecuteStep { step, .. } = &win.command
             && let Step::Shield { up: false, beside_parked } = **step
         {
+            // Only weigh the 11.1 s lowering exposure when the Displacement Shield is actually up.
+            // If it is already down and the hull can move, `execute_shield` completes at once
+            // without exposing the ship to a drop cycle; holding it would pin an unshielded ship
+            // beside the threat for nothing.
+            let shield_known_down = self
+                .polls
+                .cached_abilities()
+                .or_else(|| self.polls.cached_modules())
+                .is_some_and(|m| !shield::is_up(m))
+                && !world.snap.cannot_move();
+            if shield_known_down {
+                return None;
+            }
             limits.beside_parked = beside_parked == Some(true)
                 || active_step_beside_parked(&self.state.goals, world.snap.solar_system_id);
             if self.policy_suppress_stranger_escape {
