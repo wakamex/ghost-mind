@@ -177,11 +177,39 @@ impl ContactTracker {
             let counts = snap.danger.as_ref().is_some_and(|danger| danger.counts(&ship.ball_id));
             let stronger = snap.stronger.iter().find(|other| other.ball_id == ship.ball_id);
             let attacks_us = ship.attacking_me || (ship.targeting_me && !(snap.left_only && limits.is_left(ship)));
+            let own_closing = if let (Some(a), Some(b)) = (prev.and_then(|p| p.last_pos), resolved_pos) {
+                let moved_vec = ghost_world::shapes::sub(b, a);
+                let dt = prev
+                    .map(|p| now.duration_since(p.last_seen).as_secs_f64().max(0.1))
+                    .unwrap_or(1.0);
+                let moved_mps = ghost_world::shapes::norm(moved_vec) / dt;
+                let toward_us = snap
+                    .position
+                    .and_then(|here| ghost_world::shapes::normalize(ghost_world::shapes::sub(here, a)))
+                    .map_or(0.0, |dir| ghost_world::shapes::dot(moved_vec, dir));
+                (moved_mps >= crate::safety::CRAFT_PARKED_SPEED_MPS && toward_us > 0.0) || toward_us > 50.0
+            } else if snap.speed < crate::safety::CRAFT_PARKED_SPEED_MPS {
+                closing || closing_mps >= crate::safety::CRAFT_PARKED_SPEED_MPS
+            } else {
+                (closing_mps - snap.speed) >= crate::safety::CRAFT_PARKED_SPEED_MPS
+            };
+            let mut unarmed_check_ship = effective_ship.clone();
+            unarmed_check_ship.speed_known = ship.speed_known || prev.is_some();
+            unarmed_check_ship.closing = ship.closing || own_closing;
+            let resting_unarmed = !attacks_us && crate::safety::is_resting_unarmed(&unarmed_check_ship, limits);
             let on_sight = stronger.map(|other| PilotThreatAction::Evade { prefer_cast: true, reason: other.reason() });
             let overlay_action = if ship.is_shielded_non_aggressor() && !attacks_us {
                 PilotThreatAction::Watch {
                     reason: format!(
                         "player \"{}\" sighted at {:.1} km with Displacement Shield raised",
+                        ship.name,
+                        ship.distance_m / 1000.0,
+                    ),
+                }
+            } else if resting_unarmed {
+                PilotThreatAction::Watch {
+                    reason: format!(
+                        "unarmed player \"{}\" at rest at {:.1} km",
                         ship.name,
                         ship.distance_m / 1000.0,
                     ),

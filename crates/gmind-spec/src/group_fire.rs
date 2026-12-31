@@ -28,7 +28,7 @@ use anyhow::{Context, Result};
 use ghost_world::flight::DodgeProfile;
 use ghost_world::shapes::{Sphere, Vec3, add, norm, normalize, scale, sub};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 use std::path::Path;
 use std::sync::Arc;
@@ -197,13 +197,25 @@ impl Weapon {
 }
 
 /// What players shoot with and how fast they Leap, as far as it is known.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Arms(Arc<ArmsInner>);
+
+impl<'de> Deserialize<'de> for Arms {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        ArmsInner::deserialize(deserializer).map(|inner| Self(Arc::new(inner)))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
-pub struct Arms {
+struct ArmsInner {
     /// Chance and number of Cutting Lasers that fire as one, on a ship that is not listed.
     unknown: Vec<(f64, f64)>,
     /// By pilot: the weapons aboard, and how many of each fire as one.
+    /// An empty weapon map (`{}`) marks a pilot listed in shared records as unarmed.
     pilots: HashMap<String, HashMap<String, f64>>,
+    /// Pilots explicitly listed in shared records as unarmed (by decimal `pilot_id` or pilot name).
+    unarmed: HashSet<String>,
     /// By pilot: how likely each lens is, in the order of [`CuttingLens::ALL`].
     lens: HashMap<String, [f64; 5]>,
     /// By pilot: top speed of their Leap, 0 without one.
@@ -213,16 +225,23 @@ pub struct Arms {
 }
 
 /// Nobody is known, and linked lasers are as common as on the player ships whose modules are known.
-impl Default for Arms {
+impl Default for ArmsInner {
     fn default() -> Self {
         Self {
             unknown: vec![(0.835, 1.0), (0.142, 2.0), (0.023, 4.0)],
             pilots: HashMap::new(),
+            unarmed: HashSet::new(),
             lens: HashMap::new(),
             leap_mps: HashMap::new(),
             laser_hit_s: Cadence::default(),
             weapons: HashMap::new(),
         }
+    }
+}
+
+impl Default for Arms {
+    fn default() -> Self {
+        Self(Arc::new(ArmsInner::default()))
     }
 }
 
@@ -240,14 +259,27 @@ impl Arms {
 
     /// How many pilots are listed.
     pub fn known_pilots(&self) -> usize {
-        self.pilots.len()
+        self.0.pilots.len()
+    }
+
+    /// Whether shared weapon records explicitly list `player` as unarmed (either an empty weapon
+    /// map in `pilots` or an entry in `unarmed`, checked by decimal `pilot_id` first and then
+    /// pilot name). An explicit armed entry in `pilots` always overrides `unarmed`.
+    pub fn is_unarmed(&self, player: &NearbyShipSummary) -> bool {
+        if let Some(weapons) = self.lookup(&self.0.pilots, player) {
+            return weapons.is_empty();
+        }
+        player
+            .pilot_id
+            .is_some_and(|id| self.0.unarmed.contains(&id.to_string()))
+            || (!player.name.is_empty() && self.0.unarmed.contains(&player.name))
     }
 
     /// Longest-range ballistic projectile weapon `(range_m, speed_mps)` carried by `player`, if known.
     pub fn projectile_weapon(&self, player: &NearbyShipSummary) -> Option<(f64, f64)> {
-        self.lookup(&self.pilots, player)?
+        self.lookup(&self.0.pilots, player)?
             .keys()
-            .filter_map(|name| self.weapons.get(name))
+            .filter_map(|name| self.0.weapons.get(name))
             .filter_map(|w| Some((w.range_m, w.speed_mps?)))
             .max_by(|a, b| a.0.total_cmp(&b.0))
     }
@@ -266,11 +298,11 @@ impl Arms {
     fn comes_in_s(&self, player: &NearbyShipSummary) -> f64 {
         let reach_m = |name: &String| match &name[..] {
             CUTTING_LASER => LASER_KILL_RANGE_M,
-            other => self.weapons.get(other).map_or(LONG_REACH_M, |weapon| weapon.range_m),
+            other => self.0.weapons.get(other).map_or(LONG_REACH_M, |weapon| weapon.range_m),
         };
-        let listed = self.lookup(&self.pilots, player).into_iter().flatten();
+        let listed = self.lookup(&self.0.pilots, player).into_iter().flatten();
         let reach_m = listed.map(|(name, _)| reach_m(name)).reduce(f64::max).unwrap_or(LONG_REACH_M);
-        let leap_mps = self.lookup(&self.leap_mps, player).copied().unwrap_or(FAST_LEAP_MPS);
+        let leap_mps = self.lookup(&self.0.leap_mps, player).copied().unwrap_or(FAST_LEAP_MPS);
         let short_m = player.distance_m - reach_m;
         if short_m > 0.0 { short_m / leap_mps } else { 0.0 }
     }
@@ -285,7 +317,7 @@ impl Arms {
 
     /// The weapons of `player`.
     fn shots<'a>(&'a self, player: &'a NearbyShipSummary) -> Vec<Shot<'a>> {
-        let leap_mps = self.lookup(&self.leap_mps, player).copied().unwrap_or(UNKNOWN_LEAP_MPS);
+        let leap_mps = self.lookup(&self.0.leap_mps, player).copied().unwrap_or(UNKNOWN_LEAP_MPS);
         let shot = |name, together, other: Option<&'a Weapon>, assumed: bool| {
             let range_m = other.map_or(LASER_KILL_RANGE_M, |weapon| weapon.range_m);
             let short_m = player.distance_m - range_m;
@@ -296,24 +328,24 @@ impl Arms {
             };
             Shot { player, name, together, other, assumed, range_m, from_s, until_s: f64::INFINITY }
         };
-        let listed = self.lookup(&self.pilots, player).into_iter().flatten();
+        let listed = self.lookup(&self.0.pilots, player).into_iter().flatten();
         let mut shots: Vec<Shot<'a>> = listed
             .filter_map(|(name, together)| {
                 let together = vec![(1.0, *together)];
                 if name == CUTTING_LASER {
                     return Some(shot(CUTTING_LASER, together, None, false));
                 }
-                Some(shot(name, together, Some(self.weapons.get(name)?), false))
+                Some(shot(name, together, Some(self.0.weapons.get(name)?), false))
             })
             .collect();
         if shots.is_empty() {
-            shots.push(shot(CUTTING_LASER, self.unknown.clone(), None, true));
+            shots.push(shot(CUTTING_LASER, self.0.unknown.clone(), None, true));
         }
         shots
     }
 
     fn lenses(&self, player: &NearbyShipSummary) -> LensDistribution {
-        self.lookup(&self.lens, player)
+        self.lookup(&self.0.lens, player)
             .copied()
             .map(LensDistribution::normalized)
             .unwrap_or_default()
@@ -330,7 +362,7 @@ impl Arms {
     /// Damage from all weapons of `shot`, with standard lenses, the usual cadence and the likeliest
     /// number of them.
     fn usual_damage(&self, shot: &Shot) -> f64 {
-        shot.likeliest() * Self::damage(shot, self.laser_hit_s.1)
+        shot.likeliest() * Self::damage(shot, self.0.laser_hit_s.1)
     }
 
     /// The chance that `shots` together do `hull_left` points of damage or more.
@@ -348,7 +380,7 @@ impl Arms {
             let each: Vec<(f64, f64)> = if shot.other.is_some() {
                 vec![(1.0, Self::damage(shot, 0.0))]
             } else {
-                let crafted = self.laser_hit_s.likely().map(|hit_s| Self::damage(shot, hit_s));
+                let crafted = self.0.laser_hit_s.likely().map(|hit_s| Self::damage(shot, hit_s));
                 let share = 1.0 / crafted.len() as f64;
                 let lens = |lens: CuttingLens| {
                     let chance = lenses.prob(lens) * share;
@@ -1199,5 +1231,34 @@ mod tests {
             Exposure::with_dodge(&sniper_shielded, &arms, hull_left, leap_mps, 11.1, Some(shielded));
         assert_eq!(exp_drop_vs_shielded.death_chance, 0.0, "{exp_drop_vs_shielded:?}");
         assert!(exp_drop_vs_shielded.damage_at_escape <= 2_400.0, "{exp_drop_vs_shielded:?}");
+    }
+
+    #[test]
+    fn arms_identifies_unarmed_pilots_by_empty_map_or_unarmed_list_while_armed_wins() {
+        let arms: Arms = serde_json::from_str(
+            r#"{
+                "pilots": {
+                    "42001": {},
+                    "42002": {"Cutting Laser": 1},
+                    "EmptyByName": {}
+                },
+                "unarmed": ["42002", "42003", "ListedByName"]
+            }"#,
+        )
+        .unwrap();
+
+        let mk = |name: &str, pilot_id: Option<u64>| NearbyShipSummary {
+            pilot_id,
+            name: name.into(),
+            ..NearbyShipSummary::default()
+        };
+        assert!(arms.is_unarmed(&mk("Any", Some(42001))));
+        assert!(arms.is_unarmed(&mk("EmptyByName", None)));
+        assert!(arms.is_unarmed(&mk("Any", Some(42003))));
+        assert!(arms.is_unarmed(&mk("ListedByName", None)));
+        // An explicit armed entry in `pilots` overrides a stale entry in `unarmed`.
+        assert!(!arms.is_unarmed(&mk("ArmedPilot", Some(42002))));
+        // An unlisted pilot is NOT considered unarmed.
+        assert!(!arms.is_unarmed(&mk("Stranger", Some(99999))));
     }
 }

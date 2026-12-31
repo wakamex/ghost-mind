@@ -227,15 +227,13 @@ impl<'a> ExecContext<'a> {
     /// Reads how the ship and its company are.
     pub async fn read(&mut self, client: &mut impl GhostClient) -> Result<SafetySnapshot> {
         let mut snap = read_safety_snapshot(client, &self.limits).await?;
-        if self.limits.beside_parked
-            && snap.all_players.iter().any(|p| !p.speed_known)
-        {
-            crate::safety::verify_unknown_player_speeds(
+        if self.limits.beside_parked && snap.all_players.iter().any(|p| !p.speed_known) {
+            Box::pin(crate::safety::verify_unknown_player_speeds(
                 client,
                 &mut snap,
                 &mut self.observed_ship_samples,
                 Duration::from_secs(1),
-            )
+            ))
             .await;
             crate::safety::rejudge_company(&mut snap, &self.limits);
         }

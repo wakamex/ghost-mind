@@ -250,7 +250,8 @@ impl HoldStuckTracker {
 /// Why a ship among other players cannot spare the `busy_s` in which it could not leave: if they attacked now, they might
 /// kill it before it got away.
 pub(crate) fn danger_meanwhile(snap: &SafetySnapshot, limits: &SafetyLimits, busy_s: f64) -> Option<String> {
-    danger_meanwhile_for(&snap.all_players, snap, &limits.arms, busy_s, limits.max_death_chance)
+    let active = crate::safety::players_for_limits(&snap.all_players, limits);
+    danger_meanwhile_for(&active, snap, &limits.arms, busy_s, limits.max_death_chance)
 }
 
 pub(crate) fn danger_meanwhile_for(

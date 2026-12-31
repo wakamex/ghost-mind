@@ -6139,6 +6139,244 @@ async fn fast_leap_14kmps_heat_escapes_settle_in_shade_without_ping_pong_or_inju
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn unarmed_player_at_rest_does_not_start_escape_or_end_step_until_closing_or_attacking() {
+    let closes_in: Change = |game| {
+        let t = game.time_s;
+        game.players[0] = ("Rookie", [501_505.0, 5_748.0 + 80.0 * t, 0.0], [0.0, -80.0, 0.0]);
+    };
+    let fires: Change = |game| {
+        game.attackers = vec!["Rookie"];
+        game.ship.hull_damage += 26.0;
+        game.tell_of_hit("26 from Rookie [TAG] - Cutting Laser - Hits");
+    };
+
+    for (tag, weapons_json, later, leaves_s, expect_done) in [
+        (
+            "unarmed_at_rest_empty_map",
+            Some(r#"{"pilots": {"Rookie": {}}}"#),
+            None,
+            None,
+            true,
+        ),
+        (
+            "unknown_at_rest_escapes",
+            None,
+            None,
+            Some(0.0..10.0),
+            false,
+        ),
+        (
+            "unarmed_closes_in",
+            Some(r#"{"unarmed": ["Rookie"]}"#),
+            Some((10.0, closes_in)),
+            Some(10.0..20.0),
+            false,
+        ),
+        (
+            "unarmed_fires",
+            Some(r#"{"pilots": {"Rookie": {}}}"#),
+            Some((10.0, fires)),
+            Some(10.0..20.0),
+            false,
+        ),
+    ] {
+        let beside = temp_dir(&format!("{tag}_overlay"));
+        let overlay_path = beside.join("overlay.toml");
+        std::fs::write(&overlay_path, "avoid_pilots = []\n").unwrap();
+        if let Some(weapons) = weapons_json {
+            std::fs::write(beside.join(crate::overlay::WEAPONS_FILE), weapons).unwrap();
+        }
+        let (mut game, _) = game_at_rest();
+        // Low remaining hull (1,000 HP) so a single unknown/assumed Cutting Laser at 5,748 m
+        // exceeds 10% death chance under group_fire when not excluded as resting unarmed.
+        game.ship.hull_damage = 1_100.0;
+        game.players = vec![("Rookie", [501_505.0, 5_748.0, 0.0], [0.0; 3])];
+        if let Some((at_s, change)) = later {
+            game.later = vec![(at_s, change)];
+        }
+        let mission = Some(r#"[{"do": "wait", "seconds": 25, "reason": "hold_on_site", "until": "timer_elapsed"}]"#);
+        let (_, log) = watch_game_with(&mut game, tag, 40, mission, Some(overlay_path)).await;
+        let _ = std::fs::remove_dir_all(&beside);
+
+        let left_s = game.engaged.first().map(|(at_s, _)| *at_s);
+        let is_right = leaves_s
+            .as_ref()
+            .map_or(left_s.is_none(), |due| left_s.is_some_and(|at_s| due.contains(&at_s)));
+        assert!(is_right, "{tag}: left after {left_s:?} s, expected {leaves_s:?}");
+        if expect_done {
+            assert_eq!(
+                named(&log, "mission_done").len(),
+                1,
+                "{tag}: resting unarmed player must not end the mission step"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn travel_past_resting_unarmed_player_completes_without_phantom_speed_escape() {
+    let fly_12km =
+        json!([{"do": "travel", "point": [501_505.0, 0.0, 12_000.0], "gap": 100}]).to_string();
+    let fly_300m =
+        json!([{"do": "travel", "point": [501_805.0, 0.0, 0.0], "gap": 20}]).to_string();
+    let fly_1200m =
+        json!([{"do": "travel", "point": [502_705.0, 0.0, 0.0], "gap": 20}]).to_string();
+    let unarmed = r#"{"pilots": {}, "unarmed": ["Rookie"]}"#;
+    let unknown = r#"{"pilots": {}}"#;
+
+    for (tag, weapons, player_pos, player_vel, mission, expect_done) in [
+        ("fly_12km_unarmed_1500m_beside", unarmed, [501_505.0, 1_500.0, 6_000.0], [0.0; 3], &fly_12km, true),
+        ("fly_12km_unarmed_5000m_beside", unarmed, [501_505.0, 5_000.0, 6_000.0], [0.0; 3], &fly_12km, true),
+        ("fly_12km_unarmed_9000m_beside", unarmed, [501_505.0, 9_000.0, 6_000.0], [0.0; 3], &fly_12km, true),
+        ("fly_12km_unarmed_3000m_behind", unarmed, [501_505.0, 3_000.0, -3_000.0], [0.0; 3], &fly_12km, true),
+        ("fly_300m_unarmed_5000m_aside", unarmed, [501_505.0, 5_000.0, 0.0], [0.0; 3], &fly_300m, true),
+        ("fly_1200m_unarmed_5000m_aside", unarmed, [501_505.0, 5_000.0, 0.0], [0.0; 3], &fly_1200m, true),
+        ("fly_12km_unknown_5000m_beside_aborts", unknown, [501_505.0, 5_000.0, 6_000.0], [0.0; 3], &fly_12km, false),
+        ("fly_1200m_unarmed_moving_6mps_aborts", unarmed, [501_505.0, 5_000.0, 0.0], [0.0, -6.0, 0.0], &fly_1200m, false),
+    ] {
+        let beside = temp_dir(&format!("{tag}_overlay"));
+        let overlay_path = beside.join("overlay.toml");
+        std::fs::write(&overlay_path, "avoid_pilots = []\n").unwrap();
+        std::fs::write(beside.join(crate::overlay::WEAPONS_FILE), weapons).unwrap();
+        let (mut game, _) = game_at_rest();
+        game.ship.hull_damage = 1_100.0;
+        game.players = vec![("Rookie", player_pos, player_vel)];
+        let (_, log) = watch_game_with(&mut game, tag, 90, Some(mission), Some(overlay_path)).await;
+        let _ = std::fs::remove_dir_all(&beside);
+        let done = named(&log, "mission_done").len();
+        let events: Vec<String> = log
+            .iter()
+            .filter(|l| {
+                ["escape", "goal_failed", "contact", "evade", "interrupt", "aborted", "left", "danger", "refus"]
+                    .iter()
+                    .any(|w| l["name"].as_str().is_some_and(|n| n.contains(w)))
+            })
+            .take(6)
+            .map(|l| format!("{} {}", l["name"], l["payload"]))
+            .collect();
+        if expect_done {
+            assert_eq!(
+                done, 1,
+                "{tag}: travel past resting unarmed player must complete cleanly; events={events:#?}"
+            );
+        } else {
+            assert_eq!(
+                done, 0,
+                "{tag}: unknown or moving player must still abort/escape travel; events={events:#?}"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unarmed_players_do_not_delay_crowd_escape_or_rate_limit_leaps() {
+    let wait_step =
+        r#"[{"do": "wait", "seconds": 40, "reason": "hold_on_site", "until": "timer_elapsed"}]"#;
+    let fly_12km =
+        json!([{"do": "travel", "point": [501_505.0, 0.0, 12_000.0], "gap": 100}]).to_string();
+    let unknown = r#"{"pilots": {}}"#;
+    let rookie_unarmed = r#"{"pilots": {}, "unarmed": ["Rookie"]}"#;
+    let six_unarmed = r#"{"pilots": {}, "unarmed": ["Rookie", "R1", "R2", "R3", "R4", "R5"]}"#;
+
+    async fn run_scene(
+        tag: &str,
+        weapons: &str,
+        players: Vec<(&'static str, Vec3, Vec3)>,
+        mission: &str,
+        open_cool_space: bool,
+    ) -> (Option<f64>, usize) {
+        let beside = temp_dir(&format!("{tag}_overlay"));
+        let overlay_path = beside.join("overlay.toml");
+        std::fs::write(&overlay_path, "avoid_pilots = []\n").unwrap();
+        std::fs::write(beside.join(crate::overlay::WEAPONS_FILE), weapons).unwrap();
+        let (mut game, _) = game_at_rest();
+        if open_cool_space {
+            // Keep open space clear of rocks so randomized escape headings never detour around
+            // the shade rock before Leaping (pure turning stays ~1.6-2.3 s deterministically).
+            game.rock = None;
+            game.sunny_k = 300.0;
+        }
+        game.ship.hull_damage = 1_100.0;
+        game.players = players;
+        let (_, log) = watch_game_with(&mut game, tag, 90, Some(mission), Some(overlay_path)).await;
+        let _ = std::fs::remove_dir_all(&beside);
+        (game.engaged.first().map(|(at, _)| *at), named(&log, "mission_done").len())
+    }
+
+    // 1. Crowd scene: Rookie (listed unarmed at 5 km) + 1, 3, 5 armed-unknown strangers at
+    //    5.4+ km. Armed strangers alone already require leaving, so escape Leap fires immediately
+    //    on tick 0 without waiting 1 s to verify Rookie or tripping LeapGame's rate-limit wait.
+    let crowd = |strangers: usize, far: f64, z: f64| -> Vec<(&'static str, Vec3, Vec3)> {
+        ["Rookie", "R1", "R2", "R3", "R4", "R5", "R6", "R7"]
+            .into_iter()
+            .take(strangers + 1)
+            .enumerate()
+            .map(|(i, name)| {
+                let pos = if i == 0 {
+                    [501_505.0, 5_000.0, z]
+                } else {
+                    [501_505.0, far + 400.0 * i as f64, z]
+                };
+                (name, pos, [0.0; 3])
+            })
+            .collect()
+    };
+    for strangers in [1usize, 3, 5] {
+        let (base_at, _) = run_scene(
+            &format!("crowd_wait_unknown_{strangers}"),
+            unknown,
+            crowd(strangers, 5_000.0, 0.0),
+            wait_step,
+            true,
+        )
+        .await;
+        let (unarmed_at, _) = run_scene(
+            &format!("crowd_wait_unarmed_{strangers}"),
+            rookie_unarmed,
+            crowd(strangers, 5_000.0, 0.0),
+            wait_step,
+            true,
+        )
+        .await;
+        let (b, u) = (
+            base_at.expect("unknown crowd must escape"),
+            unarmed_at.expect("unarmed+strangers crowd must escape"),
+        );
+        // Escape picks a randomized direction so pure turning takes ~1.6-2.4 s; a spurious 1 s
+        // verification wait would push escape past 2.6 s.
+        assert!(
+            u < 2.6,
+            "crowd with {strangers} strangers: listing Rookie unarmed slowed escape ({u:.2} s vs {b:.2} s)"
+        );
+    }
+
+    // 2. Travel 12 km past Rookie (listed unarmed) + 5 far strangers at 40 km: only Rookie is
+    //    probed and the flight finishes without tripping LeapGame's rate-limit assertion.
+    let (_, done_far) = run_scene(
+        "crowd_fly_far_strangers",
+        rookie_unarmed,
+        crowd(5, 40_000.0, 6_000.0),
+        &fly_12km,
+        false,
+    )
+    .await;
+    assert_eq!(done_far, 1, "12 km travel with Rookie + 5 far strangers must finish cleanly");
+
+    // 3. Travel 12 km past 3 and 6 resting unarmed players: finishes cleanly with LeapGame's
+    //    request-budget assertion enabled (no Leap waiting for room even through late thermal Leaps).
+    for n in [3usize, 6] {
+        let players: Vec<(&'static str, Vec3, Vec3)> = ["Rookie", "R1", "R2", "R3", "R4", "R5"]
+            .into_iter()
+            .take(n)
+            .enumerate()
+            .map(|(i, name)| (name, [501_505.0, 5_000.0 + 400.0 * i as f64, 6_000.0], [0.0; 3]))
+            .collect();
+        let (_, done) = run_scene(&format!("fly_12km_{n}_unarmed"), six_unarmed, players, &fly_12km, false).await;
+        assert_eq!(done, 1, "12 km travel past {n} resting unarmed players must finish cleanly");
+    }
+}
+
 
 
 

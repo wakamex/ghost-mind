@@ -751,6 +751,7 @@ fn contact_tracker_triggers_pre_hit_evade_and_hostile_pos_inside_15km_fcu_range(
             distance_m: dist,
             speed_mps: speed,
             speed_known: true,
+            closing: false,
             position: Some([dist, 0.0, 0.0]),
             npc: false,
             attacking_me: false,
@@ -926,6 +927,70 @@ fn relaunch_args_with_character_pins_missing_selector_and_preserves_explicit_one
         relaunch_args_with_character(&with_pid, Some("Pilot One")),
         with_pid
     );
+}
+
+#[test]
+fn contact_tracker_watches_unarmed_player_at_rest_and_evades_on_close_lock_or_fire() {
+    let arms: Arc<crate::group_fire::Arms> = Arc::new(
+        serde_json::from_str(r#"{"pilots": {"Rookie": {}}}"#).unwrap(),
+    );
+    let overlay = LocalOverlay::default();
+    let limits = SafetyLimits {
+        arms,
+        ..SafetyLimits::default()
+    };
+
+    let make_snap = |dist: f64, speed: f64, targeting_me: bool, attacking_me: bool| {
+        let mut snap = crate::safety::snapshot_from_values(
+            &serde_json::json!({"in_space": true, "ball_id": "self-1", "position": [0.0, 0.0, 0.0], "speed": 0.0}),
+            &serde_json::json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+            &serde_json::json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &serde_json::json!({"hull_hp": 2_100.0, "hull_damage": 1_100.0}),
+            &serde_json::json!({"ships": [{
+                "ball_id": "p-rookie",
+                "pilot_name": "Rookie",
+                "pilot_id": 42001,
+                "name": "Starter",
+                "type_name": "Assembly",
+                "npc": false,
+                "distance": dist,
+                "speed": speed,
+                "targeting_me": targeting_me,
+                "attacking_me": attacking_me
+            }]}),
+            &limits,
+        );
+        for p in &mut snap.nearby_players {
+            p.position = Some([dist, 0.0, 0.0]);
+        }
+        for p in &mut snap.all_players {
+            p.position = Some([dist, 0.0, 0.0]);
+        }
+        snap
+    };
+
+    // 1. Resting unarmed player at 5,748 m (tier unknown, no Leap / danger=None): Watch only, no evade.
+    let mut tracker = ContactTracker::default();
+    let snap_rest = make_snap(5_748.0, 0.0, false, false);
+    let mut ws_rest = ghost_world::WorldState::default();
+    tracker.evaluate_tick(&snap_rest, &limits, &overlay, &mut ws_rest, None);
+    assert!(!ws_rest.threats.known_hostile_evade, "resting unarmed player must not trigger escape");
+    assert_eq!(tracker.seen.get("p-rookie").map(|c| c.last_level), Some(ContactLevel::Watch));
+
+    // 2. As soon as they close in (5,748 m -> 5,650 m): present rules apply and evade triggers.
+    let snap_close = make_snap(5_650.0, 40.0, false, false);
+    let mut ws_close = ghost_world::WorldState::default();
+    tracker.evaluate_tick(&snap_close, &limits, &overlay, &mut ws_close, None);
+    assert!(ws_close.threats.known_hostile_evade, "closing unarmed player must trigger evade");
+
+    // 3. Locking or firing immediately triggers evade even while speed is 0.
+    for (label, lock, fire) in [("lock", true, false), ("fire", false, true)] {
+        let mut t = ContactTracker::default();
+        let snap = make_snap(5_748.0, 0.0, lock, fire);
+        let mut ws = ghost_world::WorldState::default();
+        t.evaluate_tick(&snap, &limits, &overlay, &mut ws, None);
+        assert!(ws.threats.known_hostile_evade, "unarmed player must trigger evade on {label}");
+    }
 }
 
 #[test]

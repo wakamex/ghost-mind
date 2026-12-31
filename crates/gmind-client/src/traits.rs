@@ -76,6 +76,21 @@ pub struct StoodHullBase {
     pub at: Instant,
 }
 
+/// Previous position/distance observation for a ship whose speed is omitted by `list_ships`
+/// (build 3871971+), shared across `see_surroundings` polls to distinguish truly resting hulls
+/// from moving or closing ships.
+#[derive(Debug, Clone, Copy)]
+pub struct ObservedShipSample {
+    pub pos: Option<[f64; 3]>,
+    pub own_pos: Option<[f64; 3]>,
+    pub pos_err_m: f64,
+    pub distance_m: f64,
+    pub speed_mps: f64,
+    pub closing: bool,
+    pub verified: bool,
+    pub at: tokio::time::Instant,
+}
+
 /// What a client keeps from earlier replies.
 #[derive(Debug, Clone, Default)]
 pub struct Kept {
@@ -83,6 +98,8 @@ pub struct Kept {
     pub temperature: Option<KeptReply>,
     /// The last entry of `list_ships` that told what a ship is, by ball id.
     pub ships: HashMap<String, Value>,
+    /// Recent position/distance observations by ship ball id for speed and closing verification.
+    pub ship_samples: HashMap<String, ObservedShipSample>,
     /// The ball id of the ship that last leapt, and how fast its Leap was in m/s.
     pub leap: Option<(String, f64)>,
     /// The ball id of the ship that last released a Leap, and the measured delay (s) from the

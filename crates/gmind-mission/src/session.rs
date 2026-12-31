@@ -427,6 +427,7 @@ mod session_loading_tests {
             targeting_me: true,
             speed_mps: 0.0,
             speed_known: false,
+            closing: false,
             attacks_from_afar: false,
             position: None,
             pilot_id: Some(99),
@@ -5306,12 +5307,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if beside_parked {
             limits.beside_parked = true;
             if snap.all_players.iter().any(|p| !p.speed_known) {
-                crate::safety::verify_unknown_player_speeds(
+                Box::pin(crate::safety::verify_unknown_player_speeds(
                     self.client,
                     &mut snap,
                     &mut self.observed_ship_samples,
                     Duration::from_secs(1),
-                )
+                ))
                 .await;
             }
             crate::safety::rejudge_company(&mut snap, &limits);
@@ -10540,8 +10541,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if !takes_long(win) || world.is_held_still() || self.policy_suppress_stranger_escape {
             return None;
         }
+        let active_players = crate::safety::players_for_limits(&world.snap.all_players, &limits);
         danger_meanwhile_detail(
-            &world.snap.all_players,
+            &active_players,
             &world.snap,
             &limits.arms,
             usual_s(win, self.polls.stacks()),

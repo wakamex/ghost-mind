@@ -512,6 +512,7 @@ mod tests {
                 distance_m: km * 1_000.0,
                 speed_mps: 14.2,
                 speed_known: true,
+                closing: false,
                 targeting_me: false,
                 attacking_me: false,
                 attacks_from_afar: false,
@@ -886,6 +887,7 @@ mod tests {
             distance_m: dist,
             speed_mps: speed,
             speed_known: true,
+            closing: false,
             targeting_me: false,
             attacking_me: false,
             attacks_from_afar: false,
@@ -1944,6 +1946,186 @@ tier = "hunter"
                 ghost_world::safety_filter::SafetyDecision::Allow { .. }
             ),
             "trimmed 1-Leap ship must continue its planned Leap, got {dec_trimmed:?}"
+        );
+    }
+
+    #[test]
+    fn unarmed_player_at_rest_does_not_refuse_or_trigger_danger_until_closing_locking_or_firing() {
+        let arms: Arc<crate::group_fire::Arms> = Arc::new(
+            serde_json::from_str(r#"{"pilots": {"42001": {}}, "unarmed": ["UnarmedByName"]}"#)
+                .unwrap(),
+        );
+        let limits = SafetyLimits {
+            arms: Arc::clone(&arms),
+            ..SafetyLimits::default()
+        };
+
+        let make_snap = |name: &str, pilot_id: u64, speed_mps: f64, targeting_me: bool, attacking_me: bool, closing: bool| {
+            let mut snap = snapshot_from_values(
+                &json!({"in_space": true, "ball_id": "self", "position": [0.0, 0.0, 0.0]}),
+                &json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+                &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+                &json!({"hull_hp": 2_100.0, "hull_damage": 1_100.0}),
+                &json!({"ships": [{
+                    "ball_id": "p-rookie",
+                    "pilot_name": name,
+                    "pilot_id": pilot_id,
+                    "npc": false,
+                    "distance": 5_748.0,
+                    "speed": speed_mps,
+                    "targeting_me": targeting_me,
+                    "attacking_me": attacking_me,
+                    "type_name": "Assembly"
+                }]}),
+                &limits,
+            );
+            for p in &mut snap.all_players {
+                p.closing = closing;
+            }
+            for p in &mut snap.nearby_players {
+                p.closing = closing;
+            }
+            snap
+        };
+
+        // 1. Unarmed player at rest at 5,748 m (no Leap ready -> distance clearance; and with Leap -> group_fire):
+        //    must neither refuse preflight nor trigger danger.
+        let mut resting = make_snap("Rookie", 42001, 0.0, false, false, false);
+        assert!(company_refusals(&resting, &limits).is_empty(), "distance rule must allow resting unarmed player");
+        assert!(matches!(evaluate_preflight(&resting, &limits), SafetyVerdict::Safe));
+        resting.leap_out_mps = Some(4_000.0);
+        rejudge_company(&mut resting, &limits);
+        assert!(resting.danger.as_ref().is_some_and(|d| !d.must_leave() && d.attackers.is_empty()));
+
+        // Same via `unarmed` list by name.
+        let resting_by_name = make_snap("UnarmedByName", 99999, 0.0, false, false, false);
+        assert!(company_refusals(&resting_by_name, &limits).is_empty());
+
+        // 2. Unlisted player at rest at 5,748 m still triggers refusal and danger under present rules.
+        let mut unlisted = make_snap("Stranger", 55555, 0.0, false, false, false);
+        assert!(!company_refusals(&unlisted, &limits).is_empty());
+        unlisted.leap_out_mps = Some(4_000.0);
+        rejudge_company(&mut unlisted, &limits);
+        assert!(unlisted.danger.as_ref().is_some_and(|d| d.must_leave()));
+
+        // 3. As soon as the unarmed player closes in, moves >= 5 m/s, locks, or fires, present rules apply.
+        for (label, speed, lock, fire, closing) in [
+            ("closing", 0.0, false, false, true),
+            ("moving", 25.0, false, false, false),
+            ("locking", 0.0, true, false, false),
+            ("firing", 0.0, false, true, false),
+        ] {
+            let mut snap = make_snap("Rookie", 42001, speed, lock, fire, closing);
+            assert!(
+                !company_refusals(&snap, &limits).is_empty(),
+                "distance rule must refuse unarmed player when {label}"
+            );
+            snap.leap_out_mps = Some(4_000.0);
+            rejudge_company(&mut snap, &limits);
+            assert!(
+                snap.danger.as_ref().is_some_and(|d| d.must_leave()),
+                "group_fire must trigger for unarmed player when {label}"
+            );
+        }
+
+        // 4. Explicit overlay avoid_pilots still overrides unarmed even at rest.
+        let hostile_limits = SafetyLimits {
+            avoid_pilots: vec!["Rookie".into()],
+            ..limits.clone()
+        };
+        let resting_hostile = make_snap("Rookie", 42001, 0.0, false, false, false);
+        assert!(!company_refusals(&resting_hostile, &hostile_limits).is_empty());
+    }
+
+    #[tokio::test]
+    async fn unarmed_verification_skips_get_direction_when_strangers_force_leave_and_probes_only_unarmed() {
+        let arms: Arc<crate::group_fire::Arms> = Arc::new(
+            serde_json::from_str(r#"{"pilots": {}, "unarmed": ["Rookie"]}"#).unwrap(),
+        );
+        let limits = SafetyLimits {
+            arms,
+            ..SafetyLimits::default()
+        };
+
+        let abilities = json!({
+            "ship_powered": true,
+            "modules": [
+                {
+                    "name": "Leap",
+                    "type_name": "Leap",
+                    "online": true,
+                    "module_id": 1,
+                    "abilities": [{"ability": "activate_effect", "usable": true}]
+                },
+                {
+                    "name": "Twin Leap Booster",
+                    "type_name": "Twin Leap Booster",
+                    "online": true,
+                    "module_id": 2
+                }
+            ]
+        });
+
+        // Case A: Rookie (unarmed at 5 km) + R1/R2 (unknown-armed at 5.4/5.8 km) with 1,000 hull
+        // left. Strangers alone force leaving under group_fire, so read_safety_snapshot must make
+        // zero get_direction calls and zero verification waits.
+        let mut crowd = MockClient::new();
+        crowd
+            .set_default("get_ship_state", json!({
+                "in_space": true, "ball_id": "self", "solar_system_id": 1,
+                "position": [0.0, 0.0, 0.0], "speed": 0.0
+            }))
+            .set_default("get_shell_status", json!({"shell_points": 0.0, "shell_cap": 100.0}))
+            .set_default("get_vitals", json!({"hull_hp": 2100.0, "hull_damage": 1100.0, "capacitor": 240.0, "capacitor_capacity": 250.0}))
+            .set_default("get_temperature", json!({"internal": 250.0, "external": 100.0}))
+            .set_default("list_ships", json!({"ships": [
+                {"ball_id": "p_rookie", "pilot_name": "Rookie", "distance": 5_000.0, "speed": null, "is_npc": false},
+                {"ball_id": "p_r1", "pilot_name": "R1", "distance": 5_400.0, "speed": null, "is_npc": false},
+                {"ball_id": "p_r2", "pilot_name": "R2", "distance": 5_800.0, "speed": null, "is_npc": false}
+            ]}))
+            .set_default("list_abilities", abilities.clone())
+            .set_default("get_dock_status", json!({"docked": false}));
+        let snap = read_safety_snapshot(&mut crowd, &limits).await.unwrap();
+        assert!(snap.danger.as_ref().is_some_and(|d| d.must_leave()));
+        assert_eq!(
+            crowd.history().iter().filter(|c| c.command == "get_direction").count(),
+            0,
+            "crowd where strangers already force leave must make zero get_direction calls"
+        );
+        assert!(
+            crowd.wait_calls().is_empty(),
+            "crowd where strangers already force leave must not sleep to verify Rookie"
+        );
+
+        // Case B: Rookie (unarmed at 5 km) + far strangers at 45 km (do not force leave).
+        // Only Rookie's ball_id may be probed with get_direction, never the far armed strangers.
+        let mut far = MockClient::new();
+        far.set_default("get_ship_state", json!({
+            "in_space": true, "ball_id": "self", "solar_system_id": 1,
+            "position": [0.0, 0.0, 0.0], "speed": 0.0
+        }))
+        .set_default("get_shell_status", json!({"shell_points": 0.0, "shell_cap": 100.0}))
+        .set_default("get_vitals", json!({"hull_hp": 2100.0, "hull_damage": 1100.0, "capacitor": 240.0, "capacitor_capacity": 250.0}))
+        .set_default("get_temperature", json!({"internal": 250.0, "external": 100.0}))
+        .set_default("list_ships", json!({"ships": [
+            {"ball_id": "p_rookie", "pilot_name": "Rookie", "distance": 5_000.0, "speed": null, "is_npc": false},
+            {"ball_id": "p_far1", "pilot_name": "Far1", "distance": 45_000.0, "speed": null, "is_npc": false},
+            {"ball_id": "p_far2", "pilot_name": "Far2", "distance": 46_000.0, "speed": null, "is_npc": false}
+        ]}))
+        .set_default("list_abilities", abilities)
+        .set_default("get_dock_status", json!({"docked": false}))
+        .set_default("get_direction", json!({"direction": [0.0, 1.0, 0.0], "centre_distance": 5_000.0}));
+        let snap_far = read_safety_snapshot(&mut far, &limits).await.unwrap();
+        assert!(snap_far.danger.as_ref().is_some_and(|d| !d.must_leave()));
+        let dir_calls: Vec<&Value> = far
+            .history()
+            .iter()
+            .filter(|c| c.command == "get_direction")
+            .map(|c| &c.arguments)
+            .collect();
+        assert!(
+            !dir_calls.is_empty() && dir_calls.iter().all(|c| c["ball_id"] == "p_rookie"),
+            "only listed unarmed player may be probed, got: {dir_calls:?}"
         );
     }
 }

@@ -1237,6 +1237,7 @@ cast_ability = "casts"
             distance_m: dist,
             speed_mps: speed,
             speed_known: true,
+            closing: false,
             targeting_me: false,
             attacking_me: false,
             attacks_from_afar: false,
