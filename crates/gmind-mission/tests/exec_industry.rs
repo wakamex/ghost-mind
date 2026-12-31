@@ -1075,6 +1075,37 @@ mod creche_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_ship_whose_own_sections_block_all_its_connectors_looks_for_no_further_assembly() {
+        // (words that scripts go by)
+        assert!(gmind_mission::exec::dock::NO_CONNECTOR_FITS.starts_with("no connector is free on both sides"));
+        let ids = ["keeper-1", "keeper-2", "keeper-3", "keeper-4", "keeper-5", "keeper-6"];
+        // After how many merges the ship is walled in, whether the third Assembly offers no connector at all, how many
+        // merge, and how many the ship flies up to.
+        for (walled_in_after, third_has_none, merge, looked_at) in
+            [(None, false, 6, 6), (Some(2), false, 2, 3), (None, true, 5, 6)]
+        {
+            let finds = ids.iter().enumerate().map(|(n, id)| {
+                let at = [3_000.0 + 400.0 * n as f64, 0.0, 800.0];
+                Find { outside: vec![("Thruster", "y-"), (BOOSTER, "y-")], ..assembly(id, "Keeper", at, vec![(LEAP, 1)]) }
+            });
+            let mut game = wakes_up(finds.collect());
+            game.outfit.as_mut().unwrap().walled_in_after = walled_in_after;
+            if third_has_none {
+                game.docks.iter_mut().find(|dock| dock.id == "keeper-3").unwrap().ready = [0, 0];
+            }
+            execute_creche_exit(&mut game, true, false, true, true, &mut ExecContext::new(0.0, &options())).await.unwrap();
+            assert!(is_out(&game), "ended {:?}", game.ship.position);
+            assert_eq!(game.outfit.as_ref().unwrap().merged.len(), merge);
+            let looked: std::collections::HashSet<_> = game.ship.mock.history().iter()
+                .filter(|call| call.command == "list_dock_ports")
+                .filter_map(|call| call.arguments["ball_id"].as_str().map(str::to_owned))
+                .filter(|id| id.starts_with("keeper"))
+                .collect();
+            assert_eq!(looked.len(), looked_at, "{looked:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_merge_that_the_game_still_saves_does_not_end_the_merging() {
         let ids = ["keeper-1", "keeper-2", "keeper-3", "keeper-4", "keeper-5", "keeper-6"];
         // For how long after a merge no module comes off, and whether all merge then.

@@ -111,6 +111,8 @@ pub struct Outfit {
     pub refusal: Option<&'static str>,
     /// Optional per-assembly merge refusal overrides keyed by assembly id.
     pub refusal_by_id: std::collections::HashMap<&'static str, &'static str>,
+    /// After how many merges the ship's own Sections block all its connectors.
+    pub walled_in_after: Option<usize>,
     /// Maximum exterior modules allowed on the ship (Cycle 8 default is 15).
     pub exterior_limit: usize,
     /// What the generator gives at a time, in MW. Nothing means that the ship's power is off.
@@ -144,6 +146,7 @@ impl Outfit {
             hull: Vec::new(),
             refusal: None,
             refusal_by_id: std::collections::HashMap::new(),
+            walled_in_after: None,
             exterior_limit: 15,
             generator: |_| 1.85,
             installs: 0,
@@ -616,7 +619,12 @@ impl CrecheGame {
             "get_dock_status" => Ok(self.status()),
             "list_dock_ports" => self.within_reach(args).map(|dock| {
                 let dock = &self.docks[dock];
+                let is_walled_in = dock.lane == "connect"
+                    && self.outfit.as_ref().is_some_and(|o| o.walled_in_after.is_some_and(|n| o.merged.len() >= n));
                 let side = |section: Value, count: u64| -> Vec<Value> {
+                    if is_walled_in {
+                        return (0..count).map(|n| json!({"port": [section, n], "mark": "blocked", "facing": "up"})).collect();
+                    }
                     let ports = (0..count).map(|n| json!({"port": [section, n], "mark": "ready", "facing": "up"}));
                     let offline = json!({"port": [section, 9], "mark": "offline", "facing": "down"});
                     ports.chain([offline]).collect()

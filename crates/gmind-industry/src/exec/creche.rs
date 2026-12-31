@@ -5,7 +5,7 @@
 //! what is done already, so that it can run again after a failure.
 
 use crate::exec::ExecContext;
-use crate::exec::dock::{BESIDE_M, Docking, dock_at, docked, undock};
+use crate::exec::dock::{BESIDE_M, Docking, NO_CONNECTOR_FITS, dock_at, docked, undock};
 use crate::exec::fit::{
     LEAP_BOOSTER as BOOSTER, LEAP_TWIN_BOOSTER as TWIN_BOOSTER, SectionFacing, fit_inside,
     install_exterior_aligned, is_aft_facing_refusal, is_exterior_ceiling_error, is_held_back_aft,
@@ -42,9 +42,10 @@ const PRE_MERGE_EXTERIOR_HEADROOM: usize = 5;
 /// How many of the Keeper's Assemblies to try for a drive kit. One brought no Leap where the next one brought
 /// two. With `take_all` the ship goes on until none is left or it has no room for another.
 const ASSEMBLIES: usize = 3;
-/// What the game answers to a merge that would make the ship too big or too heavy for its joints. The next
-/// Assembly gets the same answer.
-const SHIP_IS_FULL: [&str; 3] = ["MergeModuleCeiling", "MergeOverSizeCeiling", "MergePastCritical"];
+/// Why no further merge can work: the ship would get too big or too heavy for its joints, or its own Sections stand
+/// in front of all its connectors. The next Assembly gets the same answer.
+const SHIP_IS_FULL: [&str; 4] =
+    ["MergeModuleCeiling", "MergeOverSizeCeiling", "MergePastCritical", NO_CONNECTOR_FITS];
 /// Time budget for outfitting before leaving under sublight (default vs `take_all`).
 const OUTFIT_TIMEOUT: Duration = Duration::from_secs(300);
 const OUTFIT_TIMEOUT_TAKE_ALL: Duration = Duration::from_secs(1_800);

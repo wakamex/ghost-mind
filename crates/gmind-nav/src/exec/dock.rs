@@ -1162,12 +1162,24 @@ const DOCK_AGAIN: [&str; 6] = [
 /// The game tells of a docking at a port, but not of one at an Assembly.
 const DOCK_LOOK: Duration = Duration::from_secs(1);
 
+/// Why a docking for a merge failed when the game marks every connector of the ship as blocked: at none of them is
+/// there room for the other's shape. Another of the same shape does not fit either. It
+/// begins like the refusal of any other docking without a free connector, since scripts go by those words.
+pub const NO_CONNECTOR_FITS: &str = "no connector is free on both sides: the ship has no room at any of its own";
+
 /// Nothing when the ship is docked, or why it is not.
 pub type Docking = std::result::Result<(), String>;
 
 /// Whether a lane joins two connectors. Only sections that are docked there can be merged.
 fn joins_connectors(lane: &Value) -> bool {
     lane["kind"] == "connect"
+}
+
+/// Whether the ship has connectors and the game marks all of them as blocked.
+fn are_connectors_blocked(ports: &Value) -> bool {
+    let lanes = ports["lanes"].as_array().into_iter().flatten().filter(|lane| joins_connectors(lane));
+    let mut connectors = lanes.flat_map(|lane| lane["ship_ports"].as_array().into_iter().flatten()).peekable();
+    connectors.peek().is_some() && connectors.all(|port| port["mark"] == "blocked")
 }
 
 fn place_of_port(port: &Value) -> Vec3 {
@@ -1291,7 +1303,9 @@ pub async fn dock_at(
             let mut remaining = remaining_pairs.into_iter().peekable();
             if remaining.peek().is_none() {
                 if pair_refusals.is_empty() {
-                    return Ok(Err("no connector is free on both sides".into()));
+                    let is_blocked = are_connectors_blocked(&ports);
+                    let why = if is_blocked { NO_CONNECTOR_FITS } else { "no connector is free on both sides" };
+                    return Ok(Err(why.into()));
                 }
                 return Ok(Err(pair_refusals.join("; ")));
             }
