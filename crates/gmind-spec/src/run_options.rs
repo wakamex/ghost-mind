@@ -1034,6 +1034,11 @@ impl RunOptions {
         self.no_shade.leave_out(solar_system_id, ws);
     }
 
+    /// Avoid zones enforced for destinations on this step: empty on the way home (`exempt_from_bingo`).
+    pub fn effective_avoid_zones(&self) -> &[crate::overlay::AvoidZone] {
+        if self.exempt_from_bingo { &[] } else { &self.overlay.avoid_zones }
+    }
+
     /// Refuses a destination inside one of the overlay's avoid zones. The way home stays open, and escapes do not ask.
     pub fn check_destination(&self, solar_system_id: u64, point: [f64; 3]) -> Result<()> {
         match avoided(&self.overlay.avoid_zones, solar_system_id, point) {

@@ -1179,10 +1179,17 @@ impl SafetySnapshot {
     /// shared `ghost_world::WorldState` consumed by `evaluate_safety_filter`.
     pub fn to_world_state(&self, avoid_zones: &[AvoidZone]) -> WorldState {
         let ship_pos = self.position.unwrap_or([0.0, 0.0, 0.0]);
-        let kill_zones: Vec<[f64; 3]> = avoid_zones
+        let kill_zones: Vec<([f64; 3], f64)> = avoid_zones
             .iter()
             .filter(|z| z.solar_system_id.is_none_or(|s| s == self.solar_system_id))
-            .map(|z| z.position)
+            .map(|z| {
+                let radius = if z.radius_m.is_finite() && z.radius_m > 0.0 {
+                    z.radius_m
+                } else {
+                    ghost_world::PLAYER_KILL_ZONE_RADIUS_M
+                };
+                (z.position, radius)
+            })
             .collect();
         let nearby_players: Vec<NearbyPlayer> = self
             .nearby_players

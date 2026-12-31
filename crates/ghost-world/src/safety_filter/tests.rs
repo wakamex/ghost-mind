@@ -74,7 +74,7 @@ fn kill_zones_rank_emergency_cover_instead_of_burning_in_open_sun() {
     st.thermal_salves = 0;
     st.sun_pos = [0.0, 0.0, -1.0e10];
     st.occluders.push(rock("spar_kz", [15_000.0, 0.0, 0.0], 120.0, false));
-    st.kill_zones.push([15_000.0, 0.0, 0.0]);
+    st.kill_zones.push(([15_000.0, 0.0, 0.0], PLAYER_KILL_ZONE_RADIUS_M));
 
     let backups = enumerate_backups(&st, &cal);
     let best = &backups[0];
@@ -877,7 +877,7 @@ fn row9_kill_zone_and_watcher_hazard_refuse_nominal_leap_and_preemptible_fly_to(
         internal_k: 40.0,
         sun_pos: [-1.0e10, 0.0, 0.0],
         occluders: vec![rock("home", [-500.0, 0.0, 0.0], 400.0, false)],
-        kill_zones: vec![kz],
+        kill_zones: vec![(kz, PLAYER_KILL_ZONE_RADIUS_M)],
         hazard_zones: vec![(watcher, 250_000.0)],
         ..WorldState::default()
     };
@@ -2070,7 +2070,7 @@ fn non_threat_escape_prefers_on_the_way_shade_and_player_threat_ignores_goal() {
         fuel_kg: 500.0,
         ship_params,
         mission_goal: Some([250_000.0, 0.0, 0.0]),
-        kill_zones: vec![[150_000.0, 0.0, 0.0]],
+        kill_zones: vec![([150_000.0, 0.0, 0.0], PLAYER_KILL_ZONE_RADIUS_M)],
         occluders: vec![
             LiveOccluder {
                 ball_id: "back_rock".into(),

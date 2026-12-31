@@ -302,9 +302,19 @@ pub struct SystemAtlas {
 }
 
 impl SystemAtlas {
-    /// Returns raw kill-zone center positions for `WorldState::kill_zones`.
-    pub fn kill_zone_centers(&self) -> Vec<Vec3> {
-        self.kill_zones.iter().map(|z| z.position).collect()
+    /// Returns `(position, radius_m)` tuples for `WorldState::kill_zones`.
+    pub fn kill_zone_tuples(&self) -> Vec<(Vec3, f64)> {
+        self.kill_zones
+            .iter()
+            .map(|z| {
+                let r = if z.radius_m.is_finite() && z.radius_m > 0.0 {
+                    z.radius_m
+                } else {
+                    PLAYER_KILL_ZONE_RADIUS_M
+                };
+                (z.position, r)
+            })
+            .collect()
     }
 
     /// Returns `(position, radius_m)` tuples for `WorldState::hazard_zones`.
@@ -317,7 +327,7 @@ impl SystemAtlas {
 
     /// Returns all remembered shade points that do not fall inside a recorded kill or hazard zone.
     pub fn safe_shades(&self) -> Vec<Vec3> {
-        let kz = self.kill_zone_centers();
+        let kz = self.kill_zone_tuples();
         let hz = self.hazard_zone_tuples();
         self.shades
             .iter()
@@ -1098,9 +1108,11 @@ impl Atlas {
             ws.sun_pos = sys.stars[0];
             ws.suns = sys.stars.clone();
         }
-        for kz in sys.kill_zone_centers() {
-            if !ws.kill_zones.iter().any(|&p| norm(sub(p, kz)) < 1.0) {
-                ws.kill_zones.push(kz);
+        for (pos, rad) in sys.kill_zone_tuples() {
+            if let Some(existing) = ws.kill_zones.iter_mut().find(|(p, _)| norm(sub(*p, pos)) < 1.0) {
+                existing.1 = existing.1.max(rad);
+            } else {
+                ws.kill_zones.push((pos, rad));
             }
         }
         for (pos, rad) in sys.hazard_zone_tuples() {
@@ -1310,9 +1322,68 @@ mod tests {
         loaded.populate_world_state(42, &mut ws);
         assert_eq!(ws.suns, vec![[0.0, 0.0, 0.0]]);
         assert_eq!(ws.atlas_shades, vec![[50_200.0, 0.0, 0.0]]);
-        assert_eq!(ws.kill_zones, vec![[12_000.0, 0.0, 0.0]]);
+        assert_eq!(ws.kill_zones, vec![([12_000.0, 0.0, 0.0], PLAYER_KILL_ZONE_RADIUS_M)]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recorded_kill_zones_enforce_their_saved_radii() {
+        let mut atlas = Atlas::default();
+        let sys = atlas.system_mut(77);
+        let wide_kz = [0.0, 0.0, 0.0];
+        let narrow_kz = [200_000.0, 0.0, 0.0];
+        let default_kz = [400_000.0, 0.0, 0.0];
+
+        sys.record_kill_zone(AtlasZone {
+            label: "Wide Camp".into(),
+            position: wide_kz,
+            radius_m: 50_000.0,
+            recorded_ms: 1000,
+            notes: String::new(),
+        });
+        sys.record_kill_zone(AtlasZone {
+            label: "Narrow Camp".into(),
+            position: narrow_kz,
+            radius_m: 10_000.0,
+            recorded_ms: 1000,
+            notes: String::new(),
+        });
+        sys.record_kill_zone(AtlasZone {
+            label: "Default Camp".into(),
+            position: default_kz,
+            radius_m: PLAYER_KILL_ZONE_RADIUS_M,
+            recorded_ms: 1000,
+            notes: String::new(),
+        });
+
+        let shade_in_wide = [40_000.0, 0.0, 0.0]; // 40 km from 50 km zone -> excluded
+        let shade_clear_narrow = [220_000.0, 0.0, 0.0]; // 20 km from 10 km zone -> allowed
+        let shade_in_default = [420_000.0, 0.0, 0.0]; // 20 km from 25 km zone -> excluded
+        let shade_clear_default = [430_000.0, 0.0, 0.0]; // 30 km from 25 km zone -> allowed
+        for pt in [shade_in_wide, shade_clear_narrow, shade_in_default, shade_clear_default] {
+            sys.record_verified_shade(AtlasShade {
+                point: pt,
+                occluder_ball_id: String::new(),
+                occluder_type_name: String::new(),
+                external_k: 2.7,
+                verified_ms: 1000,
+                notes: String::new(),
+            });
+        }
+
+        let safe = atlas.system(77).unwrap().safe_shades();
+        assert!(!safe.contains(&shade_in_wide), "40 km from 50 km zone must be excluded: {safe:?}");
+        assert!(safe.contains(&shade_clear_narrow), "20 km from 10 km zone must be allowed: {safe:?}");
+        assert!(!safe.contains(&shade_in_default), "20 km from 25 km zone must be excluded: {safe:?}");
+        assert!(safe.contains(&shade_clear_default), "30 km from 25 km zone must be allowed: {safe:?}");
+
+        let mut ws = WorldState::default();
+        atlas.populate_world_state(77, &mut ws);
+        assert!(point_in_kill_zone(shade_in_wide, &ws.kill_zones));
+        assert!(!point_in_kill_zone(shade_clear_narrow, &ws.kill_zones));
+        assert!(point_in_kill_zone(shade_in_default, &ws.kill_zones));
+        assert!(!point_in_kill_zone(shade_clear_default, &ws.kill_zones));
     }
 
     #[test]

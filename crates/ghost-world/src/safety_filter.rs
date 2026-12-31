@@ -586,8 +586,9 @@ pub struct WorldState {
     pub nearby_raiders: Vec<NearbyRaider>,
     pub threats: ThreatSnapshot,
     pub active_harvest_ball_id: Option<String>,
-    /// Atlas 25 km player-kill zone centers in the current system.
-    pub kill_zones: Vec<Vec3>,
+    /// Atlas player-kill zones `(center, radius_m)` in the current system (default radius 25 km).
+    #[serde(default)]
+    pub kill_zones: Vec<(Vec3, f64)>,
     /// Static area-denial hazards `(center, radius_m)` in the current system (e.g. Watchers at 250 km).
     #[serde(default)]
     pub hazard_zones: Vec<(Vec3, f64)>,

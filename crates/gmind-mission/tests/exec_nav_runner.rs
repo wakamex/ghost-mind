@@ -3750,6 +3750,18 @@ mod shade_tests {
         RunOptions::out_of(vec![zone])
     }
 
+    fn kill_zone_at(system_id: u64, off_m: f64, radius_m: f64) -> RunOptions {
+        let mut atlas = Atlas::default();
+        atlas.system_mut(system_id).record_kill_zone(ghost_world::atlas::AtlasZone {
+            label: "Ambush".into(),
+            position: [HERE[0], 0.0, off_m],
+            radius_m,
+            recorded_ms: 1,
+            notes: String::new(),
+        });
+        RunOptions { atlas: Some(atlas), ..RunOptions::default() }
+    }
+
     #[test]
     fn a_ship_gets_into_shade_well_behind_the_body_nearest_to_where_it_comes_to_rest() {
         let rock = |id: &str, off_m: f64| LiveOccluder {
@@ -3777,12 +3789,14 @@ mod shade_tests {
         let beside = |name, y: f64| (name, [HERE[0] + 1_000.0, y, 20_000.0], [0.0; 3]);
         type Change = fn(&mut LeapGame);
         let as_it_is: Change = |_| {};
+        let sys_id = beside_rocks([20_000.0, -30_000.0]).system_id();
         for (tag, off_m, change, options, flights, ends_m) in [
             ("nearest", [2_000.0, -4_000.0], as_it_is, RunOptions::default(), 1, 2_000.0),
             ("by Leap", [300_000.0, -600_000.0], as_it_is, RunOptions::default(), 1, 300_000.0),
             ("no way", [2_000.0, -4_000.0], |game| game.blocked = 1, RunOptions::default(), 2, -4_000.0),
             ("avoided", [2_000.0, -4_000.0], as_it_is, zone_at(2_000.0), 1, -4_000.0),
-            ("near a zone", [20_000.0, -30_000.0], as_it_is, zone_at(26_000.0), 1, -30_000.0),
+            ("clear of 1 km zone", [20_000.0, -30_000.0], as_it_is, zone_at(26_000.0), 1, 20_000.0),
+            ("inside 10 km kill zone", [20_000.0, -30_000.0], as_it_is, kill_zone_at(sys_id, 26_000.0, 10_000.0), 1, -30_000.0),
         ] {
             let mut game = beside_rocks(off_m);
             change(&mut game);

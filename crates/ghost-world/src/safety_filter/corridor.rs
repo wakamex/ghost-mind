@@ -241,11 +241,17 @@ pub fn check_beam_corridor(
     }
 }
 
-/// True if `point` lies inside any 25 km Atlas player-kill zone.
-pub fn point_in_kill_zone(point: Vec3, kill_zones: &[Vec3]) -> bool {
-    kill_zones
-        .iter()
-        .any(|&kz| dist(point, kz) <= PLAYER_KILL_ZONE_RADIUS_M)
+/// True if `point` lies inside any recorded Atlas player-kill zone `(center, radius_m)`.
+/// Non-positive or non-finite radii fall back to `PLAYER_KILL_ZONE_RADIUS_M` (25 km).
+pub fn point_in_kill_zone(point: Vec3, kill_zones: &[(Vec3, f64)]) -> bool {
+    kill_zones.iter().any(|&(kz, r)| {
+        let radius = if r.is_finite() && r > 0.0 {
+            r
+        } else {
+            PLAYER_KILL_ZONE_RADIUS_M
+        };
+        dist(point, kz) <= radius
+    })
 }
 
 /// True if `point` lies inside any static area-denial hazard zone (e.g. Watcher 250 km).

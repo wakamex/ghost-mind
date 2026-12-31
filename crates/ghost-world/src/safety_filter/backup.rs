@@ -585,7 +585,7 @@ pub(super) fn project_after_commit(
         ProposedAction::PreemptibleStep { target_pos } => {
             if let Some(tp) = target_pos {
                 if point_in_kill_zone(*tp, &state.kill_zones) {
-                    return Err("goal target sits inside a 25 km player-kill zone".to_owned());
+                    return Err("goal target sits inside a player-kill zone".to_owned());
                 }
                 if point_in_hazard_zone(*tp, &state.hazard_zones) {
                     return Err("goal target sits inside a static hazard zone".to_owned());
@@ -649,7 +649,7 @@ pub(super) fn project_after_commit(
                     ));
                 }
                 if point_in_kill_zone(*tp, &state.kill_zones) {
-                    return Err("mining target sits inside a 25 km player-kill zone".to_owned());
+                    return Err("mining target sits inside a player-kill zone".to_owned());
                 }
                 if point_in_hazard_zone(*tp, &state.hazard_zones) {
                     return Err("mining target sits inside a static hazard zone".to_owned());
@@ -714,7 +714,7 @@ pub(super) fn project_after_commit(
             ..
         } => {
             if point_in_kill_zone(*target_pos, &state.kill_zones) {
-                return Err("Leap destination sits inside a 25 km player-kill zone".to_owned());
+                return Err("Leap destination sits inside a player-kill zone".to_owned());
             }
             if point_in_hazard_zone(*target_pos, &state.hazard_zones) {
                 return Err("Leap destination sits inside a static hazard zone".to_owned());
@@ -834,7 +834,7 @@ pub(super) fn project_after_commit(
             };
             if let Some(tp) = target_pos {
                 if point_in_kill_zone(*tp, &state.kill_zones) {
-                    return Err("cast destination sits inside a 25 km player-kill zone".to_owned());
+                    return Err("cast destination sits inside a player-kill zone".to_owned());
                 }
                 if point_in_hazard_zone(*tp, &state.hazard_zones) {
                     return Err("cast destination sits inside a static hazard zone".to_owned());

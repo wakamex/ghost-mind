@@ -1194,13 +1194,10 @@ pub async fn plan_from_log(
                             sys.safe_shades()
                                 .into_iter()
                                 .filter(|&pt| {
-                                    !sys.kill_zones
-                                        .iter()
-                                        .any(|kz| norm(sub(pt, kz.position)) <= kz.radius_m)
-                                        && options
-                                            .overlay
-                                            .check_destination(cursor_sys, pt)
-                                            .is_none()
+                                    options
+                                        .overlay
+                                        .check_destination(cursor_sys, pt)
+                                        .is_none()
                                 })
                                 .map(|pt| (pt, norm(sub(pt, from))))
                                 .filter(|&(_, d)| d <= max_r)
@@ -2256,6 +2253,72 @@ mod tests {
         assert!(
             (kz_fb_rep.legs[0].distance_m.unwrap_or(0.0) - 600_000.0).abs() < 1.0,
             "must skip kill-zone shade at 300 km and pick safe shade at 600 km: {kz_fb_rep:?}"
+        );
+
+        // 11. Recorded kill-zone radii are honored both live (find_shade) and offline (plan_from_log):
+        //     a shade 40 km from a 50 km zone is skipped, while a shade 20 km from a 10 km zone is taken.
+        let mut rad_atlas = sample_atlas(shade_dest, gate_pt);
+        rad_atlas.system_mut(42).shades.clear();
+        let shade_40km_from_50km = [1.0e10, 140_000.0, 0.0];
+        let shade_20km_from_10km = [1.0e10, 220_000.0, 0.0];
+        rad_atlas.system_mut(42).record_kill_zone(ghost_world::atlas::AtlasZone {
+            label: "wide-50km".to_owned(),
+            position: [1.0e10, 100_000.0, 0.0],
+            radius_m: 50_000.0,
+            recorded_ms: 1_700_000_000_000,
+            notes: String::new(),
+        });
+        rad_atlas.system_mut(42).record_kill_zone(ghost_world::atlas::AtlasZone {
+            label: "narrow-10km".to_owned(),
+            position: [1.0e10, 200_000.0, 0.0],
+            radius_m: 10_000.0,
+            recorded_ms: 1_700_000_000_000,
+            notes: String::new(),
+        });
+        for pt in [shade_40km_from_50km, shade_20km_from_10km] {
+            rad_atlas.system_mut(42).record_verified_shade(AtlasShade {
+                point: pt,
+                occluder_ball_id: String::new(),
+                occluder_type_name: String::new(),
+                external_k: 2.7,
+                verified_ms: 1_700_000_000_000,
+                notes: String::new(),
+            });
+        }
+        let rad_opts = RunOptions { atlas: Some(rad_atlas), ..RunOptions::default() };
+        let rad_rep = plan_from_log(&hot_log, &just_shade, &rad_opts).await.unwrap();
+        assert!(
+            (rad_rep.legs[0].distance_m.unwrap_or(0.0) - 220_000.0).abs() < 1.0,
+            "offline Step::Shade must skip shade 40 km from 50 km zone and pick shade 20 km from 10 km zone: {rad_rep:?}"
+        );
+
+        let mut live_client = gmind_client::MockClient::new();
+        gmind_testgame::seed_safe_space(&mut live_client);
+        live_client.set_default("list_nearby", json!({"objects": []}));
+        let live_ship = json!({
+            "in_space": true,
+            "solar_system_id": 42,
+            "position": start,
+            "speed": 0.0,
+            "max_speed": 61.0
+        });
+        let live_temp = json!({"external": 666.0, "internal": 80.0, "overheat_at": 500.0});
+        live_client.set_default("get_ship_state", live_ship.clone());
+        live_client.set_default("get_temperature", live_temp.clone());
+        let live_snap = crate::safety::snapshot_from_values(
+            &live_ship,
+            &live_temp,
+            &json!({}),
+            &json!({}),
+            &json!({"ships": []}),
+            &crate::safety::SafetyLimits::default(),
+        );
+        let live_shade = crate::exec::shade::find_shade(&mut live_client, &live_snap, None, &rad_opts)
+            .await
+            .expect("live find_shade must find the shade 20 km from the 10 km zone");
+        assert_eq!(
+            live_shade.point, shade_20km_from_10km,
+            "live find_shade must skip shade 40 km from 50 km zone and pick shade 20 km from 10 km zone"
         );
     }
 }

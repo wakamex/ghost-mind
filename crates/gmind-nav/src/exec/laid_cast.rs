@@ -473,7 +473,7 @@ async fn ready_to_lay(
                     dest_k,
                     true,
                     salves,
-                    &ctx.options.overlay.avoid_zones,
+                    ctx.options.effective_avoid_zones(),
                     ctx.options.atlas.as_ref(),
                     fitted_leap_mps,
                 ),
