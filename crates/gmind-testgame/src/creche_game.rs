@@ -100,6 +100,8 @@ pub struct Outfit {
     /// Set when what a merge brings stays offline without a reason until it is switched on: for how many seconds after a
     /// module shows the server refuses that.
     pub merged_stays_off: Option<f64>,
+    /// For how many seconds after the merged modules show the server refuses to take a module off.
+    pub merge_syncs_s: f64,
     pub looted: Vec<&'static str>,
     /// Side of each booster that was put on, in order.
     pub sides_tried: Vec<String>,
@@ -115,6 +117,7 @@ pub struct Outfit {
     pub generator: fn(f64) -> f64,
     /// How many installs inside the ship were ordered.
     installs: usize,
+    merged_at_s: f64,
     modules: Vec<Module>,
     hold: Vec<(u64, &'static str, u64, f64)>,
     last_id: u64,
@@ -134,6 +137,8 @@ impl Outfit {
             beacons: Vec::new(),
             merged: Vec::new(),
             merged_stays_off: None,
+            merge_syncs_s: 0.0,
+            merged_at_s: f64::NEG_INFINITY,
             looted: Vec::new(),
             sides_tried: Vec::new(),
             hull: Vec::new(),
@@ -327,6 +332,7 @@ impl Outfit {
             "merge_section" => {
                 let merged = self.bring(find(&json!(dock)).expect("docked with it"), now_s + MERGED_S);
                 self.merged.push(merged.id);
+                self.merged_at_s = now_s + MERGED_S;
                 let works_s = if self.merged_stays_off.is_some() { f64::INFINITY } else { now_s + POWERED_S };
                 for (kind, side) in &merged.outside {
                     self.fit(kind, side, now_s + MERGED_S, works_s);
@@ -334,7 +340,8 @@ impl Outfit {
                 // One that stays off for good, and the game gives no reason.
                 self.fit("Spare Gun", "up", now_s + MERGED_S, f64::INFINITY);
                 *docked = None;
-                json!({"merged": merged.id, "modules": self.modules.len(), "sections": 3})
+                let fitted = self.modules.iter().filter(|m| m.gone_s > now_s).count();
+                json!({"merged": merged.id, "modules": fitted, "sections": 3})
             }
             "list_fit_spots" => {
                 json!({"spots": [{"section_id": 7, "level": 2, "rotation": 90, "x": 0, "y": -2}]})
@@ -377,6 +384,11 @@ impl Outfit {
                 Err(err) => return Some(Err(err)),
             },
             "uninstall_module" if self.hold_is_full => return Some(Err(refused("NotEnoughCargoSpace"))),
+            "uninstall_module" if now_s < self.merged_at_s + self.merge_syncs_s => {
+                return Some(Err(refused(
+                    "Still syncing the last split or merge. Your edits are kept and save by themselves when it is done.",
+                )));
+            }
             "uninstall_module" => {
                 let mut modules = self.modules.iter_mut();
                 let module = modules.find(|m| args["module_id"] == json!(m.id) && m.gone_s > now_s);

@@ -1075,6 +1075,24 @@ mod creche_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_merge_that_the_game_still_saves_does_not_end_the_merging() {
+        let ids = ["keeper-1", "keeper-2", "keeper-3", "keeper-4", "keeper-5", "keeper-6"];
+        // For how long after a merge no module comes off, and whether all merge then.
+        for (merge_syncs_s, all_merge) in [(0.0, true), (16.0, true), (600.0, false)] {
+            let finds = ids.iter().enumerate().map(|(n, id)| {
+                let at = [3_000.0 + 400.0 * n as f64, 0.0, 800.0];
+                Find { outside: vec![("Thruster", "y-"), (BOOSTER, "y-")], ..assembly(id, "Keeper", at, vec![(LEAP, 1)]) }
+            });
+            let mut game = wakes_up(finds.collect());
+            game.outfit.as_mut().unwrap().merge_syncs_s = merge_syncs_s;
+            execute_creche_exit(&mut game, true, false, true, true, &mut ExecContext::new(0.0, &options())).await.unwrap();
+            assert!(is_out(&game), "ended {:?}", game.ship.position);
+            let merged = game.outfit.unwrap().merged.len();
+            assert_eq!(merged == ids.len(), all_merge, "{merged} merged with {merge_syncs_s} s");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn take_all_at_exterior_limit_docks_with_none_and_flies_on_while_trimmable_hull_merges_cleanly() {
         let assembly_docks = |game: &CrecheGame| -> Vec<String> {
             game.ship

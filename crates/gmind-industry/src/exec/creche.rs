@@ -58,6 +58,8 @@ const SAME_HULL_M: f64 = 5.0;
 const LOOK: Duration = Duration::from_secs(1);
 /// How long a module takes to come online once it is switched on.
 const SWITCHES_ON_IN: Duration = Duration::from_secs(10);
+/// The game took 16 s to save a merge of a large ship.
+const MERGE_SAVED_IN: Duration = Duration::from_secs(30);
 /// How often a module that the server refused is tried again in place.
 const INSTALL_RETRIES: usize = 2;
 
@@ -1563,8 +1565,15 @@ pub async fn fit_boosters(
     Ok(working)
 }
 
+/// Takes a module off the ship into its hold. Right after a merge the game refuses that until it has saved the merge.
 async fn take_off(client: &mut impl GhostClient, id: &Value, ctx: &mut ExecContext<'_>) -> Result<()> {
-    client.call("uninstall_module", json!({"module_id": id})).await?;
+    let mut patience = Patience::new(MERGE_SAVED_IN.as_secs() as usize, LOOK);
+    while let Err(err) = client.call("uninstall_module", json!({"module_id": id})).await {
+        if !err.to_string().contains("Still syncing the last split or merge") || !patience.wait(client, &[], LOOK).await {
+            return Err(err);
+        }
+        ctx.look(client, "waiting for the game to save the last merge").await?;
+    }
     let gone = |all: &[Value]| all.iter().all(|module| module["module_id"] != *id);
     modules_when(client, 15, gone, ctx).await?.context("a module did not come off the ship")?;
     Ok(())
