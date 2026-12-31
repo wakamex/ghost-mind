@@ -7584,6 +7584,16 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                 let gap_m = gap.unwrap_or(50.0);
                                 let is_first_move = first_dest.is_none();
                                 has_travel_leg = true;
+                                let blocked_indoors = is_first_move
+                                    && world.ws.indoors
+                                    && !(leg_m >= crate::exec::nav::DRILL_LEAP_MIN_M
+                                        && crate::exec::nav::has_clear_leap_lane_near_structure(
+                                            self.client,
+                                            pos,
+                                            *dest,
+                                            leg_m,
+                                        )
+                                        .await);
                                 if *leap == Some(true) {
                                     if leg_m < crate::exec::nav::DRILL_LEAP_MIN_M {
                                         failed = Some((
@@ -7602,7 +7612,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                         ));
                                         break;
                                     }
-                                    if is_first_move && world.ws.indoors {
+                                    if blocked_indoors {
                                         failed = Some((
                                             goal.id.clone(),
                                             "leap_required: ship is inside an enclosing structure and cannot Leap".to_owned(),
@@ -7622,7 +7632,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                 }
                                 let use_leap = has_online_leap
                                     && (!is_first_move || world.ws.cap_mj >= ESCAPE_LEAP_MIN_CAP_MJ)
-                                    && (!is_first_move || !world.ws.indoors)
+                                    && !blocked_indoors
                                     && leg_m >= crate::exec::nav::DRILL_LEAP_MIN_M;
                                 let env_k = if !is_shaded_here {
                                     Some(world.snap.external_k)

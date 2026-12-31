@@ -9,7 +9,9 @@ use crate::exec::escape::break_off;
 use crate::exec::gate::{check_signals, check_step_snapshot, pending_signal, verify_snapshot};
 use crate::exec::flight::{Destination, fly_object_guarded, fly_point_guarded, wait_for_flight_unsuppressed};
 use crate::exec::laid_cast::{keeps_away, ships_near, too_near};
-use crate::exec::leap::{Around, LONGEST_LOOK_M, LeapLeg, LegState, coast_tau_s, look_around, shut_off};
+use crate::exec::leap::{
+    Around, LONGEST_LOOK_M, LeapLeg, LegState, coast_tau_s, look_around, look_around_width, shut_off,
+};
 use crate::exec::pace::{Patience, SOON, Trend, arrival_due, coast_due};
 use crate::exec::repair::repair_hull;
 use crate::exec::route::shadows_around;
@@ -416,9 +418,79 @@ pub async fn fly_point(
     fly_point_with_leap(client, point, gap_m, false, ctx).await
 }
 
+/// Half-angle of the forward cone checked in the 26-ray `look_around` grid (~28.6 deg).
+/// Every unit vector lies within ~27.6 deg (0.481 rad) of its nearest cube-grid ray, while
+/// 35.3 deg and 45 deg neighbor rays around a cardinal or diagonal aim stay outside this cone.
+const CLEAR_LANE_CONE_RAD: f64 = 0.50;
+/// Two blocked rays pointing nearly opposite each other (`dot <= -0.85`, >= 148 deg apart)
+/// within this distance mean the ship sits between opposing structure walls rather than
+/// outside one wall in open space.
+const ENCLOSING_WALL_M: f64 = 500.0;
+const OPPOSING_WALL_COS: f64 = -0.85;
+
+/// Whether `around` shows an unobstructed lane along `line` for `dist_m` and no opposing
+/// structure walls enclosing the ship.
+fn has_clear_leap_lane(around: &Around, line: Vec3, dist_m: f64) -> bool {
+    if around.free.is_empty() {
+        return false;
+    }
+    let angle = |way: Vec3| dot(line, way).clamp(-1.0, 1.0).acos();
+    let lane_blocked = around.blocked.iter().any(|(way, hit)| {
+        angle(*way) <= CLEAR_LANE_CONE_RAD
+            && hit["distance"].as_f64().is_none_or(|hit_m| hit_m < dist_m)
+    });
+    if lane_blocked || !around.free.iter().any(|way| angle(*way) <= CLEAR_LANE_CONE_RAD) {
+        return false;
+    }
+    let close_walls: Vec<Vec3> = around
+        .blocked
+        .iter()
+        .filter(|(_, hit)| hit["distance"].as_f64().is_some_and(|d| d <= ENCLOSING_WALL_M))
+        .map(|(way, _)| *way)
+        .collect();
+    let between_walls = close_walls.iter().enumerate().any(|(i, a)| {
+        close_walls[i + 1..].iter().any(|b| dot(*a, *b) <= OPPOSING_WALL_COS)
+    });
+    !between_walls
+}
+
+/// Checks `look_around` against structure walls when `list_collision_objects` reports the ship
+/// inside a large structure's bounding sphere (`gap <= 0`). Re-probes with thin rays (`width: 0`)
+/// if the wide look returns no hits; when both looks are answered with free rays and no walls
+/// appear within reach, the ship is in the open and the lane is clear. Only a failed or empty
+/// look, a blocked forward lane, or opposing walls within `ENCLOSING_WALL_M` refuses.
+pub async fn has_clear_leap_lane_near_structure(
+    client: &mut impl GhostClient,
+    here: Vec3,
+    point: Vec3,
+    dist_m: f64,
+) -> bool {
+    let Some(line) = normalize(sub(point, here)) else {
+        return false;
+    };
+    let reach_m = dist_m.min(LONGEST_LOOK_M);
+    let Ok(mut around) = look_around(client, reach_m).await else {
+        return false;
+    };
+    if around.free.is_empty() && around.blocked.is_empty() {
+        return false;
+    }
+    if around.blocked.is_empty() {
+        let Ok(thin) = look_around_width(client, reach_m, 0.0).await else {
+            return false;
+        };
+        if thin.free.is_empty() && thin.blocked.is_empty() {
+            return false;
+        }
+        around = thin;
+    }
+    has_clear_leap_lane(&around, line, dist_m)
+}
+
 /// Like [`fly_point`], optionally requiring a Leap (`require_leap = true`, from `Step::Travel`
 /// `leap: true`). When `require_leap` is set, refuses before leaving shade if the ship has no
-/// online Leap/boosters, is inside an enclosing structure, or is closer than `DRILL_LEAP_MIN_M`.
+/// online Leap/boosters, lacks a clear Leap lane out of an enclosing structure, or is closer than
+/// `DRILL_LEAP_MIN_M`.
 pub async fn fly_point_with_leap(
     client: &mut impl GhostClient,
     point: Vec3,
@@ -452,7 +524,7 @@ pub async fn fly_point_with_leap(
                 )
                 .into());
             }
-            let indoors = client
+            let near_enclosing_structure = client
                 .call("list_collision_objects", json!({}))
                 .await
                 .ok()
@@ -467,7 +539,9 @@ pub async fn fly_point_with_leap(
                                 && o["radius"].as_f64().is_some_and(|r| r >= 100.0)
                         })
                 });
-            if indoors {
+            if near_enclosing_structure
+                && !has_clear_leap_lane_near_structure(client, here_pos, point, dist_m).await
+            {
                 return Err(NoWay(
                     "leap_required: ship is inside an enclosing structure and cannot Leap".into(),
                 )
@@ -3612,5 +3686,144 @@ mod tests {
                 game.engaged.len()
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn leap_near_large_structure_uses_clear_lane_against_walls() {
+        let start = [1.0e9, 0.0, 0.0];
+        let dest = [1.0e9, 20_000.0, 0.0];
+        let creche_bbox = json!({"objects": [{
+            "ball_id": "9001",
+            "type_name": "Creche 01",
+            "gap": 0.0,
+            "radius": 47_000.0,
+            "boxes": 10
+        }]});
+        let options = RunOptions::default();
+
+        // 1. Inside bounding sphere (gap <= 0), 200 m outside wall (behind ship), clear lane ahead:
+        //    must Leap away cleanly and reach dest.
+        let mut outside_clear = LeapGame::new(start, dest, 0.0);
+        outside_clear.mock.set_default("list_collision_objects", creche_bbox.clone());
+        outside_clear.rock = Some(([1.0e9, -500.0, 0.0], 300.0));
+        let mut ctx1 = ExecContext::new(0.0, &options);
+        let out1 = fly_point_with_leap(&mut outside_clear, dest, 50.0, true, &mut ctx1)
+            .await
+            .expect("ship outside structure walls with clear lane must Leap cleanly");
+        assert!(
+            !outside_clear.engaged.is_empty(),
+            "expected Leap engagement outside walls: {out1}"
+        );
+        assert!(
+            norm(sub(outside_clear.position, dest)) <= 100.0,
+            "expected arrival at dest, ended at {:?}",
+            outside_clear.position
+        );
+
+        // 2. Inside bounding sphere, 20 m outside wall so wide look_around is blind; thin probe
+        //    reveals wall behind and clear lane ahead -> must Leap away cleanly.
+        let mut close_outside = LeapGame::new(start, dest, 0.0);
+        close_outside.mock.set_default("list_collision_objects", creche_bbox.clone());
+        close_outside.rock = Some(([1.0e9, -320.0, 0.0], 300.0));
+        let mut ctx2 = ExecContext::new(0.0, &options);
+        let out2 = fly_point_with_leap(&mut close_outside, dest, 50.0, true, &mut ctx2)
+            .await
+            .expect("ship 20 m outside wall with clear thin lane ahead must Leap cleanly");
+        assert!(
+            !close_outside.engaged.is_empty(),
+            "expected Leap engagement 20 m outside wall: {out2}"
+        );
+        assert!(
+            norm(sub(close_outside.position, dest)) <= 100.0,
+            "expected arrival at dest after thin probe, ended at {:?}",
+            close_outside.position
+        );
+
+        // 3. Inside bounding sphere, between opposing side walls (150 m left and right) even with
+        //    ahead free -> must refuse before moving.
+        let mut between_walls = LeapGame::new(start, dest, 0.0);
+        between_walls.mock.set_default("list_collision_objects", creche_bbox.clone());
+        between_walls.rubble = vec![
+            ([1.0e9 + 250.0, 0.0, 0.0], 100.0),
+            ([1.0e9 - 250.0, 0.0, 0.0], 100.0),
+        ];
+        let mut ctx3 = ExecContext::new(0.0, &options);
+        let err3 = fly_point_with_leap(&mut between_walls, dest, 50.0, true, &mut ctx3)
+            .await
+            .expect_err("ship between opposing walls must refuse Leap");
+        assert!(
+            format!("{err3:#}").contains("leap_required"),
+            "expected leap_required between walls, got: {err3:#}"
+        );
+        assert!(
+            between_walls.engaged.is_empty() && between_walls.flown_from.is_empty(),
+            "ship between walls must refuse before moving"
+        );
+
+        // 4. Inside bounding sphere with wall blocking the forward lane 300 m ahead -> must refuse.
+        let mut blocked_ahead = LeapGame::new(start, dest, 0.0);
+        blocked_ahead.mock.set_default("list_collision_objects", creche_bbox.clone());
+        blocked_ahead.rock = Some(([1.0e9, 400.0, 0.0], 100.0));
+        let mut ctx4 = ExecContext::new(0.0, &options);
+        let err4 = fly_point_with_leap(&mut blocked_ahead, dest, 50.0, true, &mut ctx4)
+            .await
+            .expect_err("wall blocking forward lane must refuse Leap");
+        assert!(
+            format!("{err4:#}").contains("leap_required"),
+            "expected leap_required with wall ahead, got: {err4:#}"
+        );
+        assert!(
+            blocked_ahead.engaged.is_empty() && blocked_ahead.flown_from.is_empty(),
+            "wall blocking forward lane must refuse before moving"
+        );
+
+        // 5. Inside bounding sphere, far outside all walls (no obstacles anywhere within look
+        //    reach, answered free rays on wide and thin looks) -> must Leap away cleanly.
+        let mut far_outside = LeapGame::new(start, dest, 0.0);
+        far_outside.mock.set_default("list_collision_objects", creche_bbox.clone());
+        let mut ctx5 = ExecContext::new(0.0, &options);
+        let out5 = fly_point_with_leap(&mut far_outside, dest, 50.0, true, &mut ctx5)
+            .await
+            .expect("ship far outside structure walls with all rays free must Leap cleanly");
+        assert!(
+            !far_outside.engaged.is_empty(),
+            "expected Leap engagement far outside walls: {out5}"
+        );
+        assert!(
+            norm(sub(far_outside.position, dest)) <= 100.0,
+            "expected arrival at dest from far outside walls, ended at {:?}",
+            far_outside.position
+        );
+
+        // 6. Inside bounding sphere when look_around fails or returns empty looks -> must fail closed.
+        let mut failed_look = gmind_client::MockClient::new();
+        failed_look.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 1, "position": start, "speed": 0.0, "max_speed": 61.4}),
+        );
+        failed_look.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 10, "type_name": "Leap", "online": true},
+                {"module_id": 11, "type_name": "Leap Booster", "online": true}
+            ]}),
+        );
+        failed_look.set_default("list_collision_objects", creche_bbox);
+        failed_look.set_default("look_around", json!({"looks": []}));
+        let mut ctx6 = ExecContext::new(0.0, &options);
+        let err6 = fly_point_with_leap(&mut failed_look, dest, 50.0, true, &mut ctx6)
+            .await
+            .expect_err("empty look_around while gap <= 0 must refuse Leap");
+        assert!(
+            format!("{err6:#}").contains("leap_required"),
+            "expected leap_required on empty look_around, got: {err6:#}"
+        );
+        assert!(
+            failed_look
+                .history()
+                .iter()
+                .all(|c| c.command != "fly_to" && c.command != "activate_module"),
+            "empty look_around must refuse before moving"
+        );
     }
 }

@@ -4298,6 +4298,79 @@ async fn open_sunlight_near_enclosing_structure_counts_as_outdoors_while_shaded_
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn shaded_ship_far_outside_creche_leaps_through_session_while_between_walls_refuses() {
+    let start = [1.0e9, 0.0, 0.0];
+    let dest = [1.0e9, 20_000.0, 0.0];
+    let creche_bbox = json!({"objects": [{
+        "ball_id": "9001",
+        "type_name": "Creche 01",
+        "gap": 0.0,
+        "radius": 47_000.0,
+        "boxes": 30,
+        "pieces": 30,
+        "triangles": 400
+    }]});
+    let mission = json!([
+        {"do": "travel", "point": dest, "gap": 50.0, "leap": true}
+    ])
+    .to_string();
+
+    // 1. Ship resting in shade far outside Creche walls (nothing within look_around reach,
+    //    Creche bounding sphere reports gap == 0 and parts > 20, distant player triggers
+    //    detect_inside_enclosing_structure): session must allow the Leap and reach dest.
+    let mut outside = LeapGame::new(start, dest, 0.0);
+    outside.set_leap_speed(2_061.0);
+    outside.players = vec![("Bystander", [start[0], 0.0, 100_000.0], [0.0; 3])];
+    outside.mock.set_default("list_collision_objects", creche_bbox.clone());
+    let (_, log1) = watch_game(&mut outside, "shaded_outside_creche_leap", 40, Some(&mission)).await;
+    assert!(
+        named(&log1, "goal_failed").is_empty(),
+        "shaded ship far outside Creche walls must not fail leap_required in session: {:?}",
+        named(&log1, "goal_failed")
+    );
+    assert_eq!(
+        named(&log1, "mission_done").len(),
+        1,
+        "shaded ship far outside Creche walls must complete Leap mission: {log1:?}"
+    );
+    assert!(
+        !outside.engaged.is_empty(),
+        "expected Leap engagement for ship far outside Creche walls"
+    );
+    assert!(
+        norm(sub(outside.position, dest)) <= 100.0,
+        "expected arrival at dest, ended at {:?}",
+        outside.position
+    );
+
+    // 2. Same shaded session setup, but ship sits between opposing structure walls (150 m left
+    //    and right): session must refuse with leap_required before moving.
+    let mut between = LeapGame::new(start, dest, 0.0);
+    between.set_leap_speed(2_061.0);
+    between.players = vec![("Bystander", [start[0], 0.0, 100_000.0], [0.0; 3])];
+    between.mock.set_default("list_collision_objects", creche_bbox);
+    between.rubble = vec![
+        ([start[0] + 250.0, 0.0, 0.0], 100.0),
+        ([start[0] - 250.0, 0.0, 0.0], 100.0),
+    ];
+    let (_, log2) = watch_game(&mut between, "shaded_between_walls_refuses", 10, Some(&mission)).await;
+    let failed2 = named(&log2, "goal_failed");
+    assert!(
+        failed2.iter().any(|f| {
+            f["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("inside an enclosing structure")
+        }),
+        "shaded ship between walls must fail leap_required in session: {failed2:?}"
+    );
+    assert!(
+        between.engaged.is_empty() && between.flown_from.is_empty(),
+        "shaded ship between walls must refuse before moving"
+    );
+}
+
 
 
 

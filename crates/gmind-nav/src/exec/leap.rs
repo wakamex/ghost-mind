@@ -159,8 +159,11 @@ pub async fn look_around_width(
 }
 
 /// Extracts the label of a collision object within `max_gap_m` of the ship (including `gap <= 0`,
-/// touching or inside a structure) from a `list_collision_objects` reply.
-fn parse_nearby_collision_object(listed: &Value, max_gap_m: f64) -> Option<String> {
+/// touching or inside a structure) from a `list_collision_objects` reply, along with whether every
+/// such nearby object is a giant hollow bounding sphere (`radius >= HOLLOW_FROM_M`) where
+/// `gap <= 0` can occur kilometres outside the actual walls.
+fn parse_nearby_collision_object(listed: &Value, max_gap_m: f64) -> Option<(String, bool)> {
+    let mut giant_hollow: Option<String> = None;
     for obj in listed["objects"].as_array().into_iter().flatten() {
         let gap = obj["gap"].as_f64();
         if gap.is_some_and(|g| g.is_finite() && g <= max_gap_m) {
@@ -168,11 +171,18 @@ fn parse_nearby_collision_object(listed: &Value, max_gap_m: f64) -> Option<Strin
                 .as_str()
                 .or_else(|| obj["name"].as_str())
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or("structure");
-            return Some(name.to_owned());
+                .unwrap_or("structure")
+                .to_owned();
+            let is_giant_hollow = obj["radius"]
+                .as_f64()
+                .is_some_and(|r| r.is_finite() && r >= ghost_world::safety_filter::HOLLOW_FROM_M);
+            if !is_giant_hollow {
+                return Some((name, false));
+            }
+            giant_hollow.get_or_insert(name);
         }
     }
-    None
+    giant_hollow.map(|name| (name, true))
 }
 
 /// Queries `list_collision_objects` within 500 m when `look_around` returns 0 hits so blank looks
@@ -180,7 +190,7 @@ fn parse_nearby_collision_object(listed: &Value, max_gap_m: f64) -> Option<Strin
 async fn nearby_collision_object_within(
     client: &mut impl GhostClient,
     max_gap_m: f64,
-) -> Option<String> {
+) -> Option<(String, bool)> {
     let listed = client
         .call("list_collision_objects", json!({"reach": 500.0}))
         .await
@@ -550,10 +560,12 @@ impl LeapLeg {
                     // re-probe with a thin ray (`width: 0.0`). If still blank, never treat the way
                     // as free; if thin rays reveal walls, only straight-ahead hits block the Leap.
                     if around.blocked.is_empty()
-                        && let Some(near_obj) = nearby_collision_object_within(client, LANE_M).await
+                        && let Some((near_obj, is_giant_hollow)) =
+                            nearby_collision_object_within(client, LANE_M).await
                     {
                         match look_around_width(client, turn_look_reach_m, 0.0).await {
                             Ok(thin) if !thin.blocked.is_empty() => around = thin,
+                            Ok(thin) if is_giant_hollow && !thin.free.is_empty() => around = thin,
                             _ => {
                                 self.order_turn(client, true).await?;
                                 return Ok(LegState::Refused(anyhow!(
