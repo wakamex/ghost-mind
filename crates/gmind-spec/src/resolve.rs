@@ -389,21 +389,20 @@ pub async fn resolve_ability(
         let items = abilities["modules"]
             .as_array()
             .or_else(|| abilities["abilities"].as_array());
-        for item in items.into_iter().flatten() {
-            let label = item["name"]
-                .as_str()
-                .or_else(|| item["type_name"].as_str())
-                .unwrap_or("");
-            if label.eq_ignore_ascii_case(name) {
-                return Ok(ResolvedAbility {
-                    name: label.to_owned(),
-                    module_id: item.get("module_id").filter(|v| !v.is_null()).cloned(),
-                    available: item["online"]
-                        .as_bool()
-                        .or_else(|| item["available"].as_bool())
-                        .unwrap_or(true),
-                });
-            }
+        let named = items.into_iter().flatten().filter_map(|item| {
+            let label = item["name"].as_str().or_else(|| item["type_name"].as_str())?;
+            label.eq_ignore_ascii_case(name).then(|| ResolvedAbility {
+                name: label.to_owned(),
+                module_id: item.get("module_id").filter(|v| !v.is_null()).cloned(),
+                available: item["online"]
+                    .as_bool()
+                    .or_else(|| item["available"].as_bool())
+                    .unwrap_or(true),
+            })
+        });
+        // A ship merged from several has more than one, and the first can be offline.
+        if let Some(ability) = named.min_by_key(|ability| !ability.available) {
+            return Ok(ability);
         }
     }
 

@@ -26,6 +26,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_ability_comes_from_the_first_online_module_of_its_name() {
+        let leap = |id: u64, online: bool| json!({"module_id": id, "name": "Leap", "online": online});
+        for (modules, id, available) in [
+            ([leap(1, false), leap(2, true), leap(3, true)], 2, true),
+            ([leap(1, true), leap(2, false), leap(3, true)], 1, true),
+            ([leap(1, false), leap(2, false), leap(3, false)], 1, false),
+        ] {
+            let mut client = MockClient::new();
+            client.set_default("list_abilities", json!({"modules": modules}));
+            let found = resolve_ability(&mut client, "Leap").await.unwrap();
+            assert_eq!((found.module_id, found.available), (Some(json!(id)), available));
+        }
+    }
+
+    #[tokio::test]
     async fn resolves_nearest_asteroid_and_module_by_type() {
         let mut client = MockClient::new();
         client.set_default("get_ship_state", json!({"ball_id": "self-1", "position": [0.0, 0.0, 0.0]}));
