@@ -6,11 +6,13 @@ pub mod creche_game;
 pub mod gun_game;
 pub mod hunter_game;
 pub mod leap_game;
+pub mod sunlight;
 
 pub use creche_game::CrecheGame;
 pub use gun_game::{Gun, Npc};
 pub use hunter_game::GameHunter;
 pub use leap_game::LeapGame;
+pub use sunlight::Sunlight;
 
 use gmind_client::MockClient;
 use serde_json::json;

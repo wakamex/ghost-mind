@@ -45,6 +45,7 @@ use gmind_spec::daemon_core::EventSignals;
 use gmind_spec::industry_types::FORMS_S;
 use crate::gun_game::{Gun, Npc};
 use crate::hunter_game::GameHunter;
+use crate::sunlight::Sunlight;
 use gmind_spec::run_options as laid_cast;
 use gmind_spec::fuel::{
     FIELD_FUEL_COMBUSTIBLE_KG_PER_RUN, FIELD_FUEL_OUTPUT_KG_PER_RUN, FIELD_FUEL_OXIDISER_PER_RUN,
@@ -85,7 +86,7 @@ const NEAREST_STOP_M: f64 = 2.8;
 const COLD_BEYOND_M: f64 = 1.0e11;
 const REQUESTS_PER_S: f64 = 20.0;
 const REQUESTS_AT_ONCE: f64 = 40.0;
-/// How long requests may wait for room in a whole test. The start of a step with players around asks for more at once
+/// How long requests may wait for room in a whole test, unless it says otherwise. The start of a step with players around asks for more at once
 /// than there is room for.
 const NO_ROOM_S: f64 = 2.6;
 const CAST_FUEL_KG: f64 = 165.0;
@@ -900,6 +901,10 @@ pub struct LeapGame {
     pub refuses: &'static [&'static str],
     /// What an Armilla among the `raiders` brings to the pilot's shell. Without it, one does nothing.
     pub corruption: Option<Corruption>,
+    /// Sunlight that heats the ship. Without it, the ship has the fixed temperatures above.
+    pub sunlight: Option<Sunlight>,
+    /// How long requests may wait for room in all before the test fails. With more than usual, a Leap may wait too.
+    pub may_wait_s: f64,
     /// A gun on the ship, with NPC ships around, a second one, and optional extra guns (e.g. 5 Cutting Lasers).
     pub gun: Option<Gun>,
     pub second_gun: Option<Gun>,
@@ -1233,6 +1238,8 @@ impl LeapGame {
             is_dark: false,
             refuses: &[],
             corruption: None,
+            sunlight: None,
+            may_wait_s: NO_ROOM_S,
             gun: None,
             second_gun: None,
             extra_guns: Vec::new(),
@@ -1487,6 +1494,35 @@ impl LeapGame {
         }
         if injures {
             self.signal("shell_injured", json!({"shell_points": points, "shell_points_cap": 100.0}));
+        }
+    }
+
+    /// Lets the sunlight act on the ship, and asks for a stop once the ship rests at the goal or its pilot is dead.
+    fn heat_up(&mut self) {
+        let (is_at_rest, position) = (!self.leaping() && norm(self.velocity) < 5.0, self.position);
+        let Some(sunlight) = &mut self.sunlight else { return };
+        sunlight.heat(position, STEP_S);
+        let Some((goal, near_m, control)) = &sunlight.goal else { return };
+        let is_there = is_at_rest && norm(sub(*goal, position)) < *near_m;
+        if sunlight.ended_s.is_none() && (is_there || sunlight.is_deadly()) {
+            sunlight.ended_s = Some(self.time_s);
+            gmind_spec::daemon_core::write_stop_request(control, "test").unwrap();
+        }
+    }
+
+    fn sunlight_reply(&self, command: &str) -> Option<Result<Value>> {
+        let sunlight = self.sunlight.as_ref()?;
+        match command {
+            "get_temperature" => Some(Ok(json!({
+                "external": sunlight.external_k(self.position), "internal": sunlight.internal_k, "overheat_at": 500.0
+            }))),
+            "get_shell_status" => Some(Ok(json!({
+                "shell_points": sunlight.injuries.floor(), "shell_points_cap": 100.0, "effects": [{
+                    "key": "heat", "name": "Overheating", "armed": sunlight.grace > 0.0, "grace": sunlight.grace,
+                    "immune": false, "triggered": sunlight.injures
+                }]
+            }))),
+            _ => None,
         }
     }
 
@@ -1764,6 +1800,9 @@ impl LeapGame {
     }
 
     pub fn shaded(&self) -> bool {
+        if let Some(sunlight) = &self.sunlight {
+            return sunlight.shaded(self.position);
+        }
         let is_behind = |centre: Vec3, radius: f64| {
             let away_from_sun = normalize(centre).unwrap();
             let from_centre = sub(self.position, centre);
@@ -1983,6 +2022,7 @@ impl LeapGame {
             self.see_npcs();
             self.run_repair_unit();
             self.corrupt();
+            self.heat_up();
             self.happen();
         }
     }
@@ -2233,7 +2273,7 @@ impl LeapGame {
         }
         let reply = self.shield_reply(command, args).or_else(|| self.repair_reply(command, args));
         let reply = reply.or_else(|| self.gun_reply(command, args));
-        if let Some(reply) = reply.or_else(|| self.shell_reply(command, args)) {
+        if let Some(reply) = reply.or_else(|| self.shell_reply(command, args)).or_else(|| self.sunlight_reply(command)) {
             return Some(reply);
         }
         let reply = self.refiner_reply(command, args).or_else(|| self.printer_reply(command, args));
@@ -3135,8 +3175,8 @@ async fn take_requests(link: &mut impl Reach, count: usize) {
     let wait_s = link.on(|game, wire| {
         game.catch_up();
         let (now_s, wait_s) = (game.time_s, wire.take(count, game.time_s));
-        assert!(wait_s == 0.0 || !game.leaping(), "a Leap has to wait {wait_s:.2} s for room at {now_s:.1} s");
-        assert!(wire.waited_s < NO_ROOM_S, "more requests than the game takes at {now_s:.1} s");
+        assert!(wait_s == 0.0 || !game.leaping() || game.may_wait_s > NO_ROOM_S, "a Leap has to wait {wait_s:.2} s for room at {now_s:.1} s");
+        assert!(wire.waited_s < game.may_wait_s, "more requests than the game takes at {now_s:.1} s");
         wait_s
     });
     pass_on(link, wait_s).await;

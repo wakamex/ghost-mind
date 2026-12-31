@@ -50,6 +50,7 @@ mod escape;
 mod fight;
 mod machines;
 mod rounds;
+mod routes;
 mod runs;
 mod script;
 
