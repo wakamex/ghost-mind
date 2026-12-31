@@ -1012,6 +1012,243 @@ mod creche_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn take_all_at_exterior_limit_docks_with_none_and_flies_on_while_trimmable_hull_merges_cleanly() {
+        let assembly_docks = |game: &CrecheGame| -> Vec<String> {
+            game.ship
+                .mock
+                .history()
+                .iter()
+                .filter(|c| c.command == "dock")
+                .filter_map(|c| c.arguments["ball_id"].as_str().map(str::to_owned))
+                .filter(|id| id.starts_with("keeper-"))
+                .collect()
+        };
+
+        // 1. Ship already at its exterior module limit (15 online exterior modules, limit 15):
+        //    creche_exit(take_all=true) must dock with NO Keeper Assembly and fly straight out.
+        let mut full_game = wakes_up(vec![
+            assembly("keeper-1", "Keeper", BAY, vec![(LEAP, 1), (BOOSTER, 2)]),
+            assembly("keeper-2", "Keeper", [4_200.0, 0.0, 800.0], vec![(LEAP, 1), (BOOSTER, 2)]),
+            assembly("keeper-3", "Keeper", [4_800.0, 0.0, 800.0], vec![(LEAP, 1), (BOOSTER, 1)]),
+        ]);
+        full_game.ship.fuel_kg = 982.0;
+        {
+            let outfit = full_game.outfit.as_mut().unwrap();
+            outfit.fit(LEAP, "", 0.0, 0.0);
+            outfit.fit("Thruster", "y-", 0.0, 0.0);
+            outfit.fit(BOOSTER, "y-", 0.0, 0.0);
+            outfit.fit(BOOSTER, "y-", 0.0, 0.0);
+            for _ in 0..12 {
+                outfit.fit("Docking Clamp", "x+", 0.0, 0.0);
+            }
+        }
+        let opts = options();
+        let steps = parse_mission_str(r#"[{"do": "creche_exit", "take_all": true}]"#).unwrap();
+        Box::pin(run_mission(&mut full_game, &steps, &opts)).await.unwrap();
+        assert!(is_out(&full_game), "full ship must exit creche, ended {:?}", full_game.ship.position);
+        assert!(
+            full_game.asked.is_empty() && assembly_docks(&full_game).is_empty(),
+            "ship at exterior limit must not dock with any Assembly: asked={:?}",
+            full_game.asked
+        );
+        assert!(
+            full_game.outfit.as_ref().unwrap().merged.is_empty(),
+            "ship at exterior limit must not merge any Assembly"
+        );
+
+        // 2. Ship over the exterior limit even after trimming every offline module (15 online +
+        //    1 offline = 16/15 -> floor after trim is 15/15): docks with NO Assembly and flies on
+        //    (while still refueling at a Fueling Dock when fuel is low).
+        let mut over_game = wakes_up(vec![
+            assembly("keeper-1", "Keeper", BAY, vec![(LEAP, 1), (BOOSTER, 2)]),
+            assembly("keeper-2", "Keeper", [4_200.0, 0.0, 800.0], vec![(LEAP, 1), (BOOSTER, 2)]),
+        ]);
+        {
+            let outfit = over_game.outfit.as_mut().unwrap();
+            outfit.fit(LEAP, "", 0.0, 0.0);
+            outfit.fit("Thruster", "y-", 0.0, 0.0);
+            outfit.fit(BOOSTER, "y-", 0.0, 0.0);
+            outfit.fit(BOOSTER, "y-", 0.0, 0.0);
+            for _ in 0..12 {
+                outfit.fit("Docking Clamp", "x+", 0.0, 0.0);
+            }
+            // One offline exterior module still leaves 15/15 online even after trimming.
+            outfit.fit("Spare Gun", "up", 0.0, f64::INFINITY);
+        }
+        Box::pin(run_mission(&mut over_game, &steps, &opts)).await.unwrap();
+        assert!(is_out(&over_game), "untrimmable ship must exit creche, ended {:?}", over_game.ship.position);
+        assert!(
+            assembly_docks(&over_game).is_empty(),
+            "ship still at exterior limit after trimming must not dock with any Assembly: {:?}",
+            assembly_docks(&over_game)
+        );
+
+        // 3. Ship at 15/15 with 4 offline exterior junk modules (floor 11/15) trims BEFORE docking,
+        //    merges cleanly with zero MergeExteriorCeiling refusals after docking, and exits.
+        let mut trim_game = wakes_up(vec![
+            assembly("keeper-1", "Keeper", BAY, vec![(LEAP, 1), (BOOSTER, 1)]),
+        ]);
+        trim_game.ship.fuel_kg = 982.0;
+        {
+            let outfit = trim_game.outfit.as_mut().unwrap();
+            outfit.fit(LEAP, "", 0.0, 0.0);
+            outfit.fit("Thruster", "y-", 0.0, 0.0);
+            outfit.fit(BOOSTER, "y-", 0.0, 0.0);
+            for _ in 0..9 {
+                outfit.fit("Docking Clamp", "x+", 0.0, 0.0);
+            }
+            for _ in 0..4 {
+                outfit.fit("Spare Gun", "up", 0.0, f64::INFINITY);
+            }
+        }
+        let log_dir = tempfile::tempdir().unwrap();
+        let log_path = log_dir.path().join("creche_trim.ndjson");
+        let sink = gmind_mission::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+        let opts_log = RunOptions { log: Some(sink.clone()), ..options() };
+        Box::pin(run_mission(&mut trim_game, &steps, &opts_log)).await.unwrap();
+        sink.flush();
+        drop(opts_log);
+        drop(sink);
+        assert!(is_out(&trim_game), "trimmed ship must exit creche, ended {:?}", trim_game.ship.position);
+        assert_eq!(trim_game.outfit.as_ref().unwrap().merged, vec!["keeper-1"]);
+        let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            !log_text.contains("MergeExteriorCeiling") && !log_text.contains("exterior Modules, limit"),
+            "proactive pre-dock trim must prevent exterior-limit refusal after docking: {log_text}"
+        );
+
+        // 4. Ship near the exterior limit (14/15 online, 0 trimmable offline) where every
+        //    reachable Assembly adds 4 exterior modules: stops after the first ceiling preview
+        //    refusal instead of docking with every remaining Keeper Assembly in the bay.
+        let mut tight_game = wakes_up(vec![
+            assembly("keeper-1", "Keeper", BAY, vec![(LEAP, 1), (BOOSTER, 2)]),
+            assembly("keeper-2", "Keeper", [4_200.0, 0.0, 800.0], vec![(LEAP, 1), (BOOSTER, 2)]),
+            assembly("keeper-3", "Keeper", [4_800.0, 0.0, 800.0], vec![(LEAP, 1), (BOOSTER, 1)]),
+        ]);
+        tight_game.ship.fuel_kg = 982.0;
+        {
+            let outfit = tight_game.outfit.as_mut().unwrap();
+            outfit.fit(LEAP, "", 0.0, 0.0);
+            outfit.fit("Thruster", "y-", 0.0, 0.0);
+            outfit.fit(BOOSTER, "y-", 0.0, 0.0);
+            outfit.fit(BOOSTER, "y-", 0.0, 0.0);
+            for _ in 0..11 {
+                outfit.fit("Docking Clamp", "x+", 0.0, 0.0);
+            }
+        }
+        Box::pin(run_mission(&mut tight_game, &steps, &opts)).await.unwrap();
+        assert!(is_out(&tight_game), "tight ship must exit creche, ended {:?}", tight_game.ship.position);
+        assert_eq!(
+            assembly_docks(&tight_game).len(),
+            1,
+            "tight ship with nothing to trim must stop after 1 ceiling refusal instead of looping: {:?}",
+            assembly_docks(&tight_game)
+        );
+
+        // 5. With require_leap=true and no Leap aboard, hitting the exterior limit must still
+        //    report Incomplete (error), both pre-dock (15/15 online) and after a ceiling refusal
+        //    when no trimmable exterior slots remain.
+        let req_steps = parse_mission_str(r#"[{"do": "creche_exit", "take_all": true, "require_leap": true}]"#).unwrap();
+        let mut no_leap_full = wakes_up(vec![
+            assembly("keeper-1", "Keeper", BAY, vec![(LEAP, 1), (BOOSTER, 2)]),
+        ]);
+        no_leap_full.ship.fuel_kg = 982.0;
+        {
+            let outfit = no_leap_full.outfit.as_mut().unwrap();
+            outfit.fit("Thruster", "y-", 0.0, 0.0);
+            for _ in 0..14 {
+                outfit.fit("Docking Clamp", "x+", 0.0, 0.0);
+            }
+        }
+        let err_pre = Box::pin(run_mission(&mut no_leap_full, &req_steps, &opts))
+            .await
+            .expect_err("require_leap=true at 15/15 without Leap must fail as incomplete");
+        assert!(format!("{err_pre:#}").contains("no Leap for the way out"), "{err_pre:#}");
+        assert!(assembly_docks(&no_leap_full).is_empty());
+
+        struct CeilingBumpClient {
+            inner: CrecheGame,
+            saw_preview: bool,
+        }
+        impl GhostClient for CeilingBumpClient {
+            type Beside = <CrecheGame as GhostClient>::Beside;
+
+            async fn call(&mut self, command: &str, arguments: Value) -> anyhow::Result<Value> {
+                let mut reply = self.inner.call(command, arguments).await?;
+                if command == "get_merge_preview" {
+                    self.saw_preview = true;
+                } else if command == "list_modules" && self.saw_preview {
+                    reply["exterior_count"] = json!(15);
+                    reply["exterior_ceiling"] = json!(15);
+                }
+                Ok(reply)
+            }
+
+            async fn beside(&self) -> anyhow::Result<Self::Beside> {
+                self.inner.beside().await
+            }
+
+            fn holds_lease(&self) -> bool {
+                self.inner.holds_lease()
+            }
+
+            async fn try_claim(&mut self, controller_id: &str, ttl_seconds: u32) -> anyhow::Result<Value> {
+                self.inner.try_claim(controller_id, ttl_seconds).await
+            }
+
+            async fn release(&mut self) -> anyhow::Result<()> {
+                self.inner.release().await
+            }
+
+            async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> anyhow::Result<Option<Value>> {
+                self.inner.wait_event(names, timeout).await
+            }
+
+            fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+                self.inner.kept()
+            }
+
+            fn since_landing(&self) -> Option<Duration> {
+                self.inner.since_landing()
+            }
+
+            fn recent_events(&self, name: &str, within: Duration) -> Option<Vec<Value>> {
+                self.inner.recent_events(name, within)
+            }
+
+            fn set_harmless(&self, ships: std::collections::HashSet<String>) {
+                self.inner.set_harmless(ships);
+            }
+
+            fn is_in_front(&self) -> Option<bool> {
+                self.inner.is_in_front()
+            }
+        }
+        let mut no_leap_post = wakes_up(vec![
+            assembly("keeper-1", "Keeper", BAY, vec![(LEAP, 1), (BOOSTER, 2)]),
+            assembly("keeper-2", "Keeper", [4_200.0, 0.0, 800.0], vec![(LEAP, 1), (BOOSTER, 2)]),
+        ]);
+        no_leap_post.ship.fuel_kg = 982.0;
+        {
+            let outfit = no_leap_post.outfit.as_mut().unwrap();
+            outfit.fit("Thruster", "y-", 0.0, 0.0);
+            for _ in 0..13 {
+                outfit.fit("Docking Clamp", "x+", 0.0, 0.0);
+            }
+        }
+        let mut wrapped = CeilingBumpClient { inner: no_leap_post, saw_preview: false };
+        let err_post = Box::pin(run_mission(&mut wrapped, &req_steps, &opts))
+            .await
+            .expect_err("require_leap=true after MergeExteriorCeiling at 15/15 must fail as incomplete");
+        assert!(format!("{err_post:#}").contains("no Leap for the way out"), "{err_post:#}");
+        assert_eq!(
+            assembly_docks(&wrapped.inner).len(),
+            1,
+            "must stop after the ceiling refusal without docking keeper-2"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn route_outside_exits_creche_under_sublight_without_outfitting() {
         let mut game = wakes_up(vec![assembly("keeper", "Keeper", BAY, vec![(LEAP, 1), (BOOSTER, 2)])]);
         let opts = options();

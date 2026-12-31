@@ -100,6 +100,8 @@ pub struct Outfit {
     pub refusal: Option<&'static str>,
     /// Optional per-assembly merge refusal overrides keyed by assembly id.
     pub refusal_by_id: std::collections::HashMap<&'static str, &'static str>,
+    /// Maximum exterior modules allowed on the ship (Cycle 8 default is 15).
+    pub exterior_limit: usize,
     /// What the generator gives at a time, in MW. Nothing means that the ship's power is off.
     pub generator: fn(f64) -> f64,
     modules: Vec<Module>,
@@ -122,6 +124,7 @@ impl Outfit {
             hull: Vec::new(),
             refusal: None,
             refusal_by_id: std::collections::HashMap::new(),
+            exterior_limit: 15,
             generator: |_| 1.85,
             modules: Vec::new(),
             hold: Vec::new(),
@@ -157,18 +160,33 @@ impl Outfit {
         module.works_s <= now_s && (!is_booster || module.side == self.aft)
     }
 
+    fn exterior_count(&self, now_s: f64) -> usize {
+        self.modules
+            .iter()
+            .filter(|m| m.shows_s <= now_s && now_s < m.gone_s && !m.side.is_empty())
+            .count()
+    }
+
     fn listed(&self, now_s: f64) -> Value {
         let shown = self.modules.iter().filter(|m| m.shows_s <= now_s && now_s < m.gone_s);
+        let exterior_count = self.exterior_count(now_s);
         let modules = shown.map(|m| {
             let is_booster = matches!(m.kind, "Leap Booster" | "Leap Twin Booster");
             let misaligned = is_booster && m.side != self.aft && m.works_s <= now_s;
+            let side_kind = if m.side.is_empty() { "interior" } else { "exterior" };
             json!({
-                "module_id": m.id, "type_name": m.kind, "name": m.kind, "online": self.works(m, now_s),
+                "module_id": m.id, "type_name": m.kind, "name": m.kind, "side": side_kind,
+                "online": self.works(m, now_s),
                 "offline_reason": misaligned.then_some("Held back: must face backward"), "power_draw": draw_mw(m.kind),
                 "placement": {"section_id": 7, "level": 3, "x": m.id % 50, "y": 0, "facing": m.side}
             })
         });
-        json!({"ship_powered": true, "modules": modules.collect::<Vec<_>>()})
+        json!({
+            "ship_powered": true,
+            "exterior_count": exterior_count,
+            "exterior_ceiling": self.exterior_limit,
+            "modules": modules.collect::<Vec<_>>()
+        })
     }
 
     /// Takes one thing out of the hold, and tells its type and whether there were more on its stack.
@@ -254,15 +272,39 @@ impl Outfit {
             "get_merge_preview" => match find(&json!(dock)) {
                 Some(found) => {
                     let modules = self.modules.len() + self.finds[found].outside.len() + 1;
-                    let refusal = self
+                    let ext_now = self.exterior_count(now_s);
+                    let ext_after = ext_now + self.finds[found].outside.len() + 1;
+                    let explicit_refusal = self
                         .refusal_by_id
                         .get(self.finds[found].id)
                         .copied()
                         .or(self.refusal);
-                    json!({
-                        "mergeable": refusal.is_none(), "refusal_text": refusal,
-                        "section_count": 3, "module_count": modules
-                    })
+                    if let Some(refusal) = explicit_refusal {
+                        json!({
+                            "mergeable": false,
+                            "refusal_text": refusal,
+                            "section_count": 3,
+                            "module_count": modules,
+                            "exterior_modules": {"now": ext_now, "after": ext_after, "limit": self.exterior_limit}
+                        })
+                    } else if ext_after > self.exterior_limit {
+                        json!({
+                            "mergeable": false,
+                            "refusal_code": "CreationError_MergeExteriorCeiling",
+                            "refusal_text": format!("{ext_after} exterior Modules, limit {}", self.exterior_limit),
+                            "section_count": 3,
+                            "module_count": modules,
+                            "exterior_modules": {"now": ext_now, "after": ext_after, "limit": self.exterior_limit}
+                        })
+                    } else {
+                        json!({
+                            "mergeable": true,
+                            "refusal_text": Value::Null,
+                            "section_count": 3,
+                            "module_count": modules,
+                            "exterior_modules": {"now": ext_now, "after": ext_after, "limit": self.exterior_limit}
+                        })
+                    }
                 }
                 None => return Some(Err(refused("not_docked"))),
             },

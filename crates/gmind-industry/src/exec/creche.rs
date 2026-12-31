@@ -34,6 +34,11 @@ use tokio::time::Instant;
 pub const LEAP: &str = "Leap";
 /// One is enough for the Leap to work, and two take it to its usual speed.
 const BOOSTERS: usize = 2;
+/// Maximum exterior modules a ship may carry in Cycle 8 when the API omits `exterior_ceiling` / `exterior_limit`.
+const DEFAULT_EXTERIOR_MODULE_LIMIT: usize = 15;
+/// Free exterior slots to keep open before docking with another Keeper Assembly by proactively
+/// trimming offline exterior junk (aft-held dead modules and offline non-propulsion modules).
+const PRE_MERGE_EXTERIOR_HEADROOM: usize = 5;
 /// How many of the Keeper's Assemblies to try. One brought no Leap where the next one brought two.
 const ASSEMBLIES: usize = 3;
 /// Time budget for outfitting before leaving under sublight (default vs `take_all`).
@@ -609,11 +614,14 @@ struct Kit {
     twin_boosters: usize,
     pub leaps_in_cargo: usize,
     pub boosters_in_cargo: usize,
+    exterior: ExteriorBudget,
 }
 
 impl Kit {
     async fn of(client: &mut impl GhostClient) -> Result<Self> {
-        let fitted = modules(client).await?;
+        let listed = client.call("list_modules", json!({})).await?;
+        let fitted = listed["modules"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let exterior = exterior_budget_from_modules(&listed);
         let hold = client.call("list_cargo", json!({})).await?;
         let held_count = |name: &str| -> usize {
             let held = hold["items"].as_array().into_iter().flatten().filter(|item| item["type_name"] == name);
@@ -634,6 +642,7 @@ impl Kit {
             twin_boosters,
             leaps_in_cargo,
             boosters_in_cargo,
+            exterior,
         })
     }
 
@@ -726,33 +735,75 @@ async fn outfit(
         if !take_all && lacking.is_none() {
             return Ok(OutfitOutcome::Complete);
         }
-        let timed_out = started.elapsed() >= deadline;
-        let assembly = if attempts >= ASSEMBLIES || tried.len() >= ASSEMBLIES * 4 || timed_out {
-            None
-        } else {
-            let attempt = attempts + 1;
-            let line = match lacking {
-                Some(missing) => format!(
-                    "The ship has no {missing} yet, so it looks for Keeper Assembly {attempt} of {ASSEMBLIES}."
-                ),
-                None => format!(
-                    "Looking for Keeper Assembly {attempt} of {ASSEMBLIES} to collect more drives."
-                ),
-            };
+        let mut budget = kit.exterior;
+        if budget.max_free_after_trim() > 0 && budget.free_now() < PRE_MERGE_EXTERIOR_HEADROOM {
+            let allow_propulsion = budget.free_now() == 0;
+            let wanted = PRE_MERGE_EXTERIOR_HEADROOM.saturating_sub(budget.free_now());
+            let removed =
+                free_exterior_modules_for_merge_opts(client, wanted, allow_propulsion, ctx).await?;
+            if removed > 0 {
+                note(
+                    ctx,
+                    "trim_exterior",
+                    json!({
+                        "pre_dock": true,
+                        "wanted": wanted,
+                        "removed": removed,
+                        "before": budget.current,
+                        "limit": budget.limit,
+                    }),
+                    &format!(
+                        "Uninstalled {removed} offline exterior module(s) before docking to keep room below the {}-module exterior limit.",
+                        budget.limit
+                    ),
+                );
+                budget = exterior_budget(client).await?;
+            }
+        }
+        let at_exterior_limit = budget.free_now() == 0;
+        if at_exterior_limit {
             note(
                 ctx,
-                "assembly",
+                "exterior_limit",
                 json!({
-                    "attempt": attempt,
-                    "max_attempts": ASSEMBLIES,
-                    "lacking": lacking,
-                    "elapsed_s": started.elapsed().as_secs(),
-                    "take_all": take_all,
+                    "exterior": budget.current,
+                    "limit": budget.limit,
+                    "trimmable_offline": budget.trimmable_offline,
                 }),
-                &line,
+                &format!(
+                    "The ship is at its exterior module limit ({}/{}), so it skips further Keeper Assemblies and flies on.",
+                    budget.current, budget.limit
+                ),
             );
-            next_assembly(client, &mut way_in, &tried, started, deadline, ctx).await?
-        };
+        }
+        let timed_out = started.elapsed() >= deadline;
+        let assembly =
+            if at_exterior_limit || attempts >= ASSEMBLIES || tried.len() >= ASSEMBLIES * 4 || timed_out {
+                None
+            } else {
+                let attempt = attempts + 1;
+                let line = match lacking {
+                    Some(missing) => format!(
+                        "The ship has no {missing} yet, so it looks for Keeper Assembly {attempt} of {ASSEMBLIES}."
+                    ),
+                    None => format!(
+                        "Looking for Keeper Assembly {attempt} of {ASSEMBLIES} to collect more drives."
+                    ),
+                };
+                note(
+                    ctx,
+                    "assembly",
+                    json!({
+                        "attempt": attempt,
+                        "max_attempts": ASSEMBLIES,
+                        "lacking": lacking,
+                        "elapsed_s": started.elapsed().as_secs(),
+                        "take_all": take_all,
+                    }),
+                    &line,
+                );
+                next_assembly(client, &mut way_in, &tried, started, deadline, ctx).await?
+            };
         let Some(assembly) = assembly else {
             if let Some(missing) = lacking {
                 let unknown: String = ways.unknown.iter().map(|why| format!("; {why}")).collect();
@@ -802,6 +853,7 @@ async fn outfit(
             }),
             &line,
         );
+        let ceiling_refused = merged.as_ref().err().is_some_and(|why| is_exterior_ceiling_error(why));
         if let Err(why) = merged {
             refused = format!("; {why}");
         }
@@ -809,6 +861,37 @@ async fn outfit(
             attempts += 1;
         }
         tried.insert(assembly);
+        if ceiling_refused {
+            let after_budget = exterior_budget(client).await?;
+            if after_budget.max_free_after_trim() == 0
+                || (lacking.is_none()
+                    && after_budget.trimmable_offline == 0
+                    && after_budget.free_now() < PRE_MERGE_EXTERIOR_HEADROOM)
+            {
+                note(
+                    ctx,
+                    "exterior_limit",
+                    json!({
+                        "exterior": after_budget.current,
+                        "limit": after_budget.limit,
+                        "trimmable_offline": after_budget.trimmable_offline,
+                        "after_refusal": true,
+                    }),
+                    &format!(
+                        "No exterior slots remain to trim ({}/{} exterior modules), so skipping further Keeper Assemblies.",
+                        after_budget.current, after_budget.limit
+                    ),
+                );
+                if let Some(missing) = lacking {
+                    let unknown: String = ways.unknown.iter().map(|why| format!("; {why}")).collect();
+                    let reason = format!(
+                        "no {missing} for the way out: tried {attempts} of the Keeper's Assemblies{refused}{unknown}",
+                    );
+                    return Ok(OutfitOutcome::Incomplete { lacking: missing, reason });
+                }
+                return Ok(OutfitOutcome::Complete);
+            }
+        }
     }
 }
 
@@ -841,6 +924,53 @@ async fn next_assembly(
     }
 }
 
+fn is_exterior_module(m: &Value) -> bool {
+    match m["side"].as_str() {
+        Some(side) => side.eq_ignore_ascii_case("exterior"),
+        None => m["placement"]["facing"].as_str().is_some_and(|s| !s.is_empty()),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ExteriorBudget {
+    current: usize,
+    limit: usize,
+    trimmable_offline: usize,
+}
+
+impl ExteriorBudget {
+    fn free_now(&self) -> usize {
+        self.limit.saturating_sub(self.current)
+    }
+
+    fn max_free_after_trim(&self) -> usize {
+        self.limit.saturating_sub(self.current.saturating_sub(self.trimmable_offline))
+    }
+}
+
+fn exterior_budget_from_modules(listed: &Value) -> ExteriorBudget {
+    let mods = listed["modules"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let counted_exterior = mods.iter().filter(|m| is_exterior_module(m)).count();
+    let current = listed["exterior_count"]
+        .as_u64()
+        .map(|n| n as usize)
+        .unwrap_or(counted_exterior);
+    let trimmable_offline = mods
+        .iter()
+        .filter(|m| is_exterior_module(m) && m["online"] != true)
+        .count();
+    let limit = listed["exterior_ceiling"]
+        .as_u64()
+        .map(|n| n as usize)
+        .unwrap_or(DEFAULT_EXTERIOR_MODULE_LIMIT);
+    ExteriorBudget { current, limit, trimmable_offline }
+}
+
+async fn exterior_budget(client: &mut impl GhostClient) -> Result<ExteriorBudget> {
+    let listed = client.call("list_modules", json!({})).await?;
+    Ok(exterior_budget_from_modules(&listed))
+}
+
 fn is_exterior_ceiling_preview(preview: &Value) -> bool {
     preview["refusal_code"]
         .as_str()
@@ -860,25 +990,37 @@ pub async fn free_exterior_modules_for_merge(
     needed: usize,
     ctx: &mut ExecContext<'_>,
 ) -> Result<usize> {
+    free_exterior_modules_for_merge_opts(client, needed, true, ctx).await
+}
+
+async fn free_exterior_modules_for_merge_opts(
+    client: &mut impl GhostClient,
+    needed: usize,
+    include_offline_propulsion: bool,
+    ctx: &mut ExecContext<'_>,
+) -> Result<usize> {
     if needed == 0 {
         return Ok(0);
     }
     let all = modules(client).await?;
     let mut candidates: Vec<(u8, Value)> = all
         .into_iter()
-        .filter(|m| m["placement"]["facing"].as_str().is_some() && m["online"] != true)
-        .map(|m| {
+        .filter(|m| is_exterior_module(m) && m["online"] != true)
+        .filter_map(|m| {
             let rank = if is_held_back_aft(&m) {
                 0
             } else if matches!(
                 m["type_name"].as_str(),
                 Some("Thruster" | LEAP | BOOSTER | TWIN_BOOSTER)
             ) {
+                if !include_offline_propulsion {
+                    return None;
+                }
                 2
             } else {
                 1
             };
-            (rank, m["module_id"].clone())
+            Some((rank, m["module_id"].clone()))
         })
         .collect();
     candidates.sort_by_key(|(rank, _)| *rank);
