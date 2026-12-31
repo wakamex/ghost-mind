@@ -2,6 +2,7 @@ use super::*;
 use crate::exec::leap_game::LeapGame;
 use crate::group_fire::Exposure;
 use gmind_client::MockClient;
+use serde_json::Value;
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(

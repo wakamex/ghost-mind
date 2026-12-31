@@ -393,7 +393,7 @@ async fn arbiter_emits_mode_transitions_craft_decisions_beam_overview_and_reload
         "list_modules",
         json!({"modules": [{"module_id": 55, "type_name": "Cutting Laser"}]}),
     );
-    let stacks = crate::exec::craft::tests::stock_up(&mut raw, 77);
+    let stacks = gmind_testgame::stock_up(&mut raw, 77);
     raw.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
     raw.set_default("list_nearby", json!({"objects": []}));
     raw.push_reply(

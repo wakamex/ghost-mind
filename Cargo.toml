@@ -3,6 +3,12 @@ members = [
     "crates/ghost-world",
     "crates/gmind-client",
     "crates/gmind-comms",
+    "crates/gmind-spec",
+    "crates/gmind-testgame",
+    "crates/gmind-script",
+    "crates/gmind-nav",
+    "crates/gmind-industry",
+    "crates/gmind-combat",
     "crates/gmind-mission",
     "crates/gmind",
 ]
@@ -23,6 +29,9 @@ debug = "line-tables-only"
 opt-level = 2
 
 [profile.dev.package.ghost-world]
+opt-level = 2
+
+[profile.dev.package.gmind-testgame]
 opt-level = 2
 
 [workspace.dependencies]

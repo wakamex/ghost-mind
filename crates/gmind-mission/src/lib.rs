@@ -3,50 +3,54 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 /// Package version combined with short git SHA when built from a git checkout (e.g. `0.2.1+9e41fc3`).
-pub const BUILD_VERSION: &str = env!("GMIND_BUILD_VERSION");
+pub use gmind_spec::BUILD_VERSION;
 /// Short git SHA at compile time (with `-dirty` suffix if tracked files were modified), or `"unknown"`.
-pub const GIT_SHA: &str = env!("GMIND_GIT_SHA");
+pub use gmind_spec::GIT_SHA;
 /// Rust target triple this binary was compiled for (e.g. `x86_64-pc-windows-msvc`).
-pub const BUILD_TARGET: &str = env!("GMIND_TARGET");
+pub use gmind_spec::BUILD_TARGET;
 
 pub mod arbiter;
 pub mod daemon;
 mod dry_run;
-pub mod duel;
+pub use gmind_spec::duel;
 pub mod exec;
-mod friends;
+pub(crate) use gmind_spec::friends;
 pub mod fuel;
 mod fuel_print;
 pub mod slug_print;
-pub mod group_fire;
-pub mod guard;
-pub mod hunt_pack;
-pub mod lint;
+pub use gmind_spec::group_fire;
+pub use gmind_nav::guard;
+pub use gmind_combat::hunt_pack;
+pub use gmind_spec::lint;
 mod machines;
-pub mod mission;
-pub mod overlay;
-pub mod pack;
+mod craft_goal;
+mod operations;
+#[cfg(test)]
+#[allow(unused_imports)]
+mod spec_tests;
+pub use gmind_spec::mission;
+pub use gmind_spec::overlay;
+pub use gmind_script::pack;
 pub mod plan;
-pub mod raid;
+pub use gmind_spec::raid;
 mod refine;
-pub mod spar;
-pub mod resolve;
+pub use gmind_spec::spar;
+pub use gmind_nav::resolve;
 pub mod runner;
-pub mod safety;
-pub mod script;
-pub mod script_ipc;
-mod session;
-pub mod shields;
-pub mod sightings;
-pub mod signature;
+pub use gmind_spec::safety;
+pub use gmind_script::script;
+pub use gmind_spec::script_ipc;
+#[doc(hidden)]
+pub mod session;
+pub use gmind_spec::shields;
+pub use gmind_spec::sightings;
+pub use gmind_spec::signature;
 pub mod stack;
-pub mod step;
+pub use gmind_spec::step;
 pub mod telemetry;
 mod under_way;
-pub mod when;
+pub use gmind_spec::when;
 pub mod wire_replay;
-#[cfg(test)]
-mod wire_contract_tests;
 
 pub use arbiter::{
     ActiveGoal, ArbiterState, ArbiterWorld, CommandProposal, EscapeMode, EscapeTick, GoalKind,

@@ -9,8 +9,9 @@
 
 use crate::arbiter::{ArbiterWorld, CommandProposal, ResourceSlot, ShipCommand, execute_arbiter_command};
 use crate::daemon::{EventSignals, now_ms};
-use crate::group_fire::{Arms, Exposure};
+use crate::group_fire::Arms;
 use crate::runner::RunOptions;
+pub(crate) use gmind_spec::safety::{HoldBlocker, danger_meanwhile_detail};
 use crate::safety::{NearbyShipSummary, SafetyLimits, SafetySnapshot};
 use crate::step::Step;
 use anyhow::Result;
@@ -124,17 +125,6 @@ const STATIONARY_MOVE_M: f64 = 50.0;
 /// Speed (m/s) above which a holding ship counts as moving rather than parked.
 const STATIONARY_SPEED_MPS: f64 = 1.0;
 
-/// One ship currently holding up a mission step (shield drop or long machine order).
-#[derive(Debug, Clone)]
-pub(crate) struct HoldBlocker {
-    pub ball_id: String,
-    pub name: String,
-    pub distance_m: f64,
-    pub position: Option<Vec3>,
-    pub speed_mps: f64,
-    pub death_chance: f64,
-    pub max_death_chance: f64,
-}
 
 /// Actionable notice emitted when the same stationary ship holds a mission for [`HOLD_STUCK_AFTER`].
 #[derive(Debug, Clone)]
@@ -273,38 +263,6 @@ pub(crate) fn danger_meanwhile_for(
     danger_meanwhile_detail(players, snap, arms, busy_s, max_death_chance).map(|(why, _)| why)
 }
 
-pub(crate) fn danger_meanwhile_detail(
-    players: &[NearbyShipSummary],
-    snap: &SafetySnapshot,
-    arms: &Arms,
-    busy_s: f64,
-    max_death_chance: f64,
-) -> Option<(String, Vec<HoldBlocker>)> {
-    let now = snap.danger.as_ref()?;
-    let danger = Exposure::with_dodge(players, arms, now.hull_left, now.leap_out_mps, busy_s, snap.dodge_profile())
-        .with_max_death_chance(max_death_chance);
-    if !danger.must_leave() {
-        return None;
-    }
-    let blockers = danger
-        .attackers
-        .iter()
-        .map(|att| {
-            let ship = players.iter().find(|p| p.ball_id == att.ball_id);
-            HoldBlocker {
-                ball_id: att.ball_id.clone(),
-                name: att.name.clone(),
-                distance_m: att.distance_m,
-                position: ship.and_then(|s| s.position),
-                speed_mps: ship.map_or(0.0, |s| s.speed_mps),
-                death_chance: danger.death_chance,
-                max_death_chance: danger.max_death_chance,
-            }
-        })
-        .collect();
-    let why = format!("the ship could not leave for {busy_s:.1} s, and {}", danger.reason());
-    Some((why, blockers))
-}
 
 pub(crate) fn refuels(order: &CommandProposal) -> bool {
     matches!(&order.command, ShipCommand::ExecuteStep { step, .. } if matches!(**step, Step::Refuel { .. }))

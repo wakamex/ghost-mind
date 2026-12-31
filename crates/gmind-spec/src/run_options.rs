@@ -1,0 +1,929 @@
+//! Shared `RunOptions`, step outcomes, shared per-session state holders, and pure mission helpers.
+
+use crate::daemon_core::{EventSignals, LeaseHeartbeat};
+use crate::detour::WaypointDetourHook;
+use crate::gun_power::GunPower;
+use crate::overlay::{AvoidZone, LocalOverlay, avoided};
+use crate::resolve::parse_vec3;
+use crate::safety::{SafetyLimits, SafetySnapshot};
+use crate::stack_file::StackManifestCache;
+use crate::step::{MissionStep, ModuleTarget, Step};
+use crate::telemetry::LogSink;
+use crate::track::FightTrack;
+use crate::wreck_clock::WreckClock;
+use anyhow::{Result, bail};
+use ghost_world::safety_filter::{SafetyCalibration, WorldState};
+use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, parse_id_string, scale, sub};
+use gmind_client::GhostClient;
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::f64::consts::PI;
+use std::fmt;
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::time::Instant;
+
+const BESIDE_M: f64 = 25.0;
+/// A rock, which can be part of an asteroid made of several: the beam cuts whichever is in front.
+#[derive(Debug, Clone, Copy)]
+pub struct Rock {
+    pub system: u64,
+    pub centre: Vec3,
+    pub radius_m: f64,
+}
+
+impl Rock {
+    /// The rock as the ship sees it. `None` when the game does not say where it is.
+    pub async fn see(
+        client: &mut impl GhostClient,
+        ball_id: &str,
+        snap: &SafetySnapshot,
+    ) -> Option<Self> {
+        let ship = snap.position?;
+        let way = client.call("get_direction", json!({"ball_id": ball_id})).await.ok()?;
+        let surface_m = way["distance"].as_f64()?;
+        let centre_m = way["centre_distance"].as_f64().unwrap_or(surface_m);
+        Some(Self {
+            system: snap.solar_system_id,
+            centre: add(ship, scale(parse_vec3(&way["direction"])?, centre_m)),
+            radius_m: centre_m - surface_m,
+        })
+    }
+
+    /// Whether both are parts of the same asteroid, which overlap.
+    pub fn is_at(&self, other: &Self) -> bool {
+        let overlap_m = self.radius_m.max(other.radius_m);
+        self.system == other.system && norm(sub(self.centre, other.centre)) < overlap_m
+    }
+
+    /// Points to aim at when the beam is through at `face`, all given from the rock's centre: ever farther
+    /// around it, across the line of sight. They find what is left of the rock wherever it is, unless
+    /// that is less than a third as wide.
+    pub fn aims_around(&self, face: Vec3, ship: Vec3) -> Vec<Vec3> {
+        let Some(sight) = normalize(sub(self.centre, ship)) else {
+            return Vec::new();
+        };
+        let up = if sight[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
+        let right = normalize(cross(sight, up)).unwrap_or(up);
+        let up = cross(right, sight);
+        let golden_angle = PI * (3.0 - 5f64.sqrt());
+        (1..)
+            .map(f64::from)
+            .map(|n| (BESIDE_M * n.powf(0.7), n * golden_angle))
+            .take_while(|(away_m, _)| *away_m <= 2.0 * self.radius_m)
+            .map(|(away_m, turn)| add(scale(right, away_m * turn.cos()), scale(up, away_m * turn.sin())))
+            .map(|beside| add(face, beside))
+            .filter(|aim| norm(sub(*aim, scale(sight, dot(*aim, sight)))) <= self.radius_m)
+            .collect()
+    }
+}
+
+/// Where in space the beam last hit each asteroid. The next cut there starts at that point, whichever of
+/// its rocks is the target.
+#[derive(Debug, Default)]
+pub struct Faces(Mutex<Vec<(Rock, Vec3)>>);
+
+impl Faces {
+    /// The point as seen from the centre of `rock`, which is itself the aim for a rock not cut yet.
+    pub fn of(&self, rock: &Rock) -> Vec3 {
+        let faces = self.0.lock().expect("nothing panics while holding it");
+        let cut = faces.iter().find(|(cut, _)| cut.is_at(rock));
+        cut.map_or([0.0; 3], |(_, face)| sub(*face, rock.centre))
+    }
+
+    pub fn keep(&self, rock: Rock, face: Vec3) {
+        let mut faces = self.0.lock().expect("nothing panics while holding it");
+        faces.retain(|(cut, _)| !cut.is_at(&rock));
+        faces.push((rock, face));
+    }
+}
+
+/// Where the ship last saw each rock from. The game lists only what the ship has a clear line to. Neither rocks
+/// nor what hides them move, so a rock that is not listed from the same place again is gone.
+#[derive(Debug, Default)]
+pub struct RocksSeen(pub Mutex<HashMap<String, RockSeen>>);
+
+#[derive(Debug)]
+pub struct RockSeen {
+    pub system: u64,
+    pub from: Vec3,
+    pub at: SystemTime,
+    /// The rock as the game listed it.
+    pub listed: Value,
+}
+
+impl RocksSeen {
+    /// Keeps the rocks in a `listing`, except those that the harvest is done with.
+    pub fn keep(&self, system: u64, from: Vec3, listing: &Value, spent: &BTreeSet<String>) {
+        let mut seen = self.0.lock().expect("nothing panics while holding it");
+        let objects = listing["objects"].as_array().into_iter().flatten();
+        for rock in objects.filter(|object| object["category_name"] == "Asteroid") {
+            if let Some(id) = parse_id_string(&rock["ball_id"]).filter(|id| !spent.contains(id)) {
+                seen.insert(id, RockSeen { system, from, at: SystemTime::now(), listed: rock.clone() });
+            }
+        }
+    }
+
+    /// The rocks of this system, with the distance by way of the place that each was seen from.
+    pub fn listing(&self, system: u64, here: Vec3) -> Value {
+        let seen = self.0.lock().expect("nothing panics while holding it");
+        let today = server_day(SystemTime::now());
+        let known = seen.values().filter(|rock| rock.system == system && server_day(rock.at) == today);
+        let known = known.map(|rock| {
+            let mut listed = rock.listed.clone();
+            let from_there_m = listed["distance"].as_f64().unwrap_or(0.0);
+            listed["distance"] = json!(norm(sub(rock.from, here)) + from_there_m);
+            listed
+        });
+        json!({"objects": known.collect::<Vec<_>>()})
+    }
+
+    pub fn forget(&self, ball_id: &str) -> Option<Vec3> {
+        let mut seen = self.0.lock().expect("nothing panics while holding it");
+        seen.remove(ball_id).map(|rock| rock.from)
+    }
+}
+
+/// Counts the days from one restart of the server to the next, at 11:00 UTC. All rocks are other ones after it.
+pub fn server_day(time: SystemTime) -> u64 {
+    let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    since.saturating_sub(Duration::from_secs(11 * 3_600)).as_secs() / 86_400
+}
+
+const MAX_RECENT_ESCAPE_POINTS: usize = 12;
+/// Per-session escape anti-repeat memory and entropy counter (no process-global statics).
+#[derive(Debug, Default)]
+pub struct EscapeMemory {
+    state: Mutex<EscapeMemoryState>,
+}
+
+#[derive(Debug)]
+struct EscapeMemoryState {
+    points: VecDeque<Vec3>,
+    seq: u64,
+}
+
+impl Default for EscapeMemoryState {
+    fn default() -> Self {
+        Self {
+            points: VecDeque::with_capacity(MAX_RECENT_ESCAPE_POINTS),
+            seq: 1,
+        }
+    }
+}
+
+pub fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+pub fn u64_unit_f64(x: u64) -> f64 {
+    ((x >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+}
+
+impl EscapeMemory {
+    /// Returns a fresh per-escape entropy seed from wall clock, process ID, and per-instance counter.
+    pub fn next_seed(&self) -> u64 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let pid = std::process::id() as u64;
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let seq = guard.seq;
+        guard.seq = guard.seq.wrapping_add(1);
+        splitmix64(
+            nanos
+                ^ pid.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ seq.wrapping_mul(0xbf58_476d_1ce4_e5b9),
+        )
+    }
+
+    /// Records an escape destination in this session's anti-repeat ring buffer.
+    pub fn record(&self, point: Vec3) {
+        if !point.iter().all(|c| c.is_finite()) {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.points.push_back(point);
+        while guard.points.len() > MAX_RECENT_ESCAPE_POINTS {
+            guard.points.pop_front();
+        }
+    }
+
+    /// Returns the most recently used escape points (oldest to newest).
+    pub fn recent(&self) -> Vec<Vec3> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .points
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    /// Seeds this session's recent-escape ring buffer from persisted state (e.g. `daemon_state.json`).
+    pub fn seed(&self, points: &[Vec3]) {
+        if points.is_empty() {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        for &pt in points {
+            if !pt.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            if guard.points.iter().all(|&existing| norm(sub(existing, pt)) > 1.0) {
+                guard.points.push_back(pt);
+            }
+        }
+        while guard.points.len() > MAX_RECENT_ESCAPE_POINTS {
+            guard.points.pop_front();
+        }
+    }
+}
+
+/// Places in the system of the ship where it was to find shade and stood in the sun, or to which it found no
+/// way.
+#[derive(Debug, Default)]
+pub struct NoShade(Mutex<(u64, Vec<Vec3>)>);
+
+impl NoShade {
+    /// The places in this system. Those in any other are forgotten.
+    fn known_in(&self, solar_system_id: u64) -> MutexGuard<'_, (u64, Vec<Vec3>)> {
+        let mut known = self.0.lock().expect("nothing panics while holding it");
+        if known.0 != solar_system_id {
+            *known = (solar_system_id, Vec::new());
+        }
+        known
+    }
+
+    /// Has `ws` look for shade elsewhere.
+    pub fn leave_out(&self, solar_system_id: u64, ws: &mut WorldState) {
+        let known = self.known_in(solar_system_id);
+        ws.no_shade.clone_from(&known.1);
+        ws.failed_shades_in_system = known.1.len() as u32;
+    }
+
+    /// Adds a place after a flight there is over, which has ended with `end`.
+    pub fn add(
+        &self,
+        client: &mut impl GhostClient,
+        goal_id: Option<&str>,
+        snap: &SafetySnapshot,
+        point: Vec3,
+        end: &str,
+    ) {
+        self.known_in(snap.solar_system_id).1.push(point);
+        let what = json!({
+            "goal_id": goal_id, "point": point, "end": end, "external_k": snap.external_k,
+            "position": snap.position,
+        });
+        client.log_change("no_shade", &format!("{point:?}"), what);
+    }
+}
+
+/// How far a step has come, in a form of its own. When danger or an error has ended the step, the next try goes on from
+/// there.
+#[derive(Debug, Default)]
+pub struct Progress(Mutex<Value>);
+
+impl Progress {
+    pub fn from(kept: Value) -> Self {
+        Self(Mutex::new(kept))
+    }
+
+    /// What the last try has left, or the default for a step that begins.
+    pub fn get<T: Default + DeserializeOwned>(&self) -> T {
+        serde_json::from_value(self.value()).unwrap_or_default()
+    }
+
+    pub fn set(&self, so_far: &impl Serialize) {
+        let value = json!(so_far);
+        let mut previous = self.0.lock().expect("nothing panics while holding it");
+        if *previous != value {
+            crate::telemetry::Action::progress(&value);
+            *previous = value;
+        }
+    }
+
+    pub fn value(&self) -> Value {
+        self.0.lock().expect("nothing panics while holding it").clone()
+    }
+}
+
+/// The loop on one set of connections, and all that it keeps from tick to tick.
+/// Tracks the active `loss_forecast` decision so external supervisors receive immediate urgent
+/// alerts on predicted ship/Shell loss (by position formula, temperature formula, or damage rate)
+/// and a single clearing record (`left_s: null`) once the danger is over.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LossForecastSnapshot {
+    pub cause: &'static str,
+    pub left_s: f64,
+    pub death_s: Option<f64>,
+    pub basis: &'static str,
+    pub escape: Option<&'static str>,
+    pub escape_eta_s: Option<f64>,
+}
+
+#[derive(Debug, Default)]
+pub struct LossForecastTracker {
+    active: Option<(LossForecastSnapshot, Instant)>,
+}
+
+impl LossForecastTracker {
+    pub fn round1(v: f64) -> f64 {
+        (v.max(0.0) * 10.0).round() / 10.0
+    }
+
+    /// Emits `decision/loss_forecast` while a blocking mission step runs whenever the ship is
+    /// exposed to overheating sunlight or rising heat grace/trigger, clearing once back in shade.
+    pub fn update_step_heat(&mut self, snap: &SafetySnapshot, options: &RunOptions) {
+        self.update_step_heat_with_plan(snap, options, None);
+    }
+
+    /// Like [`Self::update_step_heat`], suppressing false mortal heat forecasts while an active
+    /// Leap to a verified atlas shade is on schedule (`shaded_leap_rem_s = Some(rem_s)`), heat
+    /// grace is 0 and untriggered, and predicted temperature at planned arrival plus 5 s margin
+    /// stays below `overheat_at_k - 50 K`.
+    pub fn update_step_heat_with_plan(
+        &mut self,
+        snap: &SafetySnapshot,
+        options: &RunOptions,
+        shaded_leap_rem_s: Option<f64>,
+    ) {
+        if !snap.in_space {
+            if let Some(payload) = self.update(None, Instant::now()) {
+                options.log_decision("loss_forecast", payload);
+            }
+            return;
+        }
+        let cal = SafetyCalibration::default();
+        let thermal = snap.thermal_model_for(snap.external_k);
+        let safe_shaded_leap = shaded_leap_rem_s.is_some_and(|rem_s| {
+            snap.heat_grace <= 0.0
+                && !snap.heat_triggered
+                && snap.overheat_at_k > 0.0
+                && rem_s.is_finite()
+                && rem_s >= 0.0
+                && ghost_world::thermal::predict_temp_after(
+                    snap.internal_k,
+                    snap.external_k + thermal.leap_offset_k,
+                    rem_s + 5.0,
+                    thermal.tau_heat_s,
+                ) < (snap.overheat_at_k - 50.0).max(100.0)
+        });
+        let threatening = !safe_shaded_leap
+            && snap.overheat_at_k > 0.0
+            && (snap.external_k + cal.idle_heat_offset_k >= snap.overheat_at_k
+                || snap.heat_grace > 0.0
+                || snap.heat_triggered
+                || snap.internal_k >= snap.overheat_at_k - 50.0);
+        let next = if threatening {
+            let shield_drop_s = if snap.cannot_move() { 11.1 } else { 0.0 };
+            let cast_settle_s = snap.since_landing_s.map_or(0.0, |s| (20.0 - s).max(0.0));
+            ghost_world::thermal::forecast_heat_loss(
+                snap.internal_k,
+                snap.external_k,
+                snap.overheat_at_k,
+                snap.heat_grace,
+                snap.heat_triggered,
+                0.0,
+                snap.shell_points,
+                snap.shell_points_cap,
+                thermal.tau_heat_s,
+                cal.idle_heat_offset_k,
+                shield_drop_s,
+                cast_settle_s,
+                false,
+                &cal,
+            )
+            .map(|hf| LossForecastSnapshot {
+                cause: "heat",
+                left_s: Self::round1(hf.left_s),
+                death_s: Some(Self::round1(hf.death_s)),
+                basis: "temperature",
+                escape: None,
+                escape_eta_s: None,
+            })
+        } else {
+            None
+        };
+        if let Some(payload) = self.update(next, Instant::now()) {
+            options.log_decision("loss_forecast", payload);
+        }
+    }
+
+    pub fn update(&mut self, next: Option<LossForecastSnapshot>, now: Instant) -> Option<Value> {
+        match (self.active.as_ref(), next) {
+            (None, None) => None,
+            (Some((prev, _)), None) => {
+                let clear = json!({
+                    "cause": prev.cause,
+                    "left_s": Value::Null,
+                    "death_s": Value::Null,
+                    "basis": prev.basis,
+                    "escape": Value::Null,
+                });
+                self.active = None;
+                Some(clear)
+            }
+            (None, Some(cur)) => {
+                let mut payload = json!({
+                    "cause": cur.cause,
+                    "left_s": cur.left_s,
+                    "death_s": cur.death_s,
+                    "basis": cur.basis,
+                    "escape": cur.escape,
+                });
+                if let Some(eta_s) = cur.escape_eta_s {
+                    payload["escape_eta_s"] = json!(eta_s);
+                }
+                self.active = Some((cur, now));
+                Some(payload)
+            }
+            (Some((prev, last_at)), Some(cur)) => {
+                let changed = prev.cause != cur.cause
+                    || prev.basis != cur.basis
+                    || prev.escape != cur.escape
+                    || (prev.left_s - cur.left_s).abs() >= 10.0
+                    || (prev.left_s > 0.0 && cur.left_s == 0.0)
+                    || prev.escape_eta_s.is_some() != cur.escape_eta_s.is_some()
+                    || now.saturating_duration_since(*last_at) >= Duration::from_secs(15);
+                if !changed {
+                    return None;
+                }
+                let mut payload = json!({
+                    "cause": cur.cause,
+                    "left_s": cur.left_s,
+                    "death_s": cur.death_s,
+                    "basis": cur.basis,
+                    "escape": cur.escape,
+                });
+                if let Some(eta_s) = cur.escape_eta_s {
+                    payload["escape_eta_s"] = json!(eta_s);
+                }
+                self.active = Some((cur, now));
+                Some(payload)
+            }
+        }
+    }
+}
+
+pub const POINT_GAP_M: f64 = 50.0;
+pub const OBJECT_GAP_M: f64 = 200.0;
+pub const MAX_CARRY_GAP_M: f64 = 150.0;
+pub const MIN_WAIT_S: u64 = 10;
+pub const DEFAULT_WAIT_PEER_TIMEOUT_S: u64 = 600;
+pub const DEFAULT_CAST_OVER_M: f64 = 370_000.0;
+pub const LAUNCH_S: f64 = 0.035;
+pub const DEFAULT_SLUG_SPEED_MPS: f64 = 8_000.0;
+pub const SLUG_REACH_M: f64 = 45_000.0;
+pub const DRILL_MAX_RANGE_M: f64 = SLUG_REACH_M - 2_000.0;
+pub const NAMED_SHIP_MIN_M: f64 = 1_000.0;
+pub const NAMED_SHIP_KEEP_MIN_M: f64 = 1_500.0;
+pub const SLUG_MJ: f64 = 30.0;
+pub const SHOT_MIN_CAP_MJ: f64 = SLUG_MJ + ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
+pub const CRUISE_MPS: f64 = 80.0;
+pub const LAID_CAST_BESIDE_M: f64 = 500.0;
+pub const LAID_CAST_FORMS_S: f64 = 7.2;
+pub const LONGEST_LOOK_M: f64 = 50_000.0;
+
+/// Options controlling mission execution.
+#[derive(Debug, Clone)]
+pub struct RunOptions {
+    /// When true, resolves targets and runs preflight checks without claiming a lease or moving.
+    pub dry_run: bool,
+    /// When true, allows `{"do": "call", ...}` steps to run.
+    pub allow_raw_call: bool,
+    /// When true (default), the loop gets the ship away from whoever attacks it and from the heat, by the best plan of
+    /// `ghost_world::safety_filter`. When false, it only stops the ship, and the mission is over.
+    pub auto_escape: bool,
+    /// When true (default), a mission goes on after an escape from heat, Strain or players who did nothing. After an
+    /// attack one that flies is over in any case.
+    pub auto_resume: bool,
+    /// The pilot's own settings: places to keep away from, the fuel policy, the ways through the creches, and what is
+    /// known of other pilots.
+    pub overlay: Arc<LocalOverlay>,
+    /// Safety thresholds checked before and during execution, as `overlay` has [tightened](LocalOverlay::tighten_limits)
+    /// them.
+    pub limits: SafetyLimits,
+    /// Connected game client process ID (from registry), used in `client_stuck` alerts so external
+    /// recovery targets only this profile's client when multiple accounts run.
+    pub client_pid: Option<u64>,
+    /// Connected character name (from registry), persisted in `daemon.status.json` so auto-update
+    /// swaps and restarts bind back to the same client when multiple game instances run.
+    pub character_name: Option<String>,
+    /// Last jettison can `ball_id` put out by `Step::CanPut` in this mission, used by `Step::CanTake`
+    /// when `ball_id` is omitted.
+    pub last_can_ball_id: Arc<std::sync::Mutex<Option<String>>>,
+    /// Recent jettison timestamps shared across steps and missions in this session to pace `can_put`
+    /// and jettison helpers under the game's 5-in-5-minutes rate limit.
+    pub jettison_times: Arc<std::sync::Mutex<std::collections::VecDeque<tokio::time::Instant>>>,
+    /// Latest observed sunlit `(solar_system_id, position, external_k)` in this session so shaded
+    /// pre-departure thermal checks know the local sunlight temperature even before atlas frostline
+    /// calibration (scoped within 1,000 km of the observed position).
+    pub last_sunlit_k: Arc<std::sync::Mutex<Option<(u64, ghost_world::shapes::Vec3, f64)>>>,
+    /// Poll interval while waiting for guided flight or wait steps.
+    pub poll_interval: Duration,
+    /// Maximum poll iterations for one guided flight leg before timing out.
+    pub max_flight_polls: usize,
+    /// Optional `watch.ndjson` telemetry sink for recording `psf_snapshot` certifier decisions.
+    pub log: Option<LogSink>,
+    /// Takes a line for a person who watches, about what happens now.
+    pub tell: Option<fn(&str)>,
+    /// Optional local persistent spatial atlas (remembered verified shades, stars, kill/hazard zones).
+    pub atlas: Option<ghost_world::Atlas>,
+    /// Where to look for a file with the wreck fields that [others know
+    /// of](crate::exec::wreck_fields::wreck_table_beside).
+    pub wreck_table: Option<PathBuf>,
+    /// When the wrecks of the system are exchanged, as far as the daemon has seen it.
+    pub wreck_clock: Option<WreckClock>,
+    /// Optional daemon control file checked between steps and inside poll loops so `--stop` halts
+    /// active missions and crafts immediately.
+    pub control_file: Option<PathBuf>,
+    /// Optional Pipe 1 `EventSignals` feed for immediate combat-event preemption and wakeup.
+    pub signals: Option<Arc<EventSignals>>,
+    /// Messages with the peers on the roster of gmind comms, for a step that agrees on something with another ship.
+    pub messenger: Option<Arc<dyn crate::spar::Messenger>>,
+    /// What the task that keeps the writer lease tells of it: that it was claimed anew, or is lost.
+    pub heartbeat: Arc<LeaseHeartbeat>,
+    /// Optional external timed collision/octree detour hook (`--detour-hook CMD`).
+    pub detour_hook: Option<WaypointDetourHook>,
+    /// Optional `stack.toml` manifest path monitored while a mission step is running so removing
+    /// `active_goal_id` from the manifest interrupts the running step immediately.
+    pub stack_file: Option<PathBuf>,
+    /// Mtime-cached view of `stack_file` active mission IDs to avoid per-poll TOML parsing.
+    pub stack_cache: Arc<StackManifestCache>,
+    /// Mission ID in `stack_file` currently executing this delegated step. Leave unset for goals
+    /// that are never listed there, such as the daemon's own `bingo-home` return.
+    pub active_goal_id: Option<String>,
+    /// True when `active_goal_id` is an `order_id`-backed script order (not listed in `stack.toml`,
+    /// so `stop_asked` skips the `stack.toml` removal check while `MachineWork::beside` still runs).
+    pub is_script_order: bool,
+    /// True when the active mission/order explicitly carries `override_escape: true` (rescue order
+    /// taking over from `EscapeMode`, bypassing 450 K pre-flight refusals while keeping anti-star
+    /// hard stops and Thermal Salve protection active).
+    pub override_escape: bool,
+    /// Shared `loss_forecast` tracker between the daemon loop (`Session::watch_loss_forecast`) and
+    /// blocking step executors (`ExecContext::read`) so step-level alerts and clearing records stay
+    /// in sync without duplicates or orphaned active records.
+    pub loss_forecast: Arc<std::sync::Mutex<LossForecastTracker>>,
+    /// Runtime least-privilege scope ceiling from the active mission's `allow.scopes` block.
+    /// Empty for internal daemon duties or unrestricted CLI `--step` commands.
+    pub allowed_scopes: Vec<String>,
+    /// Optional fight-back policy override scoped to the currently active mission (`None` = use
+    /// `overlay.when_attacked`). Never persisted; reverts automatically when the mission ends.
+    pub when_attacked_override: Option<crate::duel::WhenAttacked>,
+    /// Lets casts commit below the bingo-fuel floor because they are part of the trip home.
+    pub exempt_from_bingo: bool,
+    /// Lets casts go although they take somebody along, because the ship is in danger where it is.
+    pub is_fleeing: bool,
+    /// Keeps the ship from breaking its cast off for a Leap, because it casts for want of the charge for one.
+    pub casts_anyway: bool,
+    /// Lets a cast home go straight there although a stranger could follow it, because the ship cannot go by an [empty
+    /// place](crate::exec::unseen) first.
+    pub goes_straight: bool,
+    /// The ships that the cast of this step has to take along, by their names or those of their pilots.
+    pub along: Vec<String>,
+    /// Where the beam last hit each rock. Runs with clones of the same options share it.
+    pub faces: Arc<Faces>,
+    /// Where the ship last saw each rock from, shared in the same way.
+    pub rocks_seen: Arc<RocksSeen>,
+    /// Where the ship was to find shade and stood in the sun, shared in the same way.
+    pub no_shade: Arc<NoShade>,
+    /// Per-session escape anti-repeat ring buffer and entropy counter.
+    pub escape_memory: Arc<EscapeMemory>,
+    /// The wrecks that a round leaves out, because one before it has been to them.
+    pub known_wrecks: Vec<String>,
+    /// How far the targets of the `kite_drill` that comes after the step under way may be. A travel to a ship that the
+    /// game lists is over once that ship is within this reach and no Leap drives ours.
+    pub drill_reach_m: Option<f64>,
+    /// Preferred standoff distance (m) of the `kite_drill` that comes after the step under way.
+    pub drill_standoff_m: Option<f64>,
+    /// Whether an armed `kite_drill` follows later in the same mission (attack transit mode).
+    pub has_following_drill: bool,
+    /// Explicit player `pilot_id` targeted by a later `kite_drill` in the same mission.
+    pub next_drill_pilot: Option<u64>,
+    /// How far the step under way has come, shared by its tries.
+    pub progress: Arc<Progress>,
+    /// Where fight-back has seen the ship it shoots at, shared in the same way.
+    pub fight_track: Arc<FightTrack>,
+    /// When the ship switched its gun on for a fight that may come, shared in the same way.
+    pub gun_power: Arc<GunPower>,
+    /// Cargo fuel mass (kg) reserved for upcoming `can_put` delivery steps in the active mission.
+    /// When positive, casts skip opportunistic post-landing tank top-ups and cap pre-cast safety
+    /// refuels at the cast floor so delivery fuel is not drained into already-adequate fuel bays.
+    pub reserved_cargo_fuel_kg: f64,
+    /// Which running game client this is, by the id in its registry entry. One that starts again gets another.
+    pub instance_id: Option<String>,
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self {
+            dry_run: false,
+            allow_raw_call: false,
+            auto_escape: true,
+            auto_resume: true,
+            overlay: Arc::default(),
+            limits: SafetyLimits::default(),
+            client_pid: None,
+            character_name: None,
+            last_can_ball_id: Arc::new(std::sync::Mutex::new(None)),
+            jettison_times: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+            last_sunlit_k: Arc::new(std::sync::Mutex::new(None)),
+            poll_interval: Duration::from_secs(2),
+            max_flight_polls: 180,
+            log: None,
+            tell: None,
+            atlas: None,
+            wreck_table: None,
+            wreck_clock: None,
+            control_file: None,
+            signals: None,
+            messenger: None,
+            heartbeat: Arc::default(),
+            detour_hook: None,
+            stack_file: None,
+            stack_cache: Arc::default(),
+            active_goal_id: None,
+            is_script_order: false,
+            override_escape: false,
+            loss_forecast: Arc::default(),
+            allowed_scopes: Vec::new(),
+            when_attacked_override: None,
+            exempt_from_bingo: false,
+            is_fleeing: false,
+            casts_anyway: false,
+            goes_straight: false,
+            along: Vec::new(),
+            faces: Arc::default(),
+            rocks_seen: Arc::default(),
+            no_shade: Arc::default(),
+            escape_memory: Arc::default(),
+            known_wrecks: Vec::new(),
+            drill_reach_m: None,
+            drill_standoff_m: None,
+            has_following_drill: false,
+            next_drill_pilot: None,
+            progress: Arc::default(),
+            fight_track: Arc::default(),
+            gun_power: Arc::default(),
+            reserved_cargo_fuel_kg: 0.0,
+            instance_id: None,
+        }
+    }
+}
+
+impl RunOptions {
+    /// The options of a run that goes by the pilot's settings.
+    pub fn by(overlay: LocalOverlay) -> Self {
+        let limits = overlay.tighten_limits(SafetyLimits::default());
+        Self { limits, overlay: Arc::new(overlay), ..Self::default() }
+    }
+
+    pub fn out_of(avoid_zones: Vec<AvoidZone>) -> Self {
+        Self::by(LocalOverlay { avoid_zones, ..LocalOverlay::default() })
+    }
+
+    /// Effective `when_attacked` rule: active mission override when present, else `overlay.when_attacked`.
+    pub fn when_attacked(&self) -> crate::duel::WhenAttacked {
+        self.when_attacked_override.unwrap_or(self.overlay.when_attacked)
+    }
+
+    /// Records the latest observed sunlit external temperature at `position` in `solar_system_id`.
+    pub fn note_sunlit_temp(
+        &self,
+        solar_system_id: u64,
+        position: Option<ghost_world::shapes::Vec3>,
+        external_k: f64,
+    ) {
+        let Some(pos) = position else {
+            return;
+        };
+        if solar_system_id == 0 || !external_k.is_finite() || external_k <= 0.0 {
+            return;
+        }
+        if let Ok(mut guard) = self.last_sunlit_k.lock() {
+            *guard = Some((solar_system_id, pos, external_k));
+        }
+    }
+
+    /// Returns the latest observed sunlit external temperature for `solar_system_id` when `here` is
+    /// within local range (`<= 1,000 km`) of where it was measured so a stale inner-system reading
+    /// never overrides a distant outer-belt location in the same solar system.
+    pub fn known_sunlit_k(
+        &self,
+        solar_system_id: u64,
+        here: ghost_world::shapes::Vec3,
+    ) -> Option<f64> {
+        const LOCAL_SUNLIT_RANGE_M: f64 = 1_000_000.0;
+        self.last_sunlit_k.lock().ok().and_then(|g| {
+            (*g).filter(|(sys, pos, _)| {
+                *sys == solar_system_id
+                    && ghost_world::shapes::norm(ghost_world::shapes::sub(here, *pos))
+                        <= LOCAL_SUNLIT_RANGE_M
+            })
+            .map(|(_, _, k)| k)
+        })
+    }
+
+    /// Writes a decision into the log, if there is one.
+    pub fn log_decision(&self, what: &str, payload: Value) {
+        if let Some(sink) = &self.log {
+            sink.write("decision", what, payload);
+        }
+    }
+
+    /// Says to a person who watches what happens now.
+    pub fn say(&self, line: &str) {
+        if let Some(tell) = self.tell {
+            tell(line);
+        }
+    }
+
+    /// Adds the shade that the atlas knows of in this system, and leaves out where the ship found none.
+    pub fn add_known_shade(&self, solar_system_id: u64, ws: &mut WorldState) {
+        if let Some(ref atlas) = self.atlas {
+            atlas.populate_world_state(solar_system_id, ws);
+        }
+        self.no_shade.leave_out(solar_system_id, ws);
+    }
+
+    /// Refuses a destination inside one of the overlay's avoid zones. The way home stays open, and escapes do not ask.
+    pub fn check_destination(&self, solar_system_id: u64, point: [f64; 3]) -> Result<()> {
+        match avoided(&self.overlay.avoid_zones, solar_system_id, point) {
+            Some(why) if !self.exempt_from_bingo => bail!(why),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// What a step of a flight has come to, or would do in a dry run.
+#[derive(Debug, Clone, Serialize)]
+pub struct StepOutcome {
+    /// The mission that the step belongs to.
+    pub mission: String,
+    pub index: usize,
+    pub step: String,
+    pub status: String,
+    pub detail: Value,
+}
+
+/// A mission that was given up, at which step and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FailedMission {
+    pub mission: String,
+    pub error: String,
+}
+
+impl fmt::Display for FailedMission {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}: {}", self.mission, self.error)
+    }
+}
+
+/// Makes the future of a step on the heap. Made in `execute_step` itself, those of all kinds of steps would take their
+/// room on the stack while any step runs.
+pub fn on_heap<F: Future>(step: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(step())
+}
+
+/// Whether a jump casts to its gate, which `is_far` from where the ship is now, after the steps `before` it.
+pub fn casts_to_gate<'a>(
+    gate_to: Option<&str>,
+    is_far: bool,
+    before: impl DoubleEndedIterator<Item = &'a Step>,
+) -> bool {
+    match before.rev().find(|step| step.goes_far()) {
+        None => is_far,
+        Some(Step::Cast { gate_to: Some(at), .. }) => gate_to.is_some_and(|to| !to.eq_ignore_ascii_case(at)),
+        // An id in front of a jump is that of its gate.
+        Some(Step::Cast { target_id: Some(_), .. }) => false,
+        Some(_) => gate_to.is_some(),
+    }
+}
+
+/// The most casts that `steps` take fuel for. How many a `go_home` flies depends on where home is, so the caller gives
+/// that as `casts_home`. A wreck round is left out, because it casts for as long as its fuel lasts.
+pub fn most_casts(steps: &[MissionStep], casts_home: usize) -> usize {
+    let casts = steps.iter().enumerate().map(|(idx, step)| match &step.step {
+        Step::Cast { .. } => 1,
+        // Only the game knows whether the gate of a first jump is near.
+        Step::Jump { gate_to, .. } => {
+            let before = steps[..idx].iter().map(|step| &step.step);
+            usize::from(casts_to_gate(gate_to.as_deref(), gate_to.is_some(), before))
+        }
+        Step::Extract { cast_away, .. } => usize::from(*cast_away != Some(false)),
+        Step::GoHome { .. } => casts_home,
+        _ => 0,
+    });
+    casts.sum()
+}
+
+/// Whether `command` is a strictly read-only Ghost Protocol `observe`-scope query safe to run via
+/// `Step::Inspect` (including in strict/co-pilot missions). Excludes `observe`-scope commands that
+/// dismiss UI state, answer prompts, or build transactions.
+pub fn is_read_only_observe_command(command: &str) -> bool {
+    let cmd = command.trim();
+    if gmind_client::catalog::scope_of(cmd) != Some("observe") {
+        return false;
+    }
+    if matches!(
+        cmd,
+        "answer_prompt"
+            | "build_move_call"
+            | "dismiss_keeper_message"
+            | "get_chain_account"
+            | "get_wallet"
+            | "get_wallet_overview"
+            | "list_contacts"
+            | "list_keys"
+            | "list_notifications"
+            | "list_wallet_transactions"
+            | "read_dapp_page"
+            | "restart_tutorial"
+            | "skip_objective"
+            | "skip_tutorial"
+    ) {
+        return false;
+    }
+    cmd.starts_with("get_")
+        || cmd.starts_with("list_")
+        || matches!(
+            cmd,
+            "available_commands"
+                | "audit_tribe_member"
+                | "check_placement"
+                | "find_character"
+                | "find_services"
+                | "look_around"
+                | "preview_recipe"
+                | "show_info"
+        )
+}
+
+/// Whether a game message or error string says our own ship's cloak is blocking an action
+/// (excluding target-cloaked lock refusals such as `DeniedTargetingTargetCloaked`).
+pub fn is_self_cloak_error(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    if low.contains("targetcloaked")
+        || low.contains("target_cloaked")
+        || low.contains("target is cloaked")
+    {
+        return false;
+    }
+    low.contains("cloaking")
+        || low.contains("whilecloaked")
+        || low.contains("while_cloaked")
+        || low.contains("while cloaked")
+        || low.contains("deniedtargetingcloaked")
+}
+
+pub fn is_cutting_laser_name(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("cutting laser")
+}
+
+pub fn is_beam_weapon_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("cutting laser") || lower.contains("needle")
+}
+
+pub fn target_is_beam_weapon(target: &ModuleTarget) -> bool {
+    match target {
+        ModuleTarget::ByName(name) => is_beam_weapon_name(name),
+        ModuleTarget::ByType(by) => is_beam_weapon_name(&by.type_name),
+        ModuleTarget::ById(_) => false,
+    }
+}
+
+/// Effective firing range (m) for a `kite_drill` weapon, including Cutting Lasers (`LASER_KILL_RANGE_M`).
+/// Kept separate from `ghost_world::wire::combat_weapon_range_m` so `gun_power` does not power down
+/// mining ships' Cutting Lasers at rest.
+pub fn drill_weapon_range_m(name: &str) -> Option<f64> {
+    if is_cutting_laser_name(name) {
+        Some(ghost_world::cast::LASER_KILL_RANGE_M)
+    } else {
+        ghost_world::wire::combat_weapon_range_m(name)
+    }
+}
+
+/// Default firing reach (m) for a `kite_drill` step when `max_range_m` is omitted.
+pub fn default_drill_reach_m(weapon: Option<&ModuleTarget>) -> f64 {
+    let name = match weapon {
+        Some(ModuleTarget::ByName(name)) => Some(name.as_str()),
+        Some(ModuleTarget::ByType(by)) => Some(by.type_name.as_str()),
+        Some(ModuleTarget::ById(_)) | None => None,
+    };
+    name.and_then(drill_weapon_range_m)
+        .map(|reach| reach.min(DRILL_MAX_RANGE_M))
+        .unwrap_or(DRILL_MAX_RANGE_M)
+}
+

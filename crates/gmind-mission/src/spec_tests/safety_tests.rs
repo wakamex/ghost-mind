@@ -1,0 +1,1742 @@
+#[cfg(test)]
+mod tests {
+    use crate::duel::DuelPolicy;
+    use crate::overlay::LocalOverlay;
+    use crate::raid::{Raid, Target};
+    use crate::group_fire::{Arms, Exposure};
+    use ghost_world::safety_filter::{RiskEnvelope, SafetyCalibration, WorldState};
+    use crate::runner::RunOptions;
+    use crate::safety::{SafetyLimits, SafetySnapshot};
+    use crate::step::{MissionStep, Step, parse_mission_str};
+    use crate::duel::WhenAttacked;
+    use ghost_world::shapes::{Vec3, add, dot, norm, normalize, scale, sub};
+    use gmind_client::GhostClient;
+    use serde_json::{Value, json};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use crate::safety::*;
+    use crate::exec::gate::evaluate_step_safety;
+    use crate::exec::leap_game::LeapGame;
+    use gmind_client::MockClient;
+
+    fn evaluate_inflight(
+        snapshot: &SafetySnapshot,
+        baseline_hull_damage: f64,
+        limits: &SafetyLimits,
+    ) -> SafetyVerdict {
+        evaluate_step_safety(snapshot, baseline_hull_damage, limits, None, None)
+    }
+
+    #[test]
+    fn cargo_fuel_counts_only_stacks_the_game_can_load() {
+        let fuel_in_cargo = |stacks_kg: &[f64]| {
+            let items: Vec<Value> = stacks_kg
+                .iter()
+                .map(|kg| json!({"type_id": 98667, "type_name": "D-Fuel", "quantity": kg}))
+                .collect();
+            let mut cache = StaggeredPollCache::default();
+            cache.record_cargo(json!({"items": items}));
+            cache.cached_cargo_fuel_kg()
+        };
+        // Any amount above zero makes the daemon's low-fuel guard start a refuel.
+        assert_eq!(fuel_in_cargo(&[0.9; 23]), Some(0.0));
+        assert_eq!(fuel_in_cargo(&[0.9, 40.5]), Some(40.5));
+        // Non-fuel items whose name happens to contain "fuel" (such as Fuel Bay modules) must
+        // never count as loadable cargo fuel.
+        let mut bays_only = StaggeredPollCache::default();
+        bays_only.record_cargo(json!({"items": [
+            {"type_name": "Fuel Bay", "quantity": 2.0, "is_fuel": false},
+            {"type_name": "Fuel Bay", "quantity": 2.0},
+        ]}));
+        assert_eq!(bays_only.cached_cargo_fuel_kg(), Some(0.0));
+    }
+
+    #[test]
+    fn only_a_reading_from_the_weak_sun_itself_says_that_the_sun_is_mild() {
+        // In a shadow, in weak sunlight, inside a station or just after a landing, and in a hot sun.
+        for (external_k, mild) in [(0.0, false), (2.7, false), (22.7, true), (295.0, false), (560.0, false)] {
+            let snap = SafetySnapshot { external_k, ..safe_snapshot() };
+            assert_eq!(snap.is_in_mild_sun(300.0), mild, "{external_k} K");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_stands_raiders_only_while_nobody_else_can_have_hit_it() {
+        const RAIDERS: &str = "41 from Frail Mycena - Penetrates";
+        const LASER: &str = "9 from Stranger [TAG] - Cutting Laser - Hits";
+        const UNNAMED: &str = "9 from Some object - Grazes";
+        const NAMESAKE: &str = "9 from Frail Mycena - Cutting Laser - Hits";
+        const STRANGER: Option<&str> = Some("Stranger");
+        const FRIEND: Option<&str> = Some("Mate");
+        type Case = (&'static str, Option<&'static str>, &'static [&'static str], f64, fn(&mut LeapGame), bool);
+        let as_it_is: fn(&mut LeapGame) = |_| ();
+        let has_cast: fn(&mut LeapGame) = |game| game.landed_s = game.time_s - 1.0;
+        let add_hull: fn(&mut LeapGame) = |game| game.laid.hulls.push(("hull", 9_000.0));
+        let cases: [Case; 14] = [
+            ("nobody hits it", STRANGER, &[], 2.0, as_it_is, true),
+            ("a raider's hit", STRANGER, &[RAIDERS], 2.0, as_it_is, true),
+            ("the ship's own hit", STRANGER, &["120 to Caird - Railgun - Hits"], 2.0, as_it_is, true),
+            ("a player's hit too", STRANGER, &[RAIDERS, LASER], 59.0, as_it_is, false),
+            ("a player's hit long ago", STRANGER, &[LASER], 61.0, as_it_is, true),
+            ("a player's hit before the last cast", STRANGER, &[LASER], 2.0, has_cast, true),
+            ("a player who is called like a raider", STRANGER, &[NAMESAKE], 2.0, as_it_is, false),
+            ("a raider that is gone", STRANGER, &[RAIDERS], 2.0, |game| game.raiders.clear(), true),
+            ("a kind that was never seen", STRANGER, &["41 from Caird - Hits"], 2.0, as_it_is, false),
+            ("a ship that is no raider", STRANGER, &["9 from Assembly - Hits"], 2.0, add_hull, false),
+            ("an unnamed hit", STRANGER, &[UNNAMED], 2.0, as_it_is, false),
+            ("an unnamed hit with no player in view", None, &[UNNAMED], 2.0, as_it_is, true),
+            ("an unnamed hit beside a friend", FRIEND, &[UNNAMED], 2.0, as_it_is, true),
+            ("a friend's hit", FRIEND, &["9 from Mate [TAG] - Cutting Laser - Hits"], 2.0, as_it_is, false),
+        ];
+        let limits = SafetyLimits { stands_raiders: true, ..SafetyLimits::default() };
+        for (case, player, hits, later_s, then, stands) in cases {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+            (game.rock, game.landed_s) = (Some(([499_000.0, 0.0, 0.0], 500.0)), -1_000.0);
+            game.raiders = vec![("Frail Mycena", [520_000.0, 0.0, 0.0], [0.0; 3])];
+            game.players = player.map(|name| (name, [700_000.0, 0.0, 0.0], [0.0; 3])).into_iter().collect();
+            game.tribe = FRIEND.map(|name| vec![name]);
+            read_safety_snapshot(&mut game, &limits).await.unwrap();
+            game.attackers = vec!["Frail Mycena"];
+            hits.iter().for_each(|text| game.tell_of_hit(text));
+            game.pass(later_s).await;
+            then(&mut game);
+            let snap = read_safety_snapshot(&mut game, &limits).await.unwrap();
+            assert_eq!((snap.stands_raiders, snap.hit_by_another), (stands, !stands), "{case}");
+            let verdict = evaluate_inflight(&snap, 0.0, &limits);
+            assert_eq!(verdict == SafetyVerdict::Safe, stands, "{case}: {verdict:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_player_who_locks_a_ship_that_stands_raiders_counts_also_after_letting_go_of_it() {
+        const STRANGER: (&str, f64) = ("Stranger", 40.0);
+        let as_it_is: fn(&mut LeapGame) = |_| ();
+        let has_cast: fn(&mut LeapGame) = |game| game.landed_s = game.time_s - 1.0;
+        let limits = SafetyLimits { stands_raiders: true, ..SafetyLimits::default() };
+        for (case, (who, km), event, later_s, then, stands) in [
+            ("a lock", STRANGER, "locked_by", 2.0, as_it_is, false),
+            ("a shot", STRANGER, "attacked_by", 2.0, as_it_is, false),
+            ("a lock long ago", STRANGER, "locked_by", 61.0, as_it_is, true),
+            ("a lock before the last cast", STRANGER, "locked_by", 2.0, has_cast, true),
+            ("a lock from out of reach", ("Stranger", 101.0), "locked_by", 2.0, as_it_is, true),
+            ("a friend's lock", ("Mate", 40.0), "locked_by", 2.0, as_it_is, true),
+            ("a raider's lock", ("Frail Mycena", 40.0), "locked_by", 2.0, as_it_is, true),
+        ] {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+            (game.rock, game.landed_s) = (Some(([499_000.0, 0.0, 0.0], 500.0)), -1_000.0);
+            let ship = (who, [500_000.0 + km * 1_000.0, 0.0, 0.0], [0.0; 3]);
+            if who == "Frail Mycena" {
+                game.raiders.push(ship);
+            } else {
+                game.raiders.push(("Frail Mycena", [540_000.0, 0.0, 0.0], [0.0; 3]));
+                game.players.push(ship);
+            }
+            game.tribe = Some(vec!["Mate"]);
+            read_safety_snapshot(&mut game, &limits).await.unwrap();
+            game.signals.ingest(&json!({"event": event, "payload": {"ball_id": who}}), None);
+            game.pass(later_s).await;
+            then(&mut game);
+            let snap = read_safety_snapshot(&mut game, &limits).await.unwrap();
+            assert_eq!((snap.stands_raiders, snap.aggressors.len()), (stands, usize::from(!stands)), "{case}");
+            let verdict = evaluate_inflight(&snap, 0.0, &limits);
+            assert_eq!(verdict == SafetyVerdict::Safe, stands, "{case}: {verdict:?}");
+        }
+    }
+
+    /// One of the ships attacks, on 2,100 hull points in the shade.
+    #[test]
+    fn an_attack_counts_by_what_the_ships_in_view_could_do() {
+        let look = |ships: Vec<Value>, limits: &SafetyLimits| {
+            let state = json!({"in_space": true, "ball_id": "self-1", "position": [0.0, 0.0, 0.0]});
+            let vitals = json!({"hull_hp": 2_100.0, "hull_damage": 0.0});
+            let temperature = json!({"external": 2.7, "internal": 100.0});
+            snapshot_from_values(&state, &temperature, &json!({}), &vitals, &json!({"ships": ships}), limits)
+        };
+        const UNTOLD: &str = "";
+        // How many there are, from where they attack, whether that counts, and whether it does for one that flees locks.
+        for (who, npc, many, km, reach_km, counts, counts_then) in [
+            ("Shambler", true, 4, Some(2.0), 100.0, false, true),
+            ("Shambler", true, 5, Some(2.0), 100.0, true, true),
+            ("Shambler", true, 1, Some(70.0), 100.0, false, true),
+            ("Shambler", true, 12, Some(2_567.0), 100.0, false, false),
+            ("Frail Mycena", true, 1, Some(15.0), 100.0, false, true),
+            ("Frail Mycena", true, 1, Some(30.0), 100.0, false, false),
+            // These bring Corruption with a hit, and the kind that nobody has seen could kill the ship as well.
+            ("Armilla", true, 1, Some(10.0), 100.0, true, true),
+            ("Armilla", true, 1, Some(50.0), 100.0, false, true),
+            ("never seen", true, 1, Some(10.0), 100.0, true, true),
+            ("never seen", true, 1, Some(99.0), 100.0, false, true),
+            ("never seen", true, 1, Some(101.0), 100.0, false, false),
+            ("told without a distance", true, 1, None, 100.0, true, true),
+            ("Assembly", false, 1, Some(101.0), 100.0, false, false),
+            ("Assembly", false, 1, Some(99.0), 100.0, true, true),
+            (UNTOLD, false, 1, Some(178.5), 100.0, false, false),
+            (UNTOLD, false, 1, Some(178.5), 200.0, true, true),
+            (UNTOLD, false, 1, Some(99.0), 100.0, true, true),
+            (UNTOLD, false, 1, None, 100.0, true, true),
+        ] {
+            for (flees_locks, counts) in [(false, counts), (true, counts_then)] {
+                let limits = SafetyLimits { weapon_reach_m: reach_km * 1_000.0, flees_locks, ..SafetyLimits::default() };
+                for does in ["attacking_me", "targeting_me"] {
+                    let case = format!("{many} {who:?} at {km:?} km, one is {does}, flees locks: {flees_locks}");
+                    let ship = |i: usize| {
+                        json!({"ball_id": format!("p-{i}"), "type_name": who, "npc": npc, does: i == 0,
+                            "distance": km.map(|km| km * 1_000.0)})
+                    };
+                    let snap = look((0..many).map(ship).collect(), &limits);
+                    assert_eq!(snap.aggressors.len(), usize::from(counts), "{case}");
+                    let verdict = evaluate_inflight(&snap, 0.0, &limits);
+                    assert_eq!(verdict != SafetyVerdict::Safe, counts, "{case}: {verdict:?}");
+                    assert_eq!(snap.harmless(&limits).contains("p-0"), !counts, "{case}");
+                    // It stays in view, and the log tells what raiders could do as soon as somebody within reach attacks.
+                    let told: Vec<_> = snap.all_players.iter().map(|ship| ship.attacks_from_afar).collect();
+                    assert_eq!(told, if npc { vec![] } else { vec![!counts] }, "{case}");
+                    assert_eq!(snap.raid.is_some(), km.is_none_or(|km| km <= reach_km), "{case}");
+                }
+            }
+        }
+    }
+
+    /// The simulated game's ball id of a player is their name.
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_that_spars_stands_its_partner_and_nobody_else() {
+        const PARTNERS: &str = "90 from Partner [TAG] - Railgun - Hits";
+        const UNNAMED: &str = "90 from Some object - Hits";
+        const RAIDERS: &str = "90 from Frail Mycena - Penetrates";
+        const STRANGERS: &str = "90 from Stranger - Railgun - Hits";
+        const HERE: [f64; 3] = [500_000.0, 0.0, 0.0];
+        type Case = (&'static str, &'static [&'static str], &'static [&'static str], fn(&mut LeapGame), bool);
+        fn joins(game: &mut LeapGame, name: &'static str) {
+            game.players.push((name, [590_000.0, 0.0, 0.0], [0.0; 3]));
+        }
+        fn raider(game: &mut LeapGame) {
+            game.raiders.push(("Frail Mycena", [520_000.0, 0.0, 0.0], [0.0; 3]));
+        }
+        let goes: fn(&mut LeapGame) = |game| game.players.clear();
+        let cases: [Case; 14] = [
+            ("nobody hits it", &[], &[], |_| (), true),
+            ("the partner locks it", &["Partner"], &[], |_| (), true),
+            ("the partner hits it", &["Partner"], &[PARTNERS], |_| (), true),
+            ("the partner's hit before it left", &[], &[PARTNERS], goes, true),
+            ("the partner's hit beside others", &[], &[PARTNERS], |game| { joins(game, "Stranger"); raider(game) }, true),
+            ("an unnamed hit", &[], &[UNNAMED], |_| (), true),
+            ("an unnamed hit beside a friend", &[], &[UNNAMED], |game| joins(game, "Mate"), true),
+            ("an unnamed hit beside a stranger", &[], &[UNNAMED], |game| joins(game, "Stranger"), false),
+            ("an unnamed hit beside a raider", &[], &[UNNAMED], raider, false),
+            ("a stranger's hit", &[], &[PARTNERS, STRANGERS], |game| joins(game, "Stranger"), false),
+            ("a stranger's lock", &["Stranger"], &[], |game| joins(game, "Stranger"), false),
+            ("a raider's hit", &[], &[RAIDERS], raider, false),
+            ("a raider's lock", &["Armilla"], &[], |game| game.raiders = vec![("Armilla", HERE, [0.0; 3])], false),
+            ("a friend's hit", &[], &["90 from Mate - Railgun - Hits"], |game| joins(game, "Mate"), false),
+        ];
+        let spars_with = |name: &str| SafetyLimits { spars_with: Some(name.into()), ..SafetyLimits::default() };
+        for (case, attackers, hits, then, stands) in cases {
+            for (limits, is_partner) in [(spars_with("Partner"), true), (spars_with("Mate"), false)] {
+                let mut game = LeapGame::new(HERE, [0.0; 3], 0.0);
+                (game.rock, game.landed_s) = (Some(([499_000.0, 0.0, 0.0], 500.0)), -1_000.0);
+                (game.players, game.tribe) = (vec![("Partner", [500_000.0, 9_000.0, 0.0], [0.0; 3])], Some(vec!["Mate"]));
+                read_safety_snapshot(&mut game, &limits).await.unwrap();
+                game.attackers = attackers.to_vec();
+                for text in hits {
+                    game.ship.hull_damage += 90.0;
+                    game.tell_of_hit(text);
+                }
+                then(&mut game);
+                let snap = read_safety_snapshot(&mut game, &limits).await.unwrap();
+                let verdict = evaluate_inflight(&snap, 0.0, &limits);
+                let is_calm = attackers.is_empty() && hits.is_empty();
+                if is_partner {
+                    assert_eq!(verdict == SafetyVerdict::Safe, stands, "{case}: {verdict:?}");
+                    assert_eq!(snap.stands_raiders, stands, "{case}");
+                } else if !case.contains("friend") {
+                    assert_eq!(verdict == SafetyVerdict::Safe, is_calm, "{case}, from another partner: {verdict:?}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_hears_of_no_events_stands_a_partner_only_while_nobody_else_is_near() {
+        for (others, stands) in [(vec![], true), (vec![json!({"ball_id": "p-2", "pilot_name": "Stranger"})], false)] {
+            let mut client = MockClient::new();
+            let mut ships = vec![json!({"ball_id": "p-1", "pilot_name": "Partner", "targeting_me": true})];
+            ships.extend(others);
+            ships.iter_mut().for_each(|ship| (ship["npc"], ship["distance"]) = (json!(false), json!(2.0e5)));
+            for (command, reply) in [
+                ("get_ship_state", json!({"in_space": true, "ball_id": "self-1", "position": [0.0, 0.0, 0.0]})),
+                ("get_shell_status", json!({})),
+                ("get_vitals", json!({"hull_hp": 2_100.0, "hull_damage": 90.0})),
+                ("get_temperature", json!({"external": 2.7, "internal": 100.0})),
+                ("list_ships", json!({"ships": ships})),
+            ] {
+                client.set_default(command, reply);
+            }
+            let limits = SafetyLimits { spars_with: Some("p-1".into()), ..SafetyLimits::default() };
+            let snap = read_safety_snapshot(&mut client, &limits).await.unwrap();
+            assert_eq!((snap.stands_raiders, snap.hit_by_another), (stands, !stands));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_hears_of_no_events_stands_no_raiders_beside_a_player() {
+        let mut client = MockClient::new();
+        for (command, reply) in [
+            ("get_ship_state", json!({"in_space": true, "ball_id": "self-1", "position": [0.0, 0.0, 0.0]})),
+            ("get_shell_status", json!({})),
+            ("get_vitals", json!({"hull_hp": 2_100.0, "hull_damage": 0.0})),
+            ("get_temperature", json!({"external": 2.7, "internal": 100.0})),
+            (
+                "list_ships",
+                json!({"ships": [
+                    {"ball_id": "p-1", "pilot_name": "Stranger", "npc": false, "distance": 2.0e5},
+                    {"ball_id": "npc-1", "type_name": "Frail Mycena", "npc": true, "distance": 2.0e4},
+                ]}),
+            ),
+        ] {
+            client.set_default(command, reply);
+        }
+        let limits = SafetyLimits { stands_raiders: true, ..SafetyLimits::default() };
+        let mut snap = read_safety_snapshot(&mut client, &limits).await.unwrap();
+        // Without an event feed, a client cannot stand raiders beside a player, yet an unhit ship
+        // beside a peaceful distant player is not falsely marked hit_by_another.
+        assert!(!snap.stands_raiders && !snap.hit_by_another);
+        assert_eq!(evaluate_inflight(&snap, 0.0, &limits), SafetyVerdict::Safe);
+        snap.hull_damage = 10.0;
+        assert!(!evaluate_inflight(&snap, 0.0, &limits).is_safe());
+    }
+
+    #[test]
+    fn a_hit_counts_until_the_ship_has_got_away_also_after_a_repair() {
+        let mut seen = None;
+        let mut new_at = |damage, got_away| damage - hull_base(&mut seen, damage, got_away);
+        assert_eq!([new_at(50.0, false), new_at(85.0, false), new_at(85.0, false)], [0.0, 35.0, 35.0]);
+        assert_eq!([new_at(15.0, false), new_at(20.0, false)], [35.0, 40.0], "a repair makes no hit undone");
+        assert_eq!([new_at(20.0, true), new_at(5.0, false), new_at(9.0, false)], [0.0, 0.0, 4.0], "after a cast");
+    }
+
+    #[test]
+    fn a_fight_is_over_60_s_after_the_last_attack_once_the_ship_rests_in_shade() {
+        let ends = |change: fn(&mut SafetySnapshot)| {
+            let mut fight = Fight::default();
+            let mut look = |at_s: u64, struck: bool, snap: &SafetySnapshot| {
+                let may_rest = snap.is_shaded(300.0) || snap.cannot_move();
+                fight.is_over(Duration::from_secs(at_s), struck, snap, may_rest)
+            };
+            let resting = safe_snapshot();
+            assert!(!look(0, true, &resting) && !look(59, false, &resting), "too early");
+            let mut changed = safe_snapshot();
+            change(&mut changed);
+            [look(60, false, &changed), look(61, false, &resting), look(120, false, &resting)]
+        };
+        assert_eq!(ends(|_| ()), [true, false, false], "over once");
+        assert_eq!(ends(|snap| snap.speed = 80.0), [false, true, false], "in flight");
+        assert_eq!(ends(|snap| snap.external_k = 560.0), [false, true, false], "in sunlight");
+        let sealed = |snap: &mut SafetySnapshot| (snap.external_k, snap.max_speed) = (560.0, Some(0.0));
+        assert_eq!(ends(sealed), [true, false, false], "in sunlight, which it cannot leave");
+        assert_eq!(ends(|snap| snap.hull_damage = 30.0), [false, false, true], "a hit nobody told of");
+        assert_eq!(ends(|snap| snap.aggressors = among(&[5.0]).all_players), [false, false, true], "listed");
+
+        let (mut fight, mut worn) = (Fight::default(), safe_snapshot());
+        worn.hull_damage = 65.3;
+        let mut look = |at_s| fight.is_over(Duration::from_secs(at_s), false, &worn, true);
+        assert!(!look(0) && !look(60), "nobody has attacked it");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_look_at_a_ship_just_boarded_tells_its_own_modules_and_temperature() {
+        let mut game = LeapGame::with_two_ships().await;
+        let (limits, mut cache) = (SafetyLimits::default(), StaggeredPollCache::default());
+        for internal_k in [150.0, 40.0, 150.0] {
+            let (look, extras) = read_live_tick_batch(&mut game, &limits, &mut cache).await.unwrap();
+            let abilities = &game.ship.says[0].1;
+            assert_eq!((look.internal_k, extras.abilities.as_ref()), (internal_k, Some(abilities)));
+            game.change_ships();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plans_count_with_how_fast_the_ship_turns() {
+        let mut game = LeapGame::with_two_ships().await;
+        // Steered from a Section R02, and the other one from a Root 02.
+        for type_id in [97_302, 98_357] {
+            game.ship.says.push(("list_sections", json!({"sections": [{"root": true, "type_id": type_id}]})));
+            game.change_ships();
+        }
+        let (limits, overlay) = (SafetyLimits::default(), LocalOverlay::default());
+        let mut cache = StaggeredPollCache::default();
+        for radius_m in [26.65, 11.72, 26.65] {
+            let (look, extras) = read_live_tick_batch(&mut game, &limits, &mut cache).await.unwrap();
+            let in_a_step = build_live_world_state(&mut game, &look, &[]).await;
+            assert_eq!(in_a_step.turn_radius_m, 8.03, "before the game has listed its Sections");
+            let told = build_live_world_state_from_tick(&mut game, &look, &extras, &overlay, &mut cache).await;
+            let in_a_step = build_live_world_state(&mut game, &look, &[]).await;
+            assert_eq!([told.turn_radius_m, in_a_step.turn_radius_m], [radius_m; 2]);
+            game.change_ships();
+            game.pass(3.0).await;
+        }
+    }
+
+    fn safe_snapshot() -> SafetySnapshot {
+        snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self-1", "ship_name": "Scout", "type_name": "Reflex", "solar_system_id": 1, "position": [0.0, 0.0, 0.0], "speed": 0.0}),
+            &json!({"external": 120.0, "internal": 150.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 4.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 200.0, "capacitor_capacity": 250.0, "fuel": 500.0}),
+            &json!({"ships": [{"ball_id": "self-1", "npc": false, "distance": 0.0}]}),
+            &SafetyLimits::default(),
+        )
+    }
+
+    #[test]
+    fn accepts_clean_space_snapshot() {
+        let snap = safe_snapshot();
+        assert_eq!(evaluate_preflight(&snap, &SafetyLimits::default()), SafetyVerdict::Safe);
+    }
+
+    #[test]
+    fn snapshot_parses_live_feralization_corruption_key_and_immunity() {
+        let snap = snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self-1", "position": [0.0, 0.0, 0.0]}),
+            &json!({"external": 2.7, "internal": 150.0, "overheat_at": 500.0}),
+            &json!({
+                "shell_points": 22.0,
+                "shell_points_cap": 100.0,
+                "effects": [
+                    {"key": "heat", "name": "Heat", "armed": false, "grace": 0.0, "immune": false, "triggered": false},
+                    {"key": "feralization", "name": "Corruption", "armed": true, "grace": 0.25, "immune": true, "triggered": false},
+                    {"key": "temporal_drift", "name": "Strain", "armed": true, "grace": 0.1, "immune": false, "triggered": false}
+                ]
+            }),
+            &json!({"hull_hp": 2100.0, "hull_damage": 0.0}),
+            &json!({"ships": []}),
+            &SafetyLimits::default(),
+        );
+        assert!(snap.corruption_armed);
+        assert_eq!(snap.corruption_grace, 0.25);
+        assert!(snap.corruption_immune);
+        assert!(snap.strain_armed);
+        assert_eq!(snap.strain_grace, 0.1);
+        let ws = snap.to_world_state(&[]);
+        assert!(ws.corruption_armed);
+        assert!(ws.corruption_immune);
+        assert!(ws.strain_armed);
+    }
+
+    #[test]
+    fn corruption_counts_from_the_first_hit_until_it_has_drained_unless_an_inoculation_keeps_it_off() {
+        for (armed, grace, triggered, immune, expected) in [
+            (true, 0.0, false, false, Some(0.0)),
+            (true, 0.34, false, false, Some(0.34)),
+            (true, 0.7, true, false, Some(0.7)),
+            (true, 0.7, true, true, None),
+            (false, 0.0, false, false, None),
+        ] {
+            let shell = json!({"effects": [{
+                "key": "feralization", "armed": armed, "grace": grace, "triggered": triggered, "immune": immune
+            }]});
+            let none = json!({});
+            let snap = snapshot_from_values(&none, &none, &shell, &none, &none, &SafetyLimits::default());
+            assert_eq!(snap.corruption(), expected, "{shell}");
+        }
+    }
+
+    #[test]
+    fn refuses_nearby_player_aggressor_and_high_shell() {
+        let limits = SafetyLimits::default();
+        let snap = snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self-1", "position": [0.0, 0.0, 0.0]}),
+            &json!({"external": 600.0, "internal": 200.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 35.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 2000.0, "hull_damage": 0.0}),
+            &json!({
+                "ships": [
+                    {"ball_id": "p-1", "npc": false, "pilot_name": "Stranger", "distance": 18_000.0},
+                    {"ball_id": "n-1", "npc": true, "type_name": "Raider", "distance": 40_000.0, "targeting_me": true}
+                ]
+            }),
+            &limits,
+        );
+        let verdict = evaluate_preflight(&snap, &limits);
+        assert!(!verdict.is_safe());
+        // The player, why distance decides, the raider and the shell.
+        assert_eq!(verdict.reasons().len(), 4, "{:?}", verdict.reasons());
+    }
+
+    fn abilities(leap_usable: bool, booster: &str) -> Value {
+        json!({"ship_powered": true, "modules": [
+            {"module_id": 1, "name": "Leap", "online": true, "abilities": [
+                {"ability": "activate_effect", "usable": leap_usable}
+            ]},
+            {"module_id": 2, "name": booster, "online": true},
+            {"module_id": 3, "name": booster, "online": true}
+        ]})
+    }
+
+    fn judge(snap: &mut SafetySnapshot, limits: &SafetyLimits, leap_usable: bool) {
+        let undocked = json!({"docked": false, "docking_mode": false});
+        let abilities = abilities(leap_usable, "Leap Twin Booster");
+        judge_company(snap, limits, &abilities, &undocked);
+    }
+
+    /// A ship with players at these distances, all of them drifting by.
+    fn among(km: &[f64]) -> SafetySnapshot {
+        let mut snap = safe_snapshot();
+        snap.hull_hp = 2_100.0;
+        snap.all_players = (km.iter().enumerate())
+            .map(|(i, km)| NearbyShipSummary {
+                pilot_id: None,
+                ball_id: format!("p-{i}"),
+                name: format!("Stranger {i}"),
+                ship_name: String::new(),
+                type_name: "Reflex".into(),
+                npc: false,
+                distance_m: km * 1_000.0,
+                speed_mps: 14.2,
+                speed_known: true,
+                targeting_me: false,
+                attacking_me: false,
+                attacks_from_afar: false,
+                position: None,
+                friend: false,
+                tribe_member: false,
+                empty_hull: false,
+                target_shield: None,
+            })
+            .collect();
+        let near = snap.all_players.iter().filter(|p| p.distance_m <= 25_000.0);
+        snap.nearby_players = near.cloned().collect();
+        snap
+    }
+
+    #[test]
+    fn players_count_by_what_they_could_do_before_the_leap_gets_the_ship_away() {
+        let hunters = SafetyLimits {
+            avoid_pilots: vec!["Stranger 0".into()],
+            parked_ok: true,
+            parked_ok_limit: Some(12),
+            ..SafetyLimits::default()
+        };
+        for limits in [SafetyLimits::default(), hunters] {
+            for (km, safe) in [
+                (&[22.9][..], true),
+                (&[1.0], true),
+                (&[3.0, 3.0], false),
+                (&[12.1, 12.1, 12.1, 12.1, 12.1], false),
+                (&[24.9, 24.9, 24.9, 24.9, 24.9], true),
+            ] {
+                let mut snap = among(km);
+                judge(&mut snap, &limits, true);
+                let verdict = evaluate_inflight(&snap, 0.0, &limits);
+                assert_eq!(verdict.is_safe(), safe, "{km:?} km: {:?}", verdict.reasons());
+                let held = craft_player_hold(&snap, false, &limits.avoid_pilots);
+                assert_eq!(held.is_none(), safe, "{km:?} km: {held:?}");
+            }
+            let mut damaged = among(&[3.0]);
+            damaged.hull_damage = 1_800.0;
+            judge(&mut damaged, &limits, true);
+            let verdict = evaluate_preflight(&damaged, &limits);
+            assert!(!verdict.is_safe());
+            let reason = &verdict.reasons()[0];
+            assert!(reason.contains("\"Stranger 0\" 3.0 km (assumed Cutting Laser)"), "{reason}");
+            assert!(reason.contains("on 300 hull points"), "{reason}");
+            assert!(reason.contains("(100% estimated chance of dying)"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_ship_that_would_win_a_fight_is_a_reason_to_leave_however_far_away_it_is() {
+        let odds = json!({
+            "schema": "ghost.duel_policy.v1",
+            "us_hull_hp": 2_100.0,
+            "ships": {
+                "Hammer": {"pilot": "Smith", "hull": 15_000, "loss_as_flown": 0.4},
+                "Feather": {"pilot": "Smith", "hull": 900, "loss_as_flown": 0.02}
+            }
+        });
+        let policy = Some(Arc::new(DuelPolicy::from_json_str(&odds.to_string()).unwrap()));
+        let limits = SafetyLimits { duel_policy: policy, ..SafetyLimits::default() };
+        let seen = |ship: &str, change: fn(&mut SafetySnapshot)| {
+            let mut snap = among(&[900.0]);
+            (snap.all_players[0].name, snap.all_players[0].ship_name) = ("Smith".into(), ship.into());
+            change(&mut snap);
+            snap
+        };
+        for (case, snap, leaves) in [
+            ("a stronger ship", seen("Hammer", |_| ()), true),
+            ("a weaker one", seen("Feather", |_| ()), false),
+            ("another one of the same pilot", seen("Anvil", |_| ()), true),
+            ("one of another pilot", seen("Anvil", |snap| snap.all_players[0].name = "Stranger".into()), false),
+            ("a friend's", seen("Hammer", |snap| snap.all_players[0].friend = true), false),
+            ("odds for another hull", seen("Hammer", |snap| snap.hull_hp = 3_850.0), false),
+            ("behind a shield", seen("Hammer", |snap| snap.max_speed = Some(0.0)), false),
+        ] {
+            for leap_usable in [true, false] {
+                let mut snap = snap.clone();
+                judge(&mut snap, &limits, leap_usable);
+                for verdict in [evaluate_preflight(&snap, &limits), evaluate_inflight(&snap, 0.0, &limits)] {
+                    assert_eq!(!verdict.is_safe(), leaves, "{case}: {:?}", verdict.reasons());
+                    let why = r#""Smith" (900.0 km) would win a fight against the ship (40% likely)"#;
+                    assert!(!leaves || verdict.reasons() == [why], "{case}: {:?}", verdict.reasons());
+                }
+                let alone = snap.without_opponent("p-0", &limits);
+                assert!(company_refusals(&alone, &limits).is_empty(), "{case}, as the opponent in a duel");
+            }
+        }
+    }
+
+    #[test]
+    fn a_ship_that_no_way_leads_out_of_the_heat_stays_among_others_only_in_shade() {
+        let mut snap = among(&[3.0]);
+        (snap.external_k, snap.internal_k, snap.heat_grace, snap.shell_points) = (2.7, 490.0, 0.95, 97.0);
+        let mut world = snap.to_world_state(&[]);
+        world.threats.known_hostile_evade = true;
+        let chain = ghost_world::chain(&world, &Default::default(), &SafetyCalibration::default());
+        assert!(stays_in_shade(&chain, &snap, &SafetyLimits::default()));
+        snap.external_k = 560.0;
+        assert!(!stays_in_shade(&chain, &snap, &SafetyLimits::default()));
+    }
+
+    #[test]
+    fn a_ship_in_shade_does_not_take_its_temperature_for_that_of_open_space() {
+        let mut snap = among(&[]);
+        let unknown_k = WorldState::default().sunlit_external_k;
+        for (external_k, sunlit_k) in [(2.7, unknown_k), (40.0, 40.0), (681.0, 681.0)] {
+            snap.external_k = external_k;
+            assert_eq!(snap.to_world_state(&[]).sunlit_external_k, sunlit_k);
+        }
+    }
+
+    #[test]
+    fn a_ship_with_nothing_to_get_away_with_leaves_attackers_only() {
+        let bare = json!({"modules": [{"module_id": 1, "name": "Thruster", "online": true}]});
+        let undocked = json!({"docked": false, "docking_mode": false});
+        let limits = SafetyLimits::default();
+        let mut snap = among(&[1.7, 3.0]);
+        assert!(!evaluate_preflight(&snap, &limits).is_safe());
+        judge_company(&mut snap, &limits, &bare, &undocked);
+        assert!(evaluate_preflight(&snap, &limits).is_safe());
+        snap.aggressors = snap.all_players[..1].to_vec();
+        assert!(!evaluate_preflight(&snap, &limits).is_safe());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_ship_has_to_leave_a_player_who_reaches_it_before_a_nearer_one_who_does_not() {
+        let here = [500_000.0, 0.0, 0.0];
+        let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+        let gunner = [500_000.0, 0.0, 30_000.0];
+        game.players = vec![("Neighbour", [500_000.0, 20_000.0, 0.0], [0.0; 3]), ("Gunner", gunner, [0.0; 3])];
+        let arms = r#"{
+            "pilots": {"Gunner": {"Long Gun": 2}},
+            "weapons": {"Long Gun": {"range_m": 40000, "damage_by_s": [600, 600, 1200]}}
+        }"#;
+        let arms = Arc::new(serde_json::from_str(arms).unwrap());
+        let limits = SafetyLimits { arms, ..SafetyLimits::default() };
+        let snap = read_safety_snapshot(&mut game, &limits).await.unwrap();
+        let verdict = evaluate_preflight(&snap, &limits);
+        assert!(verdict.reasons()[0].contains("\"Gunner\" 30.0 km with 2 x Long Gun"), "{verdict:?}");
+        let mut world = build_live_world_state(&mut game, &snap, &[]).await;
+        mark_group_fire(&mut game, &mut world, &snap);
+        assert!(world.threats.known_hostile_evade);
+        assert!(norm(sub(world.threats.known_hostile_pos.unwrap(), gunner)) < 1.0);
+    }
+
+    #[test]
+    fn raiders_are_marked_only_where_no_player_has_to_be_left_behind() {
+        let ship = |name: &str, npc: bool| NearbyShipSummary {
+            ball_id: name.into(),
+            npc,
+            distance_m: 3_000.0,
+            ..NearbyShipSummary::default()
+        };
+        let group = ["First", "Second", "Third"].map(|name| ship(name, false));
+        let group = Exposure::new(&group, &Arms::default(), 2_100.0, 4_000.0);
+        let place = Some([500_000.0, 3_000.0, 0.0]);
+        let (raider, player) = (NearbyShipSummary { position: place, ..ship("raider", true) }, ship("First", false));
+        let raid = |hull| {
+            let target = Target { hull_left: hull, hull, ..Target::default() };
+            Some(Raid { leap_first: true, ..Raid::new(std::iter::once(raider.clone()), target) })
+        };
+        let attacks = || vec![raider.clone()];
+        for (raid, danger, aggressors, hit_by_another, evade_only_raiders_leap_first) in [
+            (raid(0.0), None, vec![], false, [true, true, true]),
+            (raid(0.0), None, attacks(), false, [true, true, true]),
+            // Raiders who could not kill the ship are no reason to leave by themselves.
+            (raid(3_850.0), None, attacks(), false, [false, true, true]),
+            (raid(0.0), None, vec![raider.clone(), player.clone()], false, [true, false, false]),
+            (raid(0.0), None, attacks(), true, [true, false, false]),
+            (raid(0.0), Some(group), attacks(), false, [true, false, true]),
+            (None, None, attacks(), false, [false; 3]),
+        ] {
+            let mut snap = safe_snapshot();
+            (snap.raid, snap.danger, snap.aggressors) = (raid, danger, aggressors);
+            // This client hears of no events, so somebody else in view may have shot as well.
+            snap.all_players = hit_by_another.then(|| player.clone()).into_iter().collect();
+            let mut world = WorldState::default();
+            mark_group_fire(&mut MockClient::new(), &mut world, &snap);
+            let marks = &world.threats;
+            let found = [marks.known_hostile_evade, marks.npc_fire_only, marks.leap_first];
+            assert_eq!(found, evade_only_raiders_leap_first, "{:?} {hit_by_another}", snap.aggressors);
+            assert_eq!(marks.known_hostile_pos, place.filter(|_| marks.npc_fire_only));
+        }
+    }
+
+    #[test]
+    fn the_escape_leaps_away_from_the_ship_that_a_drill_broke_off_from_while_that_is_within_13_km() {
+        let limits = SafetyLimits { breaks_off_from: Some("left".into()), ..SafetyLimits::default() };
+        let ship = |ball_id: &str, km: f64| NearbyShipSummary {
+            ball_id: ball_id.into(),
+            npc: true,
+            distance_m: km * 1_000.0,
+            targeting_me: true,
+            ..NearbyShipSummary::default()
+        };
+        for (aggressors, leaps) in [
+            (vec![ship("left", 12.9)], true),
+            (vec![ship("other", 5.0), ship("left", 12.9)], true),
+            (vec![ship("left", 13.1)], false),
+            (vec![ship("other", 5.0)], false),
+            (vec![], false),
+        ] {
+            let mut snap = safe_snapshot();
+            snap.aggressors = aggressors;
+            let mut world = WorldState::default();
+            leap_from_left(&mut world, &snap, &limits);
+            assert_eq!(world.threats.leap_first, leaps, "{:?}", snap.aggressors);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_breaks_off_from_marks_no_ship_and_left_only_ends_by_fight_is_over() {
+        let empty = SafetyLimits { breaks_off_from: Some(String::new()), ..SafetyLimits::default() };
+        let blank_ship = NearbyShipSummary { ball_id: String::new(), distance_m: 5_000.0, ..NearbyShipSummary::default() };
+        assert!(!empty.is_left(&blank_ship));
+
+        let mut mock = MockClient::new();
+        mock.set_default("get_ship_state", json!({"ball_id": "self-1", "in_space": true, "position": [0.0, 0.0, 0.0], "speed": 0.0}));
+        mock.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+        mock.set_default("get_vitals", json!({"hull_hp": 2_100.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0}));
+        mock.set_default("get_temperature", json!({"external": 2.7, "internal": 150.0, "overheat_at": 800.0}));
+        mock.set_default("list_ships", json!({"ships": [{"ball_id": "", "npc": true, "type_name": "Frail Mycena", "distance": 5_000.0}]}));
+        let snap = read_safety_snapshot(&mut mock, &empty).await.unwrap();
+        assert!(snap.aggressors.is_empty(), "empty breaks_off_from marked a ship: {:?}", snap.aggressors);
+
+        // A ship marked only by breaks_off_from starts the fight timer once and ends after FIGHT_OVER at rest.
+        let mut fight = Fight::default();
+        let mut marked = safe_snapshot();
+        marked.left_only = true;
+        marked.aggressors = vec![NearbyShipSummary { ball_id: "left".into(), npc: true, distance_m: 70_000.0, targeting_me: true, ..NearbyShipSummary::default() }];
+        assert!(!fight.is_over(Duration::from_secs(5), false, &marked, true));
+        assert!(!fight.is_over(Duration::from_secs(64), false, &marked, true));
+        assert!(fight.is_over(Duration::from_secs(65), false, &marked, true));
+
+        // A real aggressor keeps resetting the timer.
+        let mut real = marked.clone();
+        real.left_only = false;
+        assert!(!fight.is_over(Duration::from_secs(100), false, &real, true));
+        assert!(!fight.is_over(Duration::from_secs(159), false, &real, true));
+        assert!(!fight.is_over(Duration::from_secs(160), false, &real, true));
+    }
+
+    #[test]
+    fn an_attack_or_a_lock_counts_however_far_the_ship_could_get() {
+        for (attacking_me, targeting_me) in [(true, false), (false, true)] {
+            let mut snap = among(&[22.9]);
+            snap.all_players[0].attacking_me = attacking_me;
+            snap.all_players[0].targeting_me = targeting_me;
+            snap.aggressors = snap.all_players.clone();
+            let limits = SafetyLimits::default();
+            judge(&mut snap, &limits, true);
+            assert!(!evaluate_inflight(&snap, 0.0, &limits).is_safe());
+            assert!(craft_player_hold(&snap, false, &[]).is_some());
+        }
+    }
+
+    #[test]
+    fn distance_decides_while_the_leap_is_not_ready_or_the_pilot_asks_for_it() {
+        let limits = SafetyLimits::default();
+        let mut not_ready = among(&[22.9]);
+        judge(&mut not_ready, &limits, false);
+        let verdict = evaluate_inflight(&not_ready, 0.0, &limits);
+        assert!(verdict.reasons()[0].contains("(clearance 25 km)"), "{:?}", verdict.reasons());
+        assert!(verdict.reasons()[1].contains("Leap is not ready"), "{:?}", verdict.reasons());
+        assert!(craft_player_hold(&not_ready, false, &[]).is_some());
+
+        for (overlay, refused) in [
+            ("parked_ok = false", true),
+            ("min_player_clearance_m = 30000.0", true),
+            ("min_player_clearance_m = 25000.0", false),
+            ("parked_ok = true", false),
+        ] {
+            let overlay: LocalOverlay = toml::from_str(overlay).unwrap();
+            let limits = overlay.tighten_limits(SafetyLimits::default());
+            let mut snap = among(&[22.9]);
+            judge(&mut snap, &limits, true);
+            let verdict = evaluate_inflight(&snap, 0.0, &limits);
+            assert_eq!(!verdict.is_safe(), refused, "{overlay:?}: {:?}", verdict.reasons());
+        }
+    }
+
+    #[test]
+    fn the_leap_is_ready_when_it_can_start_and_has_the_charge_to_get_clear() {
+        let dock = |docked: bool, docking: bool| json!({"docked": docked, "docking_mode": docking});
+        let (ready, free) = (abilities(true, "Leap Twin Booster"), dock(false, false));
+        assert_eq!(leap_out_now(&ready, &free, 40.0), Some(4_000.0));
+        let slower = leap_out_now(&abilities(true, "Leap Booster"), &free, 40.0).unwrap();
+        assert!((slower - 4_000.0 * 2.0 / 6.5).abs() < 1e-6, "{slower}");
+        assert_eq!(leap_out_now(&ready, &free, 39.0), None);
+        assert_eq!(leap_out_now(&ready, &dock(true, false), 250.0), None);
+        assert_eq!(leap_out_now(&ready, &dock(false, true), 250.0), None);
+        assert_eq!(leap_out_now(&abilities(false, "Leap Twin Booster"), &free, 250.0), None);
+        assert_eq!(leap_out_now(&abilities(true, "Thruster"), &free, 250.0), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_look_asks_about_the_leap_only_beside_a_player_or_dangerous_raiders() {
+        let default = SafetyLimits::default;
+        let (stands, flees) =
+            (SafetyLimits { stands_raiders: true, ..default() }, SafetyLimits { flee_raiders: true, ..default() });
+        for (player_km, raiders, attack, limits, asked) in [
+            (None, 0, false, default(), 0),
+            (Some(140.0), 0, false, default(), 1),
+            (Some(22.9), 0, false, default(), 1),
+            // Raiders matter to a mission that goes by what they could do, and to each that they attack.
+            (None, 8, false, default(), 0),
+            (None, 8, true, default(), 1),
+            (None, 8, false, stands.clone(), 1),
+            (None, 8, false, flees, 1),
+            (None, 1, true, stands, 0),
+        ] {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+            let beside = |km: f64| [500_000.0, km * 1_000.0, 0.0];
+            game.players = player_km.map(|km| ("Drifter", beside(km), [0.0; 3])).into_iter().collect();
+            game.raiders = vec![("Shambler", beside(5.0), [0.0; 3]); raiders];
+            game.attackers = if attack { vec!["Shambler"] } else { vec![] };
+            let snap = read_safety_snapshot(&mut game, &limits).await.unwrap();
+            let calls = game.calls.get("list_abilities").copied().unwrap_or_default();
+            assert_eq!(calls, asked, "{player_km:?} km, {raiders} raiders, {attack}, {limits:?}");
+            assert_eq!([snap.leap_out_mps.is_some(), snap.danger.is_some()], [asked > 0; 2]);
+            assert_eq!(snap.raid.is_some_and(|raid| raid.leap_first), raiders == 8 && (attack || limits.flee_raiders));
+        }
+    }
+
+    /// The first cast after a landing takes longer to come, and the ship has to live that long.
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_that_has_just_landed_stands_fewer_raiders() {
+        let limits = SafetyLimits { stands_raiders: true, ..SafetyLimits::default() };
+        for (since_s, stands) in [(None, true), (Some(1.0), false), (Some(21.0), true)] {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+            game.strip();
+            game.raiders = vec![("Shambler", [500_000.0, 5_000.0, 0.0], [0.0; 3]); 4];
+            game.pass(100.0).await;
+            game.landed_s = since_s.map_or(f64::NEG_INFINITY, |since_s| game.time_s - since_s);
+            let snap = read_safety_snapshot(&mut game, &limits).await.unwrap();
+            assert_eq!(snap.stands_raiders, stands, "{since_s:?} s after a landing, {:?}", snap.since_landing_s);
+        }
+    }
+
+    #[test]
+    fn inflight_aborts_on_hull_damage_or_sunlit_heat() {
+        let limits = SafetyLimits::default();
+        let mut snap = safe_snapshot();
+        snap.hull_damage = 42.0;
+        snap.external_k = 620.0;
+        snap.internal_k = 460.0;
+        let verdict = evaluate_inflight(&snap, 0.0, &limits);
+        assert!(!verdict.is_safe());
+        assert_eq!(verdict.reasons().len(), 2);
+    }
+
+    #[test]
+    fn craft_player_hold_shrinks_parked_neutral_clearance_in_verified_shade() {
+        let mut shaded = safe_snapshot();
+        shaded.external_k = 2.7;
+        let neutral = |dist: f64, speed: f64| NearbyShipSummary {
+            pilot_id: None,
+            ball_id: "p-1".into(),
+            name: "Neutral".into(),
+            ship_name: String::new(),
+            type_name: "Reflex".into(),
+            npc: false,
+            distance_m: dist,
+            speed_mps: speed,
+            speed_known: true,
+            targeting_me: false,
+            attacking_me: false,
+            attacks_from_afar: false,
+            position: None,
+            friend: false,
+            tribe_member: false,
+            empty_hull: false,
+            target_shield: None,
+        };
+
+        // Parked neutral at 31.8 km in verified shade (< 50 K): allowed (> 25 km).
+        shaded.nearby_players = vec![neutral(31_850.0, 0.0)];
+        assert!(craft_player_hold(&shaded, false, &[]).is_none());
+
+        // Parked neutral at 20 km in verified shade: held (<= 25 km).
+        shaded.nearby_players = vec![neutral(20_000.0, 0.0)];
+        assert!(craft_player_hold(&shaded, false, &[]).is_some());
+
+        // Moving neutral at 60 km in verified shade: held (<= 100 km).
+        shaded.nearby_players = vec![neutral(60_000.0, 45.0)];
+        assert!(craft_player_hold(&shaded, false, &[]).is_some());
+
+        // Parked neutral at 31.8 km in sunlight: held (100 km rule outside verified shade).
+        let mut sunlit = shaded.clone();
+        sunlit.external_k = 620.0;
+        sunlit.nearby_players = vec![neutral(31_850.0, 0.0)];
+        assert!(craft_player_hold(&sunlit, false, &[]).is_some());
+
+        // Listed hostile at 200 km in verified shade: held at any range.
+        shaded.nearby_players = vec![neutral(200_000.0, 0.0)];
+        assert!(craft_player_hold(&shaded, false, &["Neutral".into()]).is_some());
+    }
+
+    #[test]
+    fn staggered_poll_cache_backs_off_while_parked_and_wakes_on_object_event() {
+        let mut cache = StaggeredPollCache::new();
+        let mut nearby_polls = 0usize;
+        let mut cargo_polls = 0usize;
+        for _ in 0..20 {
+            let (n, c) = cache.plan_refresh(0.0);
+            if n {
+                nearby_polls += 1;
+                cache.record_nearby(json!({"objects": []}));
+            }
+            if c {
+                cargo_polls += 1;
+                cache.record_cargo(json!({"items": []}));
+            }
+        }
+        assert!(nearby_polls <= 2, "parked nearby polls={nearby_polls}");
+        assert!(cargo_polls <= 3, "parked cargo polls={cargo_polls}");
+
+        cache.notify_object_event();
+        let mut woke = false;
+        for _ in 0..3 {
+            let (n, _) = cache.plan_refresh(0.0);
+            if n {
+                woke = true;
+                cache.record_nearby(json!({"objects": []}));
+                break;
+            }
+        }
+        assert!(woke, "object event must wake list_nearby within 3 ticks");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_temperature_is_read_again_only_when_it_can_have_changed() {
+        /// Temperature readings in five looks, `every_s` apart.
+        async fn readings(game: &mut LeapGame, every_s: f64) -> usize {
+            let count = |game: &LeapGame| game.calls.get("get_temperature").copied().unwrap_or(0);
+            let before = count(game);
+            let mut cache = StaggeredPollCache::new();
+            for _ in 0..5 {
+                game.pass(every_s).await;
+                read_live_tick_batch(game, &SafetyLimits::default(), &mut cache).await.unwrap();
+            }
+            count(game) - before
+        }
+        let ship = |ball_id: &str, attacking: bool| {
+            json!({"ships": [{"ball_id": ball_id, "npc": true, "attacking_me": attacking}]})
+        };
+
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        assert_eq!(readings(&mut game, 0.95).await, 1, "at rest in the shade");
+        assert_eq!(readings(&mut game, 0.95).await, 0, "still there");
+        assert_eq!(readings(&mut game, 0.95).await, 1, "still there after 10 s");
+        // A cast or a jump has brought the ship elsewhere.
+        game.position[1] += 9e9;
+        assert_eq!(readings(&mut game, 0.95).await, 1, "at rest somewhere else");
+        game.mock.set_default("list_ships", ship("raider-1", false));
+        assert_eq!(readings(&mut game, 0.95).await, 0, "watched");
+        game.mock.set_default("list_ships", ship("raider-1", true));
+        assert_eq!(readings(&mut game, 0.95).await, 5, "attacked");
+        game.mock.set_default("list_ships", ship("raider-1", false));
+        // The only rock is far away, so the ship is in sunlight.
+        game.position[1] += 9e9;
+        game.rock = Some(([400_000.0, 0.0, 0.0], 300.0));
+        assert_eq!(readings(&mut game, 0.95).await, 5, "in sunlight");
+
+        // A ship on its way has a reading a second, however often it looks.
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.call("fly_to", json!({"x": 0.0, "y": 0.0, "z": 0.0, "distance": 50.0})).await.unwrap();
+        game.pass(5.0).await;
+        assert_eq!(readings(&mut game, 0.25).await, 2, "under way");
+        // Where it comes to rest, a reading from the way no longer counts.
+        let on_the_way = game.calls["get_temperature"];
+        game.call("stop", json!({})).await.unwrap();
+        game.velocity = [0.0; 3];
+        game.position[0] -= 100.0;
+        read_safety_snapshot(&mut game, &SafetyLimits::default()).await.unwrap();
+        assert_eq!(game.calls["get_temperature"], on_the_way + 1, "come to rest");
+
+        // While internal temperature is actively cooling/changing at rest in shade, polls every ~2 s
+        // instead of holding for 10 s, then settles back to 10 s once temperature stabilizes.
+        let mut cooling = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        cooling.ship.internal_k = 120.0;
+        let mut cache = StaggeredPollCache::new();
+        read_live_tick_batch(&mut cooling, &SafetyLimits::default(), &mut cache).await.unwrap();
+        cooling.pass(10.5).await;
+        cooling.ship.internal_k = 115.0; // changed -> sets changing = true
+        read_live_tick_batch(&mut cooling, &SafetyLimits::default(), &mut cache).await.unwrap();
+        let before = cooling.calls["get_temperature"];
+        cooling.pass(2.1).await;
+        cooling.ship.internal_k = 112.0; // still changing after 2.1 s
+        read_live_tick_batch(&mut cooling, &SafetyLimits::default(), &mut cache).await.unwrap();
+        assert_eq!(cooling.calls["get_temperature"], before + 1, "polls every 2 s while changing");
+        cooling.pass(2.1).await; // now steady at 112.0 -> reads once and clears changing
+        read_live_tick_batch(&mut cooling, &SafetyLimits::default(), &mut cache).await.unwrap();
+        let settled = cooling.calls["get_temperature"];
+        cooling.pass(2.5).await; // settled -> holds for 10 s
+        read_live_tick_batch(&mut cooling, &SafetyLimits::default(), &mut cache).await.unwrap();
+        assert_eq!(cooling.calls["get_temperature"], settled, "returns to 10 s once steady");
+    }
+
+    #[tokio::test]
+    async fn staggered_cache_caches_suns_modules_and_occluder_shapes_across_ticks() {
+        let mut client = gmind_client::MockClient::new();
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        client.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+        );
+        client.set_default(
+            "get_shell_status",
+            json!({"shell_points": 2.0, "shell_points_cap": 100.0}),
+        );
+        client.set_default(
+            "get_vitals",
+            json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+        );
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+        client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+        client.set_default("get_cast_status", json!({"plotted": false}));
+        client.set_default("list_abilities", json!({"ship_powered": true, "abilities": []}));
+        client.set_default(
+            "list_landmarks",
+            json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}),
+        );
+        client.set_default("list_modules", json!({"modules": []}));
+        client.set_default("list_cargo", json!({"items": []}));
+        client.set_default(
+            "list_nearby",
+            json!({"objects": [
+                {"ball_id": "ast-1", "category_name": "Asteroid", "type_name": "Silicate", "distance": 1_200.0},
+                {"ball_id": "ast-2", "category_name": "Asteroid", "type_name": "Silicate", "distance": 2_400.0}
+            ]}),
+        );
+        client.set_default(
+            "get_direction",
+            json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 1_400.0, "distance": 1_200.0}),
+        );
+        client.set_default("get_collision_shapes", json!({"shapes": []}));
+
+        let limits = SafetyLimits::default();
+        let overlay = LocalOverlay::default();
+        let mut cache = StaggeredPollCache::new();
+
+        for _ in 0..10 {
+            let (snap, extras) = read_live_tick_batch(&mut client, &limits, &mut cache)
+                .await
+                .unwrap();
+            let ws = build_live_world_state_from_tick(&mut client, &snap, &extras, &overlay, &mut cache)
+                .await;
+            assert_eq!(ws.occluders.len(), 2);
+            assert_eq!(ws.suns.len(), 1);
+            assert!(extras.dock_status.is_some(), "cached dock_status must stay populated");
+            assert!(cache.cached_flight_input.is_some(), "cached flight_input must stay populated");
+            assert!(extras.abilities.is_some(), "cached abilities must stay populated");
+        }
+
+        let count = |cmd: &str| client.history().iter().filter(|c| c.command == cmd).count();
+        assert_eq!(count("get_ship_state"), 11, "at every tick, and once where the covers were placed");
+        assert_eq!(count("get_cast_status"), 0, "only an escape needs the cast status");
+        assert!(
+            (2..=4).contains(&count("get_flight_input")),
+            "idle get_flight_input must stagger across 10 ticks, got {}",
+            count("get_flight_input")
+        );
+        assert!(
+            (2..=3).contains(&count("get_dock_status")),
+            "idle get_dock_status must stagger across 10 ticks, got {}",
+            count("get_dock_status")
+        );
+        assert!(
+            (2..=3).contains(&count("list_abilities")),
+            "idle list_abilities must stagger across 10 ticks, got {}",
+            count("list_abilities")
+        );
+        assert_eq!(count("get_beam_state"), 0, "must skip get_beam_state when no laser is fitted");
+        assert_eq!(count("list_landmarks"), 1, "suns must be cached per system");
+        assert_eq!(count("list_modules"), 1, "modules must be cached across ticks");
+        assert_eq!(count("get_direction"), 2, "static occluder directions must be cached by ball_id");
+        assert_eq!(count("get_collision_shapes"), 2, "static occluder collision shapes must be queried once per ball_id");
+        assert!(
+            client.history().len() <= 80,
+            "10 idle ticks must stay well under Ghost Protocol's 20 req/s cap (~7-8 req/s), got {}",
+            client.history().len()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cover_seen_at_the_speed_of_a_leap_is_placed_from_where_the_ship_was_then() {
+        let rock = [500_000.0, 0.0, 40_000.0];
+        let mut game = LeapGame::new([500_000.0, 2_000.0, 0.0], [0.0; 3], 0.0);
+        (game.rock, game.velocity, game.reply_gap_s) = (Some((rock, 60.0)), [0.0, 0.0, 6_000.0], 0.02);
+        let mut cache = StaggeredPollCache::new();
+        let limits = SafetyLimits::default();
+        let (snap, extras) = read_live_tick_batch(&mut game, &limits, &mut cache).await.unwrap();
+        let overlay = LocalOverlay::default();
+        let ws = build_live_world_state_from_tick(&mut game, &snap, &extras, &overlay, &mut cache).await;
+        // From one reply to the next the ship flies 120 m, and more than 400 m since the look before.
+        let off_m = norm(sub(ws.occluders[0].pos, rock));
+        assert!(off_m < 130.0, "{off_m:.0} m off");
+    }
+
+    #[tokio::test]
+    async fn live_tick_batch_passes_cached_beam_module_id_when_laser_fitted() {
+        let mut client = gmind_client::MockClient::new();
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [0.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        client.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+        );
+        client.set_default(
+            "get_shell_status",
+            json!({"shell_points": 2.0, "shell_points_cap": 100.0}),
+        );
+        client.set_default(
+            "get_vitals",
+            json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+        );
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+        client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+        client.set_default("get_cast_status", json!({"plotted": false}));
+        client.set_default("list_abilities", json!({"ship_powered": true, "abilities": []}));
+        client.set_default("get_beam_state", json!({"firing": true}));
+        client.set_default("list_landmarks", json!({"landmarks": []}));
+        client.set_default("list_cargo", json!({"items": []}));
+        client.set_default("list_nearby", json!({"objects": []}));
+        client.set_default(
+            "list_modules",
+            json!({"modules": [{"module_id": 4242, "type_name": "Cutting Laser"}]}),
+        );
+
+        let limits = SafetyLimits::default();
+        let overlay = LocalOverlay::default();
+        let mut cache = StaggeredPollCache::new();
+
+        // Tick 1 primes list_modules without calling empty get_beam_state; tick 2 polls module_id 4242.
+        let (snap1, extras1) = read_live_tick_batch(&mut client, &limits, &mut cache)
+            .await
+            .unwrap();
+        assert!(cache.cached_beam_state.is_none());
+        let _ = build_live_world_state_from_tick(&mut client, &snap1, &extras1, &overlay, &mut cache)
+            .await;
+        assert_eq!(cache.cached_beam_module_id, Some(json!(4242)));
+
+        read_live_tick_batch(&mut client, &limits, &mut cache).await.unwrap();
+        assert_eq!(cache.cached_beam_state, Some(json!({"firing": true})));
+        let beam_calls: Vec<_> = client
+            .history()
+            .iter()
+            .filter(|c| c.command == "get_beam_state")
+            .collect();
+        assert_eq!(beam_calls.len(), 1);
+        assert_eq!(beam_calls[0].arguments, json!({"module_id": 4242}));
+    }
+
+    #[tokio::test]
+    async fn player_positions_resolved_from_get_direction_instead_of_own_ship_pos() {
+        let mut client = gmind_client::MockClient::new();
+        let ship_pos = [1_000_000.0, 2_000_000.0, 3_000_000.0];
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": ship_pos, "speed": 0.0}),
+        );
+        client.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+        );
+        client.set_default(
+            "get_shell_status",
+            json!({"shell_points": 2.0, "shell_points_cap": 100.0}),
+        );
+        client.set_default(
+            "get_vitals",
+            json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+        );
+        client.set_default(
+            "list_ships",
+            json!({"ships": [
+                {"ball_id": "p-near", "npc": false, "pilot_name": "UnknownPilot", "distance": 12_000.0, "speed": 250.0},
+                {"ball_id": "p-far-hunter", "npc": false, "pilot_name": "KnownHunter", "distance": 80_000.0, "speed": 10.0}
+            ]}),
+        );
+        client.push_reply(
+            "get_direction",
+            json!({"direction": [0.0, 1.0, 0.0], "centre_distance": 12_030.0, "distance": 12_000.0}),
+        );
+        client.push_reply(
+            "get_direction",
+            json!({"direction": [0.0, 0.0, -1.0], "centre_distance": 80_030.0, "distance": 80_000.0}),
+        );
+        client.set_default("list_landmarks", json!({"landmarks": []}));
+        client.set_default("list_cargo", json!({"items": []}));
+        client.set_default("list_nearby", json!({"objects": []}));
+        client.set_default("list_modules", json!({"modules": []}));
+
+        let overlay: LocalOverlay = toml::from_str(
+            r#"
+[[pilot_profiles]]
+name = "KnownHunter"
+tier = "hunter"
+"#,
+        )
+        .unwrap();
+        let limits = SafetyLimits::default();
+        let mut cache = StaggeredPollCache::new();
+        let (snap, extras) = read_live_tick_batch(&mut client, &limits, &mut cache)
+            .await
+            .unwrap();
+        let ws = build_live_world_state_from_tick(&mut client, &snap, &extras, &overlay, &mut cache)
+            .await;
+
+        assert_eq!(ws.nearby_players.len(), 2);
+        let near = ws.nearby_players.iter().find(|p| p.ball_id == "p-near").unwrap();
+        assert_ne!(near.pos, ship_pos, "player pos must never collapse onto own ship pos");
+        assert!((near.pos[1] - (ship_pos[1] + 12_030.0)).abs() < 1e-3);
+
+        let hunter = ws
+            .nearby_players
+            .iter()
+            .find(|p| p.ball_id == "p-far-hunter")
+            .unwrap();
+        assert!((hunter.pos[2] - (ship_pos[2] - 80_030.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn ignores_unpiloted_empty_hulls_while_keeping_piloted_ships_and_aggressors() {
+        let limits = SafetyLimits::default();
+        let snap = snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self-1", "position": [0.0, 0.0, 0.0]}),
+            &json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 2.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 2000.0, "hull_damage": 0.0}),
+            &json!({
+                "ships": [
+                    {"ball_id": "empty-1", "npc": false, "pilot_id": null, "name": "Empty Hull A", "type_name": "Assembly", "distance": 120.0, "speed": 0.0},
+                    {"ball_id": "empty-2", "npc": false, "pilot_id": null, "name": "Empty Hull B", "type_name": "Assembly", "distance": 2_100.0, "speed": 0.0},
+                    {"ball_id": "piloted-1", "npc": false, "pilot_id": 9001, "pilot_name": "LivePilot", "distance": 12_000.0, "speed": 0.0},
+                    {"ball_id": "turret-1", "npc": false, "pilot_id": null, "name": "HostileDrone", "distance": 4_000.0, "attacking_me": true}
+                ]
+            }),
+            &limits,
+        );
+        assert_eq!(snap.nearby_players.len(), 2);
+        assert!(snap.nearby_players.iter().any(|p| p.ball_id == "piloted-1"));
+        assert!(snap.nearby_players.iter().any(|p| p.ball_id == "turret-1"));
+        assert!(!snap.all_players.iter().any(|p| p.ball_id == "empty-1"));
+        assert!(!snap.all_players.iter().any(|p| p.ball_id == "empty-2"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_stays_what_it_was_when_its_details_drop_out() {
+        // Two ways in which the game has listed a ship that it told nothing of.
+        let untold = |ball_id: &str, distance: f64, attacks: bool| {
+            json!({"ball_id": ball_id, "type_name": "", "name": "", "npc": false, "owner_id": 0, "owner_name": "",
+                "pilot_id": null, "pilot_name": null, "resolved": true, "distance": distance, "attacking_me": attacks})
+        };
+        let unresolved = |ball_id: &str, distance: f64| {
+            json!({"ball_id": ball_id, "type_name": null, "name": null, "npc": null, "owner_id": null,
+                "owner_name": null, "pilot_id": null, "pilot_name": null, "resolved": false, "distance": distance})
+        };
+        let told = |ball_id: &str, kind: &str, pilot: Option<&str>| {
+            json!({"ball_id": ball_id, "type_name": kind, "name": "", "npc": kind == "Husk", "owner_id": 9_002,
+                "owner_name": "", "pilot_id": pilot.map(|_| 9_001), "pilot_name": pilot, "resolved": true,
+                "distance": 90_000.0})
+        };
+        let looks = [
+            vec![
+                told("raider", "Husk", None),
+                told("player", "Assembly", Some("Stranger")),
+                told("hull", "Assembly", None),
+                told("boarded", "Assembly", None),
+            ],
+            vec![told("boarded", "Assembly", Some("Boarder"))],
+            vec![
+                untold("raider", 8_600.0, true),
+                untold("hull", 9_000.0, false),
+                untold("boarded", 19_000.0, false),
+                untold("player", 20_000.0, false),
+                untold("new", 21_000.0, false),
+                unresolved("newer", 22_000.0),
+            ],
+        ];
+        let limits = SafetyLimits { flee_raiders: true, ..SafetyLimits::default() };
+        for of_daemon in [false, true] {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+            let mut cache = StaggeredPollCache::new();
+            let mut last = None;
+            for ships in &looks {
+                game.mock.set_default("list_ships", json!({"ships": ships}));
+                game.pass(1.0).await;
+                last = Some(if of_daemon {
+                    read_live_tick_batch(&mut game, &limits, &mut cache).await.unwrap().0
+                } else {
+                    read_safety_snapshot(&mut game, &limits).await.unwrap()
+                });
+            }
+            let snap = last.unwrap();
+            let players: Vec<_> = snap.all_players.iter().map(|p| (p.ball_id.as_str(), p.name.as_str())).collect();
+            let expected = [("boarded", "Boarder"), ("player", "Stranger"), ("new", ""), ("newer", "")];
+            assert_eq!(players, expected, "{of_daemon}");
+            let attacker = &snap.aggressors[0];
+            assert_eq!((attacker.npc, attacker.label(), attacker.distance_m), (true, "Husk", 8_600.0), "{of_daemon}");
+            assert_eq!(snap.raid.unwrap().raiders, snap.aggressors, "{of_daemon}");
+        }
+    }
+
+    #[test]
+    fn a_ship_counts_as_flown_by_somebody_else_until_the_game_tells_otherwise() {
+        const ME: u64 = 777_001;
+        for (what, entry, is_flown) in [
+            ("a player", json!({"type_name": "Assembly", "npc": false, "pilot_id": 9_001, "owner_id": 9_001}), true),
+            ("somebody in one of our hulls", json!({"type_name": "Assembly", "pilot_id": 9_001, "owner_id": ME}), true),
+            ("an empty hull", json!({"type_name": "Assembly", "npc": false, "pilot_id": null, "owner_id": 9_001}), false),
+            ("another hull of ours", json!({"type_name": "Assembly", "npc": false, "pilot_id": ME}), false),
+            ("one of ours that the game says little of", json!({"npc": false, "owner_id": ME}), false),
+            ("a raider", json!({"type_name": "Husk", "npc": true, "pilot_id": null}), false),
+            ("a ship without details", json!({"type_name": "", "npc": false, "pilot_id": null, "owner_id": 0}), true),
+            ("one of which nothing is known", json!({"type_name": null, "npc": null, "pilot_id": null}), true),
+        ] {
+            assert_eq!(is_flown_by_another(&entry, Some(ME)), is_flown, "{what}");
+        }
+    }
+
+    #[test]
+    fn ignores_own_character_parked_hulls_reporting_self_pilot_or_owner_id() {
+        let limits = SafetyLimits {
+            self_character_id: Some(777_001),
+            ..SafetyLimits::default()
+        };
+        let snap = snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self-active", "position": [0.0, 0.0, 0.0]}),
+            &json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 2.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 2000.0, "hull_damage": 0.0}),
+            &json!({
+                "ships": [
+                    {"ball_id": "own-crowned-hull", "npc": false, "owner_id": 777_001, "pilot_id": 777_001, "pilot_name": "SelfPilot", "distance": 2_400.0, "speed": 0.0},
+                    {"ball_id": "own-unpiloted", "npc": false, "owner_id": 777_001, "pilot_id": null, "name": "OwnDepot", "distance": 1_200.0, "speed": 0.0},
+                    {"ball_id": "other-player", "npc": false, "owner_id": 888_002, "pilot_id": 888_002, "pilot_name": "OtherPilot", "distance": 15_000.0, "speed": 0.0}
+                ]
+            }),
+            &limits,
+        );
+        assert_eq!(snap.nearby_players.len(), 1);
+        assert_eq!(snap.nearby_players[0].ball_id, "other-player");
+        assert!(!snap.all_players.iter().any(|p| p.ball_id == "own-crowned-hull"));
+        assert!(!snap.all_players.iter().any(|p| p.ball_id == "own-unpiloted"));
+    }
+
+    #[test]
+    fn weapon_overheating_under_raider_fire_in_cold_space_drops_stands_raiders_and_leaps_first() {
+        let cairds: Vec<Value> = (0..25)
+            .map(|i| {
+                json!({
+                    "ball_id": format!("caird-{i}"),
+                    "type_name": "Caird",
+                    "npc": true,
+                    "distance": 3_500.0,
+                    "targeting_me": true,
+                    "attacking_me": true
+                })
+            })
+            .collect();
+        let limits = SafetyLimits { stands_raiders: true, ..SafetyLimits::default() };
+        // Cold space (21.9 K), large hull (5,677 HP) where Raid death_chance is ~0%, but weapon fire cooked
+        // internal_k above overheat_at (500 K) to 633.7 K.
+        let mut snap = snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self", "position": [0.0, 0.0, 0.0]}),
+            &json!({"external": 21.9, "internal": 633.7, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 5_677.0, "hull_damage": 592.0, "capacitor": 250.0, "capacitor_capacity": 250.0}),
+            &json!({"ships": cairds}),
+            &limits,
+        );
+        assert!(snap.raiders_are_dangerous, "weapon overheat under raider fire must mark raiders dangerous");
+        assert!(!snap.stands_raiders, "weapon overheat under raider fire must drop stands_raiders");
+        assert_eq!(snap.aggressors.len(), 25, "attacking raiders must count as aggressors once overheated");
+
+        // When a Leap is available, weapon overheating sets leap_first, must_leave, and mark_raid consistently.
+        snap.leap_out_mps = Some(4_000.0);
+        snap.judge_raiders(&limits);
+        let raid = snap.raid.as_ref().expect("raid summary present");
+        assert!(raid.weapon_overheated);
+        assert!(raid.must_leave(), "weapon_overheated must make raid.must_leave() true for logs and mark_raid");
+        assert!(raid.leap_first, "overheated raider escape must Leap clear first");
+        let mut world = WorldState::default();
+        mark_raid(&mut MockClient::new(), &mut world, &snap);
+        assert!(world.threats.known_hostile_evade);
+        assert!(world.threats.npc_fire_only);
+        assert!(world.threats.leap_first);
+
+        // An unarmed Dowser targeting an overheated ship (for example cooling after a hot cast) must not trigger
+        // a weapon-overheat escape.
+        let unarmed_only = snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self", "position": [0.0, 0.0, 0.0]}),
+            &json!({"external": 21.9, "internal": 633.7, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 5_677.0, "hull_damage": 0.0}),
+            &json!({"ships": [
+                {"ball_id": "dowser-1", "type_name": "Dowser", "npc": true, "distance": 3_500.0, "targeting_me": true, "attacking_me": true}
+            ]}),
+            &limits,
+        );
+        assert!(unarmed_only.stands_raiders);
+        assert!(!unarmed_only.raiders_are_dangerous);
+        assert!(unarmed_only.raid.as_ref().is_none_or(|r| !r.weapon_overheated && !r.must_leave()));
+
+        // Below overheat_at (139.8 K) with no Heat triggered, hull-only Raid still decides.
+        let cool = snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self", "position": [0.0, 0.0, 0.0]}),
+            &json!({"external": 21.9, "internal": 139.8, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 5_677.0, "hull_damage": 0.0}),
+            &json!({"ships": cairds}),
+            &limits,
+        );
+        assert!(cool.stands_raiders);
+        assert!(cool.aggressors.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shielded_non_aggressor_rejects_moving_or_expired_power_and_see_who_attacks_marks_all_players() {
+        use crate::shields::{ShieldState, TargetShieldReading};
+        let raised = |power_left_s: Option<f64>| TargetShieldReading {
+            state: ShieldState::Raised,
+            age_s: Some(1.0),
+            power_left_s,
+            read_ms: Some(1_000),
+            power_until_ms: None,
+        };
+        let mut ship = NearbyShipSummary::read(&json!({
+            "ball_id": "200",
+            "pilot_name": "Bystander",
+            "npc": false,
+            "distance": 45_000.0,
+            "speed": 0.0
+        }));
+        ship.target_shield = Some(raised(Some(120.0)));
+        assert!(ship.is_shielded_non_aggressor());
+
+        // Moving (> 5 m/s) disproves a lagging Raised shield reading.
+        ship.speed_mps = 12.0;
+        assert!(!ship.is_shielded_non_aggressor());
+        ship.speed_mps = 0.0;
+
+        // Depleted shield power (<= 0 s) disproves a lagging Raised shield reading.
+        ship.target_shield = Some(raised(Some(0.0)));
+        assert!(!ship.is_shielded_non_aggressor());
+
+        // see_who_attacks restores a let-go attacker onto BOTH snap.aggressors and snap.all_players,
+        // clearing is_shielded_non_aggressor on snap.all_players and rejudging danger/stronger.
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.landed_s = -1_000.0;
+        game.signals.ingest(&json!({"event": "attacked_by", "payload": {"ball_id": "200"}}), None);
+        let limits = SafetyLimits { stands_raiders: true, ..SafetyLimits::default() };
+        let mut snap = snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self", "position": [0.0, 0.0, 0.0]}),
+            &json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 2_000.0, "hull_damage": 0.0}),
+            &json!({"ships": [
+                {"ball_id": "200", "pilot_name": "Bystander", "npc": false, "distance": 20_000.0, "speed": 0.0}
+            ]}),
+            &limits,
+        );
+        snap.leap_out_mps = Some(4_000.0);
+        snap.all_players[0].target_shield = Some(raised(Some(120.0)));
+        rejudge_company(&mut snap, &limits);
+        assert!(snap.danger.as_ref().is_some_and(|d| d.attackers.is_empty()));
+
+        see_who_attacks(&mut game, &mut snap, &limits);
+        assert!(snap.all_players[0].targeting_me, "let-go attacker must be marked on all_players");
+        assert!(!snap.all_players[0].is_shielded_non_aggressor());
+        assert!(snap.aggressors.iter().any(|a| a.ball_id == "200"));
+        assert!(snap.danger.as_ref().is_some_and(|d| d.counts("200")), "rejudge_company must include restored attacker");
+
+        // Tick-1 defensive duel promotion: rejudge_company with in_fight = true clears a 25% stronger opponent
+        // while keeping a >50% stronger opponent.
+        let duel_policy: Arc<DuelPolicy> = Arc::new(
+            serde_json::from_value(json!({
+                "schema": "ghost.duel_policy.v1",
+                "us_hull_hp": 2000.0,
+                "ships": {
+                    "Moderate": { "pilot": "Moderate", "loss_as_flown": 0.25 },
+                    "Heavy": { "pilot": "Heavy", "loss_as_flown": 0.70 }
+                }
+            }))
+            .unwrap(),
+        );
+        let mut p_limits = SafetyLimits { duel_policy: Some(duel_policy), ..SafetyLimits::default() };
+        let mut p_snap = snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self", "position": [0.0, 0.0, 0.0]}),
+            &json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 2_000.0, "hull_damage": 0.0}),
+            &json!({"ships": [
+                {"ball_id": "300", "pilot_name": "Moderate", "npc": false, "distance": 25_000.0, "speed": 0.0, "attacking_me": true}
+            ]}),
+            &p_limits,
+        );
+        p_snap.leap_out_mps = Some(4_000.0);
+        rejudge_company(&mut p_snap, &p_limits);
+        assert_eq!(p_snap.stronger.len(), 1, "peacetime 10% threshold flags 25% attacker");
+        p_limits.in_fight = true;
+        rejudge_company(&mut p_snap, &p_limits);
+        assert!(p_snap.stronger.is_empty(), "in_fight 50% threshold clears 25% attacker");
+    }
+
+    #[tokio::test]
+    async fn build_live_world_state_includes_supply_station_from_overview_as_occluder() {
+        let mut client = MockClient::new();
+        client.set_default("list_suns", json!({"suns": [{"position": [0.0, 0.0, 0.0]}]}));
+        client.set_default("list_modules", json!({"modules": []}));
+        client.set_default("list_abilities", json!({"modules": [], "ship_powered": true}));
+        client.set_default("list_nearby", json!({"objects": []}));
+        client.set_default(
+            "list_overview",
+            json!({"objects": [{
+                "ball_id": "9001",
+                "type_name": "Supply Station",
+                "group_name": "Large Collidable Object",
+                "distance": 4_200.0
+            }]}),
+        );
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "position": [500_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        client.set_default(
+            "get_direction",
+            json!({
+                "distance": 4_200.0,
+                "centre_distance": 4_500.0,
+                "direction": [0.0, 0.0, 1.0]
+            }),
+        );
+        client.set_default("list_collision_shapes", json!({"shapes": []}));
+        client.set_default("list_cargo", json!({"containers": []}));
+        client.set_default("list_ships", json!({"ships": []}));
+
+        let snap = snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self", "position": [500_000.0, 0.0, 0.0], "speed": 0.0}),
+            &json!({"external": 457.8, "internal": 460.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 2_000.0, "hull_damage": 0.0}),
+            &json!({"ships": []}),
+            &SafetyLimits::default(),
+        );
+        let ws = build_live_world_state(&mut client, &snap, &[]).await;
+        let station = ws
+            .occluders
+            .iter()
+            .find(|o| o.ball_id == "9001")
+            .expect("Supply Station from list_overview must be included as a static occluder");
+        assert_eq!(station.name, "Supply Station");
+        assert!(!station.despawnable);
+        assert!((station.radius_m - 300.0).abs() < 1.0, "expected ~300 m radius, got {}", station.radius_m);
+    }
+
+    #[tokio::test]
+    async fn staggered_poll_calls_unfiltered_list_landmarks_once_and_filters_suns_locally() {
+        let mut client = MockClient::new();
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "solar_system_id": 30_000_001, "position": [500_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        client.set_default("get_temperature", json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}));
+        client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+        client.set_default(
+            "get_vitals",
+            json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+        );
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+        client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+        client.set_default("list_abilities", json!({"ship_powered": true, "abilities": []}));
+        client.set_default("list_modules", json!({"modules": []}));
+        client.set_default("list_cargo", json!({"items": []}));
+        client.set_default("list_nearby", json!({"objects": []}));
+        client.set_default(
+            "list_landmarks",
+            json!({
+                "landmarks": [
+                    {"kind": "Sun", "name": "Star A", "position": [0.0, 0.0, 0.0]},
+                    {"kind": "Star", "name": "Star B", "position": [10_000_000.0, 0.0, 0.0]},
+                    {"kind": "Planet", "name": "Planet I", "position": [1_000_000.0, 0.0, 0.0]},
+                    {"kind": "Stargate", "name": "Stargate (SYS-B)", "position": [2_000_000.0, 0.0, 0.0]},
+                    {"kind": "Station", "name": "Supply Station", "position": [200_000.0, 0.0, 0.0]},
+                    {"kind": "Watcher", "name": "Watcher", "position": [0.0, 500_000.0, 0.0]}
+                ]
+            }),
+        );
+
+        let limits = SafetyLimits::default();
+        let overlay = LocalOverlay::default();
+        let mut cache = StaggeredPollCache::new();
+        for _ in 0..3 {
+            let (snap, extras) = read_live_tick_batch(&mut client, &limits, &mut cache).await.unwrap();
+            let ws = build_live_world_state_from_tick(&mut client, &snap, &extras, &overlay, &mut cache).await;
+            assert_eq!(ws.suns, vec![[0.0, 0.0, 0.0], [10_000_000.0, 0.0, 0.0]]);
+        }
+        let lm_calls: Vec<_> = client
+            .history()
+            .iter()
+            .filter(|c| c.command == "list_landmarks")
+            .collect();
+        assert_eq!(lm_calls.len(), 1, "list_landmarks must be called once per solar system");
+        assert_eq!(lm_calls[0].arguments, json!({}), "list_landmarks must be unfiltered {{}}");
+    }
+
+    #[tokio::test]
+    async fn sunlit_ship_discovers_large_category2_ruin_slab_via_collision_without_station_name() {
+        let mut client = MockClient::new();
+        client.set_default(
+            "list_landmarks",
+            json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}),
+        );
+        client.set_default("list_modules", json!({"modules": []}));
+        client.set_default("list_abilities", json!({"modules": [], "ship_powered": true}));
+        client.set_default("list_nearby", json!({"objects": []}));
+        client.set_default("list_overview", json!({"objects": []}));
+        // Large monolith/ruin slab that is category 2 (skipped by skip_category_ids: [2]) and
+        // NOT named Station, plus a Dungeon Decor object that must still be ignored.
+        client.set_default(
+            "list_collision_objects",
+            json!({
+                "objects": [
+                    {"ball_id": "7701", "type_name": "Dungeon Decor", "boxes": 0, "pieces": 500, "gap": 50.0},
+                    {"ball_id": "7702", "type_name": "Monolith Slab", "boxes": 12, "pieces": 180, "gap": 180.0}
+                ]
+            }),
+        );
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "position": [500_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        client.set_default(
+            "get_direction",
+            json!({
+                "distance": 180.0,
+                "centre_distance": 580.0,
+                "direction": [0.0, 0.0, 1.0]
+            }),
+        );
+        client.set_default("get_collision_shapes", json!({"shapes": []}));
+        client.set_default("list_cargo", json!({"items": []}));
+        client.set_default("list_ships", json!({"ships": []}));
+
+        let snap = snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self", "position": [500_000.0, 0.0, 0.0], "speed": 0.0}),
+            &json!({"external": 464.8, "internal": 470.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 1_891.0, "hull_damage": 0.0}),
+            &json!({"ships": []}),
+            &SafetyLimits::default(),
+        );
+        let ws = build_live_world_state(&mut client, &snap, &[]).await;
+        assert!(
+            ws.occluders.iter().all(|o| o.ball_id != "7701"),
+            "Dungeon Decor must remain excluded"
+        );
+        let slab = ws
+            .occluders
+            .iter()
+            .find(|o| o.ball_id == "7702")
+            .expect("large category-2 Monolith Slab from list_collision_objects must be discovered as cover");
+        assert_eq!(slab.name, "Monolith Slab");
+        assert!((slab.radius_m - 400.0).abs() < 1.0, "got {}", slab.radius_m);
+        let ways = crate::exec::shade::ways_into_shade(&ws);
+        assert!(!ways.is_empty(), "ship must compute a shade point behind the monolith slab");
+    }
+
+    #[test]
+    fn sunlit_overheat_margin_ignores_sunlight_that_cannot_reach_overheat_limit() {
+        let limits = SafetyLimits::default();
+        // 465 K external -> max active-flight equilibrium 485 K < 500 K overheat: cannot overheat.
+        let mut snap = safe_snapshot();
+        snap.external_k = 465.0;
+        snap.internal_k = 455.7;
+        snap.overheat_at_k = 500.0;
+        assert!(!snap.is_at_sunlit_overheat_margin(&limits));
+        assert!(evaluate_inflight(&snap, 0.0, &limits).is_safe());
+
+        // 485 K external -> equilibrium 505 K >= 500 K overheat: warning margin at 450 K applies.
+        snap.external_k = 485.0;
+        assert!(snap.is_at_sunlit_overheat_margin(&limits));
+        assert!(!evaluate_inflight(&snap, 0.0, &limits).is_safe());
+
+        // Even at 465 K external, if internal temp nears 500 K or heat_grace rises (e.g. thermal
+        // weapon hit), warning triggers immediately.
+        snap.external_k = 465.0;
+        snap.internal_k = 496.0;
+        assert!(snap.is_at_sunlit_overheat_margin(&limits));
+        snap.internal_k = 455.7;
+        snap.heat_grace = 0.05;
+        assert!(snap.is_at_sunlit_overheat_margin(&limits));
+
+        // Active Thermal Salve heat immunity suppresses the 450 K warning margin until hull-critical
+        // heat (>= MAX_SAFE_LEAP_INTERNAL_K), and re-arms immediately once immunity expires.
+        snap.external_k = 666.4;
+        snap.internal_k = 456.8;
+        snap.heat_grace = 0.0;
+        snap.heat_immune = true;
+        assert!(!snap.is_at_sunlit_overheat_margin(&limits));
+        snap.internal_k = 620.0;
+        assert!(!snap.is_at_sunlit_overheat_margin(&limits));
+        snap.internal_k = 1_050.0;
+        assert!(snap.is_at_sunlit_overheat_margin(&limits));
+        snap.internal_k = 456.8;
+        snap.heat_immune = false;
+        assert!(snap.is_at_sunlit_overheat_margin(&limits));
+    }
+
+    #[tokio::test]
+    async fn wrap_salve_uses_cargo_salve_and_sets_short_heat_immunity_grace() {
+        let mut client = LeapGame::new([0.0; 3], [1.0, 0.0, 0.0], 0.0);
+        client.mock.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": 77, "type_name": "Thermal Salve", "quantity": 4.0}]}),
+        );
+        client.mock.set_default("use_item", json!({"ok": true}));
+        let limits = SafetyLimits::default();
+        let options = gmind_spec::run_options::RunOptions::default();
+        let mut snap = safe_snapshot();
+        snap.external_k = 666.4;
+        snap.internal_k = 456.8;
+        snap.overheat_at_k = 500.0;
+        assert!(snap.is_at_sunlit_overheat_margin(&limits));
+        assert!(crate::exec::shell::wrap_salve(&mut client, &snap, &limits, &options).await);
+        assert!(crate::exec::shell::just_salved(&mut client));
+        snap.heat_immune = true;
+        assert!(!snap.is_at_sunlit_overheat_margin(&limits));
+        // Already immune -> does not burn a second salve.
+        assert!(!crate::exec::shell::wrap_salve(&mut client, &snap, &limits, &options).await);
+        let used_count = client.mock.history().iter().filter(|c| c.command == "use_item").count();
+        assert_eq!(used_count, 1);
+    }
+}

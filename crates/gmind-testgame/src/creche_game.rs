@@ -1,0 +1,685 @@
+//! Test double for objects to dock with, around the flying ship of `LeapGame`.
+//!
+//! `dock` starts at most 250 m away. The way in takes 17 s, and 4 s later the ship is docked. When its
+//! ports do not close, the way in ends as blocked after 22 s, the magnet goes on pulling, and the ship
+//! stays in docking mode, in which it must not be flown. The status keeps the last way in for good. The
+//! game tells of a docking, except with an Assembly, and the ship is free 0.6 s after it undocks.
+//!
+//! A large structure, a rock field and a small object stand around the ship. The game gives one piece of
+//! geometry every 2 s, and none to a docked ship.
+//!
+//! With an [`Outfit`] the ship can be fitted out. A merge answers at once, and 33 s later the ship is free
+//! and has the new modules and cargo, which work after 72 s. A module that is fitted shows 0.7 to 2 s later,
+//! under a new id when it came from a stack, and one that is taken off still shows for 5 s. Decks hide
+//! what is farther away than 3 km, and a marker goes out 7 s after the ship has come to it. Nothing may draw
+//! more than the generator gives, and a capacitor that charges takes all that the modules leave.
+
+use crate::leap_game::{GameLink, LeapGame};
+use anyhow::{Result, anyhow};
+use ghost_world::shapes::{Vec3, norm, sub};
+use gmind_client::{GameError, GhostClient, KeptGuard};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::time::Duration;
+
+const DOCK_REACH_M: f64 = 250.0;
+/// A docking that begins farther away breaks off.
+const CLOSES_FROM_M: f64 = 120.0;
+const CAPTURED_S: f64 = 17.0;
+const DOCKED_S: f64 = 21.0;
+const BLOCKED_S: f64 = 22.0;
+/// Time after a docking at which the hold of the port can be read.
+const HOLD_S: f64 = 3.0;
+const FREE_S: f64 = 0.6;
+const GEOMETRY_S: f64 = 2.0;
+const CARGO_S: f64 = 3.0;
+
+pub struct Dock {
+    pub id: &'static str,
+    pub place: Vec3,
+    /// The lane of its ports, and how many are ready on the ship's side and on this one.
+    pub lane: &'static str,
+    pub ready: [u64; 2],
+    /// Whether a pair of ports closes. `None` is the choice of the game.
+    pub closes: fn(Option<[u64; 2]>) -> bool,
+    /// Types of what is in its hold.
+    pub hold: Vec<&'static str>,
+}
+
+const SEEN_M: f64 = 3_000.0;
+const MERGED_S: f64 = 33.0;
+const POWERED_S: f64 = 72.0;
+const MARKER_S: f64 = 7.0;
+
+/// An Assembly to merge with, or a container.
+pub struct Find {
+    pub id: &'static str,
+    pub owner: &'static str,
+    pub place: Vec3,
+    /// What comes into the hold with it, and how many.
+    pub cargo: Vec<(&'static str, u64)>,
+    /// What comes with it on the outside of the ship, and on which side.
+    pub outside: Vec<(&'static str, &'static str)>,
+}
+
+/// What a module of this type draws, in MW.
+fn draw_mw(kind: &str) -> f64 {
+    match kind {
+        "Fuel Bay" | "Capacitor" => 0.0,
+        "Extractor" => 0.35,
+        "Railgun" => 2.61,
+        _ => 0.01,
+    }
+}
+
+struct Module {
+    id: u64,
+    kind: &'static str,
+    side: &'static str,
+    /// Times from when on it shows and works, and from when on it does not show any more.
+    shows_s: f64,
+    works_s: f64,
+    gone_s: f64,
+}
+
+/// What there is to fit the ship with, and how far that has come.
+pub struct Outfit {
+    pub finds: Vec<Find>,
+    /// The side on which boosters push the right way.
+    pub aft: &'static str,
+    /// What the tutorial marks, in order: Fueling Docks by the ids of docks, and beacons by their places.
+    pub fuel_docks: Vec<&'static str>,
+    pub beacons: Vec<Vec3>,
+    pub merged: Vec<&'static str>,
+    pub looted: Vec<&'static str>,
+    /// Side of each booster that was put on, in order.
+    pub sides_tried: Vec<String>,
+    /// Places of the boxes of the hull.
+    pub hull: Vec<Vec3>,
+    /// The words in which the game refuses to merge the ship with an Assembly.
+    pub refusal: Option<&'static str>,
+    /// Optional per-assembly merge refusal overrides keyed by assembly id.
+    pub refusal_by_id: std::collections::HashMap<&'static str, &'static str>,
+    /// What the generator gives at a time, in MW. Nothing means that the ship's power is off.
+    pub generator: fn(f64) -> f64,
+    modules: Vec<Module>,
+    hold: Vec<(u64, &'static str, u64, f64)>,
+    last_id: u64,
+    /// When the ship came to the beacon that is marked.
+    at_beacon_s: Option<f64>,
+}
+
+impl Outfit {
+    pub fn new(finds: Vec<Find>) -> Self {
+        let mut outfit = Self {
+            finds,
+            aft: "y-",
+            fuel_docks: Vec::new(),
+            beacons: Vec::new(),
+            merged: Vec::new(),
+            looted: Vec::new(),
+            sides_tried: Vec::new(),
+            hull: Vec::new(),
+            refusal: None,
+            refusal_by_id: std::collections::HashMap::new(),
+            generator: |_| 1.85,
+            modules: Vec::new(),
+            hold: Vec::new(),
+            last_id: 1_000,
+            at_beacon_s: None,
+        };
+        outfit.fit("Fuel Bay", "", 0.0, 0.0);
+        outfit
+    }
+
+    /// Puts a module on the ship and returns its id.
+    pub fn fit(&mut self, kind: &'static str, side: &'static str, shows_s: f64, works_s: f64) -> u64 {
+        self.last_id += 1;
+        let id = self.last_id;
+        self.modules.push(Module { id, kind, side, shows_s, works_s, gone_s: f64::INFINITY });
+        id
+    }
+
+    /// Puts things into the hold, where they show from a time on.
+    pub fn stow(&mut self, kind: &'static str, count: u64, shows_s: f64) {
+        self.last_id += 1;
+        self.hold.push((self.last_id, kind, count, shows_s));
+    }
+
+    /// Types and sides of what is on the ship and works.
+    pub fn working(&self, now_s: f64) -> Vec<(&'static str, &'static str)> {
+        let on = self.modules.iter().filter(|m| self.works(m, now_s) && m.gone_s > now_s);
+        on.map(|m| (m.kind, m.side)).collect()
+    }
+
+    fn works(&self, module: &Module, now_s: f64) -> bool {
+        let is_booster = matches!(module.kind, "Leap Booster" | "Leap Twin Booster");
+        module.works_s <= now_s && (!is_booster || module.side == self.aft)
+    }
+
+    fn listed(&self, now_s: f64) -> Value {
+        let shown = self.modules.iter().filter(|m| m.shows_s <= now_s && now_s < m.gone_s);
+        let modules = shown.map(|m| {
+            let is_booster = matches!(m.kind, "Leap Booster" | "Leap Twin Booster");
+            let misaligned = is_booster && m.side != self.aft && m.works_s <= now_s;
+            json!({
+                "module_id": m.id, "type_name": m.kind, "name": m.kind, "online": self.works(m, now_s),
+                "offline_reason": misaligned.then_some("Held back: must face backward"), "power_draw": draw_mw(m.kind),
+                "placement": {"section_id": 7, "level": 3, "x": m.id % 50, "y": 0, "facing": m.side}
+            })
+        });
+        json!({"ship_powered": true, "modules": modules.collect::<Vec<_>>()})
+    }
+
+    /// Takes one thing out of the hold, and tells its type and whether there were more on its stack.
+    fn take_out(&mut self, id: &Value) -> Result<(&'static str, bool)> {
+        let stack = self.hold.iter_mut().find(|stack| *id == json!(stack.0));
+        let stack = stack.ok_or_else(|| refused("unknown_item"))?;
+        stack.2 -= 1;
+        let taken = (stack.1, stack.2 > 0);
+        self.hold.retain(|stack| stack.2 > 0);
+        Ok(taken)
+    }
+
+    fn bring(&mut self, find: usize, now_s: f64) -> Find {
+        let find = self.finds.remove(find);
+        for (kind, count) in &find.cargo {
+            self.stow(kind, *count, now_s);
+        }
+        find
+    }
+
+    fn reply(
+        &mut self,
+        command: &str,
+        args: &Value,
+        ship: &mut LeapGame,
+        docked: &mut Option<(usize, f64)>,
+        docks: &[Dock],
+    ) -> Option<Result<Value>> {
+        let now_s = ship.time_s;
+        let away_m = |place: Vec3| norm(sub(place, ship.position));
+        if self.at_beacon_s.take_if(|since_s| now_s >= *since_s + MARKER_S).is_some() {
+            self.beacons.remove(0);
+        }
+        if self.beacons.first().is_some_and(|place| away_m(*place) < 150.0) {
+            self.at_beacon_s.get_or_insert(now_s);
+        }
+        let dock = docked.map(|(dock, _)| docks[dock].id);
+        let find = |id: &Value| self.finds.iter().position(|find| *id == find.id);
+        Some(Ok(match command {
+            "list_modules" | "list_abilities" => self.listed(now_s),
+            "list_cargo" => {
+                let items = self.hold.iter().filter(|stack| stack.3 <= now_s);
+                let items = items.map(|(id, kind, count, _)| {
+                    json!({"item_id": id, "type_name": kind, "quantity": count})
+                });
+                json!({"items": items.collect::<Vec<_>>()})
+            }
+            "show_info" => {
+                let held = self.hold.iter().map(|stack| (stack.0, stack.1));
+                let mut all = held.chain(self.modules.iter().map(|module| (module.id, module.kind)));
+                let (id, kind) = all.find(|thing| args["item_id"] == json!(thing.0)).expect("an item or a module");
+                let row = |name: &str, value: String| json!({"name": name, "value": value});
+                let mut rows = vec![row("Mass", "9,603 kg".into())];
+                if draw_mw(kind) > 0.0 {
+                    rows.push(row("Powergrid Usage", format!("{} MW", draw_mw(kind))));
+                }
+                json!({"title": kind, "item_id": id, "attributes": rows})
+            }
+            "list_nearby" => {
+                assert_eq!(args["skip_category_ids"], json!([2]), "the decks would fill the list");
+                let finds = self.finds.iter().map(|find| {
+                    let kind = if find.outside.is_empty() { "Cargo Container" } else { "Assembly" };
+                    (find.id, kind, find.owner, find.place)
+                });
+                let fuel = docks.iter().filter(|dock| self.fuel_docks.contains(&dock.id));
+                let fuel = fuel.map(|dock| (dock.id, "Fueling Dock", "Unknown", dock.place));
+                let seen = finds.chain(fuel).filter(|thing| away_m(thing.3) <= SEEN_M);
+                let seen = seen.map(|(id, kind, owner, place)| {
+                    json!({"ball_id": id, "type_name": kind, "owner_name": owner, "distance": away_m(place)})
+                });
+                json!({"objects": seen.collect::<Vec<_>>()})
+            }
+            "loot" => {
+                let find = find(&args["ball_id"]).expect("a container to loot");
+                if away_m(self.finds[find].place) > 2_500.0 {
+                    return Some(Err(refused("too_far")));
+                }
+                let looted = self.bring(find, now_s + 2.0);
+                self.looted.push(looted.id);
+                let contents = looted.cargo.iter().map(|(kind, count)| json!({"type_name": kind, "quantity": count}));
+                json!({"contents": contents.collect::<Vec<_>>(), "taken": [], "cargo_full": false, "pending": true})
+            }
+            "get_merge_preview" => match find(&json!(dock)) {
+                Some(found) => {
+                    let modules = self.modules.len() + self.finds[found].outside.len() + 1;
+                    let refusal = self
+                        .refusal_by_id
+                        .get(self.finds[found].id)
+                        .copied()
+                        .or(self.refusal);
+                    json!({
+                        "mergeable": refusal.is_none(), "refusal_text": refusal,
+                        "section_count": 3, "module_count": modules
+                    })
+                }
+                None => return Some(Err(refused("not_docked"))),
+            },
+            "merge_section" => {
+                let merged = self.bring(find(&json!(dock)).expect("docked with it"), now_s + MERGED_S);
+                self.merged.push(merged.id);
+                for (kind, side) in &merged.outside {
+                    self.fit(kind, side, now_s + MERGED_S, now_s + POWERED_S);
+                }
+                // One that stays off for good, and the game gives no reason.
+                self.fit("Spare Gun", "up", now_s + MERGED_S, f64::INFINITY);
+                *docked = None;
+                json!({"merged": merged.id, "modules": self.modules.len(), "sections": 3})
+            }
+            "list_fit_spots" => {
+                json!({"spots": [{"section_id": 7, "level": 2, "rotation": 90, "x": 0, "y": -2}]})
+            }
+            "install_module" => match self.take_out(&args["item_id"]) {
+                Ok((kind, _)) => {
+                    self.fit(kind, "", now_s + 0.7, now_s + 0.7);
+                    json!({"fitted": true})
+                }
+                Err(err) => return Some(Err(err)),
+            },
+            "list_exterior_spots" => {
+                // 60 to a page. The third page has the first ones on the sides y- and x+.
+                let first = args["offset"].as_u64().unwrap();
+                let side = |n: u64| match n {
+                    0..120 => ["up", "down", "x-"][n as usize % 3],
+                    _ => ["y-", "x+"][n as usize % 2],
+                };
+                let spots = (first..(first + 60).min(150)).map(|n| json!({
+                    "section_id": 7, "level": 3, "x": n, "y": 1, "quarter_turns": 0, "facing": side(n)
+                }));
+                json!({"count": 150, "spots": spots.collect::<Vec<_>>()})
+            }
+            "install_exterior_module" => match self.take_out(&args["item_id"]) {
+                Ok((kind, more)) => {
+                    let sides = ["up", "down", "x-", "x+", "y-", "y+"];
+                    let side = sides.into_iter().find(|side| args["facing"] == *side).unwrap();
+                    self.sides_tried.push(side.into());
+                    let id = self.fit(kind, side, now_s + 2.0, now_s + 3.0);
+                    if !more {
+                        self.modules.last_mut().unwrap().id = args["item_id"].as_u64().unwrap();
+                    }
+                    json!({"fitted": false, "message": "Sent, but the module is not fitted yet", "id": id})
+                }
+                Err(err) => return Some(Err(err)),
+            },
+            "uninstall_module" => {
+                let mut modules = self.modules.iter_mut();
+                let module = modules.find(|m| args["module_id"] == json!(m.id) && m.gone_s > now_s);
+                let module = module.expect("a module to take off");
+                module.gone_s = now_s + 5.0;
+                let (id, kind) = (module.id, module.kind);
+                self.hold.push((id, kind, 1, now_s + 1.0));
+                json!({"fitted": true, "message": "Sent, but the module is still fitted"})
+            }
+            "set_module_online" => {
+                let id = &args["module_id"];
+                match self.modules.iter().position(|m| *id == json!(m.id)) {
+                    Some(at) if self.works(&self.modules[at], now_s) => json!({"changed": false}),
+                    Some(at) if self.modules[at].works_s.is_infinite() => {
+                        self.modules[at].works_s = now_s + 1.0;
+                        json!({"changed": false, "issued": true, "pending": true})
+                    }
+                    _ => return Some(Err(refused("The game refused it"))),
+                }
+            }
+            "list_markers" => {
+                let marker = |id: String, kind: &str| json!({"ball_id": id, "type_name": kind});
+                let mut markers = Vec::new();
+                if ship.fuel_kg < 900.0 && !self.merged.is_empty() {
+                    markers.extend(self.fuel_docks.iter().map(|id| marker((*id).into(), "Fueling Dock")));
+                }
+                if !self.beacons.is_empty() {
+                    let id = format!("beacon-{}", self.beacons.len());
+                    markers.push(marker(id, "Invisible Locator Beacon"));
+                }
+                json!({"markers": markers})
+            }
+            "refuel_at_dock" if dock.is_some_and(|id| self.fuel_docks.contains(&id)) => {
+                ship.fuel_kg = 982.0;
+                json!({"fuel": 982.0, "fuel_capacity": 1_498.0})
+            }
+            "refuel_at_dock" => return Some(Err(refused("not_docked"))),
+            _ => return None,
+        }))
+    }
+}
+
+pub struct CrecheGame {
+    pub ship: LeapGame,
+    pub docks: Vec<Dock>,
+    /// Pairs of ports asked for, in order, each with the time.
+    pub asked: Vec<(f64, Option<[u64; 2]>)>,
+    pub taken: Vec<&'static str>,
+    /// How many of the next flights end 300 m early.
+    pub short_flights: usize,
+    /// Whether the game calls a flight to a port over as soon as that is in reach.
+    pub stops_in_reach: bool,
+    /// Whether the large structure stands around the ship, and its type.
+    pub inside: bool,
+    pub hull_type: &'static str,
+    pub outfit: Option<Outfit>,
+    /// When the game last gave geometry.
+    geometry_s: f64,
+    /// The dock the ship flies in to, since when, and whether it will get there.
+    way_in: Option<(usize, f64, bool)>,
+    docked: Option<(usize, f64)>,
+    /// How the last way in ended.
+    ended: Value,
+    undocked_s: f64,
+}
+
+fn refused(message: &str) -> anyhow::Error {
+    anyhow!(GameError::new(-32000, "game_error", message))
+}
+
+impl CrecheGame {
+    pub fn new(mut ship: LeapGame, docks: Vec<Dock>) -> Self {
+        ship.others.extend(docks.iter().map(|dock| (dock.id, dock.place, 0.0)));
+        for command in [
+            "list_dock_ports", "dock", "cancel_docking", "undock", "list_dock_hold", "take_from_dock",
+            "list_collision_objects", "get_collision_shapes", "look_around",
+        ] {
+            ship.mock.set_default(command, Value::Null);
+        }
+        Self {
+            ship,
+            docks,
+            asked: Vec::new(),
+            taken: Vec::new(),
+            short_flights: 0,
+            stops_in_reach: false,
+            inside: true,
+            hull_type: "Old Hull",
+            outfit: None,
+            geometry_s: f64::NEG_INFINITY,
+            way_in: None,
+            docked: None,
+            ended: Value::Null,
+            undocked_s: f64::NEG_INFINITY,
+        }
+    }
+
+    /// The ship with what there is to fit it with.
+    pub fn with_outfit(mut self, outfit: Outfit) -> Self {
+        for command in [
+            "set_ship_power", "merge_section", "get_merge_preview", "list_markers", "list_fit_spots",
+            "install_module", "list_exterior_spots", "install_exterior_module", "uninstall_module",
+            "set_module_online", "refuel_at_dock", "show_info",
+        ] {
+            self.ship.mock.set_default(command, Value::Null);
+        }
+        self.outfit = Some(outfit);
+        self
+    }
+
+    pub fn is_docked(&self) -> bool {
+        self.docked.is_some()
+    }
+
+    /// Adds to a reading of the ship what only its outfit tells.
+    fn complete(&self, command: &str, reading: &mut Value) {
+        if command == "get_vitals"
+            && let Some(outfit) = &self.outfit
+        {
+            let output_mw = json!((outfit.generator)(self.ship.time_s));
+            reading["fuel_capacity"] = json!(1_498.0);
+            (reading["power_load"], reading["power_output"]) = (output_mw.clone(), output_mw);
+        }
+    }
+
+    /// Lets a docking that is due happen, and looks whether the main breaker holds.
+    fn settle(&mut self) {
+        if let Some(outfit) = &self.outfit {
+            let (now_s, works) = (self.ship.time_s, outfit.working(self.ship.time_s));
+            let (draws, gives) = (works.iter().map(|m| draw_mw(m.0)).sum::<f64>(), (outfit.generator)(now_s));
+            assert!(gives <= 0.0 || draws <= gives, "the main breaker tripped: {draws} of {gives} MW at {now_s} s");
+        }
+        if let Some((dock, _, _)) =
+            self.way_in.take_if(|(_, since, closes)| *closes && self.ship.time_s >= *since + DOCKED_S)
+        {
+            self.docked = Some((dock, self.ship.time_s));
+            self.ended = json!({"ended": true, "gap": 27.5, "state": "captured", "tilt_degrees": 0.0});
+        }
+    }
+
+    /// The dock with this id, when it is near enough.
+    fn within_reach(&self, args: &Value) -> Result<usize> {
+        let dock = self.docks.iter().position(|dock| args["ball_id"] == dock.id).unwrap();
+        let distance = norm(sub(self.docks[dock].place, self.ship.position));
+        if distance > DOCK_REACH_M {
+            return Err(refused("Get within 250 m of it first (fly_to)"));
+        }
+        Ok(dock)
+    }
+
+    fn status(&self) -> Value {
+        let hangs = json!({"ended": true, "gap": 41.4, "state": "blocked", "tilt_degrees": 2.0});
+        let (approach, magnet) = match self.way_in {
+            None => (self.ended.clone(), Value::Null),
+            Some((_, since, closes)) => match self.ship.time_s - since {
+                s if closes && s >= CAPTURED_S => {
+                    (json!({"ended": true, "gap": 27.5, "state": "captured"}), json!("captured"))
+                }
+                s if !closes && s >= BLOCKED_S => (hangs, json!("pulling")),
+                _ => (json!({"ended": false, "gap": 50.0, "state": "approaching"}), Value::Null),
+            },
+        };
+        json!({
+            "approach": approach, "docked": self.is_docked(), "docking_mode": self.way_in.is_some(),
+            "magnet": magnet
+        })
+    }
+
+    /// Gives a piece of geometry, when the ship is free and the last one is long enough ago.
+    fn geometry(&mut self, piece: Value) -> Result<Value> {
+        if self.is_docked() {
+            return Err(refused("The ship is docked: undock first (undock)"));
+        }
+        let wait_s = self.geometry_s + GEOMETRY_S - self.ship.time_s;
+        if wait_s > 0.0 {
+            return Err(refused(&format!("One read every 2.0 s: wait {wait_s:.1} s")));
+        }
+        self.geometry_s = self.ship.time_s;
+        Ok(piece)
+    }
+
+    fn reply(&mut self, command: &str, args: &Value) -> Option<Result<Value>> {
+        let now_s = self.ship.time_s;
+        if let Some(outfit) = &mut self.outfit
+            && let Some(reply) = outfit.reply(command, args, &mut self.ship, &mut self.docked, &self.docks)
+        {
+            return Some(reply);
+        }
+        let port = |side: &str| args[side].as_array().map(|port| port[1].as_u64().unwrap());
+        Some(match command {
+            "get_dock_status" => Ok(self.status()),
+            "list_dock_ports" => self.within_reach(args).map(|dock| {
+                let dock = &self.docks[dock];
+                let side = |section: Value, count: u64| -> Vec<Value> {
+                    let ports = (0..count).map(|n| json!({"port": [section, n], "mark": "ready", "facing": "up"}));
+                    let offline = json!({"port": [section, 9], "mark": "offline", "facing": "down"});
+                    ports.chain([offline]).collect()
+                };
+                json!({"ball_id": dock.id, "lanes": [{
+                    "kind": dock.lane,
+                    "ship_ports": side(json!(7), dock.ready[0]),
+                    "target_ports": side(json!(dock.id), dock.ready[1])
+                }]})
+            }),
+            "dock" => self.within_reach(args).map(|dock| {
+                let pair = port("ship_port").zip(port("target_port")).map(|(a, b)| [a, b]);
+                self.asked.push((now_s, pair));
+                let away_m = norm(sub(self.docks[dock].place, self.ship.position));
+                self.way_in = Some((dock, now_s, away_m <= CLOSES_FROM_M && (self.docks[dock].closes)(pair)));
+                if self.docks[dock].lane != "connect" {
+                    self.ship.news.push((now_s + DOCKED_S, "dock_changed"));
+                }
+                json!({"ball_id": args["ball_id"], "issued": true, "pending": true})
+            }),
+            "cancel_docking" => {
+                let cancelled = self.way_in.is_some();
+                self.ended = self.status()["approach"].take();
+                self.way_in = None;
+                Ok(json!({"cancelled": cancelled}))
+            }
+            "undock" => self.docked.take().ok_or_else(|| refused("Not docked")).map(|_| {
+                self.undocked_s = now_s;
+                self.ship.news.push((now_s + FREE_S / 2.0, "dock_changed"));
+                json!({"issued": true, "pending": false})
+            }),
+            "take_from_dock" | "list_dock_hold" => match self.docked {
+                Some((dock, since)) if now_s >= since + HOLD_S || command == "list_dock_hold" => {
+                    let hold = &mut self.docks[dock].hold;
+                    if command == "take_from_dock" {
+                        self.taken.append(hold);
+                        return Some(Ok(json!({"issued": true, "pending": false})));
+                    }
+                    let items = hold.iter().map(|kind| json!({"item_id": 1, "quantity": 1, "type_name": kind}));
+                    Ok(json!({"items": items.collect::<Vec<_>>()}))
+                }
+                _ => Err(refused("no_hold")),
+            },
+            "list_collision_objects" => {
+                let object = |id: &str, kind: &str, boxes: u64, pieces: u64| {
+                    json!({"ball_id": id, "type_name": kind, "boxes": boxes, "pieces": pieces, "gap": 0.0})
+                };
+                let mut objects = vec![
+                    object("rocks", "Dungeon Decor", 0, 2_128), object("box", "Locker", 1, 0),
+                ];
+                objects.extend(self.inside.then(|| object("hull", self.hull_type, 15, 7_000)));
+                self.geometry(json!({"count": objects.len(), "objects": objects}))
+            }
+            "get_collision_shapes" => {
+                assert_eq!((&args["ball_id"], &args["max_triangles"]), (&json!("hull"), &json!(100)));
+                let place = |at: &Vec3| sub(*at, self.ship.position).map(f64::round);
+                let axes = [[4, 0, 0], [0, 4, 0], [0, 0, 4]];
+                let hull = self.outfit.iter().flat_map(|outfit| &outfit.hull);
+                let boxes: Vec<Value> =
+                    hull.map(|at| json!([place(at), axes[0], axes[1], axes[2]])).collect();
+                let hull = json!({"ball_id": "hull", "type_name": self.hull_type, "boxes": boxes});
+                self.geometry(json!({"objects": [hull], "truncated": true}))
+            }
+            "look_around" => {
+                // Only a thin look shows a wall close by, and only a wide one what the hull would graze.
+                let thin = args["width"] == 0.0;
+                let look = |name: &str, direction: Vec3, distance: Option<f64>| {
+                    json!({"name": name, "direction": direction, "distance": distance})
+                };
+                Ok(json!({"looks": [
+                    look("ahead", [1.0, 0.0, 0.0], thin.then_some(5.0)),
+                    look("up", [0.0, 1.0, 0.0], Some(if thin { 900.0 } else { 300.0 })),
+                    look("left", [0.0, 0.0, 1.0], Some(600.0))
+                ]}))
+            }
+            _ => return None,
+        })
+    }
+}
+
+impl GhostClient for CrecheGame {
+    type Beside = GameLink;
+
+    async fn beside(&self) -> Result<GameLink> {
+        self.ship.beside().await
+    }
+
+    async fn call(&mut self, command: &str, mut arguments: Value) -> Result<Value> {
+        self.settle();
+        if command == "fly_to" {
+            assert!(self.way_in.is_none(), "flew off in docking mode");
+            if self.is_docked() {
+                return Err(refused("The ship is docked: undock first (undock)"));
+            }
+            if self.short_flights > 0 {
+                self.short_flights -= 1;
+                arguments["distance"] = json!(300);
+            }
+            let to_a_port = arguments["distance"] == 1 && self.docks.iter().any(|dock| arguments["ball_id"] == dock.id);
+            if self.stops_in_reach && to_a_port {
+                arguments["distance"] = json!(DOCK_REACH_M);
+            }
+        }
+        let flown = if command == "loot" && self.outfit.is_some() {
+            self.ship.pass(CARGO_S).await;
+            Ok(Value::Null)
+        } else {
+            self.ship.call(command, arguments.clone()).await
+        };
+        self.settle();
+        if let Some((_, since)) = self.docked
+            && command == "list_dock_hold"
+        {
+            self.ship.pass((since + HOLD_S - self.ship.time_s).max(0.0)).await;
+        }
+        let Some(reply) = self.reply(command, &arguments) else {
+            let mut flown = flown?;
+            self.complete(command, &mut flown);
+            if command == "get_flight_input"
+                && (self.is_docked() || self.ship.time_s < self.undocked_s + FREE_S)
+            {
+                flown["suppressed"] = json!(true);
+            }
+            return Ok(flown);
+        };
+        flown.and(reply)
+    }
+
+    async fn call_batch(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
+        let mut replies = self.ship.call_batch(calls).await?;
+        self.settle();
+        for (reply, (command, arguments)) in replies.iter_mut().zip(calls) {
+            if let Some(own) = self.reply(command, arguments) {
+                *reply = own;
+            } else if let Ok(reading) = reply {
+                self.complete(command, reading);
+            }
+        }
+        Ok(replies)
+    }
+
+    fn kept(&mut self) -> Option<KeptGuard<'_>> {
+        self.ship.kept()
+    }
+
+    fn since_landing(&self) -> Option<Duration> {
+        self.ship.since_landing()
+    }
+
+    fn recent_events(&self, _name: &str, _within: Duration) -> Option<Vec<Value>> {
+        None
+    }
+
+    fn set_harmless(&self, ships: HashSet<String>) {
+        self.ship.set_harmless(ships);
+    }
+
+    fn is_in_front(&self) -> Option<bool> {
+        None
+    }
+
+    fn holds_lease(&self) -> bool {
+        self.ship.holds_lease()
+    }
+
+    async fn try_claim(&mut self, controller_id: &str, ttl_seconds: u32) -> Result<Value> {
+        self.ship.try_claim(controller_id, ttl_seconds).await
+    }
+
+    async fn release(&mut self) -> Result<()> {
+        self.ship.release().await
+    }
+
+    async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {
+        self.ship.wait_event(names, timeout).await
+    }
+}

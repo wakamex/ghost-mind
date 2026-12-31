@@ -1637,6 +1637,7 @@ enum DaemonCommand {
 }
 
 fn main() {
+    gmind_mission::daemon::force_wall_clock();
     // Run on a dedicated 8 MiB stack so debug builds of clap's multi-subcommand parser and
     // async mission runner never overflow Windows' 1 MiB default main-thread stack.
     let result = std::thread::Builder::new()

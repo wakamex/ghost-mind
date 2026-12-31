@@ -1,13 +1,13 @@
 //! Flies missions, and has the options that all steps are run with. The loop they fly in is in `session`, and what a step
 //! does is in `exec`.
 
+
+pub use gmind_spec::run_options::*;
+
 use crate::arbiter::{ActiveGoal, Outcome, StackWatch, mission_to_active_goal};
-use crate::daemon::{EventSignals, LeaseHeartbeat};
 use crate::dry_run::preview;
-use crate::exec::beam::Faces;
 use crate::exec::can::{execute_can_put, execute_can_take};
 use crate::exec::cast::execute_cast;
-use crate::exec::combat::FightTrack;
 use crate::exec::craft::is_no_active_job_error;
 use crate::exec::dock::{FuelWanted, docked, execute_refuel, is_full_hold_error, see_emptied, undock};
 use crate::exec::fit::{
@@ -16,27 +16,20 @@ use crate::exec::fit::{
     execute_rename_ship, execute_set_module_online, execute_uninstall, execute_unlink_modules,
 };
 use crate::exec::flight::{Destination, fly_into_drill_reach, fly_object_guarded_checked};
-use crate::exec::gun_power::GunPower;
-use crate::exec::harvest::RocksSeen;
 use crate::exec::home::execute_go_home;
 use crate::exec::jump::execute_jump;
 use crate::exec::laid_cast::execute_laid_cast;
-use crate::exec::nav::{WaypointDetourHook, check_place, fly_into_shade};
+use crate::exec::nav::{check_place, fly_into_shade};
 use crate::exec::pickup::{come_into_reach, lootable_within, matching_loot_targets, reel_in, wants_cargo_container};
 use crate::exec::route::{fly_route, place_of};
 use crate::exec::shade::seek_shade;
 use crate::exec::shell::{execute_create_crown, execute_crown_shell, use_item};
 use crate::exec::shield::execute_shield;
-use crate::exec::wreck_clock::WreckClock;
-use crate::exec::gate::StackManifestCache;
-use crate::exec::{ExecContext, Progress};
-use crate::guard::{EscapeMemory, NoShade};
+use crate::exec::ExecContext;
 use crate::lint::is_forbidden_raw_command;
 #[cfg(test)]
-use crate::mission::Mission;
 #[cfg(test)]
 use crate::overlay::AvoidZone;
-use crate::overlay::{LocalOverlay, avoided};
 use crate::plan::check_all_requirements;
 use crate::resolve::{
     DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, count_cargo_qty,
@@ -48,318 +41,22 @@ use crate::safety::{
 use crate::session::fly;
 use crate::stack::{HotReloadEvent, MergedStep, StackedMission, StackedMissionSummary, merge_mission_stack, vet};
 use crate::step::{MissionStep, ModuleTarget, Step, refuse_repeating};
-use crate::telemetry::LogSink;
 use anyhow::{Result, bail};
-use ghost_world::safety_filter::{WorldState, is_weak_raider};
+use ghost_world::safety_filter::is_weak_raider;
 use gmind_client::GhostClient;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::slice;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Default gap (m) when flying to a coordinate or shade point.
-pub(crate) const POINT_GAP_M: f64 = 50.0;
-/// Default gap (m) when flying to a target object.
-pub(crate) const OBJECT_GAP_M: f64 = 200.0;
 
-/// Options controlling mission execution.
-#[derive(Debug, Clone)]
-pub struct RunOptions {
-    /// When true, resolves targets and runs preflight checks without claiming a lease or moving.
-    pub dry_run: bool,
-    /// When true, allows `{"do": "call", ...}` steps to run.
-    pub allow_raw_call: bool,
-    /// When true (default), the loop gets the ship away from whoever attacks it and from the heat, by the best plan of
-    /// `ghost_world::safety_filter`. When false, it only stops the ship, and the mission is over.
-    pub auto_escape: bool,
-    /// When true (default), a mission goes on after an escape from heat, Strain or players who did nothing. After an
-    /// attack one that flies is over in any case.
-    pub auto_resume: bool,
-    /// The pilot's own settings: places to keep away from, the fuel policy, the ways through the creches, and what is
-    /// known of other pilots.
-    pub overlay: Arc<LocalOverlay>,
-    /// Safety thresholds checked before and during execution, as `overlay` has [tightened](LocalOverlay::tighten_limits)
-    /// them.
-    pub limits: SafetyLimits,
-    /// Connected game client process ID (from registry), used in `client_stuck` alerts so external
-    /// recovery targets only this profile's client when multiple accounts run.
-    pub client_pid: Option<u64>,
-    /// Connected character name (from registry), persisted in `daemon.status.json` so auto-update
-    /// swaps and restarts bind back to the same client when multiple game instances run.
-    pub character_name: Option<String>,
-    /// Last jettison can `ball_id` put out by `Step::CanPut` in this mission, used by `Step::CanTake`
-    /// when `ball_id` is omitted.
-    pub last_can_ball_id: Arc<std::sync::Mutex<Option<String>>>,
-    /// Recent jettison timestamps shared across steps and missions in this session to pace `can_put`
-    /// and jettison helpers under the game's 5-in-5-minutes rate limit.
-    pub jettison_times: Arc<std::sync::Mutex<std::collections::VecDeque<tokio::time::Instant>>>,
-    /// Latest observed sunlit `(solar_system_id, position, external_k)` in this session so shaded
-    /// pre-departure thermal checks know the local sunlight temperature even before atlas frostline
-    /// calibration (scoped within 1,000 km of the observed position).
-    pub last_sunlit_k: Arc<std::sync::Mutex<Option<(u64, ghost_world::shapes::Vec3, f64)>>>,
-    /// Poll interval while waiting for guided flight or wait steps.
-    pub poll_interval: Duration,
-    /// Maximum poll iterations for one guided flight leg before timing out.
-    pub max_flight_polls: usize,
-    /// Optional `watch.ndjson` telemetry sink for recording `psf_snapshot` certifier decisions.
-    pub log: Option<LogSink>,
-    /// Takes a line for a person who watches, about what happens now.
-    pub tell: Option<fn(&str)>,
-    /// Optional local persistent spatial atlas (remembered verified shades, stars, kill/hazard zones).
-    pub atlas: Option<ghost_world::Atlas>,
-    /// Where to look for a file with the wreck fields that [others know
-    /// of](crate::exec::wreck_fields::wreck_table_beside).
-    pub wreck_table: Option<PathBuf>,
-    /// When the wrecks of the system are exchanged, as far as the daemon has seen it.
-    pub wreck_clock: Option<WreckClock>,
-    /// Optional daemon control file checked between steps and inside poll loops so `--stop` halts
-    /// active missions and crafts immediately.
-    pub control_file: Option<PathBuf>,
-    /// Optional Pipe 1 `EventSignals` feed for immediate combat-event preemption and wakeup.
-    pub signals: Option<Arc<EventSignals>>,
-    /// Messages with the peers on the roster of gmind comms, for a step that agrees on something with another ship.
-    pub messenger: Option<Arc<dyn crate::spar::Messenger>>,
-    /// What the task that keeps the writer lease tells of it: that it was claimed anew, or is lost.
-    pub heartbeat: Arc<LeaseHeartbeat>,
-    /// Optional external timed collision/octree detour hook (`--detour-hook CMD`).
-    pub detour_hook: Option<WaypointDetourHook>,
-    /// Optional `stack.toml` manifest path monitored while a mission step is running so removing
-    /// `active_goal_id` from the manifest interrupts the running step immediately.
-    pub stack_file: Option<PathBuf>,
-    /// Mtime-cached view of `stack_file` active mission IDs to avoid per-poll TOML parsing.
-    pub stack_cache: Arc<StackManifestCache>,
-    /// Mission ID in `stack_file` currently executing this delegated step. Leave unset for goals
-    /// that are never listed there, such as the daemon's own `bingo-home` return.
-    pub active_goal_id: Option<String>,
-    /// True when `active_goal_id` is an `order_id`-backed script order (not listed in `stack.toml`,
-    /// so `stop_asked` skips the `stack.toml` removal check while `MachineWork::beside` still runs).
-    pub is_script_order: bool,
-    /// True when the active mission/order explicitly carries `override_escape: true` (rescue order
-    /// taking over from `EscapeMode`, bypassing 450 K pre-flight refusals while keeping anti-star
-    /// hard stops and Thermal Salve protection active).
-    pub override_escape: bool,
-    /// Shared `loss_forecast` tracker between the daemon loop (`Session::watch_loss_forecast`) and
-    /// blocking step executors (`ExecContext::read`) so step-level alerts and clearing records stay
-    /// in sync without duplicates or orphaned active records.
-    pub loss_forecast: Arc<std::sync::Mutex<crate::session::LossForecastTracker>>,
-    /// Runtime least-privilege scope ceiling from the active mission's `allow.scopes` block.
-    /// Empty for internal daemon duties or unrestricted CLI `--step` commands.
-    pub allowed_scopes: Vec<String>,
-    /// Optional fight-back policy override scoped to the currently active mission (`None` = use
-    /// `overlay.when_attacked`). Never persisted; reverts automatically when the mission ends.
-    pub when_attacked_override: Option<crate::duel::WhenAttacked>,
-    /// Lets casts commit below the bingo-fuel floor because they are part of the trip home.
-    pub exempt_from_bingo: bool,
-    /// Lets casts go although they take somebody along, because the ship is in danger where it is.
-    pub is_fleeing: bool,
-    /// Keeps the ship from breaking its cast off for a Leap, because it casts for want of the charge for one.
-    pub casts_anyway: bool,
-    /// Lets a cast home go straight there although a stranger could follow it, because the ship cannot go by an [empty
-    /// place](crate::exec::unseen) first.
-    pub goes_straight: bool,
-    /// The ships that the cast of this step has to take along, by their names or those of their pilots.
-    pub along: Vec<String>,
-    /// Where the beam last hit each rock. Runs with clones of the same options share it.
-    pub faces: Arc<Faces>,
-    /// Where the ship last saw each rock from, shared in the same way.
-    pub rocks_seen: Arc<RocksSeen>,
-    /// Where the ship was to find shade and stood in the sun, shared in the same way.
-    pub no_shade: Arc<NoShade>,
-    /// Per-session escape anti-repeat ring buffer and entropy counter.
-    pub escape_memory: Arc<EscapeMemory>,
-    /// The wrecks that a round leaves out, because one before it has been to them.
-    pub known_wrecks: Vec<String>,
-    /// How far the targets of the `kite_drill` that comes after the step under way may be. A travel to a ship that the
-    /// game lists is over once that ship is within this reach and no Leap drives ours.
-    pub drill_reach_m: Option<f64>,
-    /// Preferred standoff distance (m) of the `kite_drill` that comes after the step under way.
-    pub drill_standoff_m: Option<f64>,
-    /// Whether an armed `kite_drill` follows later in the same mission (attack transit mode).
-    pub has_following_drill: bool,
-    /// Explicit player `pilot_id` targeted by a later `kite_drill` in the same mission.
-    pub next_drill_pilot: Option<u64>,
-    /// How far the step under way has come, shared by its tries.
-    pub progress: Arc<Progress>,
-    /// Where fight-back has seen the ship it shoots at, shared in the same way.
-    pub fight_track: Arc<FightTrack>,
-    /// When the ship switched its gun on for a fight that may come, shared in the same way.
-    pub gun_power: Arc<GunPower>,
-    /// Cargo fuel mass (kg) reserved for upcoming `can_put` delivery steps in the active mission.
-    /// When positive, casts skip opportunistic post-landing tank top-ups and cap pre-cast safety
-    /// refuels at the cast floor so delivery fuel is not drained into already-adequate fuel bays.
-    pub reserved_cargo_fuel_kg: f64,
-    /// Which running game client this is, by the id in its registry entry. One that starts again gets another.
-    pub instance_id: Option<String>,
-}
 
-impl Default for RunOptions {
-    fn default() -> Self {
-        Self {
-            dry_run: false,
-            allow_raw_call: false,
-            auto_escape: true,
-            auto_resume: true,
-            overlay: Arc::default(),
-            limits: SafetyLimits::default(),
-            client_pid: None,
-            character_name: None,
-            last_can_ball_id: Arc::new(std::sync::Mutex::new(None)),
-            jettison_times: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
-            last_sunlit_k: Arc::new(std::sync::Mutex::new(None)),
-            poll_interval: Duration::from_secs(2),
-            max_flight_polls: 180,
-            log: None,
-            tell: None,
-            atlas: None,
-            wreck_table: None,
-            wreck_clock: None,
-            control_file: None,
-            signals: None,
-            messenger: None,
-            heartbeat: Arc::default(),
-            detour_hook: None,
-            stack_file: None,
-            stack_cache: Arc::default(),
-            active_goal_id: None,
-            is_script_order: false,
-            override_escape: false,
-            loss_forecast: Arc::default(),
-            allowed_scopes: Vec::new(),
-            when_attacked_override: None,
-            exempt_from_bingo: false,
-            is_fleeing: false,
-            casts_anyway: false,
-            goes_straight: false,
-            along: Vec::new(),
-            faces: Arc::default(),
-            rocks_seen: Arc::default(),
-            no_shade: Arc::default(),
-            escape_memory: Arc::default(),
-            known_wrecks: Vec::new(),
-            drill_reach_m: None,
-            drill_standoff_m: None,
-            has_following_drill: false,
-            next_drill_pilot: None,
-            progress: Arc::default(),
-            fight_track: Arc::default(),
-            gun_power: Arc::default(),
-            reserved_cargo_fuel_kg: 0.0,
-            instance_id: None,
-        }
-    }
-}
 
-impl RunOptions {
-    /// The options of a run that goes by the pilot's settings.
-    pub fn by(overlay: LocalOverlay) -> Self {
-        let limits = overlay.tighten_limits(SafetyLimits::default());
-        Self { limits, overlay: Arc::new(overlay), ..Self::default() }
-    }
 
-    #[cfg(test)]
-    pub(crate) fn out_of(avoid_zones: Vec<AvoidZone>) -> Self {
-        Self::by(LocalOverlay { avoid_zones, ..LocalOverlay::default() })
-    }
 
-    /// Effective `when_attacked` rule: active mission override when present, else `overlay.when_attacked`.
-    pub fn when_attacked(&self) -> crate::duel::WhenAttacked {
-        self.when_attacked_override.unwrap_or(self.overlay.when_attacked)
-    }
 
-    /// Records the latest observed sunlit external temperature at `position` in `solar_system_id`.
-    pub fn note_sunlit_temp(
-        &self,
-        solar_system_id: u64,
-        position: Option<ghost_world::shapes::Vec3>,
-        external_k: f64,
-    ) {
-        let Some(pos) = position else {
-            return;
-        };
-        if solar_system_id == 0 || !external_k.is_finite() || external_k <= 0.0 {
-            return;
-        }
-        if let Ok(mut guard) = self.last_sunlit_k.lock() {
-            *guard = Some((solar_system_id, pos, external_k));
-        }
-    }
-
-    /// Returns the latest observed sunlit external temperature for `solar_system_id` when `here` is
-    /// within local range (`<= 1,000 km`) of where it was measured so a stale inner-system reading
-    /// never overrides a distant outer-belt location in the same solar system.
-    pub fn known_sunlit_k(
-        &self,
-        solar_system_id: u64,
-        here: ghost_world::shapes::Vec3,
-    ) -> Option<f64> {
-        const LOCAL_SUNLIT_RANGE_M: f64 = 1_000_000.0;
-        self.last_sunlit_k.lock().ok().and_then(|g| {
-            (*g).filter(|(sys, pos, _)| {
-                *sys == solar_system_id
-                    && ghost_world::shapes::norm(ghost_world::shapes::sub(here, *pos))
-                        <= LOCAL_SUNLIT_RANGE_M
-            })
-            .map(|(_, _, k)| k)
-        })
-    }
-
-    /// Writes a decision into the log, if there is one.
-    pub(crate) fn log_decision(&self, what: &str, payload: Value) {
-        if let Some(sink) = &self.log {
-            sink.write("decision", what, payload);
-        }
-    }
-
-    /// Says to a person who watches what happens now.
-    pub(crate) fn say(&self, line: &str) {
-        if let Some(tell) = self.tell {
-            tell(line);
-        }
-    }
-
-    /// Adds the shade that the atlas knows of in this system, and leaves out where the ship found none.
-    pub(crate) fn add_known_shade(&self, solar_system_id: u64, ws: &mut WorldState) {
-        if let Some(ref atlas) = self.atlas {
-            atlas.populate_world_state(solar_system_id, ws);
-        }
-        self.no_shade.leave_out(solar_system_id, ws);
-    }
-
-    /// Refuses a destination inside one of the overlay's avoid zones. The way home stays open, and escapes do not ask.
-    pub(crate) fn check_destination(&self, solar_system_id: u64, point: [f64; 3]) -> Result<()> {
-        match avoided(&self.overlay.avoid_zones, solar_system_id, point) {
-            Some(why) if !self.exempt_from_bingo => bail!(why),
-            _ => Ok(()),
-        }
-    }
-}
-
-/// What a step of a flight has come to, or would do in a dry run.
-#[derive(Debug, Clone, Serialize)]
-pub struct StepOutcome {
-    /// The mission that the step belongs to.
-    pub mission: String,
-    pub index: usize,
-    pub step: String,
-    pub status: String,
-    pub detail: Value,
-}
-
-/// A mission that was given up, at which step and why.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct FailedMission {
-    pub mission: String,
-    pub error: String,
-}
-
-impl fmt::Display for FailedMission {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}: {}", self.mission, self.error)
-    }
-}
 
 /// What has come of a flight.
 #[derive(Debug, Clone, Serialize)]
@@ -397,13 +94,13 @@ pub async fn run_missions(
 }
 
 /// Flies the steps of one mission as [`run_missions`] does, and fails when it is given up.
-#[cfg(test)]
-pub(crate) async fn run_mission(
+#[doc(hidden)]
+pub async fn run_mission(
     client: &mut impl GhostClient,
     steps: &[MissionStep],
     options: &RunOptions,
 ) -> Result<RunReport> {
-    let mission = Mission::declaring(steps.to_vec());
+    let mission = crate::mission::Mission::declaring(steps.to_vec());
     let mission = StackedMission { assignment_id: None, id: "run".into(), priority: 1, source: None, mission };
     let report = run_missions(client, &[mission], None, options).await?;
     match report.failed.first() {
@@ -505,8 +202,8 @@ fn goal_of(mission: &StackedMissionSummary, steps: &[MergedStep]) -> Option<Acti
 
 /// Runs `steps` once and in turn, without the loop of [`run_mission`]. For tests that script the answers of the game or
 /// count what one attempt does.
-#[cfg(test)]
-pub(crate) async fn run_steps(
+#[doc(hidden)]
+pub async fn run_steps(
     client: &mut impl GhostClient,
     steps: &[MissionStep],
     options: &RunOptions,
@@ -532,15 +229,10 @@ pub(crate) async fn run_steps(
     Ok(RunReport { dry_run: false, preflight, missions, steps: done, failed, escapes: 0, hot_reloads })
 }
 
-/// Makes the future of a step on the heap. Made in `execute_step` itself, those of all kinds of steps would take their
-/// room on the stack while any step runs.
-pub(crate) fn on_heap<F: Future>(step: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
-    Box::pin(step())
-}
 
 /// Does a step once through the single-authority `GuardedClient` boundary, and returns what it
 /// has found.
-pub(crate) async fn execute_step(
+pub async fn execute_step(
     client: &mut impl GhostClient,
     step: &Step,
     baseline_hull_damage: f64,

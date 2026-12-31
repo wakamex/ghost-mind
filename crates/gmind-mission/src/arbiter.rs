@@ -7,6 +7,9 @@
 //! - [`ArbiterState`] keeps in `daemon_state.json` only what cannot be seen in the game: the goals, the missions that are
 //!   done, batch counts, and the jobs in the machines.
 
+
+pub use gmind_spec::industry_types::*;
+
 use crate::daemon::{DaemonStatus, now_ms};
 use crate::duel::{DuelAction, DuelAssessment, DuelPolicy, InFightLensTracker, WhenAttacked, evaluate_duel_gate};
 use crate::exec::combat::{FightMoves, SHOT_MIN_CAP_MJ, shoot_back};
@@ -86,56 +89,8 @@ impl GoalFailure {
     }
 }
 
-/// Exclusive ship-local resource slot arbitrated on each tick.
-/// At most one command may claim each slot per tick.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "slot", rename_all = "snake_case")]
-pub enum ResourceSlot {
-    /// Guided movement, Leap engagement, stopping, docking, undocking.
-    HullMotion,
-    /// Mining beams and cutting lasers.
-    MinerOrWeapon,
-    /// Cast drive plotting, committing, and aborting.
-    CastSlot,
-    /// One onboard printer or refinery, keyed by module ID.
-    Printer { key: String },
-    /// Cargo loot, take, deposit, or transfer operations.
-    CargoTransfer,
-    /// Ship power, thermal/psyche consumables, hull rename.
-    ShipSystem,
-    /// The unit that repairs the hull. An order to it is answered at once, so not even an escape keeps it back.
-    RepairUnit,
-}
 
-impl ResourceSlot {
-    /// Whether an order in this slot can take the ship somewhere. The steps that loot fly to what they take.
-    pub(crate) fn moves_ship(&self) -> bool {
-        matches!(self, Self::HullMotion | Self::CastSlot | Self::CargoTransfer)
-    }
-}
 
-/// How `CollectCraft` handles a finished industry job on the machine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CollectMode {
-    /// Internal background jobs (refine, slug/fuel print): normal `collect_output`; surface
-    /// `CreationError_ConstructionDeliverOnly`.
-    #[default]
-    Standard,
-    /// Bare `craft` or `finish_orders`: normal `collect_output`, and automatically run
-    /// `deliver_section` onto a free port on `CreationError_ConstructionDeliverOnly`.
-    DeliverSection,
-    /// Followed by an explicit `deliver_section` or `jettison_section` step: on
-    /// `CreationError_ConstructionDeliverOnly`, leave the finished Section in the builder and advance.
-    HandoffSection,
-    /// Followed by `install { from_module }` targeting the same machine: skip `collect_output`
-    /// completely so direct installation runs from the builder without requiring cargo room.
-    LeaveInMachine,
-    /// `finish_orders { jettison_uncollectable: true }`: normal collect (with section auto-deliver),
-    /// and if `collect_output` fails because the output exceeds every cargo container's capacity,
-    /// call `jettison_industry_items` to unblock the printer.
-    JettisonUncollectable,
-}
 
 /// Non-blocking single-tick command proposed by P0 safety or a prioritized goal.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -247,45 +202,8 @@ pub enum GoalTick {
     Failed(String),
 }
 
-/// Observed state of one onboard industry printer/refinery.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum IndustryJobState {
-    Idle,
-    Running,
-    Ready,
-}
 
-/// Live observed slot for one fitted printer/refinery.
-#[derive(Debug, Clone, PartialEq)]
-pub struct IndustrySlot {
-    pub module_id: Value,
-    pub type_name: String,
-    pub state: IndustryJobState,
-    /// Recipe of the job in the slot, if it holds one.
-    pub recipe_id: Option<u64>,
-    /// Whether it is a processor, which makes materials of ore and salvage, and online.
-    pub is_refiner: bool,
-    /// Whether the module is online (`false` only when the game explicitly reports `"online": false`).
-    pub online: bool,
-}
 
-impl IndustrySlot {
-    /// What an order to this machine takes up, by whichever name it calls the machine.
-    pub(crate) fn resource(&self) -> ResourceSlot {
-        ResourceSlot::Printer { key: self.module_id.to_string() }
-    }
-
-    /// Stable canonical machine key (`id:<module_id>`) targeting this exact fitted machine.
-    pub(crate) fn slot_key(&self) -> String {
-        let id = self
-            .module_id
-            .as_u64()
-            .map(|n| n.to_string())
-            .or_else(|| self.module_id.as_str().map(str::to_owned))
-            .unwrap_or_else(|| self.module_id.to_string());
-        format!("id:{id}")
-    }
-}
 
 /// Immutable canonical world snapshot built once at the start of every arbiter tick.
 #[derive(Debug, Clone)]
@@ -391,59 +309,6 @@ pub fn assess_live_duel(
     Some(duel)
 }
 
-/// The slot of a printer or refinery by its key, as [`ArbiterWorld::find_printer`] takes it.
-///
-/// For type-based keys (`"type:assembler"` or `"assembler"`), prefers exact case-insensitive
-/// `type_name` matches before substring fallback (so `"Assembler"` never collides with
-/// `"Emergency Assembler"`), and ranks matching slots `Idle` -> `Ready` -> `Running` with a
-/// deterministic `module_id` tie-breaker so repeated `leave: true` crafts fan out cleanly across
-/// multi-machine hulls.
-pub(crate) fn find_slot<'a>(slots: &'a HashMap<String, IndustrySlot>, machine_key: &str) -> Option<&'a IndustrySlot> {
-    let lower = machine_key.to_ascii_lowercase();
-    if !lower.starts_with("type:")
-        && let Some(slot) = slots.get(machine_key)
-    {
-        return Some(slot);
-    }
-    if let Some(wanted_id) = lower.strip_prefix("id:") {
-        return slots.values().find(|s| {
-            s.module_id
-                .as_u64()
-                .map(|n| n.to_string())
-                .or_else(|| s.module_id.as_str().map(str::to_owned))
-                .is_some_and(|id| id == wanted_id)
-        });
-    }
-    let wanted = lower.strip_prefix("type:").unwrap_or(&lower);
-    let pick_best = |mut matches: Vec<&'a IndustrySlot>| -> Option<&'a IndustrySlot> {
-        if matches.is_empty() {
-            return None;
-        }
-        matches.sort_by(|a, b| {
-            let rank = |s: &IndustrySlot| match s.state {
-                IndustryJobState::Idle => 0u8,
-                IndustryJobState::Ready => 1u8,
-                IndustryJobState::Running => 2u8,
-            };
-            rank(a)
-                .cmp(&rank(b))
-                .then_with(|| a.slot_key().cmp(&b.slot_key()))
-        });
-        matches.into_iter().next()
-    };
-    let exact: Vec<&'a IndustrySlot> = slots
-        .values()
-        .filter(|s| s.type_name.eq_ignore_ascii_case(wanted))
-        .collect();
-    if !exact.is_empty() {
-        return pick_best(exact);
-    }
-    let sub: Vec<&'a IndustrySlot> = slots
-        .values()
-        .filter(|s| s.type_name.to_ascii_lowercase().contains(wanted))
-        .collect();
-    pick_best(sub)
-}
 
 impl ArbiterWorld {
     /// Whether the ship has power and cannot move, as while its Displacement Shield is up. It can still cast when only
@@ -2975,13 +2840,6 @@ pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str) -> Option<ActiveGoal>
     })
 }
 
-pub(crate) fn module_target_machine_key(target: &ModuleTarget) -> String {
-    match target {
-        ModuleTarget::ByName(name) => format!("type:{}", name.to_ascii_lowercase()),
-        ModuleTarget::ByType(by) => format!("type:{}", by.type_name.to_ascii_lowercase()),
-        ModuleTarget::ById(id) => format!("id:{id}"),
-    }
-}
 
 /// The loop itself waits and works the machines, and `runner::execute_step` does everything else.
 fn lift(step: &Step) -> GoalKind {
@@ -4398,38 +4256,6 @@ pub(crate) fn mark_mission_completed(goals: &mut [ActiveGoal], goal_id: &str) {
     }
 }
 
-pub(crate) fn parse_industry_slots(ind: &Value) -> HashMap<String, IndustrySlot> {
-    let mut map = HashMap::new();
-    for m in ind["modules"].as_array().into_iter().flatten() {
-        let Some(mid) = m.get("module_id").filter(|v| !v.is_null()).cloned() else {
-            continue;
-        };
-        let type_name = m["name"].as_str().unwrap_or("Printer").to_owned();
-        let state = match m["job"]["state"].as_str().unwrap_or("idle") {
-            "ready" | "complete" | "done" => IndustryJobState::Ready,
-            "running" | "active" | "in_progress" => IndustryJobState::Running,
-            _ => IndustryJobState::Idle,
-        };
-        let slot = IndustrySlot {
-            module_id: mid.clone(),
-            type_name: type_name.clone(),
-            state,
-            recipe_id: m["job"]["recipe_id"].as_u64(),
-            is_refiner: m["kind"] == "processor" && m["online"] == true,
-            online: m["online"] != false,
-        };
-        let type_key = format!("type:{}", type_name.to_ascii_lowercase());
-        map.insert(type_key, slot.clone());
-        if let Some(id_str) = mid
-            .as_u64()
-            .map(|n| n.to_string())
-            .or_else(|| mid.as_str().map(str::to_owned))
-        {
-            map.insert(format!("id:{id_str}"), slot);
-        }
-    }
-    map
-}
 
 #[cfg(test)]
 pub(crate) mod tests {

@@ -20,7 +20,7 @@ pub(crate) const REFINING: &str = "P1:refine";
 /// rarely.
 pub(crate) const REFUSED_FOR: RangeInclusive<Duration> = LOOK_AGAIN..=Duration::MAX;
 /// The goods to refine, by which recipe, and how many pieces a run takes.
-pub(crate) const SALVAGE: [(&str, u64, f64); 2] = [("Debris", 158, 10.0), ("Cargo Debris", 157, 5.0)];
+pub(crate) use gmind_spec::industry_types::SALVAGE;
 /// How many runs of these the game takes in one job.
 const MOST_RUNS: f64 = 10.0;
 

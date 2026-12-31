@@ -1,0 +1,25 @@
+[package]
+name = "gmind-script"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Sandboxed Python mission script runner and mission pack importer for Ghost Mind"
+
+[dependencies]
+anyhow.workspace = true
+ghost-world = { path = "../ghost-world" }
+gmind-client = { path = "../gmind-client" }
+gmind-spec = { path = "../gmind-spec" }
+monty.workspace = true
+monty-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["process"] }
+toml.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+gmind-spec = { path = "../gmind-spec", features = ["test-clock"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

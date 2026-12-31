@@ -4,6 +4,10 @@
 //! [`build_plan`] checks the missions and the ship, finds the target of every step, and freezes the result under a SHA-256
 //! hash. [`apply_plan`] flies it, when nobody has changed the plan or the overlay and the ship is where it was.
 
+
+pub use gmind_nav::exec::{UNMET, what_is_lacking};
+use gmind_spec::safety::count_salves_from_value;
+
 use crate::arbiter::StackWatch;
 use crate::exec::jump::{Gate, casts_to_gate};
 use crate::exec::pace::{Patience, SOON};
@@ -320,19 +324,6 @@ async fn count_salves_in_cargo(client: &mut impl GhostClient) -> Result<u32> {
     Ok(u32::try_from(count_salves_from_value(&cargo)).unwrap_or(u32::MAX))
 }
 
-fn count_salves_from_value(cargo: &Value) -> u64 {
-    cargo["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|i| {
-            i["type_name"]
-                .as_str()
-                .is_some_and(|n| n.eq_ignore_ascii_case("Thermal Salve"))
-        })
-        .map(|i| i["quantity"].as_f64().unwrap_or(0.0).max(0.0) as u64)
-        .sum()
-}
 
 fn cargo_qty_and_unit_vol(cargo: &Value, item_name: &str) -> (f64, f64) {
     let mut qty = 0.0f64;
@@ -991,26 +982,7 @@ pub(crate) async fn check_cast_equipment_for_steps(
     verify_cast_needs(client, &needs, snap, None, None).await
 }
 
-/// How an error begins that tells of something the ship lacks.
-pub(crate) const UNMET: &str = "mission requirement not met";
 
-/// What the ship lacks of what a mission requires, by what the game tells of its modules, its hold and its fuel.
-pub(crate) fn what_is_lacking(requires: &Requirements, modules: &Value, cargo: &Value, fuel_kg: f64) -> Option<String> {
-    let is_fitted = |want: &String| {
-        let names = |module: &Value| ["type_name", "group_name", "name"].map(|key| module[key].clone());
-        let mut fitted = modules["modules"].as_array().into_iter().flatten().flat_map(names);
-        fitted.any(|name| name.as_str().is_some_and(|name| name.eq_ignore_ascii_case(want)))
-    };
-    let (min_fuel, min_salves) = (requires.min_fuel.unwrap_or(0.0), requires.min_salves.unwrap_or(0));
-    let salves = count_salves_from_value(cargo);
-    if let Some(module) = requires.modules.iter().find(|want| !is_fitted(want)) {
-        Some(format!("missing module \"{module}\""))
-    } else if fuel_kg < min_fuel {
-        Some(format!("fuel {fuel_kg:.1} is below required {min_fuel:.1}"))
-    } else {
-        (salves < min_salves).then(|| format!("{salves} Thermal Salve(s) in cargo, mission requires >= {min_salves}"))
-    }
-}
 
 /// The fuel in the tanks. A mission can begin right after a landing, when the game does not tell it for a moment.
 async fn read_tank_fuel_kg(client: &mut impl GhostClient) -> Result<f64> {

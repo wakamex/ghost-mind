@@ -8,26 +8,25 @@ description = "Typed Ghost Protocol mission parser, linter, target resolver, saf
 
 [dependencies]
 anyhow.workspace = true
-base64.workspace = true
-ed25519-dalek.workspace = true
-fips204.workspace = true
 getrandom.workspace = true
 ghost-world = { path = "../ghost-world" }
 gmind-client = { path = "../gmind-client" }
-monty.workspace = true
-monty-types.workspace = true
-schemars.workspace = true
+gmind-combat = { path = "../gmind-combat" }
+gmind-industry = { path = "../gmind-industry" }
+gmind-nav = { path = "../gmind-nav" }
+gmind-script = { path = "../gmind-script" }
+gmind-spec = { path = "../gmind-spec" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["process"] }
 toml.workspace = true
-zeroize.workspace = true
-zip.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 [dev-dependencies]
+gmind-spec = { path = "../gmind-spec", features = ["test-clock"] }
+gmind-testgame = { path = "../gmind-testgame" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

@@ -1,0 +1,3438 @@
+//! Ways through the inside of structures, planned by the detour hook and flown point by point.
+//!
+//! The game steers round what it sees from where the ship is, and wanders inside a structure. So the
+//! hook is told what stands around the ship and plans the whole way, and the ship keeps close to it.
+
+use crate::exec::ExecContext;
+use crate::exec::flight::{fly_point_guarded, steer_to_object, wait_for_flight_unsuppressed};
+use crate::exec::leap::coast_tau_s;
+use crate::exec::nav::{
+    DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M, ObstacleBall, Surroundings, WaypointDetourHook, fly_point,
+    order_flight,
+};
+use crate::exec::pace::{Patience, SOON, arrival_due, coast_due, up_to};
+use crate::resolve::{parse_vec3, place_told};
+use crate::safety::SafetySnapshot;
+use anyhow::{Context, Result, bail};
+use ghost_world::safety_filter::point_to_segment_distance;
+use ghost_world::shapes::{Hull, Vec3, add, dot, norm, normalize, scale, sub};
+use gmind_client::{GhostClient, MAX_BATCH_CALLS, rate_limit_wait};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Duration;
+use tokio::time::Instant;
+
+/// How often to plan a way before giving it up. A ship that missed a point has to plan again.
+const ROUTE_TRIES: usize = 3;
+/// Maximum in-flight replans triggered by drifting obstacles before giving up.
+const MAX_OBSTACLE_REPLANS: usize = 3;
+/// How often to plan the corners of a way that also leads over open space, where the ship plans again after each Leap.
+const CORNER_PLANS: usize = 8;
+/// Include floating obstacle balls within this surface distance of the ship at query time.
+const NEAR_SHIP_BALL_M: f64 = 1_000.0;
+/// Include floating obstacle balls within this surface distance of the planned segment.
+const NEAR_WAY_BALL_M: f64 = 500.0;
+/// Maximum floating balls resolved via `get_direction` per detour query.
+const MAX_FLOATING_BALLS: usize = 32;
+/// Maximum nearby collision objects given world positions in `attach_nearby_obstacle_positions`.
+const MAX_OBSTACLE_POS_ATTACH: usize = 48;
+/// Extra lateral clearance beyond `ship_radius_m + ball.radius_m` when checking for drifting balls.
+const DRIFT_CLEARANCE_MARGIN_M: f64 = 10.0;
+/// Minimum centre displacement before a previously planned ball counts as having drifted.
+const DRIFT_MOVE_TRIGGER_M: f64 = 5.0;
+/// Minimum cadence between `list_nearby` checks for newly drifted obstacles during a planned leg.
+const DRIFT_CHECK_INTERVAL: Duration = Duration::from_secs(3);
+/// Minimum floor between obstacle rechecks even when an `object_added` event or side ship is near.
+const DRIFT_MIN_RECHECK: Duration = Duration::from_millis(750);
+/// Turning at a point any earlier cuts the corner, and a planned way keeps only some metres off the walls.
+const TURN_M: f64 = 18.0;
+/// Earlier waypoint switch on gentle bends (<= 25 deg) so sublight flight stays smooth instead of
+/// crawling down to a stop at every straight-corridor waypoint.
+const TURN_GENTLE_M: f64 = 100.0;
+const GENTLE_TURN_COS: f64 = 0.90;
+/// Collinear pruning thresholds for intermediate waypoints on a straight corridor (< 10 deg, <= 25 m).
+const COLLINEAR_COS: f64 = 0.985;
+const COLLINEAR_OFFSET_M: f64 = 25.0;
+const END_M: f64 = 40.0;
+/// Farther than this from a point, a wall may stand in front of the next one.
+pub const MISSED_M: f64 = 75.0;
+const BACK_OFF_M: f64 = 250.0;
+const LOOK_M: f64 = 5_000.0;
+/// Clearance beyond an enclosing structure's bounding box when deriving a fallback exit point.
+pub const EXIT_CLEARANCE_M: f64 = 2_000.0;
+/// How long and how far cached static structure surroundings remain reusable across legs.
+const SURROUNDINGS_CACHE_AGE: Duration = Duration::from_secs(300);
+const SURROUNDINGS_CACHE_MOVE_M: f64 = 20_000.0;
+/// A hook takes seconds to plan through a large structure (hook self-limits at 25 s).
+pub const PLAN_TIME: Duration = Duration::from_secs(30);
+const AT_REST_MPS: f64 = 2.0;
+/// An object of more parts than this can have an inside.
+const LARGE_PARTS: u64 = 20;
+/// So can a wide one of fewer boxes, such as a shipyard, and a ship can stand in it.
+const HOLLOW_BOXES: u64 = 4;
+const HOLLOW_RADIUS_M: f64 = 100.0;
+const HOLLOW_GAP_M: f64 = 500.0;
+
+fn parts(object: &Value) -> u64 {
+    ["boxes", "pieces"].iter().filter_map(|part| object[part].as_u64()).sum()
+}
+
+/// Whether the hook has to know the shape of an object, because the ship may have to fly through it.
+fn has_inside(object: &Value) -> bool {
+    let is_near_hollow = object["boxes"].as_u64().is_some_and(|boxes| boxes >= HOLLOW_BOXES)
+        && object["radius"].as_f64().is_some_and(|radius_m| radius_m >= HOLLOW_RADIUS_M)
+        && object["gap"].as_f64().is_some_and(|gap_m| gap_m <= HOLLOW_GAP_M);
+    object["type_name"] != "Dungeon Decor" && (parts(object) > LARGE_PARTS || is_near_hollow)
+}
+
+/// Cached collision surroundings sampled at `sampled_at`, translated on demand as the ship moves.
+#[derive(Clone)]
+pub struct CachedSurroundings {
+    pub solar_system_id: u64,
+    pub sampled_at: Vec3,
+    pub sampled_time: Instant,
+    pub surroundings: Surroundings,
+    pub enclosing_only: bool,
+}
+
+/// Flies to a point near or inside a structure. Goes by the hook's plan when there is a hook and something
+/// large around, and leaves the way to the game otherwise. Fails when the hook finds no way.
+pub async fn fly_route(
+    client: &mut impl GhostClient,
+    point: Vec3,
+    gap_m: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    if let Ok(snap) = ctx.read(client).await {
+        let thermal = crate::exec::gate::resolve_system_star_thermal(
+            client,
+            snap.solar_system_id,
+            ctx.options.atlas.as_ref(),
+            snap.position,
+            snap.external_k,
+            false,
+        )
+        .await;
+        crate::exec::gate::check_destination_star_and_heat(
+            &thermal,
+            snap.position,
+            point,
+            0.0,
+            ctx.options.is_fleeing,
+            "route",
+        )?;
+    }
+    match fly_planned(client, point, gap_m, ctx).await? {
+        Flight::Flown(flown) => Ok(flown),
+        Flight::Unplanned => fly_point(client, point, gap_m, ctx).await,
+        Flight::NoWay(why) => bail!(why),
+    }
+}
+
+/// Flies straight to the next point of a way that ships have flown before. False when something stands in it.
+pub async fn fly_on(
+    client: &mut impl GhostClient,
+    point: Vec3,
+    ctx: &mut ExecContext<'_>,
+) -> Result<bool> {
+    wait_for_flight_unsuppressed(client, ctx.options).await;
+    Ok(fly_straight(client, point, TURN_M, ctx).await? <= MISSED_M)
+}
+
+/// Flies to a point inside a structure like [`fly_route`], but leaves the way to the game also when the hook
+/// finds none, and never Leaps, because no Leap gets through the walls.
+pub async fn fly_by(
+    client: &mut impl GhostClient,
+    point: Vec3,
+    gap_m: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<()> {
+    if !matches!(fly_planned(client, point, gap_m, ctx).await?, Flight::Flown(_)) {
+        fly_point_guarded(client, point, gap_m, ctx.baseline_hull_damage, ctx.options).await?;
+    }
+    Ok(())
+}
+
+/// Flies to an object inside a structure: by the hook's plan where there is one, and the rest of the way, or
+/// all of it, by the game's own steering.
+pub async fn fly_near(
+    client: &mut impl GhostClient,
+    ball_id: &str,
+    gap_m: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<()> {
+    if let Some(place) = place_of(client, ball_id).await?
+        && let Flight::NoWay(why) =
+            fly_planned_excluding(client, place, gap_m, Some(ball_id), false, ctx).await?
+        && why.contains("missed the way")
+        && let Ok(way) = client.call("get_direction", json!({"ball_id": ball_id})).await
+        && way["distance"].as_f64().is_some_and(|d| d > gap_m.max(500.0))
+    {
+        bail!(why);
+    }
+    steer_to_object(client, ball_id, gap_m, ctx.baseline_hull_damage, ctx.options).await?;
+    Ok(())
+}
+
+/// Flies round the walls between the ship and an object: by the corners of the hook's plan, with a Leap to one that is
+/// far off, up to the last. From there the way to the object is clear, and left to a flight that can Leap and that
+/// follows an object under way. Without a wall in between, the ship stays where it is.
+pub async fn fly_round_walls(
+    client: &mut impl GhostClient,
+    ball_id: &str,
+    distance_m: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Flight> {
+    if ctx.options.detour_hook.is_none() || !walls_within(client, distance_m).await {
+        return Ok(Flight::Unplanned);
+    }
+    match place_of(client, ball_id).await? {
+        Some(place) => fly_planned_excluding(client, place, END_M, Some(ball_id), true, ctx).await,
+        None => Ok(Flight::Unplanned),
+    }
+}
+
+/// Whether a structure with walls to fly round, as a Creche or a shipyard, stands within `reach_m` of the ship.
+pub async fn walls_within(client: &mut impl GhostClient, reach_m: f64) -> bool {
+    let listed = client.call("list_collision_objects", json!({})).await.unwrap_or_default();
+    let mut objects = listed["objects"].as_array().into_iter().flatten();
+    objects.any(|object| has_inside(object) && object["gap"].as_f64().is_none_or(|gap_m| gap_m < reach_m))
+}
+
+/// The centre of an object that does not move.
+pub async fn place_of(client: &mut impl GhostClient, ball_id: &str) -> Result<Option<Vec3>> {
+    let ship = client.call("get_ship_state", json!({})).await?;
+    let way = client.call("get_direction", json!({"ball_id": ball_id})).await?;
+    Ok(parse_vec3(&ship["position"]).and_then(|here| place_told(&way, here)).map(|body| body.center))
+}
+
+/// What came of a flight by the hook's plan.
+pub enum Flight {
+    Flown(Value),
+    /// There is no hook, nothing large stands around, or the hook knows of nothing in the way.
+    Unplanned,
+    /// Why the ship did not get there.
+    NoWay(String),
+}
+
+struct StructureContext {
+    ball_id: Option<String>,
+    type_name: Option<String>,
+    enclosing: bool,
+    samples: usize,
+}
+
+struct SavedPlan {
+    reply: DetourReply,
+    balls: Vec<ObstacleBall>,
+    ship_radius_m: f64,
+    own_ball_id: Option<String>,
+}
+
+enum PlanOutcome {
+    NoLargeStructure,
+    Asked {
+        reply: std::result::Result<DetourReply, String>,
+        balls: Vec<ObstacleBall>,
+        ship_radius_m: f64,
+        own_ball_id: Option<String>,
+        from: Vec3,
+        structure: StructureContext,
+    },
+}
+
+enum WayOutcome {
+    Arrived,
+    Missed,
+    ObstacleReplan,
+}
+
+pub async fn fly_planned(
+    client: &mut impl GhostClient,
+    point: Vec3,
+    gap_m: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Flight> {
+    fly_planned_excluding(client, point, gap_m, None, false, ctx).await
+}
+
+async fn fly_planned_excluding(
+    client: &mut impl GhostClient,
+    point: Vec3,
+    gap_m: f64,
+    exclude_ball_id: Option<&str>,
+    corners_only: bool,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Flight> {
+    wait_for_flight_unsuppressed(client, ctx.options).await;
+    let Some(hook) = ctx.options.detour_hook.as_ref() else {
+        return Ok(Flight::Unplanned);
+    };
+    let mut plans = 0usize;
+    let mut missed = 0usize;
+    let mut replans = 0usize;
+    let mut prefer_saved = true;
+    loop {
+        plans += 1;
+        // A ship that missed the way looks round again, which also renews what the hook keeps.
+        let saved = if prefer_saved {
+            plan_saved(client, hook, point, exclude_ball_id, ctx).await?
+        } else {
+            None
+        };
+        let (mut waypoints, mut radii_m, balls, ship_radius_m, own_ball_id, route_enclosing) = match saved {
+            Some(SavedPlan {
+                reply: DetourReply::RockPath { waypoints, turn_radii_m },
+                balls,
+                ship_radius_m,
+                own_ball_id,
+            }) if !waypoints.is_empty() => {
+                (waypoints, turn_radii_m, balls, ship_radius_m, own_ball_id, true)
+            }
+            _ => match plan(client, hook, point, exclude_ball_id, ctx).await? {
+                PlanOutcome::NoLargeStructure => return Ok(Flight::Unplanned),
+                PlanOutcome::Asked { reply, balls, ship_radius_m, own_ball_id, from, structure } => {
+                    match reply {
+                        Ok(DetourReply::RockPath { waypoints, turn_radii_m })
+                            if !waypoints.is_empty() =>
+                        {
+                            (
+                                waypoints,
+                                turn_radii_m,
+                                balls,
+                                ship_radius_m,
+                                own_ball_id,
+                                structure.enclosing,
+                            )
+                        }
+                        Ok(DetourReply::Shut { reason }) => {
+                            let why = match reason.as_deref().filter(|r| !r.is_empty()) {
+                                Some(r) => format!("no way through the structure to {point:?}: {r}"),
+                                None => format!("no way through the structure to {point:?}"),
+                            };
+                            log_plan_fallback(
+                                ctx,
+                                "shut",
+                                reason.as_deref().unwrap_or("detour hook found no way"),
+                                "no_way",
+                                &structure,
+                                balls.len(),
+                                from,
+                                point,
+                            );
+                            return Ok(Flight::NoWay(why));
+                        }
+                        Ok(other) => {
+                            let (reply_kind, reason) = match other {
+                                DetourReply::Clear => (
+                                    "clear",
+                                    "detour hook answered clear while inside/beside a large structure",
+                                ),
+                                DetourReply::UnknownSite => (
+                                    "unknown_site",
+                                    "detour hook answered unknown_site for structure surroundings",
+                                ),
+                                DetourReply::LeapVia { .. } => (
+                                    "leap_via",
+                                    "detour hook answered leap_via inside/beside a large structure",
+                                ),
+                                DetourReply::RockPath { .. } => (
+                                    "empty_rock_path",
+                                    "detour hook returned empty waypoints for large structure",
+                                ),
+                                DetourReply::Shut { .. } => unreachable!(),
+                            };
+                            log_plan_fallback(
+                                ctx,
+                                reply_kind,
+                                reason,
+                                "fallback_game_steering",
+                                &structure,
+                                balls.len(),
+                                from,
+                                point,
+                            );
+                            return Ok(Flight::Unplanned);
+                        }
+                        Err(why) => {
+                            log_plan_fallback(
+                                ctx,
+                                "error",
+                                &why,
+                                "no_way",
+                                &structure,
+                                balls.len(),
+                                from,
+                                point,
+                            );
+                            return Ok(Flight::NoWay(why));
+                        }
+                    }
+                }
+            },
+        };
+        let mut leads_on = false;
+        if corners_only {
+            let here = ctx.read(client).await?.position.context("ship position unavailable")?;
+            let starts = std::iter::once(&here).chain(&waypoints);
+            let far = starts.zip(&waypoints).position(|(a, b)| norm(sub(*b, *a)) >= MULTIHOP_LEAP_MIN_M);
+            let last = waypoints.len() - 1;
+            let near = far.unwrap_or(last).min(last);
+            leads_on = near < last;
+            if leads_on && plans >= CORNER_PLANS {
+                return Ok(Flight::NoWay(format!("no way round the walls to {point:?} after {plans} plans")));
+            }
+            if near == 0 {
+                if !leads_on {
+                    return Ok(Flight::Unplanned);
+                }
+                Box::pin(fly_point(client, waypoints[0], TURN_M, ctx)).await?;
+                continue;
+            }
+            waypoints.truncate(near);
+            radii_m = radii_m.map(|radii| radii.into_iter().take(near).collect());
+        }
+        // Pre-departure heat check over the full planned polyline when already in sunlight (or
+        // outside an enclosing structure where the route is known sunlit) so infeasible routes
+        // fail immediately instead of flying several minutes before SunEdgeGuard turns them back.
+        if !ctx.options.override_escape
+            && !ctx.options.is_fleeing
+            && !ctx.limits.allow_hot_salved_step
+            && let Ok(snap) = ctx.read(client).await
+            && let Some(here) = snap.position
+        {
+            let mut total_route_m = 0.0_f64;
+            let mut prev = here;
+            for &wp in &waypoints {
+                total_route_m += norm(sub(wp, prev));
+                prev = wp;
+            }
+            let dest_is_known_shade = is_known_atlas_shade(
+                ctx.options.atlas.as_ref(),
+                snap.solar_system_id,
+                point,
+            );
+            let sunlit_k_env = if !snap.is_shaded(ctx.limits.sunlit_k) {
+                Some(snap.external_k)
+            } else if !route_enclosing && !dest_is_known_shade {
+                estimate_sunlit_external_k(&snap, point, ctx.options)
+            } else {
+                None
+            };
+            if let Some(sun_k) = sunlit_k_env
+                && total_route_m > END_M
+            {
+                let thermal = crate::safety::read_ship_thermal_model(client, &snap, sun_k).await;
+                let cruise = snap.max_speed.unwrap_or(50.0).max(snap.speed).max(25.0);
+                if evaluate_sublight_heat_exposure_with_model(
+                    total_route_m,
+                    snap.internal_k,
+                    &thermal,
+                    snap.overheat_at_k,
+                    snap.heat_grace,
+                    snap.heat_triggered,
+                    snap.heat_immune,
+                    cruise,
+                    ctx.limits.overheat_margin_k,
+                    0,
+                )
+                .is_some()
+                {
+                    let salves = crate::safety::count_salves_quick(client).await;
+                    if let Some(refusal) = evaluate_sublight_heat_exposure_with_model(
+                        total_route_m,
+                        snap.internal_k,
+                        &thermal,
+                        snap.overheat_at_k,
+                        snap.heat_grace,
+                        snap.heat_triggered,
+                        snap.heat_immune,
+                        cruise,
+                        ctx.limits.overheat_margin_k,
+                        salves,
+                    ) {
+                        let allow_sunlit_escape_to_shade = !snap.is_shaded(ctx.limits.sunlit_k)
+                            && dest_is_known_shade
+                            && refusal_survives_to_shade(
+                                &thermal,
+                                snap.internal_k,
+                                snap.heat_grace,
+                                snap.heat_triggered,
+                                snap.overheat_at_k,
+                                refusal.travel_s,
+                                salves,
+                            );
+                        if !allow_sunlit_escape_to_shade {
+                            ctx.options.log_decision(
+                                "route_too_hot",
+                                json!({
+                                    "phase": "pre_departure",
+                                    "remaining_m": refusal.distance_m.round(),
+                                    "cruise_mps": refusal.cruise_mps.round(),
+                                    "remaining_s": refusal.travel_s.round(),
+                                    "sunlit_k": refusal.sunlit_k_env.round(),
+                                    "internal_k": refusal.internal_k.round(),
+                                    "peak_k": refusal.peak_k.round(),
+                                    "warning_k": refusal.warning_k.round(),
+                                    "overheat_at_k": refusal.overheat_at_k.round(),
+                                }),
+                            );
+                            return Err(crate::exec::nav::NoWay(
+                                refusal.format_error_with_leap("planned sunlit route", false),
+                            )
+                            .into());
+                        }
+                    }
+                }
+            }
+        }
+        let planned_balls: HashMap<String, Vec3> = balls
+            .iter()
+            .filter_map(|b| Some((b.ball_id.clone()?, b.center)))
+            .collect();
+        let mut watch = ObstacleWatch {
+            planned: planned_balls,
+            ship_radius_m,
+            own_ball_id,
+            exclude_ball_id,
+            last_checked_at: Some(Instant::now()),
+        };
+        match fly_way(client, &waypoints, radii_m.as_deref(), gap_m, Some(&mut watch), ctx).await? {
+            WayOutcome::Arrived if leads_on => {}
+            WayOutcome::Arrived => {
+                let flown = json!({"point": point, "plans": plans, "waypoints": waypoints.len()});
+                return Ok(Flight::Flown(flown));
+            }
+            WayOutcome::ObstacleReplan => {
+                replans += 1;
+                if replans > MAX_OBSTACLE_REPLANS {
+                    return Ok(Flight::NoWay(format!(
+                        "drifting obstacle blocked planned route {replans} times"
+                    )));
+                }
+                come_to_rest(client, ctx).await?;
+                prefer_saved = true;
+            }
+            WayOutcome::Missed => {
+                missed += 1;
+                if missed >= ROUTE_TRIES {
+                    break;
+                }
+                back_off(client, ctx).await?;
+                prefer_saved = false;
+            }
+        }
+    }
+    Ok(Flight::NoWay(format!("missed the way to the point {ROUTE_TRIES} times")))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn log_plan_fallback(
+    ctx: &ExecContext<'_>,
+    reply_kind: &str,
+    reason: &str,
+    action: &str,
+    structure: &StructureContext,
+    balls_count: usize,
+    from: Vec3,
+    to: Vec3,
+) {
+    ctx.options.log_decision(
+        "route_plan_fallback",
+        json!({
+            "reply_kind": reply_kind,
+            "reason": reason,
+            "action": action,
+            "enclosing": structure.enclosing,
+            "structure_ball_id": structure.ball_id,
+            "structure_type_name": structure.type_name,
+            "samples": structure.samples,
+            "balls": balls_count,
+            "from": from,
+            "to": to,
+        }),
+    );
+}
+
+/// The way to `point` through a structure that the hook has kept, without stopping the ship or looking
+/// round. `None` when the hook keeps none here, finds no way through what it keeps, or does not know the
+/// question.
+async fn plan_saved(
+    client: &mut impl GhostClient,
+    hook: &WaypointDetourHook,
+    point: Vec3,
+    exclude_ball_id: Option<&str>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Option<SavedPlan>> {
+    let mut has_stopped = false;
+    loop {
+        let ship = client.call("get_ship_state", json!({})).await?;
+        let Some(from) = parse_vec3(&ship["position"]) else { return Ok(None) };
+        let own_ball_id = ball_id_str(&ship["ball_id"]);
+        let balls = collect_nearby_floating_balls(
+            client,
+            from,
+            point,
+            own_ball_id.as_deref(),
+            exclude_ball_id,
+            None,
+        )
+        .await;
+        let query = DetourQuery {
+            saved_site: true,
+            balls: balls.clone(),
+            ..query_from(&ship, from, point)
+        };
+        let ship_radius_m = query.ship_radius_m;
+        let reply = ask(client, hook, &query, ctx).await?;
+        let first = match &reply {
+            Ok(DetourReply::RockPath { waypoints, .. }) => waypoints.first().copied(),
+            _ => None,
+        };
+        let Some(first) = first else { return Ok(None) };
+        // A ship that is fast in another direction drifts off the way, and into a wall.
+        if !has_stopped
+            && let Some(velocity) = parse_vec3(&ship["velocity"])
+            && norm(velocity) > AT_REST_MPS
+            && !is_gentle_turn(velocity, sub(first, from))
+        {
+            come_to_rest(client, ctx).await?;
+            has_stopped = true;
+            continue;
+        }
+        if let Some(seen) = ctx.seen.as_mut() {
+            seen.position = Some(from);
+        }
+        return Ok(reply.ok().map(|reply| SavedPlan { reply, balls, ship_radius_m, own_ball_id }));
+    }
+}
+
+fn is_gentle_turn(along: Vec3, next: Vec3) -> bool {
+    matches!((normalize(along), normalize(next)), (Some(a), Some(b)) if dot(a, b) >= GENTLE_TURN_COS)
+}
+
+/// What the hook answers about the way to `point`, or why it does not. `NoLargeStructure` when nothing
+/// large stands around the ship.
+async fn plan(
+    client: &mut impl GhostClient,
+    hook: &WaypointDetourHook,
+    point: Vec3,
+    exclude_ball_id: Option<&str>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<PlanOutcome> {
+    let Some((ship, surroundings)) = surroundings(client, ctx).await? else {
+        return Ok(PlanOutcome::NoLargeStructure);
+    };
+    let from = parse_vec3(&ship["position"]).context("ship position unavailable")?;
+    let own_ball_id = ball_id_str(&ship["ball_id"]);
+    let structure = summarize_structure(&surroundings);
+    let balls = collect_nearby_floating_balls(
+        client,
+        from,
+        point,
+        own_ball_id.as_deref(),
+        exclude_ball_id,
+        Some(&surroundings.objects),
+    )
+    .await;
+    let query = DetourQuery {
+        surroundings: Some(surroundings),
+        balls: balls.clone(),
+        ..query_from(&ship, from, point)
+    };
+    let ship_radius_m = query.ship_radius_m;
+    let reply = ask(client, hook, &query, ctx).await?;
+    Ok(PlanOutcome::Asked { reply, balls, ship_radius_m, own_ball_id, from, structure })
+}
+
+fn summarize_structure(surroundings: &Surroundings) -> StructureContext {
+    let enclosing_obj = surroundings.objects.iter().find(|o| {
+        has_inside(o) && !o["gap"].as_f64().is_some_and(|g| g > 0.0)
+    });
+    let primary = enclosing_obj.or_else(|| surroundings.objects.iter().find(|o| has_inside(o)));
+    StructureContext {
+        ball_id: primary.and_then(|o| ball_id_str(&o["ball_id"])),
+        type_name: primary.and_then(|o| o["type_name"].as_str().map(str::to_owned)),
+        enclosing: enclosing_obj.is_some(),
+        samples: surroundings.samples.len(),
+    }
+}
+
+fn query_from(ship: &Value, from: Vec3, to: Vec3) -> DetourQuery {
+    DetourQuery {
+        solar_system_id: ship["solar_system_id"].as_u64().unwrap_or(0),
+        from,
+        to,
+        ship_radius_m: ship["radius"].as_f64().unwrap_or(30.0),
+        surroundings: None,
+        saved_site: false,
+        balls: Vec::new(),
+    }
+}
+
+/// Asks the hook, and goes on watching over the ship while it plans.
+async fn ask(
+    client: &mut impl GhostClient,
+    hook: &WaypointDetourHook,
+    query: &DetourQuery,
+    ctx: &mut ExecContext<'_>,
+) -> Result<std::result::Result<DetourReply, String>> {
+    let hook = hook.clone().with_timeout(PLAN_TIME);
+    let mut answer = std::pin::pin!(hook.query(query));
+    loop {
+        if let Ok(reply) = tokio::time::timeout(Duration::from_secs(1), &mut answer).await {
+            return Ok(reply.map_err(|err| format!("planning a way through the structure: {err:#}")));
+        }
+        ctx.look(client, "planning a way").await?;
+    }
+}
+
+/// Stops the ship and waits until it rests.
+pub async fn come_to_rest(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<SafetySnapshot> {
+    let snap = ctx.look(client, "coming to rest").await?;
+    if snap.speed <= AT_REST_MPS {
+        return Ok(snap);
+    }
+    let _ = client.call("stop", json!({})).await;
+    coast_down(client, AT_REST_MPS, ctx).await
+}
+
+/// Waits until a ship that coasts has slowed down to `to_mps`.
+pub async fn coast_down(
+    client: &mut impl GhostClient,
+    to_mps: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<SafetySnapshot> {
+    let poll = ctx.options.poll_interval;
+    let tau_s = coast_tau_s(client).await;
+    let mut patience = None;
+    loop {
+        let snap = ctx.look(client, "slowing down").await?;
+        if snap.speed <= to_mps {
+            return Ok(snap);
+        }
+        let slowing = coast_due(snap.speed, to_mps, tau_s, Duration::MAX);
+        // A ship that comes out of a Leap needs longer than one that was under way at sublight speed.
+        let patience = patience.get_or_insert_with(|| Patience::new(15, up_to(slowing / 10, poll).max(poll)));
+        if !patience.wait(client, &["came_to_rest"], slowing.min(poll)).await {
+            bail!("the ship does not slow down: {:.0} m/s", snap.speed);
+        }
+    }
+}
+
+/// What the game tells about the objects in reach, with a sample of every large one that shows how it is
+/// turned, and the state of the ship they are seen from, at rest. `None` when there is no large one.
+pub async fn surroundings(
+    client: &mut impl GhostClient,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Option<(Value, Surroundings)>> {
+    surroundings_inner(client, ctx, false).await
+}
+
+/// Like [`surroundings`], but only fetches `get_collision_shapes` for large structures that enclose
+/// the ship (`gap <= 0` or missing), avoiding minutes of rate-limited shape reads on nearby
+/// non-enclosing assemblies and docks when identifying a creche hull.
+pub async fn surroundings_enclosing(
+    client: &mut impl GhostClient,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Option<(Value, Surroundings)>> {
+    surroundings_inner(client, ctx, true).await
+}
+
+async fn surroundings_inner(
+    client: &mut impl GhostClient,
+    ctx: &mut ExecContext<'_>,
+    enclosing_only: bool,
+) -> Result<Option<(Value, Surroundings)>> {
+    if let Some(cached) = ctx.cached_surroundings.clone()
+        && cached.sampled_time.elapsed() <= SURROUNDINGS_CACHE_AGE
+        && (!cached.enclosing_only || enclosing_only)
+    {
+        let ship = client.call("get_ship_state", json!({})).await?;
+        let sys = ship["solar_system_id"].as_u64().unwrap_or(0);
+        if sys == cached.solar_system_id
+            && let Some(here) = parse_vec3(&ship["position"])
+            && norm(sub(here, cached.sampled_at)) <= SURROUNDINGS_CACHE_MOVE_M
+        {
+            let shifted = translate_surroundings(&cached.surroundings, sub(cached.sampled_at, here));
+            return Ok(Some((ship, shifted)));
+        }
+    }
+    come_to_rest(client, ctx).await?;
+    let listed = read_geometry(client, "list_collision_objects", json!({}), ctx).await?;
+    let mut objects = listed["objects"].as_array().cloned().unwrap_or_default();
+    let mut samples = Vec::new();
+    // Loose rocks are listed as one object, which has no way of being turned.
+    for large in objects.iter().filter(|o| {
+        has_inside(o)
+            && (!enclosing_only || !o["gap"].as_f64().is_some_and(|g| g > 0.0))
+    }) {
+        let args = json!({"ball_id": large["ball_id"], "max_triangles": 100});
+        samples.push(read_geometry(client, "get_collision_shapes", args, ctx).await?);
+    }
+    let ship = client.call("get_ship_state", json!({})).await?;
+    if samples.is_empty() {
+        return Ok(None);
+    }
+    // Whenever inside a large structure (including `surroundings_enclosing`), sample any
+    // enclosing Dungeon Decor mesh (`gap <= 0`, `triangles > 100`) and attach world positions to
+    // nearby interior obstacles (pipes, constructs, shipyard modules) so external detour hooks
+    // receive the full interior obstacle set rather than an empty outer shell.
+    for decor in objects.iter().filter(|o| {
+        o["type_name"] == "Dungeon Decor"
+            && !o["gap"].as_f64().is_some_and(|g| g > 0.0)
+            && o["triangles"].as_u64().is_some_and(|t| t > 100)
+    }) {
+        let args = json!({"ball_id": decor["ball_id"], "max_triangles": 100});
+        if let Ok(sample) = read_geometry(client, "get_collision_shapes", args, ctx).await {
+            samples.push(sample);
+        }
+    }
+    if let Some(here) = parse_vec3(&ship["position"]) {
+        attach_nearby_obstacle_positions(client, &mut objects, here).await;
+    }
+    let around = Surroundings { objects, samples };
+    if let Some(sampled_at) = parse_vec3(&ship["position"]) {
+        ctx.cached_surroundings = Some(CachedSurroundings {
+            solar_system_id: ship["solar_system_id"].as_u64().unwrap_or(0),
+            sampled_at,
+            sampled_time: Instant::now(),
+            surroundings: around.clone(),
+            enclosing_only,
+        });
+    }
+    Ok(Some((ship, around)))
+}
+
+/// Translates cached ship-relative collision shapes by `shift` (`old_ship_pos - new_ship_pos`).
+fn translate_surroundings(around: &Surroundings, shift: Vec3) -> Surroundings {
+    if norm(shift) < 1e-6 {
+        return around.clone();
+    }
+    let shift_pt = |val: &mut Value| {
+        if let Some(arr) = val.as_array_mut()
+            && arr.len() >= 3
+            && let (Some(x), Some(y), Some(z)) = (arr[0].as_f64(), arr[1].as_f64(), arr[2].as_f64())
+        {
+            arr[0] = json!(x + shift[0]);
+            arr[1] = json!(y + shift[1]);
+            arr[2] = json!(z + shift[2]);
+        }
+    };
+    let mut samples = around.samples.clone();
+    for sample in &mut samples {
+        for obj in sample["objects"].as_array_mut().into_iter().flatten() {
+            for b in obj["boxes"].as_array_mut().into_iter().flatten() {
+                if let Some(center) = b.get_mut(0) {
+                    shift_pt(center);
+                }
+            }
+            for s in obj["spheres"].as_array_mut().into_iter().flatten() {
+                shift_pt(s);
+            }
+            for f in obj["faces"].as_array_mut().into_iter().flatten() {
+                for pt in f.as_array_mut().into_iter().flatten() {
+                    shift_pt(pt);
+                }
+            }
+        }
+    }
+    Surroundings { objects: around.objects.clone(), samples }
+}
+
+/// Derives an exit coordinate strictly outside the world-space axis-aligned bounding box of
+/// enclosing structure `hulls`, projecting `EXIT_CLEARANCE_M` beyond the face closest to
+/// `ship_pos`. Returns `None` when `hulls` contains no collision primitives.
+pub fn derive_exit_point(hulls: &[Hull], ship_pos: Vec3) -> Option<Vec3> {
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    let mut expand = |pt: Vec3| {
+        for i in 0..3 {
+            min[i] = min[i].min(pt[i]);
+            max[i] = max[i].max(pt[i]);
+        }
+    };
+    for hull in hulls {
+        for b in &hull.boxes {
+            for corner in b.corners() {
+                expand(corner);
+            }
+        }
+        for s in &hull.spheres {
+            let r = s.radius.abs();
+            expand([s.center[0] - r, s.center[1] - r, s.center[2] - r]);
+            expand([s.center[0] + r, s.center[1] + r, s.center[2] + r]);
+        }
+        for f in &hull.faces {
+            for &corner in &f.corners {
+                expand(corner);
+            }
+        }
+    }
+    if !min[0].is_finite() || !max[0].is_finite() {
+        return None;
+    }
+    let mut best_dist = f64::INFINITY;
+    let mut best_exit = ship_pos;
+    for axis in 0..3 {
+        let neg_dist = ship_pos[axis] - min[axis];
+        if neg_dist < best_dist {
+            best_dist = neg_dist;
+            let mut pt = ship_pos;
+            pt[axis] = min[axis].min(ship_pos[axis]) - EXIT_CLEARANCE_M;
+            best_exit = pt;
+        }
+        let pos_dist = max[axis] - ship_pos[axis];
+        if pos_dist < best_dist {
+            best_dist = pos_dist;
+            let mut pt = ship_pos;
+            pt[axis] = max[axis].max(ship_pos[axis]) + EXIT_CLEARANCE_M;
+            best_exit = pt;
+        }
+    }
+    Some(best_exit)
+}
+
+/// Read-only surroundings collector for dry-run detour queries (`gmind detour`): reads
+/// `list_collision_objects`, samples each large non-decor structure with `get_collision_shapes`
+/// (`max_triangles`), and returns `(ship_state, Some(Surroundings))` (or `None` when nothing large
+/// stands nearby) without issuing `stop` or requiring a writer lease.
+pub async fn collect_surroundings_readonly(
+    client: &mut impl GhostClient,
+    max_triangles: u64,
+) -> Result<(Value, Option<Surroundings>)> {
+    let listed = read_geometry_readonly(client, "list_collision_objects", json!({})).await?;
+    let mut objects = listed["objects"].as_array().cloned().unwrap_or_default();
+    let mut samples = Vec::new();
+    for large in objects.iter().filter(|o| has_inside(o)) {
+        let args = json!({"ball_id": large["ball_id"], "max_triangles": max_triangles});
+        samples.push(read_geometry_readonly(client, "get_collision_shapes", args).await?);
+    }
+    let ship = client.call("get_ship_state", json!({})).await?;
+    if !samples.is_empty() {
+        for decor in objects.iter().filter(|o| {
+            o["type_name"] == "Dungeon Decor"
+                && !o["gap"].as_f64().is_some_and(|g| g > 0.0)
+                && o["triangles"].as_u64().is_some_and(|t| t > 100)
+        }) {
+            let args = json!({"ball_id": decor["ball_id"], "max_triangles": max_triangles});
+            if let Ok(sample) = read_geometry_readonly(client, "get_collision_shapes", args).await {
+                samples.push(sample);
+            }
+        }
+        if let Some(here) = parse_vec3(&ship["position"]) {
+            attach_nearby_obstacle_positions(client, &mut objects, here).await;
+        }
+    }
+    let around = (!samples.is_empty()).then_some(Surroundings { objects, samples });
+    Ok((ship, around))
+}
+
+fn ball_id_str(v: &Value) -> Option<String> {
+    v.as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| v.as_u64().map(|n| n.to_string()))
+}
+
+fn is_floating_obstacle_entry(obj: &Value) -> bool {
+    let cat = obj["category_name"].as_str().unwrap_or("");
+    let grp = obj["group_name"].as_str().unwrap_or("");
+    let typ = obj["type_name"].as_str().unwrap_or("");
+    if grp.eq_ignore_ascii_case("Dungeon Decor")
+        || typ.eq_ignore_ascii_case("Dungeon Decor")
+        || cat.eq_ignore_ascii_case("Asteroid")
+        || grp.eq_ignore_ascii_case("Asteroid")
+        || grp.eq_ignore_ascii_case("Ore")
+        || grp.eq_ignore_ascii_case("Cloud")
+        || grp.eq_ignore_ascii_case("Cosmic Anomaly")
+        || grp.eq_ignore_ascii_case("Effect Beacon")
+        || grp.eq_ignore_ascii_case("Stargate")
+        || grp.eq_ignore_ascii_case("Sun")
+        || typ.contains("Fueling Dock")
+        || typ.contains("Invisible")
+        || typ.contains("Guide Path")
+    {
+        return false;
+    }
+    cat.eq_ignore_ascii_case("Ship")
+        || grp.eq_ignore_ascii_case("Wreck")
+        || grp.eq_ignore_ascii_case("Cargo Container")
+        || grp.eq_ignore_ascii_case("Spawn Container")
+        || typ.contains("Wreck")
+        || typ.contains("Container")
+        || typ.contains("Assembly")
+        || obj["lootable"] == true
+}
+
+/// Collects nearby floating obstacles (ships, wrecks, containers, and small 0-part assemblies)
+/// near `from` or along `from -> to` in world coordinates for `DetourQuery::balls`.
+pub async fn collect_nearby_floating_balls(
+    client: &mut impl GhostClient,
+    from: Vec3,
+    to: Vec3,
+    own_ball_id: Option<&str>,
+    exclude_ball_id: Option<&str>,
+    existing_objects: Option<&[Value]>,
+) -> Vec<ObstacleBall> {
+    let search_m = (norm(sub(to, from)) + NEAR_SHIP_BALL_M).clamp(2_000.0, 20_000.0);
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut resolved: Vec<ObstacleBall> = Vec::new();
+    let mut to_resolve: Vec<(f64, Value, String, Option<String>)> = Vec::new();
+
+    let is_ignored = |id: &str| {
+        own_ball_id == Some(id) || exclude_ball_id == Some(id)
+    };
+
+    // 1. Reuse already-positioned floating or 0-part small objects from `surroundings.objects`.
+    if let Some(objects) = existing_objects {
+        for obj in objects {
+            if obj["type_name"] == "Dungeon Decor" || has_inside(obj) {
+                continue;
+            }
+            if !is_floating_obstacle_entry(obj) && parts(obj) > 0 {
+                continue;
+            }
+            let Some(id) = ball_id_str(&obj["ball_id"]) else { continue };
+            if is_ignored(&id) || !seen_ids.insert(id.clone()) {
+                continue;
+            }
+            if let (Some(center), Some(radius_m)) = (
+                parse_vec3(&obj["position"]),
+                obj["radius"].as_f64().filter(|r| r.is_finite() && *r >= 1.0),
+            ) {
+                resolved.push(ObstacleBall {
+                    center,
+                    radius_m,
+                    ball_id: Some(id),
+                    type_name: obj["type_name"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
+                });
+            }
+        }
+    }
+
+    // 2. Collect live ships/assemblies from `list_ships` and floating wrecks/containers from `list_nearby`.
+    let mut push_candidate = |entry: &Value| {
+        let Some(id) = ball_id_str(&entry["ball_id"]) else { return };
+        if is_ignored(&id) || seen_ids.contains(&id) {
+            return;
+        }
+        let dist = entry["distance"]
+            .as_f64()
+            .or_else(|| entry["gap"].as_f64())
+            .unwrap_or(0.0);
+        if dist.is_finite() && dist > search_m {
+            return;
+        }
+        seen_ids.insert(id.clone());
+        let type_name = entry["type_name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let (Some(center), Some(radius_m)) = (
+            parse_vec3(&entry["position"]),
+            entry["radius"].as_f64().filter(|r| r.is_finite() && *r >= 1.0),
+        ) {
+            resolved.push(ObstacleBall { center, radius_m, ball_id: Some(id), type_name });
+        } else if let Some(bid) = entry.get("ball_id").filter(|v| !v.is_null()) {
+            to_resolve.push((dist, bid.clone(), id, type_name));
+        }
+    };
+
+    if let Ok(ships) = client.call("list_ships", json!({})).await {
+        for entry in ships["ships"].as_array().into_iter().flatten() {
+            push_candidate(entry);
+        }
+    }
+    if let Ok(nearby) = client
+        .call("list_nearby", json!({"distance": search_m, "skip_category_ids": [2]}))
+        .await
+    {
+        for entry in nearby["objects"].as_array().into_iter().flatten() {
+            if is_floating_obstacle_entry(entry) {
+                push_candidate(entry);
+            }
+        }
+    }
+
+    // 3. Resolve centre + radius for candidates lacking inline coordinates via batched `get_direction`.
+    if !to_resolve.is_empty() {
+        to_resolve.sort_by(|a, b| a.0.total_cmp(&b.0));
+        to_resolve.truncate(MAX_FLOATING_BALLS);
+        for chunk in to_resolve.chunks(MAX_BATCH_CALLS) {
+            let asks: Vec<(&str, Value)> = chunk
+                .iter()
+                .map(|(_, bid, _, _)| ("get_direction", json!({"ball_id": bid})))
+                .collect();
+            let Ok(replies) = client.call_batch(&asks).await else {
+                break;
+            };
+            for ((_, _, id, type_name), way) in chunk.iter().zip(replies) {
+                if let Ok(way) = way
+                    && let Some(body) = place_told(&way, from)
+                {
+                    let radius_m = body
+                        .radius
+                        .max(way["radius"].as_f64().unwrap_or(0.0));
+                    if radius_m.is_finite() && radius_m >= 1.0 {
+                        resolved.push(ObstacleBall {
+                            center: body.center,
+                            radius_m,
+                            ball_id: Some(id.clone()),
+                            type_name: type_name.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Keep only balls near the ship or near the planned segment `from -> to`, ordered by way clearance.
+    let mut kept: Vec<(f64, ObstacleBall)> = resolved
+        .into_iter()
+        .filter_map(|ball| {
+            if !ball.radius_m.is_finite() || ball.radius_m < 1.0 {
+                return None;
+            }
+            let dist_to_ship = norm(sub(ball.center, from)) - ball.radius_m;
+            let dist_to_way = point_to_segment_distance(ball.center, from, to) - ball.radius_m;
+            (dist_to_ship <= NEAR_SHIP_BALL_M || dist_to_way <= NEAR_WAY_BALL_M)
+                .then_some((dist_to_way, ball))
+        })
+        .collect();
+    kept.sort_by(|a, b| a.0.total_cmp(&b.0));
+    kept.into_iter().map(|(_, b)| b).collect()
+}
+
+/// Read-only helper for dry-run CLI detour queries (`gmind detour`) to populate `DetourQuery::balls`.
+pub async fn collect_nearby_floating_balls_readonly(
+    client: &mut impl GhostClient,
+    from: Vec3,
+    to: Vec3,
+    own_ball_id: Option<&str>,
+    existing_objects: Option<&[Value]>,
+) -> Vec<ObstacleBall> {
+    collect_nearby_floating_balls(client, from, to, own_ball_id, None, existing_objects).await
+}
+
+/// Populates world-space `"position": [x, y, z]` via one batched `get_direction` call on nearby
+/// non-decor obstacles that are not large sampled structures (including 0-part `< 20 m` wrecks,
+/// player Assemblies, containers, and interior pipes/constructs within `10 km`) so external detour
+/// hooks receive every solid obstacle around the ship.
+async fn attach_nearby_obstacle_positions(
+    client: &mut impl GhostClient,
+    objects: &mut [Value],
+    here: Vec3,
+) {
+    let mut targets: Vec<(f64, usize, Value)> = Vec::new();
+    for (idx, obj) in objects.iter().enumerate() {
+        if obj.get("position").is_some()
+            || obj["type_name"] == "Dungeon Decor"
+            || has_inside(obj)
+        {
+            continue;
+        }
+        let n_parts = parts(obj);
+        let big_enough = obj["radius"].as_f64().is_some_and(|r| r.is_finite() && r >= 2.0);
+        let gap = obj["gap"].as_f64();
+        let close_enough = gap.is_some_and(|g| g.is_finite() && g <= 10_000.0);
+        if n_parts <= LARGE_PARTS
+            && big_enough
+            && close_enough
+            && let Some(bid) = obj.get("ball_id").filter(|v| !v.is_null())
+        {
+            targets.push((gap.unwrap_or(0.0), idx, bid.clone()));
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+    targets.sort_by(|a, b| a.0.total_cmp(&b.0));
+    targets.truncate(MAX_OBSTACLE_POS_ATTACH);
+    for chunk in targets.chunks(MAX_BATCH_CALLS) {
+        let asks: Vec<(&str, Value)> = chunk
+            .iter()
+            .map(|(_, _, bid)| ("get_direction", json!({"ball_id": bid})))
+            .collect();
+        let Ok(replies) = client.call_batch(&asks).await else {
+            break;
+        };
+        for ((_, idx, _), way) in chunk.iter().zip(replies) {
+            if let Ok(way) = way
+                && let Some(body) = place_told(&way, here)
+                && let Some(map) = objects[*idx].as_object_mut()
+            {
+                map.insert("position".to_owned(), json!(body.center));
+                if !map
+                    .get("radius")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|r| r.is_finite() && r > 0.0)
+                    && body.radius.is_finite()
+                    && body.radius > 0.0
+                {
+                    map.insert("radius".to_owned(), json!(body.radius));
+                }
+            }
+        }
+    }
+}
+
+async fn read_geometry_readonly(
+    client: &mut impl GhostClient,
+    command: &str,
+    args: Value,
+) -> Result<Value> {
+    let mut patience = Patience::new(30, Duration::from_millis(500));
+    loop {
+        let err = match client.call(command, args.clone()).await {
+            Ok(reply) => return Ok(reply),
+            Err(err) => err,
+        };
+        match rate_limit_wait(&err) {
+            Some(wait) if patience.wait(client, &[], wait).await => {}
+            _ => return Err(err),
+        }
+    }
+}
+
+/// Reads geometry, of which the game gives one piece every 2 s to all the programs on it together.
+async fn read_geometry(
+    client: &mut impl GhostClient,
+    command: &str,
+    args: Value,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    let mut patience = Patience::new(30, ctx.options.poll_interval);
+    loop {
+        ctx.look(client, "reading the structure").await?;
+        let err = match client.call(command, args.clone()).await {
+            Ok(reply) => return Ok(reply),
+            Err(err) => err,
+        };
+        match rate_limit_wait(&err) {
+            Some(wait) if patience.wait(client, &[], wait).await => {}
+            _ => return Err(err),
+        }
+    }
+}
+
+/// Drops strictly collinear intermediate waypoints (< 5 deg deflection and <= 8 m off the chord)
+/// so straight corridors fly as one continuous leg without extra turn-in decelerations.
+fn simplify_waypoints(from: Vec3, waypoints: &[Vec3]) -> Vec<Vec3> {
+    if waypoints.len() <= 1 {
+        return waypoints.to_vec();
+    }
+    let mut kept: Vec<Vec3> = Vec::with_capacity(waypoints.len());
+    let mut prev = from;
+    for i in 0..waypoints.len() {
+        let cur = waypoints[i];
+        if i + 1 < waypoints.len() {
+            let next = waypoints[i + 1];
+            if let (Some(d1), Some(d2)) = (normalize(sub(cur, prev)), normalize(sub(next, cur)))
+                && dot(d1, d2) >= COLLINEAR_COS
+                && point_to_segment_distance(cur, prev, next) <= COLLINEAR_OFFSET_M
+            {
+                continue;
+            }
+        }
+        kept.push(cur);
+        prev = cur;
+    }
+    kept
+}
+
+/// A point of a planned way, and from how near it the ship turns to the next one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Turn {
+    pub point: Vec3,
+    pub near_m: f64,
+}
+
+/// The points to fly by on a planned way. With the hook's own radii every point counts, because leaving one
+/// out moves the ship off the way that they were worked out for.
+pub fn turns(from: Option<Vec3>, waypoints: &[Vec3], radii_m: Option<&[f64]>) -> Vec<Turn> {
+    let radii_m = radii_m.filter(|radii| radii.len() == waypoints.len());
+    let chain = match from {
+        Some(from) if radii_m.is_none() => simplify_waypoints(from, waypoints),
+        _ => waypoints.to_vec(),
+    };
+    let mut prev = from;
+    let mut turns = Vec::with_capacity(chain.len());
+    for (i, &point) in chain.iter().enumerate() {
+        let near_m = match (chain.get(i + 1), prev) {
+            (None, _) => END_M,
+            (Some(&next), Some(from)) if is_gentle_turn(sub(point, from), sub(next, point)) => {
+                (norm(sub(point, from)) * 0.35).clamp(TURN_M, TURN_GENTLE_M)
+            }
+            _ => TURN_M,
+        };
+        let safe_m = radii_m.filter(|_| i + 1 < chain.len()).map_or(f64::INFINITY, |radii| radii[i]);
+        turns.push(Turn { point, near_m: near_m.min(safe_m) });
+        prev = Some(point);
+    }
+    turns
+}
+
+/// Farther than this from a point where the ship turns at `near_m`, a wall may stand in front of the next.
+pub fn missed_m(near_m: f64) -> f64 {
+    if near_m < TURN_M { TURN_M } else { near_m.max(MISSED_M) }
+}
+
+/// Continuous sunlight confirmation window before aborting a shaded route at the sun edge,
+/// so brief girder gaps/skylights inside a structure do not trigger false retreats.
+const SUN_EDGE_CONFIRM: Duration = Duration::from_secs(5);
+
+struct SunEdgeGuard<'a> {
+    remaining_after_leg_m: f64,
+    last_shaded_pos: &'a mut Option<Vec3>,
+    deeper_shaded_pos: Option<Vec3>,
+}
+
+pub struct SunEdgeRefusal {
+    pub shade_pt: Vec3,
+    pub remaining_m: f64,
+    pub cruise_mps: f64,
+    pub remaining_s: f64,
+    pub sunlit_k_env: f64,
+    pub internal_k: f64,
+    pub peak_k: f64,
+    pub warning_k: f64,
+    pub overheat_at_k: f64,
+    pub tau_heat_s: f64,
+    pub flight_offset_k: f64,
+    pub max_safe_cold_m: f64,
+    pub needed_salves: u32,
+}
+
+/// Result of predicting sublight sunlit heat exposure before leaving shade or flying a `< 12 km` leg.
+#[derive(Debug, Clone)]
+pub struct SublightHeatRefusal {
+    pub distance_m: f64,
+    pub cruise_mps: f64,
+    pub travel_s: f64,
+    pub sunlit_k_env: f64,
+    pub internal_k: f64,
+    pub peak_k: f64,
+    pub warning_k: f64,
+    pub overheat_at_k: f64,
+    pub max_safe_cold_m: f64,
+    pub needed_salves: u32,
+}
+
+impl SublightHeatRefusal {
+    pub fn format_error(&self, label: &str) -> String {
+        self.format_error_with_leap(label, false)
+    }
+
+    pub fn format_error_with_leap(&self, label: &str, has_online_leap: bool) -> String {
+        let advice = if has_online_leap {
+            format!("carry at least {} Thermal Salve(s) or use Leap across open space", self.needed_salves)
+        } else {
+            format!(
+                "carry at least {} Thermal Salve(s) or fit an online Leap + Leap Booster",
+                self.needed_salves
+            )
+        };
+        format!(
+            "too_hot: {label} ({:.0} m at {:.0} m/s, ~{:.0} s) in {:.0} K sunlight would reach {:.0} K (warning {:.0} K, overheat {:.0} K) from {:.0} K; max safe sunlit leg from cold is {:.0} m ({advice})",
+            self.distance_m,
+            self.cruise_mps,
+            self.travel_s,
+            self.sunlit_k_env,
+            self.peak_k,
+            self.warning_k,
+            self.overheat_at_k,
+            self.internal_k,
+            self.max_safe_cold_m,
+        )
+    }
+}
+
+pub fn is_known_atlas_shade(
+    atlas: Option<&ghost_world::Atlas>,
+    solar_system_id: u64,
+    dest: Vec3,
+) -> bool {
+    atlas.and_then(|a| a.system(solar_system_id)).is_some_and(|sys| {
+        sys.shades
+            .iter()
+            .any(|s| norm(sub(s.point, dest)) <= 250.0)
+    })
+}
+
+fn refusal_survives_to_shade(
+    thermal: &ghost_world::thermal::ThermalModel,
+    internal_k: f64,
+    heat_grace: f64,
+    heat_triggered: bool,
+    overheat_at_k: f64,
+    travel_s: f64,
+    salves: u32,
+) -> bool {
+    let proj = ghost_world::thermal::predict_shell_heat_exposure(
+        thermal,
+        internal_k,
+        heat_grace,
+        heat_triggered,
+        overheat_at_k,
+        travel_s,
+        salves,
+        30.0,
+        true,
+    );
+    let crit = ghost_world::safety_filter::SafetyCalibration::default().critical_temp_ceiling_k;
+    proj.predicted_shell_injuries == 0 && proj.peak_internal_k < crit
+}
+
+/// Best known sunlit external temperature (K) at `dest` in `snap.solar_system_id`: live sunlit
+/// reading first, then recent local `known_sunlit_k`, then atlas star `star_external_temp_k`.
+pub fn estimate_sunlit_external_k(
+    snap: &SafetySnapshot,
+    dest: Vec3,
+    options: &crate::runner::RunOptions,
+) -> Option<f64> {
+    if !snap.is_shaded(options.limits.sunlit_k)
+        && snap.external_k.is_finite()
+        && snap.external_k > 0.0
+    {
+        return Some(snap.external_k);
+    }
+    if let Some(k) = options.known_sunlit_k(snap.solar_system_id, dest) {
+        return Some(k);
+    }
+    if let Some(here) = snap.position
+        && let Some(k) = options.known_sunlit_k(snap.solar_system_id, here)
+    {
+        return Some(k);
+    }
+    options
+        .atlas
+        .as_ref()
+        .and_then(|atlas| atlas.predicted_sunlit_k(snap.solar_system_id, dest))
+        .filter(|k| k.is_finite() && *k > options.limits.sunlit_k)
+}
+
+/// Pure sublight sunlit heat feasibility check shared across pre-departure mission checks,
+/// `< 12 km` flight guards, and `creche_exit`. Returns `Some(refusal)` when `distance_m` at
+/// `cruise_mps` in `sunlit_k_env` reaches `warning_k` without enough Thermal Salves aboard.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_sublight_heat_exposure(
+    distance_m: f64,
+    internal_k: f64,
+    sunlit_k_env: f64,
+    overheat_at_k: f64,
+    heat_grace: f64,
+    heat_triggered: bool,
+    heat_immune: bool,
+    cruise_mps: f64,
+    overheat_margin_k: f64,
+    salves_aboard: u32,
+) -> Option<SublightHeatRefusal> {
+    let thermal = ghost_world::thermal::ThermalModel {
+        sunlit_external_k: sunlit_k_env,
+        ..ghost_world::thermal::ThermalModel::default()
+    };
+    evaluate_sublight_heat_exposure_with_model(
+        distance_m,
+        internal_k,
+        &thermal,
+        overheat_at_k,
+        heat_grace,
+        heat_triggered,
+        heat_immune,
+        cruise_mps,
+        overheat_margin_k,
+        salves_aboard,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_sublight_heat_exposure_with_model(
+    distance_m: f64,
+    internal_k: f64,
+    thermal: &ghost_world::thermal::ThermalModel,
+    overheat_at_k: f64,
+    heat_grace: f64,
+    heat_triggered: bool,
+    heat_immune: bool,
+    cruise_mps: f64,
+    overheat_margin_k: f64,
+    salves_aboard: u32,
+) -> Option<SublightHeatRefusal> {
+    use ghost_world::thermal::{predict_shell_heat_exposure, predict_temp_after, seconds_to_temp};
+
+    let sunlit_k_env = thermal.sunlit_external_k;
+    if heat_immune || overheat_at_k <= 0.0 || distance_m <= END_M {
+        return None;
+    }
+    let sunlit_eq = sunlit_k_env + thermal.flight_offset_k;
+    if sunlit_eq < overheat_at_k {
+        return None;
+    }
+    let warning_k = (overheat_at_k - overheat_margin_k).max(100.0);
+    let cruise = cruise_mps.max(25.0);
+    let travel_s = distance_m / cruise;
+    let peak_k = predict_temp_after(internal_k, sunlit_eq, travel_s, thermal.tau_heat_s);
+    if peak_k < warning_k {
+        return None;
+    }
+    let time_to_warn_s = if internal_k >= warning_k {
+        0.0
+    } else {
+        seconds_to_temp(internal_k, sunlit_eq, warning_k, thermal.tau_heat_s).min(travel_s)
+    };
+    let proj = predict_shell_heat_exposure(
+        thermal,
+        internal_k,
+        heat_grace,
+        heat_triggered,
+        overheat_at_k,
+        travel_s,
+        0,
+        30.0,
+        true,
+    );
+    let margin_salves = ((travel_s - time_to_warn_s).max(0.0) / 30.0).ceil() as u32;
+    let needed_salves = proj.salves_needed_zero_injury.max(margin_salves).max(1);
+    if salves_aboard >= needed_salves {
+        return None;
+    }
+    let max_safe_cold_m = seconds_to_temp(2.7, sunlit_eq, warning_k, thermal.tau_heat_s) * cruise;
+    Some(SublightHeatRefusal {
+        distance_m,
+        cruise_mps: cruise,
+        travel_s,
+        sunlit_k_env,
+        internal_k,
+        peak_k,
+        warning_k,
+        overheat_at_k,
+        max_safe_cold_m,
+        needed_salves,
+    })
+}
+
+/// Checks whether a `< 12 km` sublight flight from `here` to `dest` would overheat in known
+/// overheating sunlight without enough Thermal Salves aboard.
+///
+/// - Skips during explicit `override_escape`, `is_fleeing`, or `allow_hot_salved_step`.
+/// - When already in overheating sunlight and `dest` is a known verified shade in the atlas,
+///   allows the rescue flight if it finishes before Shell injury (instead of stranding the ship).
+/// - When starting in shade in open space (not inside an enclosing structure), predicts the leg
+///   using `estimate_sunlit_external_k` so flights leaving shade into known hot sunlight are
+///   checked before departing (shaded Creche corridors with an enclosing structure stay exempt).
+#[doc(hidden)]
+pub async fn check_short_sunlit_flight_heat(
+    client: &mut impl GhostClient,
+    here: Vec3,
+    dest: Vec3,
+    label: &str,
+    ctx: &mut ExecContext<'_>,
+) -> Result<()> {
+    check_short_sunlit_flight_heat_inner(client, here, dest, label, false, ctx).await
+}
+
+pub async fn check_short_sunlit_flight_heat_with_leap_hint(
+    client: &mut impl GhostClient,
+    here: Vec3,
+    dest: Vec3,
+    label: &str,
+    has_online_leap: bool,
+    ctx: &mut ExecContext<'_>,
+) -> Result<()> {
+    check_short_sunlit_flight_heat_inner(client, here, dest, label, has_online_leap, ctx).await
+}
+
+async fn check_short_sunlit_flight_heat_inner(
+    client: &mut impl GhostClient,
+    here: Vec3,
+    dest: Vec3,
+    label: &str,
+    has_online_leap: bool,
+    ctx: &mut ExecContext<'_>,
+) -> Result<()> {
+    if ctx.options.override_escape
+        || ctx.options.is_fleeing
+        || ctx.limits.allow_hot_salved_step
+    {
+        return Ok(());
+    }
+    let dist_m = norm(sub(dest, here));
+    if dist_m <= END_M {
+        return Ok(());
+    }
+    let (
+        solar_system_id,
+        internal_k,
+        external_k,
+        overheat_at_k,
+        heat_grace,
+        heat_triggered,
+        heat_immune,
+        cruise_mps,
+    ) = if let Some(s) = ctx.seen.as_ref().filter(|s| s.overheat_at_k > 0.0) {
+        (
+            s.solar_system_id,
+            s.internal_k,
+            s.external_k,
+            s.overheat_at_k,
+            s.heat_grace,
+            s.heat_triggered,
+            s.heat_immune,
+            s.max_speed.unwrap_or(50.0).max(s.speed).max(25.0),
+        )
+    } else {
+        let Ok(temp) = client.call("get_temperature", json!({})).await else {
+            return Ok(());
+        };
+        let overheat_at_k = temp["overheat_at"].as_f64().unwrap_or(500.0);
+        let internal_k = temp["internal"].as_f64().unwrap_or(0.0);
+        let external_k = temp["external"].as_f64().unwrap_or(0.0);
+        let ship = client.call("get_ship_state", json!({})).await.unwrap_or_default();
+        let sys_id = ship["solar_system_id"].as_u64().unwrap_or(0);
+        let max_speed = ship["max_speed"].as_f64().unwrap_or(50.0);
+        let speed = ship["speed"].as_f64().unwrap_or(0.0);
+        (
+            sys_id,
+            internal_k,
+            external_k,
+            overheat_at_k,
+            0.0,
+            false,
+            false,
+            max_speed.max(speed).max(25.0),
+        )
+    };
+    if dist_m / cruise_mps.max(25.0) < 5.0 {
+        return Ok(());
+    }
+    let dest_is_known_shade = is_known_atlas_shade(ctx.options.atlas.as_ref(), solar_system_id, dest);
+    let started_in_shade = !external_k.is_finite() || external_k <= ctx.options.limits.sunlit_k;
+    let sunlit_k_env = if !started_in_shade {
+        external_k
+    } else {
+        let known = ctx
+            .options
+            .known_sunlit_k(solar_system_id, dest)
+            .or_else(|| ctx.options.known_sunlit_k(solar_system_id, here))
+            .or_else(|| {
+                ctx.options
+                    .atlas
+                    .as_ref()
+                    .and_then(|a| a.predicted_sunlit_k(solar_system_id, dest))
+                    .filter(|k| k.is_finite() && *k > ctx.options.limits.sunlit_k)
+            });
+        let Some(k) = known else {
+            return Ok(());
+        };
+        // Inside an enclosing structure (e.g. a shaded Creche hall), corridors stay shaded and
+        // rely on `SunEdgeGuard` if a leg later exits into sunlight.
+        let indoors = ctx.cached_surroundings.is_some()
+            || client
+                .call("list_collision_objects", json!({}))
+                .await
+                .ok()
+                .and_then(|v| v["objects"].as_array().cloned())
+                .is_some_and(|objs| {
+                    objs.iter()
+                        .any(|o| has_inside(o) && !o["gap"].as_f64().is_some_and(|g| g > 0.0))
+                });
+        if indoors {
+            return Ok(());
+        }
+        k
+    };
+    let thermal = if let Some(s) = ctx.seen.as_ref() {
+        crate::safety::read_ship_thermal_model(client, s, sunlit_k_env).await
+    } else {
+        let stats = client.call("get_ship_stats", json!({})).await.ok();
+        let prof = stats
+            .as_ref()
+            .and_then(ghost_world::thermal::ShipThermalProfile::from_ship_stats_json);
+        ghost_world::thermal::ThermalModel::for_ship(
+            prof.as_ref(),
+            &ghost_world::thermal::ShipFuelBurns::default(),
+            sunlit_k_env,
+        )
+    };
+    if evaluate_sublight_heat_exposure_with_model(
+        dist_m,
+        internal_k,
+        &thermal,
+        overheat_at_k,
+        heat_grace,
+        heat_triggered,
+        heat_immune,
+        cruise_mps,
+        ctx.limits.overheat_margin_k,
+        0,
+    )
+    .is_none()
+    {
+        return Ok(());
+    }
+    let salves = crate::safety::count_salves_quick(client).await;
+    let Some(refusal) = evaluate_sublight_heat_exposure_with_model(
+        dist_m,
+        internal_k,
+        &thermal,
+        overheat_at_k,
+        heat_grace,
+        heat_triggered,
+        heat_immune,
+        cruise_mps,
+        ctx.limits.overheat_margin_k,
+        salves,
+    ) else {
+        return Ok(());
+    };
+    // Look-back 656 Fix 4: when the ship already stands in overheating sun and is flying to a
+    // known verified shade, allow the sublight rescue if it finishes before Shell injury instead
+    // of leaving the ship stopped in sunlight, unless an online Leap can make the 4+ km hop
+    // directly (in which case let `fly_point` Leap it instead of crawling on engines).
+    if !started_in_shade
+        && dest_is_known_shade
+        && !(has_online_leap && dist_m >= crate::exec::nav::DRILL_LEAP_MIN_M)
+        && refusal_survives_to_shade(
+            &thermal,
+            internal_k,
+            heat_grace,
+            heat_triggered,
+            overheat_at_k,
+            refusal.travel_s,
+            salves,
+        )
+    {
+        return Ok(());
+    }
+    ctx.options.log_decision(
+        "flight_too_hot",
+        json!({
+            "label": label,
+            "distance_m": refusal.distance_m.round(),
+            "cruise_mps": refusal.cruise_mps.round(),
+            "travel_s": refusal.travel_s.round(),
+            "sunlit_k": refusal.sunlit_k_env.round(),
+            "internal_k": refusal.internal_k.round(),
+            "peak_k": refusal.peak_k.round(),
+            "warning_k": refusal.warning_k.round(),
+            "max_safe_cold_m": refusal.max_safe_cold_m.round(),
+            "needed_salves": refusal.needed_salves,
+        }),
+    );
+    let effective_has_leap = has_online_leap
+        || client
+            .call("list_modules", json!({}))
+            .await
+            .ok()
+            .is_some_and(|m| ghost_world::wire::parse_fitted_modules(&m).has_online_leap);
+    Err(crate::exec::nav::NoWay(refusal.format_error_with_leap(label, effective_has_leap)).into())
+}
+
+enum LegOutcome {
+    Ended(f64),
+    TooHotInSun(SunEdgeRefusal),
+    ObstacleInWay,
+}
+
+struct ObstacleWatch<'a> {
+    /// Floating obstacles already passed to the detour hook when this route was planned.
+    planned: HashMap<String, Vec3>,
+    ship_radius_m: f64,
+    own_ball_id: Option<String>,
+    exclude_ball_id: Option<&'a str>,
+    last_checked_at: Option<Instant>,
+}
+
+/// Checks whether a newly appeared or drifted floating obstacle intersects `here -> leg_end`
+/// (or the next planned leg `leg_end -> next_end`).
+#[allow(clippy::too_many_arguments)]
+async fn check_drifting_obstacle(
+    client: &mut impl GhostClient,
+    snap: &SafetySnapshot,
+    here: Vec3,
+    leg_end: Vec3,
+    next_end: Option<Vec3>,
+    leg_index: usize,
+    leg_count: usize,
+    watch: &mut ObstacleWatch<'_>,
+    ctx: &ExecContext<'_>,
+) -> bool {
+    if watch
+        .last_checked_at
+        .is_some_and(|t| t.elapsed() < DRIFT_MIN_RECHECK)
+    {
+        return false;
+    }
+    let periodic_due = watch
+        .last_checked_at
+        .is_none_or(|t| t.elapsed() >= DRIFT_CHECK_INTERVAL);
+    let obj_added = client
+        .recent_events("object_added", DRIFT_CHECK_INTERVAL)
+        .is_some_and(|evs| !evs.is_empty());
+    let close_new_ship = snap.all_players.iter().chain(&snap.npcs).any(|s| {
+        !s.ball_id.is_empty()
+            && watch.own_ball_id.as_deref() != Some(s.ball_id.as_str())
+            && watch.exclude_ball_id != Some(s.ball_id.as_str())
+            && s.distance_m <= 600.0
+            && !watch.planned.contains_key(&s.ball_id)
+    });
+    if !periodic_due && !obj_added && !close_new_ship {
+        return false;
+    }
+    watch.last_checked_at = Some(Instant::now());
+    let check_to = next_end.unwrap_or(leg_end);
+    let balls = collect_nearby_floating_balls(
+        client,
+        here,
+        check_to,
+        watch.own_ball_id.as_deref(),
+        watch.exclude_ball_id,
+        None,
+    )
+    .await;
+    let segments: Vec<(Vec3, Vec3)> = match next_end {
+        Some(next) => vec![(here, leg_end), (leg_end, next)],
+        None => vec![(here, leg_end)],
+    };
+    for ball in balls {
+        let is_new_or_moved = match ball
+            .ball_id
+            .as_deref()
+            .and_then(|id| watch.planned.get(id))
+        {
+            None => true,
+            Some(&old_center) => norm(sub(ball.center, old_center)) >= DRIFT_MOVE_TRIGGER_M,
+        };
+        if !is_new_or_moved {
+            continue;
+        }
+        for &(a, b) in &segments {
+            let ab = sub(b, a);
+            let ab_len = norm(ab);
+            if ab_len < 1.0 {
+                continue;
+            }
+            let proj_m = dot(sub(ball.center, a), ab) / ab_len;
+            if proj_m < 0.0 || proj_m > ab_len + ball.radius_m {
+                continue;
+            }
+            let dist_to_line = point_to_segment_distance(ball.center, a, b);
+            let clearance_m =
+                dist_to_line - (ball.radius_m + watch.ship_radius_m + DRIFT_CLEARANCE_MARGIN_M);
+            if clearance_m < 0.0 {
+                let dist_to_ship = norm(sub(ball.center, here)) - ball.radius_m;
+                ctx.options.log_decision(
+                    "route_obstacle_replan",
+                    json!({
+                        "ball_id": ball.ball_id,
+                        "type_name": ball.type_name,
+                        "center": ball.center,
+                        "radius_m": ball.radius_m,
+                        "distance_m": dist_to_ship.round(),
+                        "clearance_m": clearance_m.round(),
+                        "leg_index": leg_index,
+                        "leg_count": leg_count,
+                        "reason": "new_or_drifted_obstacle_in_path",
+                    }),
+                );
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Evaluates whether the remaining flight from a sunlit position will overheat before arrival
+/// (shared between `route::fly_way` and `flight::monitor_guided_flight_outcome`).
+pub async fn check_sun_edge_infeasible_opts(
+    client: &mut impl GhostClient,
+    snap: &SafetySnapshot,
+    shade_pt: Vec3,
+    remaining_m: f64,
+    options: &crate::runner::RunOptions,
+    limits: &crate::safety::SafetyLimits,
+) -> Option<SunEdgeRefusal> {
+    use ghost_world::thermal::{predict_shell_heat_exposure, predict_temp_after, seconds_to_temp};
+
+    if snap.heat_immune || snap.overheat_at_k <= 0.0 || remaining_m <= END_M {
+        return None;
+    }
+    let sunlit_k_env = snap.external_k;
+    let thermal = crate::safety::read_ship_thermal_model(client, snap, sunlit_k_env).await;
+    let sunlit_eq = sunlit_k_env + thermal.flight_offset_k;
+    if sunlit_eq < snap.overheat_at_k {
+        return None;
+    }
+    let warning_k = (snap.overheat_at_k - limits.overheat_margin_k).max(100.0);
+    let cruise_mps = snap.max_speed.unwrap_or(50.0).max(snap.speed).max(25.0);
+    let remaining_s = remaining_m / cruise_mps;
+    let peak_k = predict_temp_after(snap.internal_k, sunlit_eq, remaining_s, thermal.tau_heat_s);
+    if peak_k < warning_k {
+        return None;
+    }
+
+    let salves_aboard = crate::safety::count_salves_quick(client).await;
+    let time_to_warn_s = if snap.internal_k >= warning_k {
+        0.0
+    } else {
+        seconds_to_temp(snap.internal_k, sunlit_eq, warning_k, thermal.tau_heat_s).min(remaining_s)
+    };
+    let proj = predict_shell_heat_exposure(
+        &thermal,
+        snap.internal_k,
+        snap.heat_grace,
+        snap.heat_triggered,
+        snap.overheat_at_k,
+        remaining_s,
+        0,
+        30.0,
+        true,
+    );
+    let margin_salves = ((remaining_s - time_to_warn_s).max(0.0) / 30.0).ceil() as u32;
+    let needed_salves = proj.salves_needed_zero_injury.max(margin_salves).max(1);
+    if salves_aboard >= needed_salves {
+        options.log_decision(
+            "route_salve_carry",
+            json!({
+                "remaining_m": remaining_m.round(),
+                "remaining_s": remaining_s.round(),
+                "peak_k": peak_k.round(),
+                "salves_aboard": salves_aboard,
+                "needed_salves": needed_salves,
+            }),
+        );
+        return None;
+    }
+
+    let max_safe_cold_m = seconds_to_temp(2.7, sunlit_eq, warning_k, thermal.tau_heat_s) * cruise_mps;
+    Some(SunEdgeRefusal {
+        shade_pt,
+        remaining_m,
+        cruise_mps,
+        remaining_s,
+        sunlit_k_env,
+        internal_k: snap.internal_k,
+        peak_k,
+        warning_k,
+        overheat_at_k: snap.overheat_at_k,
+        tau_heat_s: thermal.tau_heat_s,
+        flight_offset_k: thermal.flight_offset_k,
+        max_safe_cold_m,
+        needed_salves,
+    })
+}
+
+async fn check_sun_edge_infeasible(
+    client: &mut impl GhostClient,
+    snap: &SafetySnapshot,
+    shade_pt: Vec3,
+    remaining_m: f64,
+    ctx: &ExecContext<'_>,
+) -> Option<SunEdgeRefusal> {
+    check_sun_edge_infeasible_opts(client, snap, shade_pt, remaining_m, ctx.options, &ctx.limits).await
+}
+
+/// Flies straight from point to point. False when the ship ended too far from one to go on.
+///
+/// Shaded legs fly freely regardless of outside sunlight. When leaving shade into overheating
+/// sunlight, compares the remaining route against what the ship can stand from its current
+/// temperature: if it would overheat, retreats immediately into the shade just behind, cools if
+/// cooling makes the remaining sunlit leg feasible, and otherwise fails with `too_hot`.
+async fn fly_way(
+    client: &mut impl GhostClient,
+    waypoints: &[Vec3],
+    radii_m: Option<&[f64]>,
+    gap_m: f64,
+    mut obstacle_watch: Option<&mut ObstacleWatch<'_>>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<WayOutcome> {
+    let start_pos = match ctx.seen.as_ref().and_then(|s| s.position) {
+        Some(pos) => Some(pos),
+        None => client
+            .call("get_ship_state", json!({}))
+            .await
+            .ok()
+            .and_then(|s| parse_vec3(&s["position"])),
+    };
+    let chain = turns(start_pos, waypoints, radii_m);
+    let mut prev = start_pos;
+    let mut flown_waypoints: Vec<Vec3> = start_pos.into_iter().collect();
+    let mut last_shaded_wp_idx: usize = 0;
+    let mut last_shaded_pos = ctx
+        .seen
+        .as_ref()
+        .filter(|s| s.is_shaded(ctx.limits.sunlit_k))
+        .and_then(|s| s.position);
+    let mut cooled_at_sun_edge = false;
+
+    let mut i = 0usize;
+    while i < chain.len() {
+        let Turn { point, near_m } = chain[i];
+        let last = i + 1 == chain.len();
+        let next_point = chain.get(i + 1).map(|t| t.point);
+        let near_m = if last { gap_m.max(near_m) } else { near_m };
+        // At the last corner the way to the end is clear. A ship that is close enough there has arrived.
+        if last && i > 0 && ctx.seen.as_ref().and_then(|s| s.position).is_some_and(|at| norm(sub(point, at)) <= near_m) {
+            break;
+        }
+        let remaining_after_leg_m: f64 = chain[i..]
+            .windows(2)
+            .map(|w| norm(sub(w[1].point, w[0].point)))
+            .sum();
+        let prev_shaded_pos = last_shaded_pos;
+        let guard = SunEdgeGuard {
+            remaining_after_leg_m,
+            last_shaded_pos: &mut last_shaded_pos,
+            deeper_shaded_pos: None,
+        };
+        let outcome = fly_straight_leg(
+            client,
+            point,
+            near_m,
+            // Well inside the gap, because a ship at rest just outside it has missed the end.
+            if last { gap_m / 2.0 } else { 0.0 },
+            !last,
+            Some(guard),
+            obstacle_watch.as_deref_mut(),
+            next_point,
+            i,
+            chain.len(),
+            ctx,
+        )
+        .await?;
+        if last_shaded_pos != prev_shaded_pos {
+            last_shaded_wp_idx = flown_waypoints.len().saturating_sub(1);
+        }
+        match outcome {
+            LegOutcome::Ended(left_m) => {
+                if left_m > missed_m(near_m) {
+                    log_route_leg_hit(client, i, chain.len(), prev, point, left_m, ctx).await;
+                    return Ok(WayOutcome::Missed);
+                }
+                flown_waypoints.push(point);
+                prev = Some(point);
+                i += 1;
+            }
+            LegOutcome::ObstacleInWay => {
+                return Ok(WayOutcome::ObstacleReplan);
+            }
+            LegOutcome::TooHotInSun(refusal) => {
+                // Retreat back to shade along a planned detour path (if hook provides one) or by
+                // retracing the already-flown waypoints in reverse so we never cut straight through
+                // structure walls. Count any collisions along the retreat so the error is honest.
+                let retreat_started = Instant::now();
+                let mut retreat_pts: Vec<Vec3> = Vec::new();
+                if let Some(hook) = ctx.options.detour_hook.as_ref()
+                    && let Ok(Some(SavedPlan {
+                        reply: DetourReply::RockPath { waypoints: back_wps, .. },
+                        ..
+                    })) = plan_saved(client, hook, refusal.shade_pt, None, ctx).await
+                    && !back_wps.is_empty()
+                    && back_wps
+                        .last()
+                        .is_some_and(|&end| norm(sub(end, refusal.shade_pt)) <= 50.0)
+                {
+                    retreat_pts = back_wps;
+                }
+                if retreat_pts.is_empty() {
+                    let start_idx = last_shaded_wp_idx + 1;
+                    if start_idx < flown_waypoints.len() {
+                        for &wp in flown_waypoints[start_idx..].iter().rev() {
+                            if norm(sub(wp, refusal.shade_pt)) > 20.0 {
+                                retreat_pts.push(wp);
+                            }
+                        }
+                    }
+                    retreat_pts.push(refusal.shade_pt);
+                }
+                for (r_idx, &rp) in retreat_pts.iter().enumerate() {
+                    let is_final = r_idx + 1 == retreat_pts.len();
+                    let stop_gap = if is_final { 10.0 } else { TURN_M };
+                    if let Err(err) = fly_straight(client, rp, stop_gap, ctx).await
+                        && err.is::<crate::exec::escape::Interrupted>()
+                    {
+                        return Err(err);
+                    }
+                }
+                if let Err(err) = come_to_rest(client, ctx).await
+                    && err.is::<crate::exec::escape::Interrupted>()
+                {
+                    return Err(err);
+                }
+                let retreat_hits = client
+                    .recent_events("collision", retreat_started.elapsed() + Duration::from_secs(1))
+                    .map_or(0, |evs| evs.len());
+                let shaded_snap = ctx.read(client).await?;
+                let retreat_in_shade = shaded_snap.is_shaded(ctx.limits.sunlit_k);
+                let sunlit_eq = refusal.sunlit_k_env + refusal.flight_offset_k;
+                let cool_floor_k = (shaded_snap.external_k + 25.0)
+                    .max(50.0)
+                    .min((shaded_snap.overheat_at_k - 100.0).max(50.0));
+                let peak_from_cool = ghost_world::thermal::predict_temp_after(
+                    cool_floor_k,
+                    sunlit_eq,
+                    refusal.remaining_s,
+                    refusal.tau_heat_s,
+                );
+                if !cooled_at_sun_edge
+                    && retreat_in_shade
+                    && peak_from_cool < refusal.warning_k
+                {
+                    let safe_end_k = (refusal.warning_k - 15.0).max(cool_floor_k);
+                    let needed_start_k = sunlit_eq
+                        - (sunlit_eq - safe_end_k) * (refusal.remaining_s / refusal.tau_heat_s).exp();
+                    let target_cool_k = needed_start_k
+                        .max(cool_floor_k)
+                        .min((refusal.warning_k - 30.0).max(cool_floor_k));
+                    if shaded_snap.internal_k > target_cool_k {
+                        crate::exec::nav::cool_at_transit_stop(
+                            client,
+                            refusal.shade_pt,
+                            target_cool_k,
+                            refusal.warning_k,
+                            0.0,
+                            ctx,
+                        )
+                        .await?;
+                    }
+                    cooled_at_sun_edge = true;
+                    let after_cool = ctx.read(client).await?;
+                    let peak_now = ghost_world::thermal::predict_temp_after(
+                        after_cool.internal_k,
+                        sunlit_eq,
+                        refusal.remaining_s,
+                        refusal.tau_heat_s,
+                    );
+                    if peak_now < refusal.warning_k {
+                        continue;
+                    }
+                }
+                let retreat_note = if retreat_in_shade && retreat_hits == 0 {
+                    "returned to shade".to_owned()
+                } else if retreat_in_shade {
+                    format!("returned to shade after {retreat_hits} collision(s)")
+                } else if retreat_hits > 0 {
+                    format!(
+                        "retreat ended sunlit at {:.0} K after {retreat_hits} collision(s)",
+                        shaded_snap.external_k
+                    )
+                } else {
+                    format!("retreat ended sunlit at {:.0} K", shaded_snap.external_k)
+                };
+                ctx.options.log_decision(
+                    "route_too_hot",
+                    json!({
+                        "remaining_m": refusal.remaining_m.round(),
+                        "cruise_mps": refusal.cruise_mps.round(),
+                        "remaining_s": refusal.remaining_s.round(),
+                        "sunlit_k": refusal.sunlit_k_env.round(),
+                        "internal_k": refusal.internal_k.round(),
+                        "peak_k": refusal.peak_k.round(),
+                        "warning_k": refusal.warning_k.round(),
+                        "overheat_at_k": refusal.overheat_at_k.round(),
+                        "retreat_in_shade": retreat_in_shade,
+                        "retreat_hits": retreat_hits,
+                        "retreat_waypoints": retreat_pts.len(),
+                    }),
+                );
+                return Err(crate::exec::nav::NoWay(format!(
+                    "too_hot: remaining sunlit route ({:.0} m at {:.0} m/s, ~{:.0} s) in {:.0} K sunlight would reach {:.0} K (warning {:.0} K, overheat {:.0} K) from {:.0} K; {retreat_note} (max safe sunlit leg from cold is {:.0} m; carry at least {} Thermal Salve(s) or fit an online Leap + Leap Booster)",
+                    refusal.remaining_m,
+                    refusal.cruise_mps,
+                    refusal.remaining_s,
+                    refusal.sunlit_k_env,
+                    refusal.peak_k,
+                    refusal.warning_k,
+                    refusal.overheat_at_k,
+                    refusal.internal_k,
+                    refusal.max_safe_cold_m,
+                    refusal.needed_salves,
+                ))
+                .into());
+            }
+        }
+    }
+    Ok(WayOutcome::Arrived)
+}
+
+/// Logs `decision/route_leg_hit` when a polyline leg stops short so missed interior obstacles
+/// (ball ID, type, gap, leg index, and distance along the leg) can be fed back to the detour hook.
+async fn log_route_leg_hit(
+    client: &mut impl GhostClient,
+    leg_index: usize,
+    leg_count: usize,
+    from: Option<Vec3>,
+    to: Vec3,
+    remaining_m: f64,
+    ctx: &ExecContext<'_>,
+) {
+    let at = ctx.seen.as_ref().and_then(|s| s.position);
+    let leg_length_m = from.map(|f| norm(sub(to, f)));
+    let distance_along_leg_m = match (from, at) {
+        (Some(f), Some(p)) => Some(norm(sub(p, f))),
+        (Some(f), None) => Some((norm(sub(to, f)) - remaining_m).max(0.0)),
+        _ => None,
+    };
+    let collision_ev = client
+        .recent_events("collision", Duration::from_secs(5))
+        .and_then(|evs| evs.into_iter().last());
+    let had_collision_event = collision_ev.is_some();
+    let mut obstacle_ball_id = collision_ev.as_ref().and_then(|ev| {
+        let p = &ev["payload"];
+        p["ball_id"]
+            .as_str()
+            .or_else(|| p["other_ball_id"].as_str())
+            .or_else(|| p["collider_ball_id"].as_str())
+            .map(str::to_owned)
+            .or_else(|| {
+                p["ball_id"]
+                    .as_u64()
+                    .or_else(|| p["other_ball_id"].as_u64())
+                    .map(|n| n.to_string())
+            })
+    });
+    let mut obstacle_type_name = collision_ev.as_ref().and_then(|ev| {
+        let p = &ev["payload"];
+        p["type_name"]
+            .as_str()
+            .or_else(|| p["name"].as_str())
+            .map(str::to_owned)
+    });
+    let mut obstacle_gap_m: Option<f64> = None;
+    if obstacle_ball_id.is_none()
+        && let Ok(listed) = client.call("list_collision_objects", json!({"max_distance": 500.0})).await
+        && let Some(nearest) = listed["objects"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|o| o["gap"].as_f64().is_some_and(|g| g > 0.0))
+            .min_by(|a, b| {
+                a["gap"]
+                    .as_f64()
+                    .unwrap_or(f64::INFINITY)
+                    .total_cmp(&b["gap"].as_f64().unwrap_or(f64::INFINITY))
+            })
+    {
+        obstacle_ball_id = nearest["ball_id"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| nearest["ball_id"].as_u64().map(|n| n.to_string()));
+        obstacle_type_name = nearest["type_name"]
+            .as_str()
+            .or_else(|| nearest["name"].as_str())
+            .map(str::to_owned);
+        obstacle_gap_m = nearest["gap"].as_f64();
+    }
+    ctx.options.log_decision(
+        "route_leg_hit",
+        json!({
+            "leg_index": leg_index,
+            "leg_count": leg_count,
+            "from": from,
+            "to": to,
+            "at": at,
+            "leg_length_m": leg_length_m,
+            "distance_along_leg_m": distance_along_leg_m,
+            "remaining_m": remaining_m,
+            "had_collision_event": had_collision_event,
+            "obstacle_ball_id": obstacle_ball_id,
+            "obstacle_type_name": obstacle_type_name,
+            "obstacle_gap_m": obstacle_gap_m,
+        }),
+    );
+}
+
+/// Flies straight at a point until the ship is within `near_m` of it or its flight ends, and returns how
+/// far off it is then.
+async fn fly_straight(
+    client: &mut impl GhostClient,
+    point: Vec3,
+    near_m: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<f64> {
+    match fly_straight_leg(client, point, near_m, 0.0, false, None, None, None, 0, 1, ctx).await? {
+        LegOutcome::Ended(left_m) => Ok(left_m),
+        LegOutcome::TooHotInSun(_) | LegOutcome::ObstacleInWay => {
+            unreachable!("retreat leg runs without sun-edge guard or obstacle watch")
+        }
+    }
+}
+
+/// One leg of a way. The game's flight goes on when the leg is over, and comes to rest `stop_m` from the point.
+#[allow(clippy::too_many_arguments)]
+async fn fly_straight_leg(
+    client: &mut impl GhostClient,
+    point: Vec3,
+    near_m: f64,
+    stop_m: f64,
+    advance_if_passed: bool,
+    mut sun_guard: Option<SunEdgeGuard<'_>>,
+    mut obstacle_watch: Option<&mut ObstacleWatch<'_>>,
+    next_point: Option<Vec3>,
+    leg_index: usize,
+    leg_count: usize,
+    ctx: &mut ExecContext<'_>,
+) -> Result<LegOutcome> {
+    let [x, y, z] = point;
+    let flight =
+        json!({"ball_id": 0, "x": x, "y": y, "z": z, "distance": stop_m.max(1.0), "go_around": false});
+    order_flight(client, flight).await.context("fly_to waypoint failed")?;
+    let poll = ctx.options.poll_interval;
+    let tau_s = coast_tau_s(client).await;
+    let mut patience = Patience::new(ctx.options.max_flight_polls, poll);
+    let mut wait = SOON.min(poll);
+    let mut prev_pos: Option<Vec3> = None;
+    let mut sun_entered_at: Option<Instant> = None;
+    let mut sun_exposure_checked = false;
+    loop {
+        let goes_on = patience.wait(client, &["came_to_rest", "collision"], wait).await;
+        let snap = ctx.look(client, "flying a route").await?;
+        let left_m = snap.position.map_or(f64::INFINITY, |here| norm(sub(point, here)));
+        if left_m <= near_m {
+            return Ok(LegOutcome::Ended(left_m));
+        }
+        if let (Some(watch), Some(here)) = (obstacle_watch.as_deref_mut(), snap.position)
+            && check_drifting_obstacle(
+                client, &snap, here, point, next_point, leg_index, leg_count, watch, ctx,
+            )
+            .await
+        {
+            let _ = client.call("stop", json!({})).await;
+            return Ok(LegOutcome::ObstacleInWay);
+        }
+        if let Some(ref mut guard) = sun_guard {
+            if snap.is_shaded(ctx.limits.sunlit_k) {
+                if let Some(pos) = snap.position {
+                    if let Some(prev_shaded) = *guard.last_shaded_pos
+                        && norm(sub(pos, prev_shaded)) >= 40.0
+                    {
+                        guard.deeper_shaded_pos = Some(prev_shaded);
+                    }
+                    *guard.last_shaded_pos = Some(pos);
+                }
+                sun_entered_at = None;
+                sun_exposure_checked = false;
+            } else if let Some(shade_pt) = guard.deeper_shaded_pos.or(*guard.last_shaded_pos)
+                && !sun_exposure_checked
+            {
+                let entered = *sun_entered_at.get_or_insert_with(Instant::now);
+                let warning_k = (snap.overheat_at_k - ctx.limits.overheat_margin_k).max(100.0);
+                let confirmed = entered.elapsed() >= SUN_EDGE_CONFIRM
+                    || snap.internal_k >= (warning_k - 150.0).max(100.0);
+                if confirmed {
+                    let remaining_m = left_m + guard.remaining_after_leg_m;
+                    if let Some(refusal) =
+                        check_sun_edge_infeasible(client, &snap, shade_pt, remaining_m, ctx).await
+                    {
+                        let _ = client.call("stop", json!({})).await;
+                        return Ok(LegOutcome::TooHotInSun(refusal));
+                    }
+                    sun_exposure_checked = true;
+                }
+            }
+        }
+        // If an intermediate waypoint slipped slightly astern as we flew past it within `missed_m`,
+        // advance smoothly to the next waypoint instead of braking and turning 180 degrees.
+        if advance_if_passed
+            && left_m <= missed_m(near_m)
+            && snap.speed > AT_REST_MPS
+            && let (Some(prev), Some(here)) = (prev_pos, snap.position)
+        {
+            let step_vec = sub(here, prev);
+            if norm(step_vec) > 1.0 && dot(step_vec, sub(point, here)) < 0.0 {
+                return Ok(LegOutcome::Ended(left_m));
+            }
+        }
+        prev_pos = snap.position;
+        let flight = client.call("get_flight_input", json!({})).await?;
+        if !goes_on || flight["guided"]["flight"].is_null() {
+            let _ = client.call("stop", json!({})).await;
+            return Ok(LegOutcome::Ended(left_m));
+        }
+        wait = arrival_due(left_m, near_m, snap.speed, tau_s, poll);
+    }
+}
+
+/// Moves a ship that is stuck at a wall to where it has the most room.
+/// Keeps `ctx.cached_surroundings` warm across retries (translated by ship motion in
+/// `surroundings_inner`) so re-planning does not pay a fresh rate-limited collision sweep.
+async fn back_off(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<()> {
+    let ship = client.call("get_ship_state", json!({})).await?;
+    let here = parse_vec3(&ship["position"]).context("ship position unavailable")?;
+    let radius_m = ship["radius"].as_f64().unwrap_or(30.0);
+    let mut room: BTreeMap<String, (Vec3, f64)> = BTreeMap::new();
+    // A wide look misses what is closer than its width, and a thin one what the hull would graze.
+    for width in [0.0, radius_m.clamp(8.0, 20.0)] {
+        let args = json!({"directions": "all", "reach": LOOK_M, "width": width});
+        let around = client.call("look_around", args).await?;
+        for look in around["looks"].as_array().into_iter().flatten() {
+            let Some(direction) = parse_vec3(&look["direction"]) else { continue };
+            let free_m = look["distance"].as_f64().unwrap_or(LOOK_M);
+            let name = look["name"].as_str().unwrap_or_default().to_owned();
+            let seen = room.entry(name).or_insert((direction, free_m));
+            seen.1 = seen.1.min(free_m);
+        }
+    }
+    let most = room.into_values().max_by(|a, b| a.1.total_cmp(&b.1));
+    let (direction, free_m) = most.context("look_around shows no direction")?;
+    let open = add(here, scale(direction, (free_m / 2.0).min(BACK_OFF_M)));
+    fly_straight(client, open, END_M, ctx).await.map(drop)
+}
+
+/// Lightweight escape-only waypoint planner for sublight shade escapes inside enclosing large
+/// structures (such as a Creche). Returns `Ok(DetourReply::Clear)` immediately without sampling
+/// geometry when the ship is not inside an enclosing large structure, and reuses `cached` across
+/// shade candidates in the same structure so subsequent queries pay zero collision-shape sweeps.
+pub async fn plan_escape_waypoints(
+    client: &mut impl GhostClient,
+    hook: &WaypointDetourHook,
+    point: Vec3,
+    cached: &mut Option<CachedSurroundings>,
+    ship_pos: Vec3,
+    solar_system_id: u64,
+) -> Result<DetourReply> {
+    let surroundings = if let Some(c) = cached.as_ref()
+        && c.solar_system_id == solar_system_id
+        && c.sampled_time.elapsed() <= SURROUNDINGS_CACHE_AGE
+        && norm(sub(ship_pos, c.sampled_at)) <= SURROUNDINGS_CACHE_MOVE_M
+    {
+        translate_surroundings(&c.surroundings, sub(c.sampled_at, ship_pos))
+    } else {
+        let listed = client.call("list_collision_objects", json!({})).await?;
+        let mut objects = listed["objects"].as_array().cloned().unwrap_or_default();
+        let enclosing: Vec<Value> = objects
+            .iter()
+            .filter(|o| {
+                parts(o) > LARGE_PARTS
+                    && o["type_name"] != "Dungeon Decor"
+                    && !o["gap"].as_f64().is_some_and(|g| g > 0.0)
+            })
+            .cloned()
+            .collect();
+        if enclosing.is_empty() {
+            return Ok(DetourReply::Clear);
+        }
+        let mut samples = Vec::new();
+        for large in &enclosing {
+            let args = json!({"ball_id": large["ball_id"], "max_triangles": 100});
+            if let Ok(sample) = client.call("get_collision_shapes", args).await {
+                samples.push(sample);
+            }
+        }
+        if samples.is_empty() {
+            return Ok(DetourReply::Clear);
+        }
+        for decor in objects.iter().filter(|o| {
+            o["type_name"] == "Dungeon Decor"
+                && !o["gap"].as_f64().is_some_and(|g| g > 0.0)
+                && o["triangles"].as_u64().is_some_and(|t| t > 100)
+        }) {
+            let args = json!({"ball_id": decor["ball_id"], "max_triangles": 100});
+            if let Ok(sample) = client.call("get_collision_shapes", args).await {
+                samples.push(sample);
+            }
+        }
+        let sampled_at = client
+            .call("get_ship_state", json!({}))
+            .await
+            .ok()
+            .and_then(|s| parse_vec3(&s["position"]))
+            .unwrap_or(ship_pos);
+        attach_nearby_obstacle_positions(client, &mut objects, sampled_at).await;
+        let around = Surroundings { objects, samples };
+        *cached = Some(CachedSurroundings {
+            solar_system_id,
+            sampled_at,
+            sampled_time: Instant::now(),
+            surroundings: around.clone(),
+            enclosing_only: true,
+        });
+        translate_surroundings(&around, sub(sampled_at, ship_pos))
+    };
+
+    let ship_state = client.call("get_ship_state", json!({})).await.ok();
+    let ship_radius_m = ship_state
+        .as_ref()
+        .and_then(|s| s["radius"].as_f64())
+        .unwrap_or(30.0);
+    let own_ball_id = ship_state.as_ref().and_then(|s| ball_id_str(&s["ball_id"]));
+    let balls = collect_nearby_floating_balls(
+        client,
+        ship_pos,
+        point,
+        own_ball_id.as_deref(),
+        None,
+        Some(&surroundings.objects),
+    )
+    .await;
+    let query = DetourQuery {
+        solar_system_id,
+        from: ship_pos,
+        to: point,
+        ship_radius_m,
+        surroundings: Some(surroundings),
+        saved_site: false,
+        balls,
+    };
+    hook.clone().with_timeout(PLAN_TIME).query(&query).await
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::exec::creche_game::CrecheGame;
+    use crate::exec::flight::fly_object_guarded;
+    use crate::exec::leap_game::LeapGame;
+    use crate::resolve::object_ball_id;
+    use crate::runner::RunOptions;
+
+    const START: Vec3 = [500_000.0, 0.0, 0.0];
+    const HALL: Vec3 = [500_000.0, 0.0, 900.0];
+    const DOOR: Vec3 = [500_700.0, 0.0, 900.0];
+    const END: Vec3 = [500_700.0, 800.0, 900.0];
+
+    /// Options with a hook that writes down what it is asked and gives these answers in turn.
+    fn hook_that_says(answers: Vec<DetourReply>) -> (RunOptions, impl Fn() -> Vec<DetourQuery>) {
+        let dir = tempfile::tempdir().unwrap();
+        let answers: Vec<String> = answers.iter().map(|a| serde_json::to_string(a).unwrap()).collect();
+        std::fs::write(dir.path().join("answers"), answers.join("\n") + "\n").unwrap();
+        let asked = dir.path().join("asked");
+        let script = format!(
+            "cd {} && cat >> asked && echo >> asked && sed -n $(wc -l < asked)p answers",
+            dir.path().display()
+        );
+        let command = vec!["sh".into(), "-c".into(), script];
+        let hook = WaypointDetourHook { command, timeout: Duration::from_millis(1) };
+        let opts = RunOptions { detour_hook: Some(hook), ..RunOptions::default() };
+        let queries = move || {
+            let _kept = &dir;
+            let asked = std::fs::read_to_string(&asked).unwrap_or_default();
+            asked.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+        };
+        (opts, queries)
+    }
+
+    fn way(waypoints: &[Vec3]) -> DetourReply {
+        DetourReply::RockPath { waypoints: waypoints.to_vec(), turn_radii_m: None }
+    }
+
+    fn ship_in_the_hull() -> CrecheGame {
+        CrecheGame::new(LeapGame::new(START, HALL, 60.0), Vec::new())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_route_goes_from_point_to_point_of_the_way_the_hook_plans() {
+        let (opts, queries) = hook_that_says(vec![DetourReply::UnknownSite, way(&[HALL, DOOR, END])]);
+        let mut game = ship_in_the_hull();
+        game.ship.velocity = [0.0, 0.0, 70.0];
+        let mut ctx = ExecContext::new(0.0, &opts);
+        fly_route(&mut game, END, 100.0, &mut ctx).await.unwrap();
+
+        let legs: Vec<Vec3> = game.ship.flown_from.iter().map(|leg| leg.1).collect();
+        assert_eq!(legs.len(), 3);
+        for (turned_at, corner) in legs[1..].iter().zip([HALL, DOOR]) {
+            assert!(norm(sub(*turned_at, corner)) <= 18.0, "{turned_at:?} for {corner:?}");
+        }
+        let left_m = norm(sub(game.ship.position, END));
+        assert!((50.0..=100.0).contains(&left_m), "there at {left_m} m");
+
+        let queries = queries();
+        assert_eq!(queries.len(), 2);
+        assert!(queries[0].saved_site && queries[0].surroundings.is_none());
+        // The ship was under way, and the hook has to know where it stands.
+        assert!(norm(sub(queries[1].from, legs[0])) < 1.0, "{:?} and {:?}", queries[1].from, legs[0]);
+        assert_eq!(queries[1].to, END);
+        assert!(!queries[1].saved_site);
+        let around = queries[1].surroundings.as_ref().unwrap();
+        assert_eq!((around.objects.len(), around.samples.len()), (3, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_way_ends_at_the_last_corner_when_that_is_near_enough_and_the_ship_stays_there() {
+        for (gap_m, legs, rests_m) in [(1_000.0, 2, 780.0..=820.0), (100.0, 3, 45.0..=55.0)] {
+            let (opts, _queries) = hook_that_says(vec![way(&[HALL, DOOR, END])]);
+            let mut game = ship_in_the_hull();
+            fly_route(&mut game, END, gap_m, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+            assert_eq!(game.ship.flown_from.len(), legs, "gap {gap_m}");
+            game.wait_event(&[], Duration::from_secs(60)).await.unwrap();
+            let left_m = norm(sub(game.ship.position, END));
+            assert!(rests_m.contains(&left_m), "gap {gap_m}: at rest {left_m} m from the end");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_turns_as_late_as_the_hook_says_and_leaves_out_none_of_its_points() {
+        let halfway = [500_350.0, 0.0, 900.0];
+        let tight = DetourReply::RockPath {
+            waypoints: vec![HALL, halfway, DOOR, END],
+            turn_radii_m: Some(vec![6.0, 9.0, 4.0, 0.0]),
+        };
+        let (opts, _queries) = hook_that_says(vec![tight]);
+        let mut game = ship_in_the_hull();
+        fly_route(&mut game, END, 100.0, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+        let legs: Vec<Vec3> = game.ship.flown_from.iter().map(|leg| leg.1).collect();
+        assert_eq!(legs.len(), 4);
+        for (turned_at, (corner, near_m)) in legs[1..].iter().zip([(HALL, 6.0), (halfway, 9.0), (DOOR, 4.0)]) {
+            assert!(norm(sub(*turned_at, corner)) <= near_m, "{turned_at:?} for {corner:?}");
+        }
+        assert!(norm(sub(game.ship.position, END)) <= 100.0);
+    }
+
+    #[test]
+    fn the_hooks_radii_only_ever_make_a_turn_later() {
+        let points = [[1_000.0, 0.0, 0.0], [2_000.0, 200.0, 0.0], [2_000.0, 900.0, 0.0]];
+        let near = |radii: Option<&[f64]>| -> Vec<f64> {
+            turns(Some([0.0; 3]), &points, radii).iter().map(|turn| turn.near_m).collect()
+        };
+        assert_eq!(near(None), [TURN_GENTLE_M, TURN_M, END_M]);
+        assert_eq!(near(Some(&[60.0, 5.0, 0.0])), [60.0, 5.0, END_M]);
+        assert_eq!(near(Some(&[500.0, 500.0, 0.0])), [TURN_GENTLE_M, TURN_M, END_M]);
+        // A list that does not fit the points says nothing about them.
+        assert_eq!(near(Some(&[5.0])), near(None));
+        assert_eq!((missed_m(5.0), missed_m(TURN_M), missed_m(90.0)), (TURN_M, MISSED_M, 90.0));
+    }
+
+    fn times(game: &CrecheGame, command: &str) -> usize {
+        game.ship.calls.get(command).copied().unwrap_or(0)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_way_through_a_kept_structure_needs_no_look_round() {
+        let (opts, queries) = hook_that_says(vec![way(&[HALL, DOOR, END])]);
+        let mut game = ship_in_the_hull();
+        fly_route(&mut game, END, 100.0, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+        assert!(norm(sub(game.ship.position, END)) <= 100.0);
+        assert_eq!(game.ship.flown_from.len(), 3);
+        assert_eq!(queries().len(), 1);
+        for command in ["list_collision_objects", "get_collision_shapes", "get_direction"] {
+            assert_eq!(times(&game, command), 0, "{command}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_that_is_fast_in_another_direction_stops_before_it_takes_a_kept_way() {
+        for (velocity, asked) in [([0.0, 0.0, 70.0], 1), ([70.0, 0.0, 0.0], 2)] {
+            let (opts, queries) = hook_that_says(vec![way(&[HALL, DOOR, END]), way(&[HALL, DOOR, END])]);
+            let mut game = ship_in_the_hull();
+            game.ship.velocity = velocity;
+            fly_route(&mut game, END, 100.0, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+            let queries = queries();
+            assert_eq!(queries.len(), asked, "{velocity:?}");
+            assert!(queries.iter().all(|query| query.saved_site));
+            assert_eq!(times(&game, "list_collision_objects"), 0);
+            if asked == 2 {
+                let begun = game.ship.flown_from[0].1;
+                assert!(norm(sub(queries[1].from, begun)) < 1.0, "{:?} and {begun:?}", queries[1].from);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hook_that_knows_no_way_through_a_kept_structure_is_told_the_surroundings() {
+        // An older hook answers for the rocks it has kept, or not at all.
+        for old in [DetourReply::Shut { reason: None }, DetourReply::Clear, DetourReply::LeapVia { point: DOOR }, way(&[])] {
+            let (opts, queries) = hook_that_says(vec![old.clone(), way(&[HALL, DOOR, END])]);
+            let mut game = ship_in_the_hull();
+            fly_route(&mut game, END, 100.0, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+            assert_eq!(queries().len(), 2, "{old:?}");
+            assert!(queries()[1].surroundings.is_some());
+        }
+        let command = "read q; case $q in *saved_site*) exit 1;; esac; echo '{\"kind\":\"shut\",\"reason\":\"looked\"}'";
+        let hook = WaypointDetourHook {
+            command: vec!["sh".into(), "-c".into(), command.into()],
+            timeout: Duration::from_secs(5),
+        };
+        let opts = RunOptions { detour_hook: Some(hook), ..RunOptions::default() };
+        let err = fly_route(&mut ship_in_the_hull(), END, 100.0, &mut ExecContext::new(0.0, &opts)).await.unwrap_err();
+        assert!(err.to_string().contains("looked"), "{err:#}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_that_misses_a_point_backs_off_and_plans_again() {
+        let (opts, queries) = hook_that_says(vec![way(&[HALL, DOOR, END]), way(&[DOOR, END])]);
+        let mut game = ship_in_the_hull();
+        game.short_flights = 1;
+        let mut ctx = ExecContext::new(0.0, &opts);
+        fly_route(&mut game, END, 50.0, &mut ctx).await.unwrap();
+        assert!(norm(sub(game.ship.position, END)) <= 50.0);
+        // The first flight ended 300 m short, and there was the most room to the left.
+        let from = queries()[1].from;
+        let missed = game.ship.flown_from[1].1;
+        assert!((250.0..=350.0).contains(&norm(sub(missed, HALL))), "{missed:?}");
+        assert!(norm(sub(from, add(missed, [0.0, 0.0, 250.0]))) <= END_M, "{missed:?}, then {from:?}");
+        assert_eq!(queries().len(), 2);
+        // What the hook had kept did not get the ship there, so it is told what stands there now.
+        assert!(queries()[0].saved_site && !queries()[1].saved_site);
+        assert!(queries()[1].surroundings.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_route_fails_when_the_hook_finds_no_way() {
+        let shut = DetourReply::Shut { reason: Some("exit shaft sealed".into()) };
+        let (opts, _queries) = hook_that_says(vec![shut.clone(), shut]);
+        let mut game = ship_in_the_hull();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = fly_route(&mut game, END, 50.0, &mut ctx).await.unwrap_err();
+        assert!(err.to_string().contains("no way through"), "{err:#}");
+        assert!(err.to_string().contains("exit shaft sealed"), "{err:#}");
+        assert!(game.ship.flown_from.is_empty());
+
+        let bare: DetourReply = serde_json::from_str(r#"{"kind":"shut"}"#).unwrap();
+        assert_eq!(bare, DetourReply::Shut { reason: None });
+        let with_reason: DetourReply =
+            serde_json::from_str(r#"{"kind":"shut","reason":"A* budget exhausted"}"#).unwrap();
+        assert_eq!(
+            with_reason,
+            DetourReply::Shut { reason: Some("A* budget exhausted".into()) }
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_game_steers_the_rest_of_the_way_to_an_object_and_where_the_hook_finds_none() {
+        for (answer, legs) in [
+            (way(&[HALL, DOOR, END]), 4),
+            (DetourReply::Shut { reason: None }, 1),
+            (DetourReply::Clear, 1),
+        ] {
+            let (opts, queries) = hook_that_says(vec![answer.clone()]);
+            let mut game = ship_in_the_hull();
+            game.ship.others.push(("thing", END, 30.0));
+            let mut ctx = ExecContext::new(0.0, &opts);
+            fly_near(&mut game, "thing", 150.0, &mut ctx).await.unwrap();
+            let left_m = norm(sub(game.ship.position, END));
+            assert!(left_m <= 190.0, "{answer:?}: there at {left_m} m");
+            assert_eq!(game.ship.flown_from.len(), legs, "{answer:?}");
+            assert!(norm(sub(queries()[0].to, END)) < 1.0);
+        }
+        let (opts, _queries) = hook_that_says(vec![DetourReply::Shut { reason: None }]);
+        let mut game = ship_in_the_hull();
+        fly_by(&mut game, END, 50.0, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+        assert!(norm(sub(game.ship.position, END)) <= 60.0);
+    }
+
+    /// Flies to a ship at `target` by these answers of the hook, and returns the game, the time taken and the error.
+    async fn fly_to_partner(target: Vec3, answers: Vec<DetourReply>) -> (CrecheGame, f64, Option<String>) {
+        let (opts, _queries) = hook_that_says(answers);
+        let mut game = ship_in_the_hull();
+        game.ship.players = vec![("Partner", target, [0.0; 3])];
+        let id = object_ball_id(&game.call("list_ships", json!({})).await.unwrap()["ships"][0]).unwrap();
+        let begun_s = game.ship.time_s;
+        let flown = fly_object_guarded(&mut game, &id, 150.0, 0.0, &opts).await;
+        let took_s = game.ship.time_s - begun_s;
+        (game, took_s, flown.err().map(|err| format!("{err:#}")))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flight_to_a_ship_goes_round_the_walls_and_leaps_over_open_space() {
+        let behind = add(DOOR, [0.0, 30_000.0, 0.0]);
+        let ahead = add(START, [0.0, 30_000.0, 0.0]);
+        let far_door = add(START, [30_000.0, 0.0, 0.0]);
+        let inside = add(far_door, [0.0, 0.0, 900.0]);
+        let cases = [
+            ("in the next hall", END, vec![way(&[HALL, DOOR, END])], 2, false),
+            ("far off, behind walls", behind, vec![way(&[HALL, DOOR, behind])], 2, true),
+            ("far off, no wall between", ahead, vec![way(&[ahead])], 0, true),
+            ("inside, from far off", inside, vec![way(&[far_door, inside]), way(&[inside]), way(&[inside])], 2, true),
+        ];
+        // Inside, from far off: one order to aim the Leap, and one from where it ends short of the door.
+        for (case, target, answers, legs, leaps) in cases {
+            let (game, took_s, err) = fly_to_partner(target, answers).await;
+            assert_eq!(err, None, "{case}");
+            let left_m = norm(sub(game.ship.position, target));
+            assert!(left_m <= 190.0, "{case}: {left_m}");
+            assert!(took_s < 120.0, "{case}: {took_s} s");
+            assert_eq!(!game.ship.engaged.is_empty(), leaps, "{case}");
+            assert_eq!(game.ship.flown_from.len(), legs, "{case}: {:?}", game.ship.flown_from);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flight_to_a_ship_behind_walls_with_no_way_round_does_not_start() {
+        let shut = DetourReply::Shut { reason: None };
+        let (game, _, err) = fly_to_partner(END, vec![shut.clone(), shut]).await;
+        assert!(err.unwrap().contains("no way through"));
+        assert!(norm(sub(game.ship.position, START)) <= 1.0, "{:?}", game.ship.position);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_under_way_is_stopped_so_that_it_comes_to_rest() {
+        let mut game = LeapGame::new(START, HALL, 0.0);
+        let far = json!({"ball_id": 0, "x": START[0], "y": 0.0, "z": 9_000.0, "distance": 50.0, "go_around": true});
+        game.call("fly_to", far).await.unwrap();
+        game.pass(20.0).await;
+        assert!(norm(game.velocity) > 50.0, "{:?}", game.velocity);
+        let options = RunOptions::default();
+        come_to_rest(&mut game, &mut ExecContext::new(0.0, &options)).await.unwrap();
+        assert!(norm(game.velocity) <= AT_REST_MPS, "{:?}", game.velocity);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_leap_starts_inside_a_structure() {
+        let far = add(END, [0.0, 15_000.0, 0.0]);
+        let (opts, _queries) = hook_that_says(vec![DetourReply::Clear, DetourReply::Clear]);
+        let mut game = ship_in_the_hull();
+        game.ship.others.push(("thing", END, 30.0));
+        let mut ctx = ExecContext::new(0.0, &opts);
+        fly_by(&mut game, far, 50.0, &mut ctx).await.unwrap();
+        assert!(norm(sub(game.ship.position, far)) <= 60.0);
+        fly_near(&mut game, "thing", 150.0, &mut ctx).await.unwrap();
+        assert!(norm(sub(game.ship.position, END)) <= 190.0);
+        assert_eq!(game.ship.engaged.len(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_game_steers_where_nothing_large_stands_or_the_hook_knows_of_nothing() {
+        for (inside, asked) in [(false, 1), (true, 2)] {
+            let (opts, queries) = hook_that_says(vec![DetourReply::UnknownSite, DetourReply::Clear]);
+            let mut game = ship_in_the_hull();
+            game.inside = inside;
+            let mut ctx = ExecContext::new(0.0, &opts);
+            fly_route(&mut game, END, 50.0, &mut ctx).await.unwrap();
+            assert_eq!((queries().len(), game.ship.flown_from.len()), (asked, 1));
+            assert!(norm(sub(game.ship.position, END)) <= 100.0);
+        }
+    }
+
+    #[test]
+    fn derive_exit_point_places_exit_outside_nearest_bounding_face() {
+        let hull = Hull {
+            ball_id: "1".into(),
+            type_name: "Creche 02".into(),
+            spheres: vec![],
+            boxes: vec![ghost_world::shapes::OrientedBox {
+                center: [100.0, 200.0, 300.0],
+                axes: [[1_000.0, 0.0, 0.0], [0.0, 400.0, 0.0], [0.0, 0.0, 1_500.0]],
+            }],
+            faces: vec![],
+        };
+        // Ship is near +Y face (200 + 400 = 600, distance 50 m) -> exits at Y = 600 + 2000 = 2600.
+        let exit = derive_exit_point(&[hull], [100.0, 550.0, 300.0]).unwrap();
+        assert_eq!(exit, [100.0, 2_600.0, 300.0]);
+        assert!(derive_exit_point(&[], [0.0; 3]).is_none());
+    }
+
+    #[test]
+    fn a_ship_can_stand_inside_what_is_large_or_wide_and_near() {
+        let object = |kind: &str, boxes: u64, radius_m: f64, gap_m: f64| {
+            has_inside(&json!({"type_name": kind, "boxes": boxes, "pieces": 0, "radius": radius_m, "gap": gap_m}))
+        };
+        assert!(object("Creche 01", 360, 40_000.0, 3_000.0));
+        assert!(object("Shipyard", 17, 187.0, 71.0));
+        assert!(!object("Shipyard", 17, 187.0, 5_000.0));
+        assert!(!object("Pipe", 1, 187.0, 71.0) && !object("Crate", 6, 20.0, 71.0));
+        assert!(!object("Dungeon Decor", 360, 40_000.0, 0.0));
+    }
+
+    #[test]
+    fn simplify_waypoints_drops_collinear_points_and_keeps_corners() {
+        let from = [0.0, 0.0, 0.0];
+        let chain = vec![
+            [1_000.0, 0.0, 0.0],
+            [2_000.0, 2.0, 0.0],  // nearly collinear with next
+            [3_000.0, 0.0, 0.0],  // corner turning +Y
+            [3_000.0, 1_500.0, 0.0],
+            [3_000.0, 3_000.0, 0.0],
+        ];
+        let kept = simplify_waypoints(from, &chain);
+        assert_eq!(kept, vec![[3_000.0, 0.0, 0.0], [3_000.0, 3_000.0, 0.0]]);
+    }
+
+    #[tokio::test]
+    async fn surroundings_samples_enclosing_dungeon_decor_and_attaches_pipe_positions() {
+        let mut client = gmind_client::MockClient::new();
+        client.set_default(
+            "get_ship_state",
+            json!({"solar_system_id": 1, "position": [1_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        client.set_default(
+            "list_collision_objects",
+            json!({"objects": [
+                {"ball_id": "10", "type_name": "Creche 01", "boxes": 360, "pieces": 7889, "triangles": 269548, "radius": 47673.0, "gap": 0.0},
+                {"ball_id": "20", "type_name": "Dungeon Decor", "boxes": 0, "pieces": 2128, "triangles": 82649, "radius": 276077.0, "gap": 0.0},
+                {"ball_id": "30", "type_name": "kb_int_exr_pipes_02v01", "boxes": 0, "pieces": 1, "triangles": 126, "radius": 103.0, "gap": 500.0},
+            ]}),
+        );
+        client.push_reply(
+            "get_collision_shapes",
+            json!({"objects": [{"ball_id": "10", "type_name": "Creche 01", "boxes": [], "spheres": [], "faces": []}]}),
+        );
+        client.push_reply(
+            "get_collision_shapes",
+            json!({"objects": [{"ball_id": "20", "type_name": "Dungeon Decor", "boxes": [], "spheres": [], "faces": [[[0.0,0.0,0.0],[10.0,0.0,0.0],[0.0,10.0,0.0]]]}]}),
+        );
+        client.set_default(
+            "get_direction",
+            json!({"direction": [1.0, 0.0, 0.0], "distance": 500.0, "centre_distance": 603.0, "radius": 103.0}),
+        );
+        let (_ship, around) = collect_surroundings_readonly(&mut client, 100).await.unwrap();
+        let around = around.expect("expected surroundings");
+        assert_eq!(around.samples.len(), 2, "must sample both Creche 01 and enclosing Dungeon Decor");
+        let pipe = around
+            .objects
+            .iter()
+            .find(|o| o["ball_id"] == "30")
+            .expect("pipe object present");
+        let pos = parse_vec3(&pipe["position"]).expect("pipe must carry world position");
+        assert!((pos[0] - 1_603.0).abs() < 1e-3, "got {pos:?}");
+    }
+
+    #[tokio::test]
+    async fn surroundings_enclosing_includes_decor_and_chunks_more_than_16_interior_pipes() {
+        let mut client = gmind_client::MockClient::new();
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "solar_system_id": 1, "position": [1_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        client.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 280.0, "overheat_at": 500.0}),
+        );
+        client.set_default(
+            "get_shell_status",
+            json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+        );
+        client.set_default(
+            "get_vitals",
+            json!({"hull_hp": 1000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}),
+        );
+        client.set_default("list_ships", json!({"ships": []}));
+
+        let mut objects = vec![
+            json!({"ball_id": "10", "type_name": "Creche 01", "boxes": 360, "pieces": 7889, "triangles": 269548, "radius": 47673.0, "gap": 0.0}),
+            json!({"ball_id": "20", "type_name": "Dungeon Decor", "boxes": 0, "pieces": 2128, "triangles": 82649, "radius": 276077.0, "gap": 0.0}),
+            json!({"ball_id": "25", "type_name": "Assembly", "boxes": 12, "pieces": 40, "triangles": 500, "radius": 300.0, "gap": 900.0}),
+        ];
+        // 24 interior pipes (> MAX_BATCH_CALLS = 16) to verify batch chunking.
+        for i in 0..24 {
+            objects.push(json!({
+                "ball_id": format!("pipe-{i}"),
+                "type_name": "kb_int_exr_pipes_02v01",
+                "boxes": 0,
+                "pieces": 1,
+                "triangles": 126,
+                "radius": 103.0,
+                "gap": 500.0 + f64::from(i) * 50.0,
+            }));
+        }
+        client.set_default("list_collision_objects", json!({"objects": objects}));
+        client.push_reply(
+            "get_collision_shapes",
+            json!({"objects": [{"ball_id": "10", "type_name": "Creche 01", "boxes": [], "spheres": [], "faces": []}]}),
+        );
+        client.push_reply(
+            "get_collision_shapes",
+            json!({"objects": [{"ball_id": "20", "type_name": "Dungeon Decor", "boxes": [], "spheres": [], "faces": [[[0.0,0.0,0.0],[10.0,0.0,0.0],[0.0,10.0,0.0]]]}]}),
+        );
+        client.set_default(
+            "get_direction",
+            json!({"direction": [1.0, 0.0, 0.0], "distance": 500.0, "centre_distance": 603.0, "radius": 103.0}),
+        );
+
+        let opts = crate::runner::RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let (_ship, around) = surroundings_enclosing(&mut client, &mut ctx)
+            .await
+            .unwrap()
+            .expect("expected enclosing surroundings");
+        // Must sample Creche 01 and enclosing Dungeon Decor, skipping non-enclosing Assembly 25.
+        assert_eq!(around.samples.len(), 2);
+        let sampled_ids: Vec<&str> = around
+            .samples
+            .iter()
+            .filter_map(|s| s["objects"][0]["ball_id"].as_str())
+            .collect();
+        assert_eq!(sampled_ids, vec!["10", "20"]);
+        // Every one of the 24 pipes must have a world-space position attached across 2 batches.
+        let pipes_with_pos = around
+            .objects
+            .iter()
+            .filter(|o| o["type_name"] == "kb_int_exr_pipes_02v01" && parse_vec3(&o["position"]).is_some())
+            .count();
+        assert_eq!(pipes_with_pos, 24, "all 24 pipes (> MAX_BATCH_CALLS) must receive world positions");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_way_in_the_shade_of_a_hall_is_flown_however_hot_the_sun_outside() {
+        let far = add(START, [0.0, 0.0, 6_000.0]);
+        let (opts, _queries) = hook_that_says(vec![way(&[far])]);
+        let mut game = ship_in_the_hull();
+        (game.ship.sun_k, game.ship.sunny_k, game.ship.shade_k) = (2.7, 2.7, 2.7);
+        let sys = game.ship.system_id();
+        opts.note_sunlit_temp(sys, Some(START), 666.0);
+        let flown = fly_route(&mut game, far, 100.0, &mut ExecContext::new(0.0, &opts)).await;
+        assert!(flown.is_ok(), "{:#}", flown.unwrap_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn leaving_shade_into_infeasible_sunlight_retreats_into_shade_and_fails_too_hot() {
+        // Ship starts in shade behind a rock at START, with a 15 km planned route extending into
+        // 666 K sunlight at sublight speed. Once it crosses out of shade into continuous 666 K sun,
+        // it must retreat back into shade after only seconds and fail with too_hot.
+        let far = add(START, [0.0, 15_000.0, 0.0]);
+        let (opts, _queries) = hook_that_says(vec![way(&[far])]);
+        let mut game = ship_in_the_hull();
+        // Place a rock directly sunward of START so START..START+300m is shaded and beyond is sunlit.
+        game.ship.rock = Some(([START[0] - 500.0, START[1], START[2]], 300.0));
+        game.ship.sun_k = 666.0;
+        game.ship.sunny_k = 120.0;
+        game.ship.shade_k = 2.7;
+        game.ship.ship.internal_k = 40.0;
+        let err = fly_route(&mut game, far, 100.0, &mut ExecContext::new(0.0, &opts))
+            .await
+            .expect_err("15 km sunlit leg from shade must fail with too_hot");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("too_hot:"), "{msg}");
+        assert_eq!(crate::script_ipc::classify_reason(&msg), "too_hot");
+        assert!(
+            game.ship.shaded(),
+            "ship must retreat back into shade before failing too_hot (pos {:?})",
+            game.ship.position
+        );
+        assert!(
+            norm(sub(game.ship.position, START)) < 1_500.0,
+            "ship must turn back near the shade edge, not fly 85 s into sunlight: dist {:.0} m",
+            norm(sub(game.ship.position, START))
+        );
+    }
+
+    #[tokio::test]
+    async fn check_sun_edge_infeasible_flags_long_sunlit_leg_and_allows_short_hop() {
+        let mut client = gmind_client::MockClient::new();
+        gmind_testgame::seed_safe_space(&mut client);
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "solar_system_id": 1, "position": [400.0, 0.0, 0.0], "speed": 77.0, "max_speed": 77.0}),
+        );
+        client.set_default(
+            "get_temperature",
+            json!({"external": 666.0, "internal": 80.0, "overheat_at": 500.0}),
+        );
+        client.set_default("list_cargo", json!({"items": [], "containers": []}));
+        let opts = crate::runner::RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let snap = ctx.read(&mut client).await.unwrap();
+
+        // 15 km remaining in 666 K sun at 77 m/s (~195 s) -> infeasible.
+        let refusal = check_sun_edge_infeasible(&mut client, &snap, [0.0; 3], 15_000.0, &ctx)
+            .await
+            .expect("15 km sunlit leg at 77 m/s must be infeasible");
+        assert!(refusal.peak_k >= refusal.warning_k);
+
+        // 1.5 km remaining in 666 K sun at 77 m/s (~19.5 s) from 80 K -> feasible!
+        assert!(
+            check_sun_edge_infeasible(&mut client, &snap, [0.0; 3], 1_500.0, &ctx)
+                .await
+                .is_none(),
+            "short 1.5 km sunlit leg from 80 K must be feasible"
+        );
+
+        // Verify position-scoped last_sunlit_k remembers 666 K within 1,000 km and ignores it
+        // across AU-scale casts in the same solar system.
+        opts.note_sunlit_temp(1, Some([400.0, 0.0, 0.0]), 666.0);
+        assert_eq!(opts.known_sunlit_k(1, [50_000.0, 0.0, 0.0]), Some(666.0));
+        assert_eq!(opts.known_sunlit_k(1, [5_000_000.0, 0.0, 0.0]), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn warm_ship_at_sun_edge_retreats_cools_in_shade_and_completes_feasible_sunlit_leg() {
+        struct CoolingCrecheGame {
+            inner: CrecheGame,
+            saw_sun: bool,
+            cooled_in_shade: bool,
+            shade_polls_after_sun: usize,
+        }
+        impl GhostClient for CoolingCrecheGame {
+            type Beside = <CrecheGame as GhostClient>::Beside;
+            async fn beside(&self) -> Result<Self::Beside> {
+                self.inner.beside().await
+            }
+            fn holds_lease(&self) -> bool {
+                self.inner.holds_lease()
+            }
+            async fn try_claim(&mut self, holder: &str, lease_s: u32) -> Result<Value> {
+                self.inner.try_claim(holder, lease_s).await
+            }
+            async fn release(&mut self) -> Result<()> {
+                self.inner.release().await
+            }
+            async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+                if command == "get_temperature" {
+                    let shaded = self.inner.ship.shaded();
+                    if !shaded {
+                        self.saw_sun = true;
+                        let internal = if self.cooled_in_shade { 90.0 } else { 360.0 };
+                        return Ok(json!({
+                            "external": self.inner.ship.sun_k,
+                            "internal": internal,
+                            "overheat_at": 500.0,
+                        }));
+                    }
+                    if self.saw_sun {
+                        self.shade_polls_after_sun += 1;
+                        let internal = (320.0 - 80.0 * self.shade_polls_after_sun as f64).max(60.0);
+                        if internal <= 160.0 {
+                            self.cooled_in_shade = true;
+                        }
+                        return Ok(json!({
+                            "external": self.inner.ship.shade_k,
+                            "internal": internal,
+                            "overheat_at": 500.0,
+                        }));
+                    }
+                }
+                self.inner.call(command, arguments).await
+            }
+            async fn wait_event(
+                &mut self,
+                events: &[&str],
+                timeout: Duration,
+            ) -> Result<Option<Value>> {
+                self.inner.wait_event(events, timeout).await
+            }
+            fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+                self.inner.kept()
+            }
+            fn since_landing(&self) -> Option<Duration> {
+                self.inner.since_landing()
+            }
+            fn set_harmless(&self, ids: std::collections::HashSet<String>) {
+                self.inner.set_harmless(ids);
+            }
+            fn is_in_front(&self) -> Option<bool> {
+                self.inner.is_in_front()
+            }
+            fn recent_events(&self, event: &str, within: Duration) -> Option<Vec<Value>> {
+                self.inner.recent_events(event, within)
+            }
+        }
+
+        // 2,100 m total leg (300 m shaded + 1,800 m sunlit at ~60 m/s = ~30 s in 666 K sun):
+        // infeasible from 360 K (peak ~518 K >= 450 K), feasible after cooling to ~60-90 K
+        // (peak ~374 K < 450 K).
+        let dest = add(START, [0.0, 2_100.0, 0.0]);
+        let (opts, _queries) = hook_that_says(vec![way(&[dest])]);
+        let mut inner = ship_in_the_hull();
+        inner.ship.rock = Some(([START[0] - 500.0, START[1], START[2]], 300.0));
+        inner.ship.sun_k = 666.0;
+        inner.ship.sunny_k = 360.0;
+        inner.ship.shade_k = 2.7;
+        inner.ship.ship.internal_k = 320.0;
+        let mut game = CoolingCrecheGame {
+            inner,
+            saw_sun: false,
+            cooled_in_shade: false,
+            shade_polls_after_sun: 0,
+        };
+        fly_route(&mut game, dest, 100.0, &mut ExecContext::new(0.0, &opts))
+            .await
+            .expect("warm ship must retreat, cool in shade, and complete 1.8 km sunlit leg");
+        assert!(game.saw_sun && game.cooled_in_shade, "must have retreated and cooled in shade");
+        assert!(
+            game.inner.ship.flown_from.len() >= 3,
+            "expected out, retreat to shade, and cooled retry legs, got {}",
+            game.inner.ship.flown_from.len()
+        );
+        assert!(norm(sub(game.inner.ship.position, dest)) <= 100.0);
+    }
+
+    #[tokio::test]
+    async fn attach_nearby_obstacle_positions_includes_zero_part_wrecks_and_small_assemblies() {
+        let mut client = gmind_client::MockClient::new();
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "solar_system_id": 1, "position": [1_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        client.set_default(
+            "list_collision_objects",
+            json!({"objects": [
+                {"ball_id": "10", "type_name": "Creche 01", "boxes": 360, "pieces": 7889, "triangles": 269548, "radius": 47673.0, "gap": 0.0},
+                {"ball_id": "41", "type_name": "Assembly Wreck", "boxes": 0, "pieces": 0, "triangles": 0, "radius": 16.0, "gap": 12.0},
+                {"ball_id": "42", "type_name": "Assembly", "boxes": 0, "pieces": 0, "triangles": 0, "radius": 12.0, "gap": 35.0},
+            ]}),
+        );
+        client.push_reply(
+            "get_collision_shapes",
+            json!({"objects": [{"ball_id": "10", "type_name": "Creche 01", "boxes": [], "spheres": [], "faces": []}]}),
+        );
+        client.set_default(
+            "get_direction",
+            json!({"direction": [0.0, 0.0, 1.0], "distance": 12.0, "centre_distance": 28.0, "radius": 16.0}),
+        );
+        let (_ship, around) = collect_surroundings_readonly(&mut client, 100).await.unwrap();
+        let around = around.expect("expected surroundings");
+        for id in ["41", "42"] {
+            let obj = around
+                .objects
+                .iter()
+                .find(|o| o["ball_id"] == id)
+                .expect("small zero-part object present");
+            let pos = parse_vec3(&obj["position"]).expect("zero-part wreck/assembly must get world position");
+            assert!((pos[2] - 28.0).abs() < 1e-3, "id={id} got {pos:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn saved_site_detour_query_carries_nearby_wrecks_containers_and_ships_as_balls() {
+        let (opts, queries) = hook_that_says(vec![way(&[HALL, DOOR, END])]);
+        let mut game = ship_in_the_hull();
+        let wreck_pos = [START[0], START[1], START[2] + 40.0];
+        let can_pos = [START[0] + 15.0, START[1], START[2] + 200.0];
+        let ship_pos = [START[0] - 20.0, START[1], START[2] + 300.0];
+        game.ship.extra_nearby = vec![
+            json!({"ball_id": "wreck-1", "type_name": "Assembly Wreck", "group_name": "Wreck", "distance": 24.0, "position": wreck_pos, "radius": 16.0}),
+            json!({"ball_id": "can-1", "type_name": "Cargo Container", "group_name": "Cargo Container", "distance": 195.0, "position": can_pos, "radius": 5.0}),
+        ];
+        game.ship.mock.set_default(
+            "list_ships",
+            json!({"ships": [
+                {"ball_id": "ship-1", "type_name": "Assembly", "name": "Other", "distance": 288.0, "position": ship_pos, "radius": 12.0}
+            ]}),
+        );
+        fly_route(&mut game, END, 100.0, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+        let qs = queries();
+        assert_eq!(qs.len(), 1);
+        assert!(qs[0].saved_site);
+        let ids: Vec<&str> = qs[0]
+            .balls
+            .iter()
+            .filter_map(|b| b.ball_id.as_deref())
+            .collect();
+        assert!(ids.contains(&"wreck-1"), "saved_site query must include wreck ball: {ids:?}");
+        assert!(ids.contains(&"can-1"), "saved_site query must include container ball: {ids:?}");
+        assert!(ids.contains(&"ship-1"), "saved_site query must include ship ball: {ids:?}");
+        let wreck = qs[0].balls.iter().find(|b| b.ball_id.as_deref() == Some("wreck-1")).unwrap();
+        assert_eq!(wreck.center, wreck_pos);
+        assert!((wreck.radius_m - 16.0).abs() < 1e-6);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drifting_obstacle_in_flight_stops_and_replans_with_new_ball() {
+        let bypass = [START[0] + 180.0, START[1], START[2] + 450.0];
+        let (opts, queries) = hook_that_says(vec![
+            way(&[HALL, DOOR, END]),
+            way(&[bypass, HALL, DOOR, END]),
+        ]);
+        let log_dir = tempfile::tempdir().unwrap();
+        let log_path = log_dir.path().join("drift.ndjson");
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+        let opts = RunOptions { log: Some(sink.clone()), ..opts };
+        struct DriftingWreckGame {
+            inner: CrecheGame,
+            spawned: bool,
+            wreck_pos: Vec3,
+        }
+        impl GhostClient for DriftingWreckGame {
+            type Beside = <CrecheGame as GhostClient>::Beside;
+            async fn beside(&self) -> Result<Self::Beside> {
+                self.inner.beside().await
+            }
+            fn holds_lease(&self) -> bool {
+                self.inner.holds_lease()
+            }
+            async fn try_claim(&mut self, holder: &str, lease_s: u32) -> Result<Value> {
+                self.inner.try_claim(holder, lease_s).await
+            }
+            async fn release(&mut self) -> Result<()> {
+                self.inner.release().await
+            }
+            async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+                if !self.spawned && self.inner.ship.position[2] >= START[2] + 150.0 {
+                    self.spawned = true;
+                    self.inner.ship.extra_nearby = vec![json!({
+                        "ball_id": "drift-wreck-9",
+                        "type_name": "Assembly Wreck",
+                        "group_name": "Wreck",
+                        "distance": 180.0,
+                        "position": self.wreck_pos,
+                        "radius": 18.0
+                    })];
+                }
+                self.inner.call(command, arguments).await
+            }
+            async fn wait_event(&mut self, events: &[&str], timeout: Duration) -> Result<Option<Value>> {
+                self.inner.wait_event(events, timeout).await
+            }
+            fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+                self.inner.kept()
+            }
+            fn since_landing(&self) -> Option<Duration> {
+                self.inner.since_landing()
+            }
+            fn set_harmless(&self, ids: std::collections::HashSet<String>) {
+                self.inner.set_harmless(ids);
+            }
+            fn is_in_front(&self) -> Option<bool> {
+                self.inner.is_in_front()
+            }
+            fn recent_events(&self, event: &str, within: Duration) -> Option<Vec<Value>> {
+                if event == "object_added" && self.spawned {
+                    return Some(vec![json!({"event": "object_added"})]);
+                }
+                self.inner.recent_events(event, within)
+            }
+        }
+        let inner = ship_in_the_hull();
+        let wreck_pos = [START[0], START[1], START[2] + 450.0];
+        let mut game = DriftingWreckGame { inner, spawned: false, wreck_pos };
+        fly_route(&mut game, END, 100.0, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+        let qs = queries();
+        assert_eq!(qs.len(), 2, "must replan once new wreck drifts into leg");
+        assert!(qs[0].balls.is_empty());
+        assert!(
+            qs[1].balls.iter().any(|b| b.ball_id.as_deref() == Some("drift-wreck-9")),
+            "replan query must carry the newly drifted wreck ball: {:?}",
+            qs[1].balls
+        );
+        sink.flush();
+        let lines: Vec<Value> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        assert!(
+            lines.iter().any(|v| {
+                v["kind"] == "decision"
+                    && v["name"] == "route_obstacle_replan"
+                    && v["payload"]["ball_id"] == "drift-wreck-9"
+            }),
+            "must log route_obstacle_replan decision: {lines:?}"
+        );
+        assert!(norm(sub(game.inner.ship.position, END)) <= 100.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clear_or_shut_reply_inside_large_structure_logs_route_plan_fallback_decision() {
+        for (reply, expected_kind, expected_action, expect_ok) in [
+            (DetourReply::Clear, "clear", "fallback_game_steering", true),
+            (
+                DetourReply::Shut { reason: Some("unknown enclosing structure".into()) },
+                "shut",
+                "no_way",
+                false,
+            ),
+        ] {
+            let (opts, _queries) = hook_that_says(vec![DetourReply::UnknownSite, reply]);
+            let log_dir = tempfile::tempdir().unwrap();
+            let log_path = log_dir.path().join("fallback.ndjson");
+            let sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+            let opts = RunOptions { log: Some(sink.clone()), ..opts };
+            let mut game = ship_in_the_hull();
+            let res = fly_route(&mut game, END, 100.0, &mut ExecContext::new(0.0, &opts)).await;
+            assert_eq!(res.is_ok(), expect_ok, "expected_kind={expected_kind} res={res:?}");
+            sink.flush();
+            let lines: Vec<Value> = std::fs::read_to_string(&log_path)
+                .unwrap()
+                .lines()
+                .filter_map(|l| serde_json::from_str(l).ok())
+                .collect();
+            let hit = lines
+                .iter()
+                .find(|v| v["kind"] == "decision" && v["name"] == "route_plan_fallback")
+                .unwrap_or_else(|| panic!("missing route_plan_fallback for {expected_kind}: {lines:?}"));
+            assert_eq!(hit["payload"]["reply_kind"], expected_kind);
+            assert_eq!(hit["payload"]["action"], expected_action);
+            assert_eq!(hit["payload"]["enclosing"], true);
+            assert_eq!(hit["payload"]["structure_ball_id"], "hull");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn planned_sunlit_route_is_refused_before_departure_and_retreat_reports_collisions() {
+        // 1. Pre-departure heat check refuses an already-sunlit 8 km planned route BEFORE flying.
+        let dest = add(START, [0.0, 8_000.0, 0.0]);
+        let (opts, _queries) = hook_that_says(vec![way(&[add(START, [0.0, 4_000.0, 0.0]), dest])]);
+        let mut game = ship_in_the_hull();
+        // Put rock far off-axis so LeapGame reports live 666 K sunlight (rock: None means shaded).
+        game.ship.rock = Some(([0.0, 1.0e9, 0.0], 10.0));
+        (game.ship.sun_k, game.ship.sunny_k, game.ship.shade_k) = (666.0, 666.0, 2.7);
+        game.ship.ship.internal_k = 100.0;
+        let err = fly_route(&mut game, dest, 100.0, &mut ExecContext::new(0.0, &opts))
+            .await
+            .expect_err("already-sunlit 8 km planned route must refuse before departing");
+        assert!(err.to_string().contains("too_hot:"), "{err:#}");
+        assert!(
+            game.ship.flown_from.is_empty(),
+            "pre-departure refusal must not fly any leg, flew {}",
+            game.ship.flown_from.len()
+        );
+
+        // 2. When SunEdgeGuard retreats back to shade and collisions occur along the way back,
+        //    the retreat asks the hook for a planned way back and reports the exact collision count.
+        let wp1 = add(START, [0.0, 200.0, 0.0]);
+        let wp2 = add(START, [0.0, 8_000.0, 0.0]);
+        let back_wp = add(START, [50.0, 100.0, 0.0]);
+        let (opts2, queries2) = hook_that_says(vec![
+            way(&[wp1, wp2]),
+            way(&[back_wp, START]),
+        ]);
+        struct HitOnRetreatGame {
+            inner: CrecheGame,
+            saw_sun: bool,
+        }
+        impl GhostClient for HitOnRetreatGame {
+            type Beside = <CrecheGame as GhostClient>::Beside;
+            async fn beside(&self) -> Result<Self::Beside> {
+                self.inner.beside().await
+            }
+            fn holds_lease(&self) -> bool {
+                self.inner.holds_lease()
+            }
+            async fn try_claim(&mut self, holder: &str, lease_s: u32) -> Result<Value> {
+                self.inner.try_claim(holder, lease_s).await
+            }
+            async fn release(&mut self) -> Result<()> {
+                self.inner.release().await
+            }
+            async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+                let res = self.inner.call(command, arguments).await?;
+                if command == "get_temperature" && res["external"].as_f64().is_some_and(|k| k > 100.0) {
+                    self.saw_sun = true;
+                }
+                Ok(res)
+            }
+            async fn wait_event(&mut self, events: &[&str], timeout: Duration) -> Result<Option<Value>> {
+                self.inner.wait_event(events, timeout).await
+            }
+            fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+                self.inner.kept()
+            }
+            fn since_landing(&self) -> Option<Duration> {
+                self.inner.since_landing()
+            }
+            fn set_harmless(&self, ids: std::collections::HashSet<String>) {
+                self.inner.set_harmless(ids);
+            }
+            fn is_in_front(&self) -> Option<bool> {
+                self.inner.is_in_front()
+            }
+            fn recent_events(&self, event: &str, within: Duration) -> Option<Vec<Value>> {
+                if event == "collision" && self.saw_sun {
+                    return Some(vec![
+                        json!({"event": "collision"}),
+                        json!({"event": "collision"}),
+                    ]);
+                }
+                self.inner.recent_events(event, within)
+            }
+        }
+        let mut inner = ship_in_the_hull();
+        inner.ship.rock = Some(([START[0] - 500.0, START[1], START[2]], 300.0));
+        (inner.ship.sun_k, inner.ship.sunny_k, inner.ship.shade_k) = (666.0, 200.0, 2.7);
+        inner.ship.ship.internal_k = 120.0;
+        let mut hit_game = HitOnRetreatGame { inner, saw_sun: false };
+        let err2 = fly_route(&mut hit_game, wp2, 100.0, &mut ExecContext::new(0.0, &opts2))
+            .await
+            .expect_err("infeasible sunlit route after leaving shade must fail too_hot");
+        let msg2 = err2.to_string();
+        assert!(
+            msg2.contains("after 2 collision(s)"),
+            "retreat with collisions must report collision count honestly: {msg2}"
+        );
+        assert!(
+            queries2().len() >= 2,
+            "retreat back to shade must ask detour hook for planned way back"
+        );
+    }
+}
