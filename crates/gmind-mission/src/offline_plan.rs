@@ -1190,13 +1190,19 @@ pub async fn plan_from_log(
                     let nearest_shade = cursor_pos
                         .filter(|_| cursor_sys != 0)
                         .and_then(|from| {
-                            options
-                                .atlas
-                                .as_ref()?
-                                .system(cursor_sys)?
-                                .shades
-                                .iter()
-                                .map(|s| (s.point, norm(sub(s.point, from))))
+                            let sys = options.atlas.as_ref()?.system(cursor_sys)?;
+                            sys.safe_shades()
+                                .into_iter()
+                                .filter(|&pt| {
+                                    !sys.kill_zones
+                                        .iter()
+                                        .any(|kz| norm(sub(pt, kz.position)) <= kz.radius_m)
+                                        && options
+                                            .overlay
+                                            .check_destination(cursor_sys, pt)
+                                            .is_none()
+                                })
+                                .map(|pt| (pt, norm(sub(pt, from))))
                                 .filter(|&(_, d)| d <= max_r)
                                 .min_by(|a, b| a.1.total_cmp(&b.1))
                         });
@@ -2212,5 +2218,44 @@ mod tests {
         let cool_rep = plan_from_log(&cool_log, &bare_cast, &cool_opts).await.unwrap();
         assert!(cool_rep.feasible, "cast landing at 200 K (< sunlit_k) must not refuse as sunlit: {cool_rep:?}");
         assert_eq!(cool_rep.salves_required, 0, "{cool_rep:?}");
+
+        // 10. Step::Shade excludes atlas shades inside recorded kill zones (falls back to safe
+        //     shade or unresolved_live_target when only kill-zone shades exist).
+        let mut kz_atlas = sample_atlas(shade_dest, gate_pt);
+        kz_atlas.system_mut(42).record_kill_zone(ghost_world::atlas::AtlasZone {
+            label: "camp".to_owned(),
+            position: shade_dest,
+            radius_m: 50_000.0,
+            recorded_ms: 1_700_000_000_000,
+            notes: String::new(),
+        });
+        let kz_only_opts = RunOptions { atlas: Some(kz_atlas.clone()), ..RunOptions::default() };
+        let kz_only_rep = plan_from_log(&hot_log, &just_shade, &kz_only_opts).await.unwrap();
+        assert!(
+            !kz_only_rep.feasible,
+            "shade inside a recorded kill zone must be skipped: {kz_only_rep:?}"
+        );
+        assert!(
+            kz_only_rep.unresolved_steps.iter().any(|u| u.contains("shade")),
+            "{kz_only_rep:?}"
+        );
+
+        let safe_second_shade = [1.0e10, 600_000.0, 0.0];
+        kz_atlas
+            .system_mut(42)
+            .record_verified_shade(AtlasShade {
+                point: safe_second_shade,
+                occluder_ball_id: String::new(),
+                occluder_type_name: String::new(),
+                external_k: 2.7,
+                verified_ms: 1_700_000_000_000,
+                notes: "Safe Backup Shade".to_owned(),
+            });
+        let kz_fallback_opts = RunOptions { atlas: Some(kz_atlas), ..RunOptions::default() };
+        let kz_fb_rep = plan_from_log(&hot_log, &just_shade, &kz_fallback_opts).await.unwrap();
+        assert!(
+            (kz_fb_rep.legs[0].distance_m.unwrap_or(0.0) - 600_000.0).abs() < 1.0,
+            "must skip kill-zone shade at 300 km and pick safe shade at 600 km: {kz_fb_rep:?}"
+        );
     }
 }
