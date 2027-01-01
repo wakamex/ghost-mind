@@ -974,35 +974,160 @@ pub async fn auto_link_exterior(
     None
 }
 
-/// Executes `Step::Uninstall`.
-pub async fn execute_uninstall(
+/// Cast probe distance (m) for verifying that fitted Cast Torches have a clear way out.
+const CAST_WAY_OUT_PROBE_M: f64 = 2_500_000.0;
+
+fn is_cast_controller_module(module: &Value) -> bool {
+    let matches = |s: &str| {
+        s.eq_ignore_ascii_case("Torchlighter")
+            || s.eq_ignore_ascii_case("Cast Vector Controller")
+            || s.eq_ignore_ascii_case("Cast Controller")
+    };
+    module["type_name"].as_str().is_some_and(matches)
+        || module["group_name"].as_str().is_some_and(matches)
+}
+
+fn is_cast_emitter_module(module: &Value) -> bool {
+    module["type_name"].as_str().is_some_and(is_cast_emitter_name)
+        || module["group_name"].as_str().is_some_and(is_cast_emitter_name)
+}
+
+#[derive(Debug, Clone)]
+struct SavedExteriorPlacement {
+    facing: Option<String>,
+    section_id: Option<u64>,
+    spot: Option<ExteriorSpot>,
+}
+
+fn saved_exterior_placement(module: &Value) -> SavedExteriorPlacement {
+    let placement = &module["placement"];
+    let facing = placement["facing"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let section_id = parse_u64_id(&placement["section_id"]);
+    let spot = section_id
+        .zip(placement["level"].as_i64())
+        .zip(placement["x"].as_i64())
+        .zip(placement["y"].as_i64())
+        .map(|(((section_id, level), x), y)| ExteriorSpot {
+            section_id,
+            level,
+            x,
+            y,
+            rotation: placement["quarter_turns"]
+                .as_i64()
+                .or_else(|| placement["rotation"].as_i64()),
+        });
+    SavedExteriorPlacement {
+        facing,
+        section_id,
+        spot,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CastWayOutProbe {
+    /// `cast_plot` succeeded and was immediately aborted via `cast_abort`.
+    Clear,
+    /// `cast_plot` refused because fitted Cast Torches or cast geometry cannot cast.
+    Blocked(String),
+    /// Cannot probe right now (shield up, docked, cloaked, cooldown, or unconfigured mock).
+    Unavailable,
+}
+
+fn is_cast_probe_transient_unavailable(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    low.contains("held_still")
+        || low.contains("displacement shield")
+        || low.contains("not_held_still")
+        || low.contains("cloak")
+        || low.contains("docked")
+        || low.contains("berthed")
+        || low.contains("no mock reply")
+        || low.contains("unknown method")
+        || low.contains("unknown command")
+        || low.contains("not implemented")
+        || low.contains("busy")
+        || low.contains("cooldown")
+        || low.contains("cooling")
+        || low.contains("settl")
+        || low.contains("fuel")
+        || low.contains("capacitor")
+        || low.contains("in transit")
+        || low.contains("already")
+        || low.contains("charging")
+        || low.contains("moving")
+        || low.contains("timeout")
+        || low.contains("timed out")
+        || low.contains("connection")
+        || low.contains("disconnected")
+        || low.contains("broken pipe")
+}
+
+/// Dry-probes casting geometry via `cast_plot` (`align: false`) followed immediately by `cast_abort`
+/// on success. Live `get_cast_quote` still returns `castable: true` on `RefuseCastNoWayOut`, so
+/// `cast_plot` is the only reliable check that remaining Cast Torches have a clear way out.
+async fn probe_cast_way_out(
     client: &mut impl GhostClient,
-    module_type: Option<&str>,
-    module_id: Option<u64>,
+    ctx: &ExecContext<'_>,
+) -> CastWayOutProbe {
+    let here = match client.call("get_ship_state", json!({})).await {
+        Ok(ship) => {
+            if ship["in_space"] == false || ship["docked"] == true {
+                return CastWayOutProbe::Unavailable;
+            }
+            ghost_world::shapes::parse_vec3(&ship["position"]).unwrap_or([0.0, 0.0, 0.0])
+        }
+        Err(_) => [0.0, 0.0, 0.0],
+    };
+    let target = [here[0], here[1], here[2] + CAST_WAY_OUT_PROBE_M];
+    let Some(args) = ghost_world::cast::hop_cast_plot_args(here, target, false) else {
+        return CastWayOutProbe::Unavailable;
+    };
+    let delay = ctx.options.poll_interval.min(Duration::from_millis(500));
+    for attempt in 0..=FIT_BUSY_RETRIES {
+        match client.call("cast_plot", args.clone()).await {
+            Ok(reply) => {
+                if reply["shielded"] == true {
+                    return CastWayOutProbe::Unavailable;
+                }
+                let _ = client.call("cast_abort", json!({})).await;
+                let quote = &reply["plot"]["quote"];
+                if quote["castable"] == false && quote["over_capacity"] == true {
+                    let limit = quote["limit"].as_str().unwrap_or("over_capacity");
+                    let why = match (quote["payload_kg"].as_f64(), quote["capacity_kg"].as_f64()) {
+                        (Some(p), Some(c)) => format!(
+                            "cast quote {limit} (over_capacity: payload {p:.0} kg exceeds capacity {c:.0} kg)"
+                        ),
+                        _ => format!("cast quote {limit} (over_capacity)"),
+                    };
+                    return CastWayOutProbe::Blocked(why);
+                }
+                return CastWayOutProbe::Clear;
+            }
+            Err(err) if is_fit_busy(&err) && attempt < FIT_BUSY_RETRIES => {
+                fit_delay(delay).await;
+            }
+            Err(err) => {
+                let text = format!("{err:#}");
+                if is_cast_probe_transient_unavailable(&text) {
+                    return CastWayOutProbe::Unavailable;
+                }
+                return CastWayOutProbe::Blocked(text);
+            }
+        }
+    }
+    CastWayOutProbe::Unavailable
+}
+
+async fn uninstall_one_module(
+    client: &mut impl GhostClient,
+    module_id: &Value,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
-    if let Some(want) = module_type
-        && want.trim().is_empty()
-    {
-        bail!("uninstall step type must not be empty");
-    }
-    ensure_uncloaked(client, ctx, "uninstall").await?;
-    let module_type = module_type.map(str::trim);
-    let resolved = match (module_id, module_type) {
-        (Some(id), want_type) => {
-            let resolved = resolve_module(client, &ModuleTarget::ById(id)).await?;
-            if let Some(want) = want_type
-                && !resolved.type_name.eq_ignore_ascii_case(want)
-                && !resolved.group_name.eq_ignore_ascii_case(want)
-            {
-                bail!("fitted module {id} is \"{}\", not \"{want}\"", resolved.type_name);
-            }
-            resolved
-        }
-        (None, Some(want)) => resolve_module(client, &ModuleTarget::ByName(want.to_owned())).await?,
-        (None, None) => bail!("uninstall step requires type or module_id"),
-    };
-    let order = json!({"module_id": resolved.module_id});
+    let order = json!({"module_id": module_id});
     let started = tokio::time::Instant::now();
     let delay = ctx.options.poll_interval.min(Duration::from_millis(500));
     let mut result = Value::Null;
@@ -1031,10 +1156,301 @@ pub async fn execute_uninstall(
         }
     }
     wait_for_module_change(client, ctx, |mods| {
-        !mods.iter().any(|m| m["module_id"] == resolved.module_id)
+        !mods.iter().any(|m| m["module_id"] == *module_id)
     })
     .await;
-    Ok(json!({"type": resolved.type_name, "module_id": resolved.module_id, "result": result}))
+    Ok(result)
+}
+
+async fn restore_cast_torch(
+    client: &mut impl GhostClient,
+    module_type: &str,
+    was_online: bool,
+    placement: &SavedExteriorPlacement,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    let _ = wait_for_cargo_item(client, module_type, ctx).await?;
+    let mut excluded = Vec::new();
+    let restored = if let Some(ref exact) = placement.spot {
+        match install_exterior_aligned(
+            client,
+            module_type,
+            placement.facing.as_deref(),
+            placement.section_id,
+            Some(exact),
+            &mut excluded,
+            ctx,
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) if exact.rotation.is_some() => {
+                let relaxed = ExteriorSpot {
+                    rotation: None,
+                    ..exact.clone()
+                };
+                match install_exterior_aligned(
+                    client,
+                    module_type,
+                    placement.facing.as_deref(),
+                    placement.section_id,
+                    Some(&relaxed),
+                    &mut excluded,
+                    ctx,
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => {
+                        install_exterior_aligned(
+                            client,
+                            module_type,
+                            placement.facing.as_deref(),
+                            placement.section_id,
+                            None,
+                            &mut excluded,
+                            ctx,
+                        )
+                        .await?
+                    }
+                }
+            }
+            Err(_) => {
+                install_exterior_aligned(
+                    client,
+                    module_type,
+                    placement.facing.as_deref(),
+                    placement.section_id,
+                    None,
+                    &mut excluded,
+                    ctx,
+                )
+                .await?
+            }
+        }
+    } else {
+        install_exterior_aligned(
+            client,
+            module_type,
+            placement.facing.as_deref(),
+            placement.section_id,
+            None,
+            &mut excluded,
+            ctx,
+        )
+        .await?
+    };
+
+    if was_online
+        && let Ok(mods) = modules(client).await
+        && let Some(offline_torch) = mods.iter().find(|m| {
+            is_cast_emitter_module(m)
+                && m["online"] != true
+                && m["offline_reason"].as_str().unwrap_or("").trim().is_empty()
+                && placement.spot.as_ref().is_none_or(|s| {
+                    parse_u64_id(&m["placement"]["section_id"]) == Some(s.section_id)
+                        && m["placement"]["level"].as_i64() == Some(s.level)
+                        && m["placement"]["x"].as_i64() == Some(s.x)
+                        && m["placement"]["y"].as_i64() == Some(s.y)
+                })
+        })
+    {
+        let mod_id = offline_torch["module_id"].clone();
+        let _ = call_with_fit_retry(
+            client,
+            "set_module_online",
+            json!({"module_id": &mod_id, "online": true}),
+            ctx,
+        )
+        .await;
+        wait_for_module_change(client, ctx, |after| {
+            after
+                .iter()
+                .find(|m| m["module_id"] == mod_id)
+                .is_some_and(|m| m["online"] == true)
+        })
+        .await;
+    }
+
+    Ok(restored)
+}
+
+#[derive(Debug, Clone)]
+struct UninstallCandidate {
+    module_id: Value,
+    type_name: String,
+    group_name: String,
+    online: bool,
+    is_cast_emitter: bool,
+    placement: SavedExteriorPlacement,
+    list_index: usize,
+}
+
+/// Executes `Step::Uninstall`.
+pub async fn execute_uninstall(
+    client: &mut impl GhostClient,
+    module_type: Option<&str>,
+    module_id: Option<u64>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    if let Some(want) = module_type
+        && want.trim().is_empty()
+    {
+        bail!("uninstall step type must not be empty");
+    }
+    ensure_uncloaked(client, ctx, "uninstall").await?;
+    let module_type = module_type.map(str::trim);
+    if module_id.is_none() && module_type.is_none() {
+        bail!("uninstall step requires type or module_id");
+    }
+
+    let before_mods = modules(client).await?;
+    let mut candidates: Vec<UninstallCandidate> = before_mods
+        .iter()
+        .enumerate()
+        .filter_map(|(list_index, m)| {
+            let mod_id = m.get("module_id").filter(|v| !v.is_null())?.clone();
+            let type_name = m["type_name"].as_str().unwrap_or("").to_owned();
+            let group_name = m["group_name"].as_str().unwrap_or("").to_owned();
+            let name = m["name"].as_str().unwrap_or("");
+            let matched = match (module_id, module_type) {
+                (Some(id), _) => parse_u64_id(&mod_id) == Some(id),
+                (None, Some(want)) => {
+                    type_name.eq_ignore_ascii_case(want)
+                        || group_name.eq_ignore_ascii_case(want)
+                        || name.eq_ignore_ascii_case(want)
+                }
+                (None, None) => false,
+            };
+            if !matched {
+                return None;
+            }
+            Some(UninstallCandidate {
+                module_id: mod_id,
+                type_name,
+                group_name,
+                online: m["online"].as_bool().unwrap_or(false),
+                is_cast_emitter: is_cast_emitter_module(m),
+                placement: saved_exterior_placement(m),
+                list_index,
+            })
+        })
+        .collect();
+
+    if candidates.is_empty() {
+        let target = match (module_id, module_type) {
+            (Some(id), _) => ModuleTarget::ById(id),
+            (None, Some(want)) => ModuleTarget::ByName(want.to_owned()),
+            (None, None) => unreachable!(),
+        };
+        bail!("no fitted module matching {}", target.describe());
+    }
+
+    if let (Some(id), Some(want)) = (module_id, module_type) {
+        let first = &candidates[0];
+        if !first.type_name.eq_ignore_ascii_case(want)
+            && !first.group_name.eq_ignore_ascii_case(want)
+        {
+            bail!("fitted module {id} is \"{}\", not \"{want}\"", first.type_name);
+        }
+    }
+
+    let is_cast_torch = candidates.iter().any(|c| c.is_cast_emitter);
+    if !is_cast_torch {
+        candidates.sort_by_key(|c| !c.online);
+        let chosen = &candidates[0];
+        let result = uninstall_one_module(client, &chosen.module_id, ctx).await?;
+        return Ok(json!({"type": chosen.type_name, "module_id": chosen.module_id, "result": result}));
+    }
+
+    // For by-type Cast Torch uninstalls, try offline Torches first, then newest (highest module_id)
+    // first so older proven clear Torches stay fitted.
+    if module_id.is_none() {
+        candidates.sort_by(|a, b| {
+            a.online
+                .cmp(&b.online)
+                .then_with(|| parse_u64_id(&b.module_id).cmp(&parse_u64_id(&a.module_id)))
+                .then_with(|| b.list_index.cmp(&a.list_index))
+        });
+    }
+
+    let has_cast_controller = before_mods
+        .iter()
+        .any(|m| is_cast_controller_module(m) && m["online"] != false);
+    let guard_cast = has_cast_controller
+        && matches!(probe_cast_way_out(client, ctx).await, CastWayOutProbe::Clear);
+    if !guard_cast {
+        let chosen = &candidates[0];
+        let result = uninstall_one_module(client, &chosen.module_id, ctx).await?;
+        return Ok(json!({"type": chosen.type_name, "module_id": chosen.module_id, "result": result}));
+    }
+
+    let mut rolled_back: Vec<Value> = Vec::new();
+    let mut last_why = String::new();
+    for cand in &candidates {
+        let result = uninstall_one_module(client, &cand.module_id, ctx).await?;
+        match probe_cast_way_out(client, ctx).await {
+            CastWayOutProbe::Clear | CastWayOutProbe::Unavailable => {
+                let mut out = json!({
+                    "type": cand.type_name,
+                    "module_id": cand.module_id,
+                    "result": result,
+                });
+                if !rolled_back.is_empty() {
+                    out["rolled_back"] = json!(rolled_back);
+                }
+                return Ok(out);
+            }
+            CastWayOutProbe::Blocked(why) => {
+                if let Err(restore_err) = restore_cast_torch(
+                    client,
+                    &cand.type_name,
+                    cand.online,
+                    &cand.placement,
+                    ctx,
+                )
+                .await
+                {
+                    bail!(
+                        "uninstalling \"{}\" (module_id={}) left the ship unable to cast ({why}), and restoring it to its original spot failed: {restore_err:#}",
+                        cand.type_name,
+                        cand.module_id
+                    );
+                }
+                if let Some(sink) = &ctx.options.log {
+                    sink.write(
+                        "decision",
+                        "uninstall_cast_rollback",
+                        json!({
+                            "module_id": cand.module_id,
+                            "type": cand.type_name,
+                            "facing": cand.placement.facing,
+                            "reason": why,
+                        }),
+                    );
+                }
+                rolled_back.push(json!({
+                    "module_id": cand.module_id,
+                    "reason": why,
+                }));
+                last_why = why;
+            }
+        }
+    }
+
+    if module_id.is_some() {
+        let cand = &candidates[0];
+        bail!(
+            "refused to uninstall \"{}\" (module_id={}): removing it leaves the ship unable to cast ({last_why}); restored it to its original spot",
+            cand.type_name,
+            cand.module_id
+        );
+    }
+    let want_label = module_type.unwrap_or(&candidates[0].type_name);
+    bail!(
+        "refused to uninstall \"{want_label}\": removing any of the {} fitted module(s) leaves the ship unable to cast ({last_why}); original fit restored",
+        candidates.len()
+    )
 }
 
 /// Executes `Step::MoveModule`: moves a fitted interior module to another section or exact listed spot.
@@ -2373,6 +2789,571 @@ pub async fn fit_collected(client: &mut impl GhostClient, collected: &Value) {
         && let Ok(Some(item_id)) = find_cargo_item(client, made).await
     {
         let _ = fit_inside(client, &item_id).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::RunOptions;
+    use anyhow::anyhow;
+
+    #[derive(Clone)]
+    struct TorchSpot {
+        module_id: u64,
+        section_id: u64,
+        facing: &'static str,
+        level: i64,
+        x: i64,
+        y: i64,
+        quarter_turns: i64,
+        online: bool,
+    }
+
+    impl TorchSpot {
+        fn is_clear(&self) -> bool {
+            self.facing == "x-" || self.facing == "x+"
+        }
+
+        fn to_module_json(&self) -> Value {
+            json!({
+                "module_id": self.module_id,
+                "type_name": "Cast Torch",
+                "group_name": "Cast Torch",
+                "online": self.online,
+                "power_draw": 0.01,
+                "placement": {
+                    "section_id": self.section_id,
+                    "facing": self.facing,
+                    "level": self.level,
+                    "x": self.x,
+                    "y": self.y,
+                    "quarter_turns": self.quarter_turns,
+                }
+            })
+        }
+
+        fn to_spot_json(&self) -> Value {
+            json!({
+                "section_id": self.section_id,
+                "facing": self.facing,
+                "level": self.level,
+                "x": self.x,
+                "y": self.y,
+                "quarter_turns": self.quarter_turns,
+            })
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum CastFailMode {
+        NoWayOut,
+        ShipOutsideField,
+        OverCapacityQuote,
+        FuelShortQuote,
+    }
+
+    struct CastTorchFitClient {
+        mock: gmind_client::MockClient,
+        has_controller: bool,
+        shield_up: bool,
+        fail_mode: CastFailMode,
+        fitted: Vec<TorchSpot>,
+        all_spots: Vec<TorchSpot>,
+        cargo_torches: Vec<u64>,
+        next_id: u64,
+        cast_plots: usize,
+        cast_aborts: usize,
+        uninstall_log: Vec<u64>,
+        install_log: Vec<Value>,
+    }
+
+    impl CastTorchFitClient {
+        fn new(torches: Vec<TorchSpot>) -> Self {
+            Self {
+                mock: gmind_client::MockClient::new(),
+                has_controller: true,
+                shield_up: false,
+                fail_mode: CastFailMode::NoWayOut,
+                all_spots: torches.clone(),
+                fitted: torches,
+                cargo_torches: Vec::new(),
+                next_id: 9_000,
+                cast_plots: 0,
+                cast_aborts: 0,
+                uninstall_log: Vec::new(),
+                install_log: Vec::new(),
+            }
+        }
+
+        fn clear_online_count(&self) -> usize {
+            self.fitted.iter().filter(|t| t.online && t.is_clear()).count()
+        }
+    }
+
+    impl GhostClient for CastTorchFitClient {
+        type Beside = gmind_client::MockClient;
+
+        async fn beside(&self) -> Result<Self::Beside> {
+            self.mock.beside().await
+        }
+
+        fn holds_lease(&self) -> bool {
+            self.mock.holds_lease()
+        }
+
+        async fn try_claim(&mut self, controller_id: &str, ttl_s: u32) -> Result<Value> {
+            self.mock.try_claim(controller_id, ttl_s).await
+        }
+
+        async fn release(&mut self) -> Result<()> {
+            self.mock.release().await
+        }
+
+        async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {
+            self.mock.wait_event(names, timeout).await
+        }
+
+        fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+            self.mock.kept()
+        }
+
+        fn since_landing(&self) -> Option<Duration> {
+            self.mock.since_landing()
+        }
+
+        fn recent_events(&self, name: &str, within: Duration) -> Option<Vec<Value>> {
+            self.mock.recent_events(name, within)
+        }
+
+        fn set_harmless(&self, ships: HashSet<String>) {
+            self.mock.set_harmless(ships);
+        }
+
+        fn is_in_front(&self) -> Option<bool> {
+            self.mock.is_in_front()
+        }
+
+        async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+            match command {
+                "get_ship_state" => Ok(json!({
+                    "in_space": true,
+                    "position": [1000.0, 2000.0, 3000.0],
+                    "speed": 0.0,
+                })),
+                "get_vitals" => Ok(json!({"power_output": 50.0, "power_load": 5.0})),
+                "show_info" => Ok(json!({
+                    "title": "Cast Torch",
+                    "attributes": [{"name": "Powergrid Usage", "value": "0.01 MW"}],
+                })),
+                "list_modules" => {
+                    let mut mods: Vec<Value> = Vec::new();
+                    if self.has_controller {
+                        mods.push(json!({
+                            "module_id": 10,
+                            "type_name": "Torchlighter",
+                            "group_name": "Cast Controller",
+                            "online": true,
+                            "power_draw": 1.0,
+                        }));
+                    }
+                    mods.extend(self.fitted.iter().map(TorchSpot::to_module_json));
+                    Ok(json!({
+                        "modules": mods,
+                        "exterior_count": self.fitted.len(),
+                        "exterior_ceiling": 15,
+                    }))
+                }
+                "list_cargo" => {
+                    let items: Vec<Value> = self
+                        .cargo_torches
+                        .iter()
+                        .map(|id| json!({"item_id": id, "type_name": "Cast Torch", "quantity": 1}))
+                        .collect();
+                    Ok(json!({"items": items}))
+                }
+                "list_exterior_spots" => {
+                    let want_sec = arguments["section_id"].as_u64();
+                    let spots: Vec<Value> = self
+                        .all_spots
+                        .iter()
+                        .filter(|s| want_sec.is_none_or(|sid| sid == s.section_id))
+                        .filter(|s| {
+                            !self.fitted.iter().any(|f| {
+                                f.section_id == s.section_id
+                                    && f.facing == s.facing
+                                    && f.level == s.level
+                                    && f.x == s.x
+                                    && f.y == s.y
+                            })
+                        })
+                        .map(TorchSpot::to_spot_json)
+                        .collect();
+                    Ok(json!({"spots": spots, "truncated": false}))
+                }
+                "uninstall_module" => {
+                    let id = arguments["module_id"].as_u64().context("missing module_id")?;
+                    self.uninstall_log.push(id);
+                    let pos = self
+                        .fitted
+                        .iter()
+                        .position(|t| t.module_id == id)
+                        .context("module not fitted")?;
+                    let removed = self.fitted.remove(pos);
+                    self.cargo_torches.push(removed.module_id);
+                    Ok(json!({"ok": true}))
+                }
+                "install_exterior_module" => {
+                    self.install_log.push(arguments.clone());
+                    let item_id = arguments["item_id"].as_u64().context("missing item_id")?;
+                    let pos = self
+                        .cargo_torches
+                        .iter()
+                        .position(|&id| id == item_id)
+                        .context("item not in cargo")?;
+                    self.cargo_torches.remove(pos);
+                    let sec = arguments["section_id"].as_u64().context("missing section_id")?;
+                    let facing = arguments["facing"].as_str().context("missing facing")?;
+                    let level = arguments["level"].as_i64().context("missing level")?;
+                    let x = arguments["x"].as_i64().context("missing x")?;
+                    let y = arguments["y"].as_i64().context("missing y")?;
+                    let qt = arguments["quarter_turns"].as_i64().unwrap_or(0);
+                    let template = self
+                        .all_spots
+                        .iter()
+                        .find(|s| {
+                            s.section_id == sec
+                                && s.facing == facing
+                                && s.level == level
+                                && s.x == x
+                                && s.y == y
+                        })
+                        .cloned()
+                        .context("requested exterior spot unknown")?;
+                    self.next_id += 1;
+                    self.fitted.push(TorchSpot {
+                        module_id: self.next_id,
+                        quarter_turns: qt,
+                        online: true,
+                        ..template
+                    });
+                    Ok(json!({"ok": true}))
+                }
+                "get_cast_quote" => Ok(json!({"castable": true, "arrival": 1.0})),
+                "cast_plot" => {
+                    self.cast_plots += 1;
+                    assert_eq!(arguments["target_id"], 0);
+                    assert_eq!(arguments["align"], false);
+                    assert!(arguments["distance"].as_f64().unwrap_or(0.0) >= 1_000.0);
+                    if self.shield_up {
+                        return Err(anyhow!(GameError::new(
+                            -32000,
+                            "refused",
+                            "held_still: Displacement Shield is active",
+                        )));
+                    }
+                    if !self.has_controller {
+                        return Err(anyhow!(GameError::new(
+                            -32000,
+                            "refused",
+                            "Your ship has no online Cast Vector Controller",
+                        )));
+                    }
+                    if self.clear_online_count() < 2 {
+                        return match self.fail_mode {
+                            CastFailMode::NoWayOut => Err(anyhow!(GameError::new(
+                                -32000,
+                                "refused",
+                                "The game refused it (RefuseCastNoWayOut): No way out: every way the Cast Torch Modules cast runs into the structure; the same call fails again until the situation changes",
+                            ))),
+                            CastFailMode::ShipOutsideField => Err(anyhow!(GameError::new(
+                                -32000,
+                                "refused",
+                                "The game refused it (RefuseShipOutsideField): Your ship does not fit inside its own field; the same call fails again until the situation changes",
+                            ))),
+                            CastFailMode::OverCapacityQuote => Ok(json!({
+                                "plot": {
+                                    "quote": {
+                                        "castable": false,
+                                        "over_capacity": true,
+                                        "payload_kg": 7_500_000.0,
+                                        "capacity_kg": 5_000_000.0,
+                                        "fuel_short": false,
+                                        "walled": false,
+                                        "limit": "over_capacity"
+                                    }
+                                }
+                            })),
+                            CastFailMode::FuelShortQuote => Ok(json!({
+                                "plot": {
+                                    "quote": {
+                                        "castable": false,
+                                        "over_capacity": false,
+                                        "payload_kg": 4_000_000.0,
+                                        "capacity_kg": 5_000_000.0,
+                                        "fuel_short": true,
+                                        "walled": false,
+                                        "limit": "fuel_short"
+                                    }
+                                }
+                            })),
+                        };
+                    }
+                    Ok(json!({"plot": {"quote": {"castable": true, "arrival": 1.0}}}))
+                }
+                "cast_abort" => {
+                    self.cast_aborts += 1;
+                    Ok(json!({"aborted": true}))
+                }
+                other => bail!("unexpected command in CastTorchFitClient: {other}"),
+            }
+        }
+    }
+
+    fn torch(id: u64, section_id: u64, facing: &'static str, level: i64, x: i64, y: i64) -> TorchSpot {
+        TorchSpot {
+            module_id: id,
+            section_id,
+            facing,
+            level,
+            x,
+            y,
+            quarter_turns: 0,
+            online: true,
+        }
+    }
+
+    #[test]
+    fn cast_probe_error_classifier_distinguishes_geometry_blocks_from_transient_holds() {
+        assert!(!is_cast_probe_transient_unavailable(
+            "game_error (-32000): The game refused it (RefuseCastNoWayOut): No way out: every way the Cast Torch Modules cast runs into the structure; the same call fails again until the situation changes"
+        ));
+        assert!(!is_cast_probe_transient_unavailable(
+            "game_error (-32000): The game refused it (RefuseShipOutsideField): Your ship does not fit inside its own field; the same call fails again until the situation changes"
+        ));
+        assert!(!is_cast_probe_transient_unavailable(
+            "The game refused it (RefuseNoCastingVector)"
+        ));
+        assert!(is_cast_probe_transient_unavailable(
+            "held_still: Displacement Shield is active"
+        ));
+        assert!(is_cast_probe_transient_unavailable("no mock reply for cast_plot"));
+        assert!(is_cast_probe_transient_unavailable("ship is docked"));
+        assert!(is_cast_probe_transient_unavailable("cast drive still cooling down"));
+        assert!(is_cast_probe_transient_unavailable("ship is settling after landing"));
+        assert!(is_cast_probe_transient_unavailable("not enough fuel to cast"));
+    }
+
+    #[tokio::test]
+    async fn uninstall_cast_torch_prefers_newest_and_keeps_clear_torches_castable() {
+        // 2 older clear Torches (101 x-, 102 x+) + 2 newer hull-blocked Torches (201 y-, 202 y+).
+        let mut client = CastTorchFitClient::new(vec![
+            torch(101, 10, "x-", 3, -7, -3),
+            torch(102, 10, "x+", 3, 6, 0),
+            torch(201, 20, "y-", 0, -2, -3),
+            torch(202, 30, "y+", 0, -2, 1),
+        ]);
+        let opts = RunOptions {
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        };
+        let mut ctx = ExecContext::new(0.0, &opts);
+
+        let first = execute_uninstall(&mut client, Some("Cast Torch"), None, &mut ctx)
+            .await
+            .unwrap();
+        let second = execute_uninstall(&mut client, Some("Cast Torch"), None, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(first["module_id"], 202);
+        assert_eq!(second["module_id"], 201);
+        assert!(client.install_log.is_empty(), "no rollback needed when blocked Torches are removed first");
+        assert_eq!(client.clear_online_count(), 2);
+        assert_eq!(client.cast_plots, client.cast_aborts, "every successful cast_plot probe must call cast_abort");
+        assert_eq!(probe_cast_way_out(&mut client, &ctx).await, CastWayOutProbe::Clear);
+    }
+
+    #[tokio::test]
+    async fn uninstall_cast_torch_rolls_back_clear_torch_on_refuse_cast_no_way_out_and_removes_blocked() {
+        // Reverse ID ordering: hull-blocked Torches have LOWER IDs (101, 102) while clear Torches
+        // have HIGHER IDs (201, 202), so descending order tries clear Torches first and must roll
+        // them back onto their exact spots before removing a blocked Torch instead.
+        let mut client = CastTorchFitClient::new(vec![
+            torch(101, 20, "y-", 0, -2, -3),
+            torch(102, 30, "y+", 0, -2, 1),
+            torch(201, 10, "x-", 3, -7, -3),
+            torch(202, 10, "x+", 3, 6, 0),
+        ]);
+        let opts = RunOptions {
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        };
+        let mut ctx = ExecContext::new(0.0, &opts);
+
+        let out = execute_uninstall(&mut client, Some("Cast Torch"), None, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(out["module_id"], 102, "must skip both clear Torches and remove blocked 102");
+        assert_eq!(client.uninstall_log, vec![202, 201, 102]);
+        assert_eq!(client.install_log.len(), 2, "must reinstall both rolled-back clear Torches");
+        assert_eq!(client.install_log[0]["section_id"], 10);
+        assert_eq!(client.install_log[0]["facing"], "x+");
+        assert_eq!(client.install_log[0]["x"], 6);
+        assert_eq!(client.install_log[0]["y"], 0);
+        assert_eq!(client.install_log[1]["section_id"], 10);
+        assert_eq!(client.install_log[1]["facing"], "x-");
+        assert_eq!(client.install_log[1]["x"], -7);
+        assert_eq!(client.install_log[1]["y"], -3);
+        assert_eq!(out["rolled_back"].as_array().map(Vec::len), Some(2));
+        assert_eq!(client.clear_online_count(), 2);
+        assert_eq!(probe_cast_way_out(&mut client, &ctx).await, CastWayOutProbe::Clear);
+    }
+
+    #[tokio::test]
+    async fn uninstall_cast_torch_refuses_and_restores_when_no_removable_torch_remains_or_by_id() {
+        let mut client = CastTorchFitClient::new(vec![
+            torch(101, 10, "x-", 3, -7, -3),
+            torch(102, 10, "x+", 3, 6, 0),
+        ]);
+        let opts = RunOptions {
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        };
+        let mut ctx = ExecContext::new(0.0, &opts);
+
+        // 1. By type name with only 2 clear Torches: restores both and fails.
+        let err = execute_uninstall(&mut client, Some("Cast Torch"), None, &mut ctx)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("leaves the ship unable to cast")
+                && err.to_string().contains("original fit restored"),
+            "{err}"
+        );
+        assert_eq!(client.clear_online_count(), 2);
+        assert!(client.cargo_torches.is_empty());
+        assert_eq!(probe_cast_way_out(&mut client, &ctx).await, CastWayOutProbe::Clear);
+
+        // 2. Explicit module_id removal of a load-bearing clear Torch: restores it on its exact spot and fails.
+        let target_id = client.fitted[0].module_id;
+        let orig_facing = client.fitted[0].facing;
+        let orig_x = client.fitted[0].x;
+        let installs_before = client.install_log.len();
+        let err_id = execute_uninstall(&mut client, Some("Cast Torch"), Some(target_id), &mut ctx)
+            .await
+            .unwrap_err();
+        assert!(
+            err_id.to_string().contains("leaves the ship unable to cast")
+                && err_id.to_string().contains("restored it to its original spot"),
+            "{err_id}"
+        );
+        assert_eq!(client.install_log.len(), installs_before + 1);
+        assert_eq!(client.install_log.last().unwrap()["facing"], orig_facing);
+        assert_eq!(client.install_log.last().unwrap()["x"], orig_x);
+        assert_eq!(client.clear_online_count(), 2);
+        assert_eq!(probe_cast_way_out(&mut client, &ctx).await, CastWayOutProbe::Clear);
+    }
+
+    #[tokio::test]
+    async fn uninstall_cast_torch_allows_unsticking_already_blocked_ship_and_shield_up_or_no_controller() {
+        let opts = RunOptions {
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        };
+        let mut ctx = ExecContext::new(0.0, &opts);
+
+        // 1. Ship already unable to cast (only 2 blocked Torches): must allow removing one to recover.
+        let mut blocked = CastTorchFitClient::new(vec![
+            torch(101, 20, "y-", 0, -2, -3),
+            torch(102, 30, "y+", 0, -2, 1),
+        ]);
+        let removed = execute_uninstall(&mut blocked, Some("Cast Torch"), None, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(removed["module_id"], 102);
+
+        // 2. Shield up (probe Unavailable): does not false-fail, still prefers newest Torch first.
+        let mut shielded = CastTorchFitClient::new(vec![
+            torch(101, 10, "x-", 3, -7, -3),
+            torch(202, 30, "y+", 0, -2, 1),
+        ]);
+        shielded.shield_up = true;
+        let removed_s = execute_uninstall(&mut shielded, Some("Cast Torch"), None, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(removed_s["module_id"], 202);
+
+        // 3. No Torchlighter fitted: skips cast_plot entirely.
+        let mut no_ctrl = CastTorchFitClient::new(vec![torch(101, 10, "x-", 3, -7, -3)]);
+        no_ctrl.has_controller = false;
+        let removed_nc = execute_uninstall(&mut no_ctrl, Some("Cast Torch"), None, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(removed_nc["module_id"], 101);
+        assert_eq!(no_ctrl.cast_plots, 0);
+    }
+
+    #[tokio::test]
+    async fn uninstall_cast_torch_refuses_and_restores_on_ship_outside_field_and_over_capacity_quote() {
+        let opts = RunOptions {
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        };
+        let mut ctx = ExecContext::new(0.0, &opts);
+
+        for (mode, expected_substr) in [
+            (CastFailMode::ShipOutsideField, "RefuseShipOutsideField"),
+            (CastFailMode::OverCapacityQuote, "over_capacity"),
+        ] {
+            let mut client = CastTorchFitClient::new(vec![
+                torch(101, 10, "x-", 3, -7, -3),
+                torch(102, 10, "x+", 3, 6, 0),
+            ]);
+            client.fail_mode = mode;
+
+            // By type: both Torches break casting -> restored on original spots and refused.
+            let err_type = execute_uninstall(&mut client, Some("Cast Torch"), None, &mut ctx)
+                .await
+                .unwrap_err();
+            assert!(
+                err_type.to_string().contains(expected_substr)
+                    && err_type.to_string().contains("original fit restored"),
+                "{err_type}"
+            );
+            assert_eq!(client.clear_online_count(), 2);
+            assert!(client.cargo_torches.is_empty());
+            assert_eq!(probe_cast_way_out(&mut client, &ctx).await, CastWayOutProbe::Clear);
+
+            // By explicit module_id: restored on exact original spot and refused.
+            let target_id = client.fitted[0].module_id;
+            let orig_facing = client.fitted[0].facing;
+            let orig_x = client.fitted[0].x;
+            let err_id = execute_uninstall(&mut client, Some("Cast Torch"), Some(target_id), &mut ctx)
+                .await
+                .unwrap_err();
+            assert!(
+                err_id.to_string().contains(expected_substr)
+                    && err_id.to_string().contains("restored it to its original spot"),
+                "{err_id}"
+            );
+            assert_eq!(client.install_log.last().unwrap()["facing"], orig_facing);
+            assert_eq!(client.install_log.last().unwrap()["x"], orig_x);
+            assert_eq!(client.clear_online_count(), 2);
+            assert!(client.cargo_torches.is_empty());
+            assert_eq!(probe_cast_way_out(&mut client, &ctx).await, CastWayOutProbe::Clear);
+        }
+
+        // Harmless castable=false quote (fuel_short without over_capacity) does not block uninstall.
+        let mut fuel_short = CastTorchFitClient::new(vec![
+            torch(101, 10, "x-", 3, -7, -3),
+            torch(102, 10, "x+", 3, 6, 0),
+        ]);
+        fuel_short.fail_mode = CastFailMode::FuelShortQuote;
+        let removed = execute_uninstall(&mut fuel_short, Some("Cast Torch"), None, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(removed["module_id"], 102);
+        assert!(fuel_short.install_log.is_empty());
     }
 }
 
