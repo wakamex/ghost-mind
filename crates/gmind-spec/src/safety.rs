@@ -1093,10 +1093,10 @@ pub fn cast_can_recover_after_injuries(
 /// safe atlas shades. Within 200 km (`CAST_RECOVERY_SHADE_RANGE_M`), deduplicates at 500 m and
 /// keeps the 200 km blind fallback as second cover when only one local shade is known. When no
 /// shade lies within 200 km but at least one safe shade is known within the same field
-/// (`ghost_world::atlas::FIELD_M`, 2,000 km), returns that nearest known distance for both slots
-/// so the cast forecast budgets the real escape Leap instead of assuming 200 km. When no safe
-/// shade is known within the field, returns `(None, None)` so callers keep the 200 km blind
-/// fallback.
+/// (`ghost_world::atlas::FIELD_M`, 2,000 km), returns that distance as the second cover only: the
+/// cast forecast budgets the real escape Leap instead of assuming 200 km, and the shade does not
+/// count as a near one that a ship without fuel for a cast out may rely on. When no safe shade is
+/// known within the field, returns `(None, None)` so callers keep the 200 km blind fallback.
 pub fn atlas_cast_cover_distances(
     atlas: Option<&ghost_world::Atlas>,
     solar_system_id: u64,
@@ -1133,10 +1133,7 @@ pub fn atlas_cast_cover_distances(
         let second = kept.get(1).map_or(CAST_RECOVERY_SHADE_RANGE_M, |(_, d)| *d);
         return (Some(*d0), Some(second));
     }
-    match candidates.first() {
-        Some((_, d0)) => (Some(*d0), Some(*d0)),
-        None => (None, None),
-    }
+    (None, candidates.first().map(|(_, d0)| *d0))
 }
 
 impl SafetySnapshot {
@@ -4636,25 +4633,31 @@ mod certify_cast_context_tests {
         far.system_mut(999).shades.push(shade(680_000.0));
         assert_eq!(
             atlas_cast_cover_distances(Some(&far), 999, target),
-            (Some(420_000.0), Some(420_000.0))
+            (None, Some(420_000.0))
         );
 
         // The forecast covers 420 km and the spread: as much as a blind landing with 220 km more spread.
-        let snap = snapshot_from_values(
-            &json!({"in_space": true, "solar_system_id": 999, "position": [0.0, 0.0, 0.0], "speed": 0.0, "max_speed": 78.0}),
-            &json!({"external": 2.7, "internal": 20.0, "overheat_at": 500.0}),
-            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
-            &json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 8000.0, "capacitor_capacity": 8000.0, "fuel": 1200.0}),
-            &json!({"ships": []}),
-            &SafetyLimits::default(),
-        );
-        let forecast = |atlas, spread_m| {
+        let certify = |atlas, spread_m, dest_k, fuel_kg: f64| {
+            let snap = snapshot_from_values(
+                &json!({"in_space": true, "solar_system_id": 999, "position": [0.0, 0.0, 0.0], "speed": 0.0, "max_speed": 78.0}),
+                &json!({"external": 2.7, "internal": 20.0, "overheat_at": 500.0}),
+                &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+                &json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 8000.0, "capacitor_capacity": 8000.0, "fuel": fuel_kg}),
+                &json!({"ships": []}),
+                &SafetyLimits::default(),
+            );
             let limit = f64::INFINITY;
-            snap.certify_cast_with_budget(Some(target), spread_m, 760.0, true, 0, &[], Some(atlas), Some(2_110.0), None, limit).1
+            snap.certify_cast_with_budget(Some(target), spread_m, dest_k, true, 0, &[], Some(atlas), Some(2_110.0), None, limit)
         };
+        let forecast = |atlas, spread_m| certify(atlas, spread_m, 760.0, 1200.0).1;
         assert_eq!(forecast(&far, 40_000.0), forecast(&empty, 260_000.0));
         let (known, blind) = (forecast(&far, 40_000.0), forecast(&empty, 40_000.0));
         assert!(known.new_shell_injuries > blind.new_shell_injuries + 15.0, "{known:?} {blind:?}");
+
+        // A shade that far is no way out by itself: without fuel for a cast out the landing is refused.
+        let allowed = |atlas, fuel_kg| matches!(certify(atlas, 40_000.0, 585.0, fuel_kg).0, SafetyDecision::Allow { .. });
+        assert!(allowed(&far, 1200.0));
+        assert!(!allowed(&far, 150.0) && !allowed(&empty, 150.0));
 
         // 3. Single local shade at 50 km still uses 200 km blind fallback as second cover;
         //    two local shades within 200 km use both.
@@ -4664,6 +4667,7 @@ mod certify_cast_context_tests {
             atlas_cast_cover_distances(Some(&local), 999, target),
             (Some(50_000.0), Some(200_000.0))
         );
+        assert!(allowed(&local, 150.0));
         local.system_mut(999).shades.push(shade(120_000.0));
         assert_eq!(
             atlas_cast_cover_distances(Some(&local), 999, target),
