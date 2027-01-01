@@ -4828,6 +4828,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if self.cast_plotted {
             return Some("cast plotted or active".into());
         }
+        if self.state.goals.iter().any(ActiveGoal::has_pending_can_handoff) {
+            return Some("uncollected jettisoned can handoff".into());
+        }
         if shielded_at_rest {
             return None;
         }
@@ -11559,6 +11562,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         options.exempt_from_bingo |= win.goal_id == "bingo-home";
         options.is_way_home = is_way_home;
         let goal = self.state.goals.iter().find(|goal| goal.id == win.goal_id);
+        options.last_can_ball_id = Arc::new(std::sync::Mutex::new(
+            goal.and_then(|g| g.last_can_ball_id.clone()),
+        ));
         options.is_script_order = goal.is_some_and(|g| g.order_id.is_some());
         options.override_escape = goal.is_some_and(|g| g.override_escape);
         options.live_policy = goal.and_then(|g| self.build_live_policy_hook(g, &options, &tick.world));
@@ -12391,16 +12397,38 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     };
                     *progress = json!({"call_result": capped});
                 }
-                if matches!(step.as_ref(), Step::CanTake { .. })
-                    && found["partial"] == true
-                    && let Some(progress) = progress_of(&mut self.state.goals, &win.goal_id)
+                if matches!(step.as_ref(), Step::CanPut { .. })
+                    && let Some(ball_id) = found["ball_id"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| found["ball_id"].as_u64().map(|id| id.to_string()))
+                    && let Some(goal) = self.state.goals.iter_mut().find(|g| g.id == win.goal_id)
                 {
-                    *progress = json!({
-                        "partial": true,
-                        "taken": found["taken"],
-                        "left_behind": found["left_behind"],
-                        "free_m3": found["free_m3"],
-                    });
+                    goal.last_can_ball_id = Some(ball_id);
+                }
+                if let Step::CanTake { ball_id } = step.as_ref() {
+                    if found["partial"] == true
+                        && let Some(progress) = progress_of(&mut self.state.goals, &win.goal_id)
+                    {
+                        *progress = json!({
+                            "partial": true,
+                            "taken": found["taken"],
+                            "left_behind": found["left_behind"],
+                            "free_m3": found["free_m3"],
+                        });
+                    } else if found["partial"] != true
+                        && let Some(goal) = self.state.goals.iter_mut().find(|g| g.id == win.goal_id)
+                    {
+                        let took_last = ball_id.is_none()
+                            || found["ball_id"]
+                                .as_str()
+                                .is_some_and(|id| goal.last_can_ball_id.as_deref() == Some(id));
+                        if took_last {
+                            goal.last_can_ball_id = None;
+                        }
+                    }
                 }
                 if matches!(
                     step.as_ref(),

@@ -653,6 +653,7 @@ fn step_mismatch_tracker_alerts_once_per_parked_episode_and_checks_mining_beam()
         allow_attack_player: false,
         cancelling: false,
         was_home: false,
+        last_can_ball_id: None,
     };
 
     let travel_goal = make_goal(

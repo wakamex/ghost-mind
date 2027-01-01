@@ -3580,3 +3580,513 @@ async fn a_mission_that_brings_the_ship_home_keeps_only_the_escape_reserve() {
         assert_eq!(went, goes, "{tag}: {:?}", named(&log, "goal_error"));
     }
 }
+
+#[tokio::test]
+async fn can_put_persists_last_can_ball_id_across_restart_and_defers_auto_update_swap() {
+    use crate::daemon::{
+        AutoUpdateConfig, AutoUpdateFetcher, StagedAutoUpdate, read_daemon_status,
+        save_auto_update, write_swap_request_full,
+    };
+    use crate::telemetry::LogSink;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct CanHandoffState {
+        ship_a_has_ore: bool,
+        ship_b_has_ore: bool,
+        on_ship_b: bool,
+        can_present: bool,
+        shield_up: bool,
+        looted_ball_ids: Vec<u64>,
+        renames: Vec<String>,
+    }
+
+    #[derive(Clone)]
+    struct CanHandoffClient {
+        state: Arc<Mutex<CanHandoffState>>,
+        kept: Arc<Mutex<gmind_client::Kept>>,
+    }
+
+    impl GhostClient for CanHandoffClient {
+        type Beside = Self;
+
+        async fn beside(&self) -> Result<Self> {
+            Ok(self.clone())
+        }
+
+        fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+            Some(gmind_client::KeptGuard::Locked(self.kept.lock().unwrap()))
+        }
+
+        fn since_landing(&self) -> Option<Duration> {
+            None
+        }
+
+        fn recent_events(&self, _name: &str, _within: Duration) -> Option<Vec<Value>> {
+            None
+        }
+
+        fn set_harmless(&self, _ships: std::collections::HashSet<String>) {}
+
+        fn is_in_front(&self) -> Option<bool> {
+            None
+        }
+
+        fn holds_lease(&self) -> bool {
+            true
+        }
+
+        async fn try_claim(&mut self, _controller_id: &str, _ttl_seconds: u32) -> Result<Value> {
+            Ok(json!({"claimed": true, "lease_id": "l1", "ttl_s": 60}))
+        }
+
+        async fn release(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn wait_event(&mut self, _names: &[&str], _timeout: Duration) -> Result<Option<Value>> {
+            Ok(None)
+        }
+
+        async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+            let mut st = self.state.lock().unwrap();
+            match command {
+                "claim_lease" => Ok(json!({"lease_id": "l1", "ttl_s": 60})),
+                "renew_lease" | "release_lease" | "stop" | "stack_all" => Ok(json!({"ok": true})),
+                "get_ship_state" => {
+                    let (ball_id, item_id, name) = if st.on_ship_b {
+                        ("700002", 700_002u64, "Hull B")
+                    } else {
+                        ("700001", 700_001u64, "Hull A")
+                    };
+                    Ok(json!({
+                        "in_space": true,
+                        "ball_id": ball_id,
+                        "ship_item_id": item_id,
+                        "ship_name": name,
+                        "solar_system_id": 30_000_001,
+                        "position": [10_000.0, 0.0, 0.0],
+                        "velocity": [0.0, 0.0, 0.0],
+                        "speed": 0.0,
+                    }))
+                }
+                "get_temperature" => {
+                    Ok(json!({"external": 65.0, "internal": 75.0, "overheat_at": 500.0}))
+                }
+                "get_vitals" => Ok(json!({
+                    "hull_hp": 2100.0,
+                    "hull_damage": 0.0,
+                    "capacitor": 500.0,
+                    "capacitor_capacity": 500.0,
+                    "fuel": 500.0,
+                    "fuel_capacity": 900.0,
+                })),
+                "get_shell_status" => Ok(json!({"shell_points": 0.0, "shell_points_cap": 100.0})),
+                "get_dock_status" => Ok(json!({"docked": false, "docking_mode": false})),
+                "get_flight_input" => Ok(json!({"guided": {"flight": null}})),
+                "get_cast_status" => Ok(json!({"plotted": false})),
+                "get_character_sheet" => Ok(json!({"character_id": 1001, "tribe_id": 42})),
+                "list_tribe_members" => Ok(json!({"members": [{"character_id": 1001}]})),
+                "list_abilities" => {
+                    let modules = if st.shield_up {
+                        vec![json!({
+                            "module_id": 9001,
+                            "name": "Displacement Shield",
+                            "type_name": "Displacement Shield",
+                            "online": true,
+                            "active": true,
+                        })]
+                    } else {
+                        Vec::new()
+                    };
+                    Ok(json!({"ship_powered": true, "abilities": [], "modules": modules}))
+                }
+                "list_modules" => Ok(json!({"modules": []})),
+                "list_industry" => Ok(json!({"modules": []})),
+                "get_beam_state" | "get_mining_state" => Ok(json!({"firing": false})),
+                "get_messages" => Ok(json!({"messages": []})),
+                "get_ship_stats" | "set_render_enabled" | "list_stored_ships" => Ok(json!({})),
+                "list_ships" => {
+                    let ships = if st.on_ship_b {
+                        Vec::new()
+                    } else {
+                        vec![json!({
+                            "ball_id": "700002",
+                            "npc": false,
+                            "type_name": "Assembly",
+                            "pilot_id": null,
+                            "pilot_name": null,
+                            "name": "Hull B",
+                            "distance": 50.0,
+                            "speed": 0.0,
+                        })]
+                    };
+                    Ok(json!({"ships": ships}))
+                }
+                "list_nearby" | "list_overview" => {
+                    let mut objects = Vec::new();
+                    if !st.on_ship_b {
+                        objects.push(json!({
+                            "ball_id": "700002",
+                            "category_name": "Ship",
+                            "group_name": "Modular",
+                            "name": "Hull B",
+                            "distance": 50.0,
+                        }));
+                    }
+                    if st.can_present {
+                        objects.push(json!({
+                            "ball_id": "700101",
+                            "group_name": "Cargo Container",
+                            "type_name": "Cargo Container",
+                            "name": "Cargo Container",
+                            "distance": 20.0,
+                            "lootable": true,
+                        }));
+                    }
+                    Ok(json!({"objects": objects}))
+                }
+                "list_cargo" => {
+                    let has_ore = if st.on_ship_b { st.ship_b_has_ore } else { st.ship_a_has_ore };
+                    let cid = if st.on_ship_b { 2 } else { 1 };
+                    let items = if has_ore {
+                        vec![json!({
+                            "item_id": 700_201,
+                            "container_id": cid,
+                            "type_name": "Pyroxenite",
+                            "quantity": 29.0,
+                            "volume": 29.0,
+                        })]
+                    } else {
+                        Vec::new()
+                    };
+                    Ok(json!({
+                        "containers": [{"container_id": cid, "capacity": 350.0, "free": 300.0, "dedicated": false}],
+                        "items": items,
+                    }))
+                }
+                "jettison" => {
+                    st.ship_a_has_ore = false;
+                    st.can_present = true;
+                    Ok(json!({"issued": true}))
+                }
+                "board_ship" => {
+                    let target = arguments["ball_id"]
+                        .as_u64()
+                        .or_else(|| arguments["ball_id"].as_str().and_then(|s| s.parse().ok()));
+                    assert_eq!(target, Some(700_002), "unexpected board_ship target: {arguments}");
+                    st.on_ship_b = true;
+                    Ok(json!({"issued": true, "settled": true}))
+                }
+                "list_container" => {
+                    let target = arguments["ball_id"]
+                        .as_u64()
+                        .or_else(|| arguments["ball_id"].as_str().and_then(|s| s.parse().ok()));
+                    assert_eq!(target, Some(700_101), "unexpected list_container target: {arguments}");
+                    let items = if st.can_present {
+                        vec![json!({
+                            "item_id": 700_201,
+                            "type_name": "Pyroxenite",
+                            "quantity": 29.0,
+                            "volume": 29.0,
+                        })]
+                    } else {
+                        Vec::new()
+                    };
+                    Ok(json!({"ball_id": "700101", "items": items}))
+                }
+                "loot" => {
+                    let target = arguments["ball_id"]
+                        .as_u64()
+                        .or_else(|| arguments["ball_id"].as_str().and_then(|s| s.parse().ok()))
+                        .expect("loot ball_id");
+                    st.looted_ball_ids.push(target);
+                    assert_eq!(target, 700_101);
+                    st.can_present = false;
+                    st.ship_b_has_ore = true;
+                    Ok(json!({"issued": true}))
+                }
+                "rename_ship" => {
+                    if let Some(name) = arguments["name"].as_str() {
+                        st.renames.push(name.to_owned());
+                    }
+                    Ok(json!({"ok": true}))
+                }
+                other => anyhow::bail!("unexpected RPC in CanHandoffClient: {other} ({arguments})"),
+            }
+        }
+    }
+
+    // Helper checks on ActiveGoal::has_pending_can_handoff.
+    {
+        let mut dump_only = crate::arbiter::mission_to_active_goal(
+            "dump",
+            2,
+            "sha-dump",
+            &crate::step::parse_mission_str(r#"[{"do": "can_put", "items": {"Pyroxenite": 5}}]"#).unwrap(),
+        )
+        .unwrap();
+        dump_only.last_can_ball_id = Some("700101".into());
+        assert!(!dump_only.has_pending_can_handoff(), "dump-only mission has no pending can_take");
+
+        let mut two_pairs = crate::arbiter::mission_to_active_goal(
+            "two-pairs",
+            2,
+            "sha-two",
+            &crate::step::parse_mission_str(
+                r#"[
+                    {"do": "can_put", "items": {"Pyroxenite": 5}},
+                    {"do": "can_take"},
+                    {"do": "can_put", "items": {"Pyroxenite": 5}},
+                    {"do": "can_take"}
+                ]"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        two_pairs.last_can_ball_id = Some("700101".into());
+        if let GoalKind::Sequence { cursor, .. } = &mut two_pairs.goal {
+            *cursor = 2; // At second can_put: old can_id must not block before second can_put.
+        }
+        assert!(
+            !two_pairs.has_pending_can_handoff(),
+            "a later can_put resets the handoff boundary before any subsequent can_take"
+        );
+    }
+
+    let dir = temp_dir("can_put_restart_and_auto_update");
+    let status = dir.join("daemon.status.json");
+    let control = dir.join("daemon.control.json");
+    let log_file = dir.join("watch.ndjson");
+    let state_path = dir.join("daemon_state.json");
+    let mission_steps = json!([
+        {"do": "can_put", "items": {"Pyroxenite": 29}, "require_friend": false},
+        {"do": "wait", "seconds": 0.4, "reason": "handoff window", "until": "0.4 s elapsed"},
+        {"do": "board_ship", "target": "700002"},
+        {"do": "can_take"},
+        {"do": "rename_ship", "name": "After-Take"}
+    ]);
+    put_on_stack(&dir, &mission_steps.to_string());
+
+    // Stage an automatic update binary before the session starts, with shield UP so we also
+    // verify `shielded_at_rest` cannot bypass the pending can-handoff swap deferral.
+    save_auto_update(
+        &status,
+        &AutoUpdateConfig {
+            enabled: true,
+            no_relaunch: true,
+            ..AutoUpdateConfig::default()
+        },
+    )
+    .unwrap();
+    let stage_dir = dir.join("stage_v99");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    let staged_exe = stage_dir.join("gmind_v99");
+    std::fs::write(&staged_exe, b"staged-binary").unwrap();
+    let make_fetcher = |stage_dir: PathBuf, staged_exe: PathBuf| {
+        AutoUpdateFetcher::new(move |_| {
+            Ok(Some(StagedAutoUpdate {
+                id: "newsha99".into(),
+                version: "edge-newsha99".into(),
+                staged_exe: staged_exe.clone(),
+                cleanup_dir: stage_dir.clone(),
+            }))
+        })
+    };
+
+    let shared = Arc::new(Mutex::new(CanHandoffState {
+        ship_a_has_ore: true,
+        shield_up: false,
+        ..CanHandoffState::default()
+    }));
+    let mut client1 = CanHandoffClient {
+        state: Arc::clone(&shared),
+        kept: Arc::new(Mutex::new(gmind_client::Kept::default())),
+    };
+    let sink1 = LogSink::spawn(&log_file, "test").unwrap();
+    let cfg1 = DaemonConfig {
+        stack_file: dir.join("stack.toml"),
+        control_file: control.clone(),
+        status_file: status.clone(),
+        atlas_path: None,
+        overlay_path: None,
+        duel_policy_path: None,
+        shields_path: None,
+        auto_update_fetcher: Some(make_fetcher(stage_dir.clone(), staged_exe.clone())),
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::from_millis(15),
+        max_ticks: 200,
+    };
+    let opts1 = RunOptions {
+        poll_interval: Duration::ZERO,
+        log: Some(sink1.clone()),
+        ..RunOptions::default()
+    };
+
+    // Session 1: run step 0 (can_put), verify auto_update and safe_only swap both defer during
+    // the wait window, then step through board_ship and abruptly stop (simulating a restart
+    // right between board_ship and can_take).
+    let mut session1 = Session::begin(
+        &mut client1,
+        Some(&cfg1),
+        StackWatch::new(cfg1.stack_file.clone()),
+        &opts1,
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await;
+    // Avoid spawning an OS swap helper if watch_auto_update ever tried to swap.
+    session1.status.exe_path = None;
+
+    // Wait for can_put to finish and for auto_update fetcher to stage its binary.
+    for _ in 0..40 {
+        let rep = session1.step_once().await.unwrap();
+        assert!(rep.is_none(), "session 1 must not swap while can_put handoff is pending");
+        let persisted = ArbiterState::load(&state_path).unwrap_or_default();
+        if persisted.goals.first().and_then(|g| g.last_can_ball_id.as_deref()) == Some("700101")
+            && session1.auto_update.staged.is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let persisted1 = ArbiterState::load(&state_path).unwrap();
+    sink1.flush();
+    let log_after_put = std::fs::read_to_string(&log_file).unwrap_or_default();
+    assert_eq!(
+        persisted1.goals.first().and_then(|g| g.last_can_ball_id.as_deref()),
+        Some("700101"),
+        "daemon_state.json must persist last_can_ball_id after can_put (log={log_after_put})"
+    );
+    assert!(
+        persisted1.goals[0].has_pending_can_handoff(),
+        "goal must report pending can handoff after can_put"
+    );
+
+    // Raise Displacement Shield after can_put (matching live can_put -> shield -> board_ship -> can_take)
+    // to verify `shielded_at_rest` cannot bypass the pending can-handoff swap deferral.
+    shared.lock().unwrap().shield_up = true;
+    // Step once with a safe_only swap request written to control_file (like ghub does):
+    // both watch_auto_update and hand_over_if_asked must defer even though shield_up == true.
+    write_swap_request_full(&control, "safe swap during can handoff", true, true).unwrap();
+    let rep_during_handoff = session1.step_once().await.unwrap();
+    assert!(
+        rep_during_handoff.is_none(),
+        "safe_only swap must defer while can_put -> can_take handoff is pending"
+    );
+    let st_during = read_daemon_status(&status).unwrap().unwrap();
+    assert_eq!(
+        st_during.safe_to_restart,
+        Some(false),
+        "daemon.status.json must report safe_to_restart=false while can handoff is pending"
+    );
+    sink1.flush();
+    let log1 = std::fs::read_to_string(&log_file).unwrap();
+    assert!(
+        log1.contains("\"auto_update_waiting\"") && log1.contains("uncollected jettisoned can handoff"),
+        "expected auto_update_waiting for pending can handoff, got: {log1}"
+    );
+    assert!(
+        !log1.contains("\"auto_update_swapping\""),
+        "watch_auto_update must not swap while can handoff is pending: {log1}"
+    );
+
+    // Lower shield, clear control file, and advance through wait + board_ship (stopping before can_take).
+    shared.lock().unwrap().shield_up = false;
+    let _ = std::fs::remove_file(&control);
+    for _ in 0..80 {
+        let rep = session1.step_once().await.unwrap();
+        assert!(rep.is_none(), "must not swap before can_take completes");
+        if shared.lock().unwrap().on_ship_b {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(shared.lock().unwrap().on_ship_b, "expected board_ship to switch to Hull B");
+    assert!(
+        shared.lock().unwrap().looted_ball_ids.is_empty(),
+        "can_take should not have run yet before simulated restart"
+    );
+    let persisted_after_board = ArbiterState::load(&state_path).unwrap();
+    assert_eq!(
+        persisted_after_board.goals.first().and_then(|g| g.last_can_ball_id.as_deref()),
+        Some("700101"),
+        "last_can_ball_id must remain persisted across board_ship"
+    );
+    drop(session1);
+
+    // Session 2: brand-new daemon process with fresh RunOptions (in-memory last_can_ball_id is None).
+    // Seed Session 2's base options with a bogus id to also verify per-goal isolation uses
+    // goal.last_can_ball_id ("700101") rather than whatever sat on self.options.
+    let mut client2 = CanHandoffClient {
+        state: Arc::clone(&shared),
+        kept: Arc::new(Mutex::new(gmind_client::Kept::default())),
+    };
+    let sink2 = LogSink::spawn(&log_file, "test-restarted").unwrap();
+    let cfg2 = DaemonConfig {
+        stack_file: dir.join("stack.toml"),
+        control_file: control.clone(),
+        status_file: status.clone(),
+        atlas_path: None,
+        overlay_path: None,
+        duel_policy_path: None,
+        shields_path: None,
+        auto_update_fetcher: None,
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::from_millis(15),
+        max_ticks: 200,
+    };
+    let opts2 = RunOptions {
+        poll_interval: Duration::ZERO,
+        log: Some(sink2.clone()),
+        ..RunOptions::default()
+    };
+    *opts2.last_can_ball_id.lock().unwrap() = Some("999999".into());
+
+    let mut session2 = Session::begin(
+        &mut client2,
+        Some(&cfg2),
+        StackWatch::new(cfg2.stack_file.clone()),
+        &opts2,
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await;
+    for _ in 0..40 {
+        let _ = session2.step_once().await.unwrap();
+        let done = {
+            let st = shared.lock().unwrap();
+            st.ship_b_has_ore && st.renames.iter().any(|r| r == "After-Take")
+        };
+        if done {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    {
+        let st = shared.lock().unwrap();
+        assert_eq!(
+            st.looted_ball_ids,
+            vec![700_101],
+            "restarted daemon must recover persisted last_can_ball_id 700101 for can_take"
+        );
+        assert!(st.ship_b_has_ore, "Pyroxenite must be looted aboard Hull B");
+        assert_eq!(st.renames, vec!["After-Take"]);
+    }
+
+    // Once can_take and the mission complete, a safe_only swap request is accepted immediately.
+    write_swap_request_full(&control, "safe swap after can_take", true, true).unwrap();
+    let rep_after = session2.step_once().await.unwrap();
+    assert_eq!(
+        rep_after.and_then(|r| r.exit_code),
+        Some(crate::daemon::SWAP_RELAUNCH_EXIT_CODE),
+        "safe_only swap must proceed once the can handoff finishes"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

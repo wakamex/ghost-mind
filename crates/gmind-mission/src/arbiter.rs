@@ -635,6 +635,11 @@ pub struct ActiveGoal {
     /// Whether a step of this mission has run in the home system, as on a round trip.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub was_home: bool,
+    /// Container `ball_id` created by the most recent `Step::CanPut` in this goal, persisted in
+    /// `daemon_state.json` so a later `Step::CanTake` without `ball_id` recovers it across daemon
+    /// restarts or supervised swaps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_can_ball_id: Option<String>,
     pub goal: GoalKind,
 }
 
@@ -642,6 +647,29 @@ impl ActiveGoal {
     /// True when this goal explicitly sets a mission-level fuel reserve or return-cast count.
     pub fn has_fuel_override(&self) -> bool {
         self.fuel_reserve_kg.is_some() || self.return_casts.is_some()
+    }
+
+    /// True when this goal has jettisoned a container (`last_can_ball_id` set) and still has a
+    /// remaining `Step::CanTake { ball_id: None }` step waiting to collect it before another
+    /// `Step::CanPut` replaces it.
+    pub(crate) fn has_pending_can_handoff(&self) -> bool {
+        if self.last_can_ball_id.is_none() {
+            return false;
+        }
+        for step in self.steps().iter().skip(self.steps_done()) {
+            let GoalKind::DelegatedStep { step, completed, .. } = step else {
+                continue;
+            };
+            if *completed {
+                continue;
+            }
+            match step.as_ref() {
+                Step::CanTake { ball_id: None } => return true,
+                Step::CanPut { .. } => return false,
+                _ => {}
+            }
+        }
+        false
     }
 
     /// Non-blocking per-tick evaluation of this goal against live `ArbiterWorld`.
@@ -3542,6 +3570,7 @@ pub fn mission_to_active_goal(
         allow_attack_player: false,
         cancelling: false,
         was_home: false,
+        last_can_ball_id: None,
         goal,
     })
 }
@@ -5307,6 +5336,7 @@ pub(crate) mod tests {
             allow_attack_player: false,
             cancelling: false,
             was_home: false,
+            last_can_ball_id: None,
             goal: GoalKind::CraftOrder {
                 machine_key: "type:emergency printer".into(),
                 recipe_id: 77,
