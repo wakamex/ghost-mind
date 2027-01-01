@@ -260,8 +260,34 @@ pub fn validate_command_arguments(
         "set_assembly_module_online" => {
             check(&["ball_id", "module_id"], &["ball_id", "module_id", "online"])
         }
-        "jettison" => check(&[], &["item_id", "item_ids"]),
+        "jettison" => {
+            check(&[], &["item_id", "item_ids"])?;
+            if let Some(arr) = arguments.get("item_ids").and_then(|v| v.as_array())
+                && arr.len() > 200
+            {
+                return Err(GameError::new(
+                    -32602,
+                    "invalid_params",
+                    format!(
+                        "Invalid argument 'item_ids': max_items (got {}, max 200)",
+                        arr.len()
+                    ),
+                ));
+            }
+            Ok(())
+        }
         "list_cast_targets" => check(&[], &["offset"]),
+        "list_container" => {
+            check(&["ball_id"], &["ball_id"])?;
+            if arguments.get("ball_id").and_then(|v| v.as_u64()).is_none() {
+                return Err(GameError::new(
+                    -32602,
+                    "invalid_params",
+                    "Invalid argument 'ball_id': expected integer",
+                ));
+            }
+            Ok(())
+        }
         "list_landmarks" => check(&[], &["kind"]),
         "list_nearby" => check(
             &[],
@@ -405,6 +431,8 @@ mod tests {
             "activate_module",
             "cast_plot",
             "refuel",
+            "list_container",
+            "jettison",
         ] {
             client.set_default(cmd, json!({"ok": true}));
         }
@@ -505,5 +533,23 @@ mod tests {
         );
         assert!(client.call("refuel", json!({"item_id": 1001})).await.is_ok());
         assert!(client.call("refuel", json!({"type_id": 98667})).await.is_ok());
+        assert!(
+            client.call("list_container", json!({"ball_id": "900001"})).await.is_err(),
+            "list_container must reject string ball_id"
+        );
+        assert!(client.call("list_container", json!({"ball_id": 900_001})).await.is_ok());
+        assert!(
+            client
+                .call("jettison", json!({"item_ids": (1..=201u64).collect::<Vec<_>>()}))
+                .await
+                .is_err(),
+            "jettison must reject >200 item_ids"
+        );
+        assert!(
+            client
+                .call("jettison", json!({"item_ids": (1..=200u64).collect::<Vec<_>>()}))
+                .await
+                .is_ok()
+        );
     }
 }

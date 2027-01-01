@@ -53,6 +53,8 @@ const CAN_LOOK_EVERY: Duration = Duration::from_secs(1);
 const JETTISON_WINDOW: Duration = Duration::from_secs(305);
 /// Maximum jettisons allowed within [`JETTISON_WINDOW`] before pacing.
 const JETTISON_BURST: usize = 5;
+/// Maximum number of stacks accepted by a single `jettison` RPC call (`item_ids` schema limit).
+pub const MAX_JETTISON_ITEMS: usize = 200;
 /// Floating-point sum tolerance below which a remainder is rounding noise rather than cargo.
 const ROUNDING: f64 = 1e-3;
 
@@ -172,6 +174,12 @@ async fn nearby_cans(client: &mut impl GhostClient) -> Result<Vec<(String, f64)>
         .collect())
 }
 
+struct SelectedStack {
+    id: u64,
+    type_name: String,
+    quantity: f64,
+}
+
 /// Whole stacks (largest first) plus at most one `(item_id, quantity)` split to match `quantity`.
 /// When a split is needed across multiple candidate stacks, prefers a stack in a container with
 /// free room so `split_stack` does not fail on an over-capacity hold.
@@ -179,13 +187,17 @@ fn pick_stacks(
     mut stacks: Vec<CargoStack>,
     quantity: f64,
     container_free: &BTreeMap<u64, f64>,
-) -> (Vec<u64>, Option<(u64, f64)>) {
+) -> (Vec<SelectedStack>, Option<(u64, String, f64)>) {
     stacks.sort_by(|a, b| b.quantity.total_cmp(&a.quantity));
     let (mut whole, mut split_candidates, mut left) = (Vec::new(), Vec::new(), quantity);
     for stack in stacks {
         if stack.quantity <= left + ROUNDING {
             left -= stack.quantity;
-            whole.push(stack.id);
+            whole.push(SelectedStack {
+                id: stack.id,
+                type_name: stack.type_name,
+                quantity: stack.quantity,
+            });
         } else {
             split_candidates.push(stack);
         }
@@ -200,7 +212,9 @@ fn pick_stacks(
                 .then_with(|| fb.total_cmp(&fa))
                 .then_with(|| a.quantity.total_cmp(&b.quantity))
         });
-        split_candidates.first().map(|s| (s.id, left))
+        split_candidates
+            .first()
+            .map(|s| (s.id, s.type_name.clone(), left))
     }).flatten();
     (whole, split)
 }
@@ -517,37 +531,63 @@ pub async fn execute_can_put(
         by_type.entry(stack.type_name.clone()).or_default().push(stack);
     }
 
-    // Validate all requested items before splitting any stack.
+    let mut progress: CanPutProgress = ctx.options.progress.get();
+
+    // Validate all requested items before splitting any stack. If cargo is missing or short
+    // on a repeated can_put that already started jettisoning, check nearby Cargo Containers
+    // created since before its first jettison before failing.
+    let cargo_totals: BTreeMap<String, f64> = by_type
+        .iter()
+        .map(|(k, v)| (k.clone(), v.iter().map(|s| s.quantity).sum()))
+        .collect();
     let mut plan = Vec::with_capacity(items.len());
     let mut placed = BTreeMap::new();
     let mut before_totals = BTreeMap::new();
+    let mut cargo_shortage: Option<anyhow::Error> = None;
     for (item, amount) in items {
-        let have = by_type
-            .remove(item)
-            .with_context(|| format!("no \"{item}\" in cargo"))?;
+        let Some(have) = by_type.remove(item) else {
+            cargo_shortage = Some(anyhow::anyhow!("no \"{item}\" in cargo"));
+            break;
+        };
         let total: f64 = have.iter().map(|s| s.quantity).sum();
         let qty = match amount {
             CanAmount::All(_) => {
-                ensure!(total > ROUNDING, "no \"{item}\" in cargo");
+                if total <= ROUNDING {
+                    cargo_shortage = Some(anyhow::anyhow!("no \"{item}\" in cargo"));
+                    break;
+                }
                 total
             }
-            CanAmount::Quantity(q) => resolve_hold_amount(*q, total).with_context(|| {
-                if total <= ROUNDING {
-                    format!("no \"{item}\" in cargo")
-                } else {
-                    format!("only {total:.3} \"{item}\" in cargo, not {q:.3}")
+            CanAmount::Quantity(q) => match resolve_hold_amount(*q, total) {
+                Some(resolved) => resolved,
+                None => {
+                    let msg = if total <= ROUNDING {
+                        format!("no \"{item}\" in cargo")
+                    } else {
+                        format!("only {total:.3} \"{item}\" in cargo, not {q:.3}")
+                    };
+                    cargo_shortage = Some(anyhow::anyhow!("{msg}"));
+                    break;
                 }
-            })?,
+            },
         };
         before_totals.insert(item.clone(), total);
         placed.insert(item.clone(), qty);
         plan.push(pick_stacks(have, qty, &container_free));
     }
+    if let Some(shortage) = cargo_shortage {
+        if let Some(already) =
+            find_goods_already_in_nearby_cans(client, items, &cargo_totals, &progress, ctx).await
+        {
+            return Ok(already);
+        }
+        return Err(shortage);
+    }
 
-    let mut ids = Vec::new();
+    let mut selected: Vec<SelectedStack> = Vec::new();
     for (whole, split) in plan {
-        ids.extend(whole);
-        if let Some((item_id, quantity)) = split {
+        selected.extend(whole);
+        if let Some((item_id, type_name, quantity)) = split {
             let answer = match client
                 .call("split_stack", json!({"item_id": item_id, "quantity": quantity}))
                 .await
@@ -568,11 +608,196 @@ pub async fn execute_can_put(
                 .as_u64()
                 .or_else(|| answer["new_item_id"].as_str()?.parse().ok())
                 .with_context(|| format!("split_stack named no new_item_id: {answer}"))?;
-            ids.push(new_id);
+            selected.push(SelectedStack {
+                id: new_id,
+                type_name,
+                quantity,
+            });
         }
     }
-    ensure!(!ids.is_empty(), "can_put selected no stacks to jettison");
+    ensure!(!selected.is_empty(), "can_put selected no stacks to jettison");
 
+    let mut can_records: Vec<(String, BTreeMap<String, f64>)> = Vec::new();
+    let mut batch_before_totals = before_totals;
+    for (batch_idx, batch) in selected.chunks(MAX_JETTISON_ITEMS).enumerate() {
+        if batch_idx > 0 {
+            let fresh_cargo = client.call("list_cargo", json!({})).await?;
+            batch_before_totals = totals(&fresh_cargo)?;
+        }
+        let batch_ids: Vec<u64> = batch.iter().map(|s| s.id).collect();
+        let mut batch_placed: BTreeMap<String, f64> = BTreeMap::new();
+        for s in batch {
+            *batch_placed.entry(s.type_name.clone()).or_default() += s.quantity;
+        }
+        let prior_cans: Vec<String> = can_records.iter().map(|(id, _)| id.clone()).collect();
+        let batch_cans = jettison_can_batch(
+            client,
+            &batch_ids,
+            &batch_before_totals,
+            &batch_placed,
+            &prior_cans,
+            &mut progress,
+            ctx,
+        )
+        .await?;
+        let mut progress_dirty = false;
+        for ball_id in &batch_cans {
+            if !progress.created_cans.contains(ball_id) {
+                progress.created_cans.push(ball_id.clone());
+                progress_dirty = true;
+            }
+        }
+        if progress_dirty {
+            ctx.options.progress.set(&progress);
+        }
+        if batch_cans.len() == 1 {
+            let ball_id = batch_cans.into_iter().next().unwrap();
+            if let Some((_, existing_items)) =
+                can_records.iter_mut().find(|(id, _)| id == &ball_id)
+            {
+                for (k, v) in batch_placed {
+                    *existing_items.entry(k).or_default() += v;
+                }
+            } else {
+                if let Ok(mut guard) = ctx.options.last_can_ball_id.lock() {
+                    *guard = Some(ball_id.clone());
+                }
+                can_records.push((ball_id, batch_placed));
+            }
+        } else {
+            for ball_id in batch_cans {
+                if !can_records.iter().any(|(id, _)| id == &ball_id) {
+                    can_records.push((ball_id, BTreeMap::new()));
+                }
+            }
+            for (ball_id, rec_items) in &mut can_records {
+                if rec_items.is_empty()
+                    && let Ok(bid_u64) = ball_id.parse::<u64>()
+                    && bid_u64 > 0
+                    && let Ok(listed) = client
+                        .call("list_container", json!({"ball_id": bid_u64}))
+                        .await
+                    && let Ok(t) = totals(&listed)
+                {
+                    *rec_items = t;
+                }
+            }
+        }
+    }
+
+    if can_records.len() == 1 {
+        let (ball_id, _) = can_records.remove(0);
+        if let Ok(mut guard) = ctx.options.last_can_ball_id.lock() {
+            *guard = Some(ball_id.clone());
+        }
+        let detail = json!({"ball_id": ball_id, "items": placed});
+        ctx.options.log_decision("can_put", detail.clone());
+        return Ok(detail);
+    }
+
+    let ball_ids: Vec<String> = can_records.iter().map(|(id, _)| id.clone()).collect();
+    let cans_json: Vec<Value> = can_records
+        .iter()
+        .map(|(id, items)| json!({"ball_id": id, "items": items}))
+        .collect();
+    if let Ok(mut guard) = ctx.options.last_can_ball_id.lock() {
+        *guard = ball_ids.first().cloned();
+    }
+    for (id, items) in &can_records {
+        ctx.options.log_decision("can_put", json!({"ball_id": id, "items": items}));
+    }
+    Ok(json!({
+        "ball_id": ball_ids[0],
+        "ball_ids": ball_ids,
+        "cans": cans_json,
+        "items": placed,
+    }))
+}
+
+/// Whether a `jettison` RPC error could have arrived late after the server already executed the
+/// jettison (timeout or transport drop, rather than an explicit pre-execution game refusal).
+fn is_ambiguous_jettison_error(err: &anyhow::Error) -> bool {
+    let low = format!("{err:#}").to_ascii_lowercase();
+    if low.contains("invalid_params")
+        || low.contains("invalid argument")
+        || low.contains("not_in_space")
+        || low.contains("docked")
+        || low.contains("unknown_item")
+        || low.contains("not_jettisoned")
+        || low.contains("refused")
+        || low.contains("scope_denied")
+        || low.contains("genericstopspamming")
+    {
+        return false;
+    }
+    low.contains("timed out")
+        || low.contains("timeout")
+        || low.contains("deadline")
+        || low.contains("no reply")
+        || low.contains("channel closed")
+        || low.contains("connection")
+}
+
+/// Persisted per-step progress for `execute_can_put` so a repeated `can_put` only treats nearby
+/// containers created after its first `jettison` as its own output and never mistakes unrelated
+/// pre-existing cans at a staging spot for a fresh step's cargo.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct CanPutProgress {
+    #[serde(default)]
+    started: bool,
+    #[serde(default)]
+    before_cans: BTreeSet<String>,
+    #[serde(default)]
+    created_cans: Vec<String>,
+}
+
+/// Returns the subset of `ids` still present in `cargo` with quantity above [`ROUNDING`].
+fn ids_still_in_cargo(cargo: &Value, ids: &[u64]) -> Result<Vec<u64>> {
+    let present: BTreeSet<u64> = parse_stacks(cargo)?
+        .into_iter()
+        .filter(|s| s.quantity > ROUNDING)
+        .map(|s| s.id)
+        .collect();
+    Ok(ids.iter().copied().filter(|id| present.contains(id)).collect())
+}
+
+/// Returns newly appeared Cargo Container `ball_id`s (sorted nearest first) not present in
+/// `before`, or the last `prior_cans` entry if still nearby (when the game reuses the same can).
+fn new_or_reused_cans(
+    now: &[(String, f64)],
+    before: &BTreeSet<String>,
+    prior_cans: &[String],
+) -> Vec<String> {
+    let mut created: Vec<(&String, f64)> = now
+        .iter()
+        .filter(|(id, _)| !before.contains(id))
+        .map(|(id, d)| (id, *d))
+        .collect();
+    created.sort_by(|a, b| a.1.total_cmp(&b.1));
+    if !created.is_empty() {
+        return created.into_iter().map(|(id, _)| id.clone()).collect();
+    }
+    prior_cans
+        .last()
+        .filter(|last| now.iter().any(|(id, _)| id == *last))
+        .cloned()
+        .into_iter()
+        .collect()
+}
+
+/// Jettisons one batch of at most [`MAX_JETTISON_ITEMS`] stacks, pacing under the 5-in-5-min
+/// limit, recovering from late/timed-out or late-settling `not_jettisoned` answers if the items
+/// already left cargo into a can, and returning the `ball_id`(s) of Cargo Container(s) holding
+/// the batch.
+async fn jettison_can_batch(
+    client: &mut impl GhostClient,
+    ids: &[u64],
+    before_totals: &BTreeMap<String, f64>,
+    placed: &BTreeMap<String, f64>,
+    prior_cans: &[String],
+    progress: &mut CanPutProgress,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Vec<String>> {
     if let Some(wait) = jettison_pace_wait(ctx.options) {
         ctx.options.log_decision(
             "can_put_waiting",
@@ -584,20 +809,68 @@ pub async fn execute_can_put(
         ctx.watch(client, &[], wait, "pacing jettison under 5-in-5-min limit").await?;
     }
 
-    let mut before: BTreeSet<String> = nearby_cans(client).await?.into_iter().map(|(id, _)| id).collect();
+    let before: BTreeSet<String> = nearby_cans(client).await?.into_iter().map(|(id, _)| id).collect();
+    if !progress.started {
+        progress.started = true;
+        progress.before_cans = before.clone();
+        ctx.options.progress.set(progress);
+    }
+    let jettisoned_ids: BTreeSet<u64> = ids.iter().copied().collect();
+    let look = up_to(CAN_LOOK_EVERY, ctx.options.poll_interval);
+    let mut remaining_ids: Vec<u64> = ids.to_vec();
     let mut jettison_started = tokio::time::Instant::now();
     let mut jettison_reply = Value::Null;
+    let mut late_error: Option<anyhow::Error> = None;
     for attempt in 0..3 {
-        match client.call("jettison", json!({"item_ids": ids})).await {
+        match client.call("jettison", json!({"item_ids": remaining_ids})).await {
             Ok(reply) => {
                 record_jettison(ctx.options);
                 jettison_reply = reply;
                 break;
             }
             Err(err) => {
-                if attempt + 1 < 3
-                    && let Some(wait) = crate::exec::dock::parse_stop_spamming_wait(&format!("{err:#}"))
+                if let Some(wait) = crate::exec::dock::parse_stop_spamming_wait(&format!("{err:#}"))
                 {
+                    // A large single-item jettison can take >10 s on the server and return
+                    // `not_jettisoned (retry_after_s)` even while the server finishes moving the
+                    // stacks into a new can. Check cargo and nearby cans against the original
+                    // `before` set before sleeping or retrying.
+                    let cargo_now = client.call("list_cargo", json!({})).await?;
+                    let mut rem =
+                        remaining_in_cargo(&cargo_now, &jettisoned_ids, before_totals, placed)?;
+                    let mut still = ids_still_in_cargo(&cargo_now, &remaining_ids)?;
+                    if !rem.descriptions.is_empty() && still.len() < remaining_ids.len() {
+                        // Stacks are actively draining out of cargo; watch briefly before giving up.
+                        let mut prev_excess = rem.excess_qty;
+                        for _ in 0..CAN_PUT_VERIFY_LOOKS {
+                            ctx.watch(client, &[], look, "checking whether jettison finished").await?;
+                            let fresh = client.call("list_cargo", json!({})).await?;
+                            rem = remaining_in_cargo(&fresh, &jettisoned_ids, before_totals, placed)?;
+                            still = ids_still_in_cargo(&fresh, &remaining_ids)?;
+                            if rem.descriptions.is_empty() || rem.excess_qty + ROUNDING >= prev_excess {
+                                break;
+                            }
+                            prev_excess = rem.excess_qty;
+                        }
+                    }
+                    if rem.descriptions.is_empty() {
+                        let now = nearby_cans(client).await?;
+                        let cans = new_or_reused_cans(&now, &before, prior_cans);
+                        if !cans.is_empty() {
+                            record_jettison(ctx.options);
+                            return Ok(cans);
+                        }
+                        late_error = Some(err);
+                        break;
+                    }
+                    remaining_ids = still;
+                    if remaining_ids.is_empty() {
+                        late_error = Some(err);
+                        break;
+                    }
+                    if attempt + 1 >= 3 {
+                        return Err(err);
+                    }
                     ctx.options.log_decision(
                         "can_put_waiting",
                         json!({
@@ -606,24 +879,47 @@ pub async fn execute_can_put(
                         }),
                     );
                     ctx.watch(client, &[], wait, "waiting out jettison rate limit").await?;
-                    before = nearby_cans(client).await?.into_iter().map(|(id, _)| id).collect();
+                    // Re-check after waiting (keeping `before` intact) in case the slow server
+                    // completed the jettison during the backoff window.
+                    let after_wait = client.call("list_cargo", json!({})).await?;
+                    let rem_after =
+                        remaining_in_cargo(&after_wait, &jettisoned_ids, before_totals, placed)?;
+                    if rem_after.descriptions.is_empty() {
+                        let now = nearby_cans(client).await?;
+                        let cans = new_or_reused_cans(&now, &before, prior_cans);
+                        if !cans.is_empty() {
+                            record_jettison(ctx.options);
+                            return Ok(cans);
+                        }
+                        late_error = Some(err);
+                        break;
+                    }
+                    remaining_ids = ids_still_in_cargo(&after_wait, &remaining_ids)?;
+                    if remaining_ids.is_empty() {
+                        late_error = Some(err);
+                        break;
+                    }
                     jettison_started = tokio::time::Instant::now();
                     continue;
+                }
+                if is_ambiguous_jettison_error(&err) {
+                    late_error = Some(err);
+                    break;
                 }
                 return Err(err);
             }
         }
     }
-    if let Some(refusal) = jettison_reply_refusal(&jettison_reply) {
-        bail!("can_put failed: jettison refused: {refusal}");
-    }
-    let within = jettison_started.elapsed().min(Duration::from_secs(12));
-    if let Some(cloak_msg) = recent_cloak_message(client, within) {
-        bail!("jettison refused while cloaked: {cloak_msg}");
+    if late_error.is_none() {
+        if let Some(refusal) = jettison_reply_refusal(&jettison_reply) {
+            bail!("can_put failed: jettison refused: {refusal}");
+        }
+        let within = jettison_started.elapsed().min(Duration::from_secs(12));
+        if let Some(cloak_msg) = recent_cloak_message(client, within) {
+            bail!("jettison refused while cloaked: {cloak_msg}");
+        }
     }
 
-    let jettisoned_ids: BTreeSet<u64> = ids.iter().copied().collect();
-    let look = up_to(CAN_LOOK_EVERY, ctx.options.poll_interval);
     let mut seen_can: Option<String> = None;
     let mut stagnant_looks = 0usize;
     let mut lowest_remaining: f64 = placed.values().sum();
@@ -639,22 +935,21 @@ pub async fn execute_can_put(
                 None
             }
         } else {
-            now.into_iter()
+            now.iter()
                 .filter(|(id, _)| !before.contains(id))
                 .min_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|(id, _)| id)
+                .map(|(id, _)| id.clone())
         };
         if let Some(ball_id) = candidate {
             seen_can = Some(ball_id.clone());
             let cargo_now = client.call("list_cargo", json!({})).await?;
-            let rem = remaining_in_cargo(&cargo_now, &jettisoned_ids, &before_totals, &placed)?;
+            let rem = remaining_in_cargo(&cargo_now, &jettisoned_ids, before_totals, placed)?;
             if rem.descriptions.is_empty() {
-                if let Ok(mut guard) = ctx.options.last_can_ball_id.lock() {
-                    *guard = Some(ball_id.clone());
+                if late_error.is_some() {
+                    record_jettison(ctx.options);
                 }
-                let detail = json!({"ball_id": ball_id, "items": placed});
-                ctx.options.log_decision("can_put", detail.clone());
-                return Ok(detail);
+                let cans = new_or_reused_cans(&now, &before, prior_cans);
+                return Ok(if cans.is_empty() { vec![ball_id] } else { cans });
             }
             if rem.excess_qty + ROUNDING < lowest_remaining {
                 lowest_remaining = rem.excess_qty;
@@ -668,15 +963,41 @@ pub async fn execute_can_put(
             }
         } else if seen_can.is_some() {
             let cargo_now = client.call("list_cargo", json!({})).await?;
-            let rem = remaining_in_cargo(&cargo_now, &jettisoned_ids, &before_totals, &placed)?;
+            let rem = remaining_in_cargo(&cargo_now, &jettisoned_ids, before_totals, placed)?;
             last_remaining = rem.descriptions;
             container_vanished = true;
             break;
+        } else if attempt >= 1
+            && let Some(reused_id) = prior_cans.last()
+            && now.iter().any(|(id, _)| id == reused_id)
+        {
+            // When the game appends a follow-up batch into the same can, no new ball_id appears
+            // but all batch items have already left cargo.
+            let cargo_now = client.call("list_cargo", json!({})).await?;
+            let rem = remaining_in_cargo(&cargo_now, &jettisoned_ids, before_totals, placed)?;
+            if rem.descriptions.is_empty() {
+                if late_error.is_some() {
+                    record_jettison(ctx.options);
+                }
+                return Ok(vec![reused_id.clone()]);
+            }
+        } else if late_error.is_some() && attempt >= CAN_PUT_VERIFY_LOOKS {
+            let cargo_now = client.call("list_cargo", json!({})).await?;
+            let rem = remaining_in_cargo(&cargo_now, &jettisoned_ids, before_totals, placed)?;
+            if !rem.descriptions.is_empty() {
+                last_remaining = rem.descriptions;
+                break;
+            }
         }
         if attempt + 1 < CAN_LOOKS {
             ctx.watch(client, &[], look, "waiting for jettisoned can").await?;
         }
     }
+    let prior_note = if prior_cans.is_empty() {
+        String::new()
+    } else {
+        format!(" (earlier batch(es) already in can(s): {})", prior_cans.join(", "))
+    };
     let game_msg = recent_jettison_game_message(client, jettison_started.elapsed() + Duration::from_secs(2)).await;
     if !last_remaining.is_empty() {
         let held = last_remaining.join(", ");
@@ -685,17 +1006,155 @@ pub async fn execute_can_put(
             (Some(id), false) => format!("cargo container {id} appeared but "),
             (None, _) => String::new(),
         };
+        if let Some(err) = late_error {
+            bail!("can_put failed: {can_note}items stayed in cargo ({held}) after jettison error ({err:#}){prior_note}");
+        }
         match game_msg {
-            Some(msg) => bail!("can_put failed: {can_note}items stayed in cargo ({held}): {msg}"),
+            Some(msg) => bail!("can_put failed: {can_note}items stayed in cargo ({held}): {msg}{prior_note}"),
             None => bail!(
-                "can_put failed: {can_note}items stayed in cargo ({held}) (the stack may exceed a single Cargo Container's capacity)"
+                "can_put failed: {can_note}items stayed in cargo ({held}) (the stack may exceed a single Cargo Container's capacity){prior_note}"
             ),
         }
     }
-    match game_msg {
-        Some(msg) => bail!("can_put failed: no new Cargo Container appeared after {CAN_LOOKS} looks: {msg}"),
-        None => bail!("jettisoned goods, but no new Cargo Container appeared in list_nearby after {CAN_LOOKS} looks"),
+    if let Some(err) = late_error {
+        bail!("can_put failed: no new Cargo Container appeared after jettison error ({err:#}){prior_note}");
     }
+    match game_msg {
+        Some(msg) => bail!("can_put failed: no new Cargo Container appeared after {CAN_LOOKS} looks: {msg}{prior_note}"),
+        None => bail!("can_put failed: jettisoned goods, but no new Cargo Container appeared in list_nearby after {CAN_LOOKS} looks{prior_note}"),
+    }
+}
+
+/// Checks whether a repeated `can_put` that already started jettisoning (recorded in `progress`)
+/// is already satisfied by nearby Cargo Container(s) within [`CAN_REACH_M`] that appeared after
+/// its first `jettison` (never matching unrelated pre-existing cans from before this step).
+async fn find_goods_already_in_nearby_cans(
+    client: &mut impl GhostClient,
+    items: &BTreeMap<String, CanAmount>,
+    cargo_totals: &BTreeMap<String, f64>,
+    progress: &CanPutProgress,
+    ctx: &mut ExecContext<'_>,
+) -> Option<Value> {
+    if !progress.started && progress.created_cans.is_empty() {
+        return None;
+    }
+    let mut cans: Vec<(String, f64)> = nearby_cans(client)
+        .await
+        .ok()?
+        .into_iter()
+        .filter(|(id, _)| {
+            progress.created_cans.iter().any(|c| c == id) || !progress.before_cans.contains(id)
+        })
+        .collect();
+    if cans.is_empty() {
+        return None;
+    }
+    let last_id = ctx.options.last_can_ball_id.lock().ok().and_then(|g| g.clone());
+    cans.sort_by(|a, b| {
+        let a_created = progress.created_cans.iter().any(|c| c == &a.0);
+        let b_created = progress.created_cans.iter().any(|c| c == &b.0);
+        let a_last = last_id.as_deref() == Some(a.0.as_str());
+        let b_last = last_id.as_deref() == Some(b.0.as_str());
+        b_created
+            .cmp(&a_created)
+            .then_with(|| b_last.cmp(&a_last))
+            .then_with(|| a.1.total_cmp(&b.1))
+    });
+
+    let mut inspected: Vec<(String, BTreeMap<String, f64>)> = Vec::new();
+    for (can_id, _) in cans {
+        let Ok(ball_id_u64) = can_id.parse::<u64>() else {
+            continue;
+        };
+        if ball_id_u64 == 0 {
+            continue;
+        }
+        let Ok(listed) = client
+            .call("list_container", json!({"ball_id": ball_id_u64}))
+            .await
+        else {
+            continue;
+        };
+        let Ok(can_totals) = totals(&listed) else {
+            continue;
+        };
+        inspected.push((can_id, can_totals));
+    }
+    if inspected.is_empty() {
+        return None;
+    }
+
+    let satisfies = |combined: &BTreeMap<String, f64>| -> Option<BTreeMap<String, f64>> {
+        let mut matched = BTreeMap::new();
+        for (item, amount) in items {
+            let in_can = combined.get(item).copied().unwrap_or(0.0);
+            let in_cargo = cargo_totals.get(item).copied().unwrap_or(0.0);
+            match amount {
+                CanAmount::All(_) => {
+                    if in_cargo > ROUNDING || in_can <= ROUNDING {
+                        return None;
+                    }
+                    matched.insert(item.clone(), in_can);
+                }
+                CanAmount::Quantity(q) => {
+                    let resolved = resolve_hold_amount(*q, in_can)?;
+                    matched.insert(item.clone(), resolved);
+                }
+            }
+        }
+        Some(matched)
+    };
+
+    // 1. Prefer a single nearby can that holds all requested goods.
+    for (can_id, can_totals) in &inspected {
+        if let Some(matched) = satisfies(can_totals) {
+            if let Ok(mut guard) = ctx.options.last_can_ball_id.lock() {
+                *guard = Some(can_id.clone());
+            }
+            let detail = json!({"ball_id": can_id, "items": matched});
+            ctx.options.log_decision("can_put", detail.clone());
+            return Some(detail);
+        }
+    }
+
+    // 2. Fall back to combining multiple nearby cans that contribute requested goods (e.g. a
+    //    repeated multi-can can_put of >200 single items).
+    let mut combined: BTreeMap<String, f64> = BTreeMap::new();
+    let mut used_cans: Vec<(String, BTreeMap<String, f64>)> = Vec::new();
+    for (can_id, can_totals) in &inspected {
+        let mut contrib = BTreeMap::new();
+        for item in items.keys() {
+            if let Some(&q) = can_totals.get(item)
+                && q > ROUNDING
+            {
+                contrib.insert(item.clone(), q);
+                *combined.entry(item.clone()).or_default() += q;
+            }
+        }
+        if !contrib.is_empty() {
+            used_cans.push((can_id.clone(), contrib));
+            if let Some(matched) = satisfies(&combined) {
+                let ball_ids: Vec<String> = used_cans.iter().map(|(id, _)| id.clone()).collect();
+                let cans_json: Vec<Value> = used_cans
+                    .iter()
+                    .map(|(id, citems)| json!({"ball_id": id, "items": citems}))
+                    .collect();
+                if let Ok(mut guard) = ctx.options.last_can_ball_id.lock() {
+                    *guard = ball_ids.first().cloned();
+                }
+                for (id, citems) in &used_cans {
+                    ctx.options.log_decision("can_put", json!({"ball_id": id, "items": citems}));
+                }
+                return Some(json!({
+                    "ball_id": ball_ids[0],
+                    "ball_ids": ball_ids,
+                    "cans": cans_json,
+                    "items": matched,
+                }));
+            }
+        }
+    }
+    None
 }
 
 /// Checks an `Ok` `jettison` RPC reply for explicit refusal fields such as `not_jettisoned` or
@@ -1740,7 +2199,7 @@ mod tests {
         ];
         let (whole, split) = pick_stacks(stacks, 18.0, &free);
         assert!(whole.is_empty());
-        assert_eq!(split, Some((11, 18.0)));
+        assert_eq!(split, Some((11, "Pyroxenite".into(), 18.0)));
 
         // 2. When the only stack sits in an over-capacity hold and split_stack fails with
         //    NotEnoughCargoSpace, can_put moves it to the roomy ore hold and retries split_stack.
@@ -2828,6 +3287,438 @@ mod tests {
         assert!(
             (res3["free_m3"].as_f64().unwrap() - 2.51).abs() < 1e-6,
             "free_m3 must match list_cargo (2.51): {res3}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn can_put_batches_many_single_items_and_handles_late_or_repeated_orders() {
+        struct BatchCanGame {
+            hold: Vec<(u64, u64, String, f64)>, // (item_id, container_id, type_name, qty)
+            cans: Vec<(String, Vec<TestStack>)>,
+            reuse_same_can: bool,
+            late_timeout_once: bool,
+            not_jettisoned_once: bool,
+            partial_move_once: Option<usize>,
+            next_can_num: u64,
+            calls: Vec<(String, Value)>,
+            kept: Mutex<Kept>,
+        }
+
+        impl BatchCanGame {
+            fn with_287_items(reuse_same_can: bool) -> Self {
+                let mut hold = Vec::with_capacity(287);
+                let mut next_id = 10_000u64;
+                for (name, count) in [
+                    ("Docking Clamp", 63usize),
+                    ("Thruster", 134),
+                    ("Leap Booster", 70),
+                    ("Leap", 20),
+                ] {
+                    for i in 0..count {
+                        let cid = 1 + (i as u64 % 5);
+                        hold.push((next_id, cid, name.to_owned(), 1.0));
+                        next_id += 1;
+                    }
+                }
+                Self {
+                    hold,
+                    cans: Vec::new(),
+                    reuse_same_can,
+                    late_timeout_once: false,
+                    not_jettisoned_once: false,
+                    partial_move_once: None,
+                    next_can_num: 900_001,
+                    calls: Vec::new(),
+                    kept: Mutex::new(Kept::default()),
+                }
+            }
+        }
+
+        impl GhostClient for BatchCanGame {
+            type Beside = Self;
+            async fn beside(&self) -> Result<Self> {
+                bail!("BatchCanGame has one connection")
+            }
+            fn kept(&mut self) -> Option<KeptGuard<'_>> {
+                Some(KeptGuard::Locked(self.kept.lock().unwrap()))
+            }
+            fn since_landing(&self) -> Option<Duration> {
+                None
+            }
+            fn recent_events(&self, _name: &str, _within: Duration) -> Option<Vec<Value>> {
+                None
+            }
+            fn set_harmless(&self, _ships: HashSet<String>) {}
+            fn is_in_front(&self) -> Option<bool> {
+                None
+            }
+            fn holds_lease(&self) -> bool {
+                true
+            }
+            async fn try_claim(&mut self, _controller_id: &str, _ttl_seconds: u32) -> Result<Value> {
+                Ok(json!({"claimed": true}))
+            }
+            async fn release(&mut self) -> Result<()> {
+                Ok(())
+            }
+            async fn wait_event(&mut self, _names: &[&str], timeout: Duration) -> Result<Option<Value>> {
+                tokio::time::advance(timeout).await;
+                Ok(None)
+            }
+            async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+                self.calls.push((command.to_owned(), arguments.clone()));
+                match command {
+                    "list_tribe_members" => Ok(json!({"members": [
+                        {"character_id": TRIBE_SELF},
+                        {"character_id": TRIBE_FRIEND}
+                    ]})),
+                    "get_ship_state" => Ok(json!({
+                        "solar_system_id": 30_000_001,
+                        "position": [1.0e9, 0.0, 0.0],
+                        "velocity": [0.0, 0.0, 0.0],
+                        "speed": 0.0,
+                        "max_speed": 200.0,
+                        "docked": false,
+                        "in_space": true,
+                    })),
+                    "get_temperature" => Ok(json!({"external": 20.0, "internal": 40.0, "overheat_at": 500.0})),
+                    "get_vitals" => Ok(json!({"hull_hp": 5000.0, "hull_damage": 0.0, "capacitor": 500.0, "capacitor_capacity": 500.0})),
+                    "get_shell_status" => Ok(json!({"injuries": [], "total_points": 0, "corruption": 0.0})),
+                    "list_modules" | "list_abilities" => Ok(json!({"modules": []})),
+                    "get_flight_input" => Ok(json!({"throttle": 0.0})),
+                    "list_ships" => Ok(json!({"ships": [
+                        {"ball_id": "200", "npc": false, "pilot_id": TRIBE_FRIEND, "pilot_name": "Mate", "name": "Barge", "type_name": "Barge", "distance": 1_800.0, "speed": 0.0}
+                    ]})),
+                    "stack_all" => Ok(json!({"stacked": false})),
+                    "list_cargo" => Ok(json!({"items": self.hold.iter().map(|(id, cid, name, qty)| {
+                        json!({"item_id": id, "container_id": cid, "type_name": name, "quantity": qty})
+                    }).collect::<Vec<_>>()})),
+                    "list_nearby" => Ok(json!({"objects": self.cans.iter().enumerate().map(|(idx, (id, _))| {
+                        json!({"group_name": "Cargo Container", "ball_id": id, "distance": 150.0 + idx as f64 * 10.0})
+                    }).collect::<Vec<_>>()})),
+                    "list_container" => {
+                        let Some(bid_num) = arguments["ball_id"].as_u64() else {
+                            return Err(anyhow::anyhow!(gmind_client::GameError::new(
+                                -32602,
+                                "invalid_params",
+                                "Invalid argument 'ball_id': expected integer",
+                            )));
+                        };
+                        let bid = bid_num.to_string();
+                        let items = self
+                            .cans
+                            .iter()
+                            .find(|(id, _)| *id == bid)
+                            .map(|(_, s)| s.as_slice())
+                            .unwrap_or(&[]);
+                        Ok(list_json(items))
+                    }
+                    "jettison" => {
+                        let ids: Vec<u64> = arguments["item_ids"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|v| v.as_u64().unwrap())
+                            .collect();
+                        if ids.len() > MAX_JETTISON_ITEMS {
+                            return Err(anyhow::anyhow!(gmind_client::GameError::new(
+                                -32602,
+                                "invalid_params",
+                                "Invalid argument 'item_ids': max_items",
+                            )));
+                        }
+                        if ids.iter().any(|id| !self.hold.iter().any(|s| s.0 == *id)) {
+                            return Err(anyhow::anyhow!(gmind_client::GameError::new(
+                                -32000,
+                                "unknown_item",
+                                "Not in your cargo",
+                            )));
+                        }
+                        let move_ids: HashSet<u64> = match self.partial_move_once.take() {
+                            Some(n) => ids.iter().copied().take(n).collect(),
+                            None => ids.iter().copied().collect(),
+                        };
+                        let (out, keep): (Vec<_>, Vec<_>) =
+                            self.hold.drain(..).partition(|s| move_ids.contains(&s.0));
+                        self.hold = keep;
+                        let moved: Vec<(u64, String, f64)> =
+                            out.into_iter().map(|(id, _, name, qty)| (id, name, qty)).collect();
+                        if !moved.is_empty() {
+                            if self.reuse_same_can && let Some((_, existing)) = self.cans.last_mut() {
+                                existing.extend(moved);
+                            } else {
+                                let id = self.next_can_num.to_string();
+                                self.next_can_num += 1;
+                                self.cans.push((id, moved));
+                            }
+                        }
+                        if self.not_jettisoned_once {
+                            self.not_jettisoned_once = false;
+                            return Err(anyhow::anyhow!(gmind_client::GameError::new(
+                                -32000,
+                                "not_jettisoned",
+                                "not_jettisoned (retry_after_s: 60)",
+                            )));
+                        }
+                        if self.late_timeout_once {
+                            self.late_timeout_once = false;
+                            bail!("request timed out waiting for jettison reply");
+                        }
+                        Ok(json!({"issued": true}))
+                    }
+                    "list_game_messages" => Ok(json!({"messages": []})),
+                    other => bail!("unexpected command in BatchCanGame: {other}"),
+                }
+            }
+        }
+
+        let four_items = BTreeMap::from([
+            ("Docking Clamp".into(), CanAmount::Quantity(63.0)),
+            ("Thruster".into(), CanAmount::Quantity(134.0)),
+            ("Leap Booster".into(), CanAmount::Quantity(70.0)),
+            ("Leap".into(), CanAmount::Quantity(20.0)),
+        ]);
+
+        // 1. 287 single items of 4 types spread across 5 holds go out in 2 valid jettison calls
+        //    (<= 200 each) into 2 cans whose ball_ids are both named and logged.
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("watch.ndjson");
+        let opts = test_options(Some(LogSink::spawn(&log_path, "test").unwrap()));
+        let mut game = BatchCanGame::with_287_items(false);
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let res = execute_can_put(&mut game, &four_items, true, None, &mut ctx)
+            .await
+            .expect("287 single items must batch cleanly");
+        drop(ctx);
+        if let Some(sink) = opts.log.as_ref() {
+            sink.flush();
+        }
+        assert!(game.hold.is_empty(), "all 287 items must leave cargo");
+        let jettison_calls: Vec<usize> = game
+            .calls
+            .iter()
+            .filter(|(c, _)| c == "jettison")
+            .map(|(_, a)| a["item_ids"].as_array().unwrap().len())
+            .collect();
+        assert_eq!(jettison_calls, vec![200, 87]);
+        assert_eq!(res["ball_id"], json!("900001"));
+        assert_eq!(res["ball_ids"], json!(["900001", "900002"]));
+        assert_eq!(res["items"]["Docking Clamp"], json!(63.0));
+        assert_eq!(res["items"]["Thruster"], json!(134.0));
+        assert_eq!(res["items"]["Leap Booster"], json!(70.0));
+        assert_eq!(res["items"]["Leap"], json!(20.0));
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        assert!(logged.contains("900001") && logged.contains("900002"), "{logged}");
+
+        // 1b. Repeating the same 287-item can_put when all goods are already in those 2 cans
+        //     and none are left aboard ends done with both ball_ids without another jettison.
+        let calls_before = game.calls.iter().filter(|(c, _)| c == "jettison").count();
+        let mut ctx_rep = ExecContext::new(0.0, &opts);
+        let rep = execute_can_put(&mut game, &four_items, true, None, &mut ctx_rep)
+            .await
+            .expect("repeated 287-item can_put must succeed from nearby cans");
+        assert_eq!(rep["ball_ids"], json!(["900001", "900002"]));
+        assert_eq!(
+            game.calls.iter().filter(|(c, _)| c == "jettison").count(),
+            calls_before,
+            "repeated can_put must not issue another jettison"
+        );
+
+        // 2. When the game allows subsequent batches into the same can, all 287 items end in
+        //    that single ball_id.
+        let opts_same = test_options(None);
+        let mut same_can = BatchCanGame::with_287_items(true);
+        let mut ctx_same = ExecContext::new(0.0, &opts_same);
+        let res_same = execute_can_put(&mut same_can, &four_items, true, None, &mut ctx_same)
+            .await
+            .expect("same-can multi-batch must succeed");
+        assert_eq!(res_same["ball_id"], json!("900001"));
+        assert!(res_same.get("ball_ids").is_none());
+        assert!(same_can.hold.is_empty());
+
+        // 3. 70 Leap Boosters whose jettison answer times out (late answer) after the game
+        //    already put them into a can ends done with the ball_id (no retry jettison).
+        let opts_late = test_options(None);
+        let mut late_game = BatchCanGame {
+            hold: (1..=70)
+                .map(|i| (20_000 + i, 1 + (i % 4), "Leap Booster".to_owned(), 1.0))
+                .collect(),
+            cans: Vec::new(),
+            reuse_same_can: false,
+            late_timeout_once: true,
+            not_jettisoned_once: false,
+            partial_move_once: None,
+            next_can_num: 910_001,
+            calls: Vec::new(),
+            kept: Mutex::new(Kept::default()),
+        };
+        let boosters_70 = BTreeMap::from([("Leap Booster".into(), CanAmount::Quantity(70.0))]);
+        let mut ctx_late = ExecContext::new(0.0, &opts_late);
+        let res_late = execute_can_put(&mut late_game, &boosters_70, true, None, &mut ctx_late)
+            .await
+            .expect("late jettison answer whose goods reached the can must end done");
+        assert_eq!(res_late["ball_id"], json!("910001"));
+        assert_eq!(res_late["items"]["Leap Booster"], json!(70.0));
+        assert_eq!(
+            late_game.calls.iter().filter(|(c, _)| c == "jettison").count(),
+            1
+        );
+
+        // 4. Repeated can_put (both Quantity(70) and All) when all 70 Leap Boosters are already
+        //    in can 910001 and none are left aboard ends done with ball_id 910001.
+        let mut ctx_rep_qty = ExecContext::new(0.0, &opts_late);
+        let rep_qty = execute_can_put(&mut late_game, &boosters_70, true, None, &mut ctx_rep_qty)
+            .await
+            .expect("repeated quantity can_put must end done with ball_id");
+        assert_eq!(rep_qty["ball_id"], json!("910001"));
+        let boosters_all = BTreeMap::from([("Leap Booster".into(), CanAmount::All(CanAll::All))]);
+        let mut ctx_rep_all = ExecContext::new(0.0, &opts_late);
+        let rep_all = execute_can_put(&mut late_game, &boosters_all, true, None, &mut ctx_rep_all)
+            .await
+            .expect("repeated all can_put must end done with ball_id");
+        assert_eq!(rep_all["ball_id"], json!("910001"));
+        assert_eq!(rep_all["items"]["Leap Booster"], json!(70.0));
+        assert_eq!(
+            late_game.calls.iter().filter(|(c, _)| c == "jettison").count(),
+            1,
+            "neither repeat may jettison again"
+        );
+
+        // 5. Missing cargo when nearby can holds different/insufficient goods still fails with
+        //    the normal missing-cargo error.
+        let wrong_item = BTreeMap::from([("Thruster".into(), CanAmount::Quantity(10.0))]);
+        let mut ctx_wrong = ExecContext::new(0.0, &opts_late);
+        let err_wrong = execute_can_put(&mut late_game, &wrong_item, true, None, &mut ctx_wrong)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_wrong.contains("no \"Thruster\" in cargo"), "{err_wrong}");
+
+        // 6. Late-settling `not_jettisoned (retry_after_s: 60)` on 70 Leap Boosters where the
+        //    server already finished moving the items into a new can ends done immediately
+        //    without sleeping 60 s or retrying jettison (which would hit `unknown_item`).
+        let opts_nj = test_options(None);
+        let mut nj_game = BatchCanGame {
+            hold: (1..=70)
+                .map(|i| (30_000 + i, 1 + (i % 4), "Leap Booster".to_owned(), 1.0))
+                .collect(),
+            cans: vec![("880001".into(), vec![(1, "Old Scrap".into(), 1.0)])],
+            reuse_same_can: false,
+            late_timeout_once: false,
+            not_jettisoned_once: true,
+            partial_move_once: None,
+            next_can_num: 920_001,
+            calls: Vec::new(),
+            kept: Mutex::new(Kept::default()),
+        };
+        let t_nj = tokio::time::Instant::now();
+        let mut ctx_nj = ExecContext::new(0.0, &opts_nj);
+        let res_nj = execute_can_put(&mut nj_game, &boosters_70, true, None, &mut ctx_nj)
+            .await
+            .expect("late-settling not_jettisoned must finish with the new can");
+        assert_eq!(res_nj["ball_id"], json!("920001"));
+        assert_eq!(res_nj["items"]["Leap Booster"], json!(70.0));
+        assert_eq!(
+            nj_game.calls.iter().filter(|(c, _)| c == "jettison").count(),
+            1,
+            "must not re-jettison already-moved items"
+        );
+        assert!(
+            t_nj.elapsed() < Duration::from_secs(10),
+            "must not sleep 60 s when items already left cargo: {:?}",
+            t_nj.elapsed()
+        );
+
+        // 6b. Partial-drain `not_jettisoned (retry_after_s: 60)`: 40 of 70 leave cargo into a
+        //     new can while 30 remain -> waits out retry_after_s, keeps `before` intact, and
+        //     retries ONLY the 30 item_ids still in cargo (avoiding `unknown_item`), naming both
+        //     created cans.
+        let opts_part = test_options(None);
+        let mut part_game = BatchCanGame {
+            hold: (1..=70)
+                .map(|i| (40_000 + i, 1 + (i % 4), "Leap Booster".to_owned(), 1.0))
+                .collect(),
+            cans: vec![("880002".into(), vec![(2, "Old Scrap".into(), 1.0)])],
+            reuse_same_can: false,
+            late_timeout_once: false,
+            not_jettisoned_once: true,
+            partial_move_once: Some(40),
+            next_can_num: 930_001,
+            calls: Vec::new(),
+            kept: Mutex::new(Kept::default()),
+        };
+        let mut ctx_part = ExecContext::new(0.0, &opts_part);
+        let res_part = execute_can_put(&mut part_game, &boosters_70, true, None, &mut ctx_part)
+            .await
+            .expect("partial-drain not_jettisoned must retry only remaining ids");
+        assert!(part_game.hold.is_empty(), "all 70 items must leave cargo");
+        let part_lens: Vec<usize> = part_game
+            .calls
+            .iter()
+            .filter(|(c, _)| c == "jettison")
+            .map(|(_, a)| a["item_ids"].as_array().unwrap().len())
+            .collect();
+        assert_eq!(part_lens, vec![70, 30]);
+        assert_eq!(res_part["ball_id"], json!("930001"));
+        assert_eq!(res_part["ball_ids"], json!(["930001", "930002"]));
+
+        // 7. A fresh can_put (no prior jettison in progress) parked next to a pre-existing Cargo
+        //    Container holding 70 Leap Boosters must NOT match that unrelated old can when cargo
+        //    is missing or short, and must leave `last_can_ball_id` unset.
+        let pre_existing = || {
+            vec![(
+                "890001".to_owned(),
+                (1..=70)
+                    .map(|i| (50_000 + i, "Leap Booster".to_owned(), 1.0))
+                    .collect(),
+            )]
+        };
+        let opts_fresh_missing = test_options(None);
+        let mut fresh_missing = BatchCanGame {
+            hold: Vec::new(),
+            cans: pre_existing(),
+            reuse_same_can: false,
+            late_timeout_once: false,
+            not_jettisoned_once: false,
+            partial_move_once: None,
+            next_can_num: 940_001,
+            calls: Vec::new(),
+            kept: Mutex::new(Kept::default()),
+        };
+        let mut ctx_fm = ExecContext::new(0.0, &opts_fresh_missing);
+        let err_fm = execute_can_put(&mut fresh_missing, &boosters_70, true, None, &mut ctx_fm)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_fm.contains("no \"Leap Booster\" in cargo"), "{err_fm}");
+        assert!(
+            opts_fresh_missing.last_can_ball_id.lock().unwrap().is_none(),
+            "fresh missing-cargo refusal must not set last_can_ball_id"
+        );
+
+        let opts_fresh_short = test_options(None);
+        let mut fresh_short = BatchCanGame {
+            hold: (1..=10)
+                .map(|i| (60_000 + i, 1, "Leap Booster".to_owned(), 1.0))
+                .collect(),
+            cans: pre_existing(),
+            reuse_same_can: false,
+            late_timeout_once: false,
+            not_jettisoned_once: false,
+            partial_move_once: None,
+            next_can_num: 950_001,
+            calls: Vec::new(),
+            kept: Mutex::new(Kept::default()),
+        };
+        let mut ctx_fs = ExecContext::new(0.0, &opts_fresh_short);
+        let err_fs = execute_can_put(&mut fresh_short, &boosters_70, true, None, &mut ctx_fs)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_fs.contains("only 10.000 \"Leap Booster\" in cargo, not 70.000"), "{err_fs}");
+        assert!(
+            opts_fresh_short.last_can_ball_id.lock().unwrap().is_none(),
+            "fresh short-cargo refusal must not set last_can_ball_id"
         );
     }
 }

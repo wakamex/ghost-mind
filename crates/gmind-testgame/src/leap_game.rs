@@ -3294,7 +3294,13 @@ impl LeapGame {
                 return Some(Err(anyhow!(GameError::new(-32000, "cargo_full", why))));
             }
             "loot" | "list_container" => {
-                let id = args["ball_id"].as_str().unwrap();
+                let id_owned;
+                let id = if let Some(s) = args["ball_id"].as_str() {
+                    s
+                } else {
+                    id_owned = args["ball_id"].as_u64().unwrap().to_string();
+                    id_owned.as_str()
+                };
                 assert!(self.cans.iter().all(|can| can.0 != id), "looted {id}, which we threw out");
                 let Some(&(id, _, position)) = self.wrecks.iter().find(|w| w.0 == id && self.shows(w)) else {
                     return Some(Err(no_object(id)));

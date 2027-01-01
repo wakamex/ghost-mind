@@ -36,8 +36,7 @@ const METAL_ROOM: f64 = 1.5;
 /// The game allows this many throws in such a time. It refuses one more, but only after 11 s.
 pub const THROWS: usize = 5;
 pub const THROWS_PER: Duration = Duration::from_secs(300);
-/// Maximum number of stacks accepted by a single `jettison` RPC call (`item_ids` schema limit).
-const MAX_JETTISON_ITEMS: usize = 200;
+use crate::exec::can::MAX_JETTISON_ITEMS;
 
 
 
@@ -980,7 +979,7 @@ pub async fn loot_with_room(
 
     // Guard against opening the game's quantity prompt when a container does not fit in one hold.
     if let Ok(container) = client
-        .call("list_container", json!({"ball_id": target}))
+        .call("list_container", json!({"ball_id": ball_id_json_value(target)}))
         .await
         && let Some(need_m3) = container_total_m3(&container)
         && let Ok(mut cargo) = client.call("list_cargo", json!({})).await
