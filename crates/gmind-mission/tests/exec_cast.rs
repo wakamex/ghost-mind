@@ -4918,6 +4918,25 @@ mod jump_tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_flight_across_the_system_is_refused_for_its_length_and_not_for_the_heat_on_it() {
+        for system in [None, Some("SYS-A"), Some("30000001")] {
+            let start = [500_000.0, 0.0, 0.0];
+            let mut game = LeapGame::new(start, [500_000.0, 3_000.0, 0.0], 140.0);
+            // (hot, and without the charge for a Leap, so that the whole way counts as flown on the engines)
+            (game.sun_k, game.ship.internal_k, game.capacitor_mj) = (666.0, 400.0, 0.0);
+            let mut step = json!({"do": "flight", "to": "point", "point": [1.4e12, 0.0, 0.0]});
+            if let Some(system) = system {
+                step["system"] = json!(system);
+            }
+            let mission = parse_mission_str(&json!([step]).to_string()).unwrap();
+            let refused = run_mission(&mut game, &mission, &RunOptions::default()).await;
+            let error = format!("{:#}", refused.expect_err("nothing flies that far"));
+            assert!(error.contains("cast closer first"), "{system:?}: {error}");
+            assert!(game.flown_from.is_empty() && game.casts.is_empty(), "{system:?}: the ship set off");
+        }
+    }
+
     #[cfg(unix)]
     const CLEAR: &str = r#"echo {"kind":"clear"}"#;
 

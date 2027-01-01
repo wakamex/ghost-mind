@@ -10165,8 +10165,19 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                 // point in another system)
                                 if is_first_move
                                     && !has_cast_leg
-                                    && in_system.is_none()
                                     && let Err(too_far) = crate::exec::nav::ensure_within_travel(leg_m)
+                                    && match in_system {
+                                        None => true,
+                                        Some(system) => {
+                                            crate::resolve::is_current_solar_system(
+                                                self.client,
+                                                system,
+                                                Some(world.snap.solar_system_id),
+                                                Some(&self.atlas),
+                                            )
+                                            .await
+                                        }
+                                    }
                                 {
                                     failed = Some((goal.id.clone(), format!("{too_far:#}")));
                                     break;
