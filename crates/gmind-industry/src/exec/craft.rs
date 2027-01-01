@@ -1731,6 +1731,69 @@ pub fn collect_craft_checks_from_steps<'a>(
 
 
 #[derive(Debug, Clone)]
+struct CraftInputCandidate {
+    material: String,
+    needed: f64,
+    qualifying: f64,
+    non_qualifying: f64,
+    kept: bool,
+    reason: &'static str,
+}
+
+impl CraftInputCandidate {
+    fn format_passed_over(&self, fmt_qty: &impl Fn(f64) -> String) -> String {
+        if self.kept {
+            if self.qualifying > 1e-6 && self.non_qualifying > 1e-6 {
+                format!(
+                    "{} {} qualifying + {} non-qualifying (kept)",
+                    self.material,
+                    fmt_qty(self.qualifying),
+                    fmt_qty(self.non_qualifying)
+                )
+            } else if self.qualifying > 1e-6 {
+                format!("{} {} kept", self.material, fmt_qty(self.qualifying))
+            } else if self.non_qualifying > 1e-6 {
+                format!(
+                    "{} {} does not qualify (kept)",
+                    self.material,
+                    fmt_qty(self.non_qualifying)
+                )
+            } else {
+                format!("{} kept", self.material)
+            }
+        } else if self.reason == "used_earlier" {
+            format!("{} used by earlier step", self.material)
+        } else if self.qualifying <= 1e-6 && self.non_qualifying > 1e-6 {
+            format!(
+                "{} {} does not qualify",
+                self.material,
+                fmt_qty(self.non_qualifying)
+            )
+        } else if self.non_qualifying > 1e-6 {
+            format!(
+                "{} {} qualifying + {} non-qualifying (short)",
+                self.material,
+                fmt_qty(self.qualifying),
+                fmt_qty(self.non_qualifying)
+            )
+        } else {
+            format!("{} {} short", self.material, fmt_qty(self.qualifying))
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "material": self.material,
+            "needed": (self.needed * 100.0).round() / 100.0,
+            "qualifying": (self.qualifying * 100.0).round() / 100.0,
+            "non_qualifying": (self.non_qualifying * 100.0).round() / 100.0,
+            "kept": self.kept,
+            "reason": self.reason,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 struct CraftInputShortage {
     step_no: usize,
     recipe_id: u64,
@@ -1742,6 +1805,7 @@ struct CraftInputShortage {
     non_qualifying: f64,
     material: Option<String>,
     kept_only: bool,
+    candidates: Vec<CraftInputCandidate>,
 }
 
 impl CraftInputShortage {
@@ -1754,7 +1818,7 @@ impl CraftInputShortage {
                 format!("{v:.1}")
             }
         };
-        let suffix = if self.kept_only {
+        let mut suffix = if self.kept_only {
             "all matching materials are kept".to_owned()
         } else if let Some(mat) = &self.material
             && self.non_qualifying > 1e-6
@@ -1772,6 +1836,20 @@ impl CraftInputShortage {
         } else {
             format!("have 0, short {}", fmt_qty(short))
         };
+        let passed_over: Vec<String> = self
+            .candidates
+            .iter()
+            .filter(|c| {
+                self.material
+                    .as_deref()
+                    .is_none_or(|primary| !primary.eq_ignore_ascii_case(&c.material))
+            })
+            .map(|c| c.format_passed_over(&fmt_qty))
+            .collect();
+        if !passed_over.is_empty() {
+            suffix.push_str("; passed over: ");
+            suffix.push_str(&passed_over.join(", "));
+        }
         format!(
             "step {} ({} r{} x{}): {} needs {} ({})",
             self.step_no,
@@ -1797,6 +1875,7 @@ impl CraftInputShortage {
             "short": ((self.needed - self.have).max(0.0) * 100.0).round() / 100.0,
             "material": self.material,
             "kept_only": self.kept_only,
+            "candidates": self.candidates.iter().map(CraftInputCandidate::to_json).collect::<Vec<_>>(),
         })
     }
 }
@@ -2433,18 +2512,55 @@ pub async fn check_mission_craft_inputs(
             for &idx in &order {
                 let inp = &inputs[idx];
                 let (ref label, ref accepts) = parsed[idx];
+                let fallback_per = inp["per_run"]
+                    .as_f64()
+                    .or_else(|| inp["quantity"].as_f64())
+                    .unwrap_or(0.0);
                 let mut best: Option<(String, String, f64, f64, f64)> = None;
                 let mut had_kept_stock = false;
+                let mut candidates: Vec<CraftInputCandidate> = Vec::new();
                 for mat in accepts {
                     let key = mat.to_ascii_lowercase();
                     let (avail, non_qual) = avail_for_input(idx, &key, &next_stock, &next_consumed);
-                    if is_kept(mat) {
+                    let used_earlier = next_consumed.get(&key).copied().unwrap_or(0.0);
+                    let disp = next_stock
+                        .get(&key)
+                        .map_or_else(|| mat.clone(), |(d, _)| d.clone());
+                    let kept = is_kept(mat);
+                    let per_run = input_per_run_for_material(inp, &cargo, mat);
+                    let cand_needed = if per_run > 0.0 { per_run } else { fallback_per } * runs as f64;
+                    if avail > 1e-6 || non_qual > 1e-6 {
+                        let reason = if kept {
+                            "kept"
+                        } else if avail <= 1e-6 {
+                            "non_qualifying"
+                        } else {
+                            "short"
+                        };
+                        candidates.push(CraftInputCandidate {
+                            material: disp.clone(),
+                            needed: cand_needed,
+                            qualifying: avail,
+                            non_qualifying: non_qual,
+                            kept,
+                            reason,
+                        });
+                    } else if used_earlier > 1e-6 {
+                        candidates.push(CraftInputCandidate {
+                            material: disp.clone(),
+                            needed: cand_needed,
+                            qualifying: 0.0,
+                            non_qualifying: 0.0,
+                            kept,
+                            reason: if kept { "kept" } else { "used_earlier" },
+                        });
+                    }
+                    if kept {
                         if avail > 1e-6 {
                             had_kept_stock = true;
                         }
                         continue;
                     }
-                    let per_run = input_per_run_for_material(inp, &cargo, mat);
                     if per_run <= 0.0 {
                         continue;
                     }
@@ -2455,19 +2571,42 @@ pub async fn check_mission_craft_inputs(
                             || ((ratio - b_ratio).abs() <= 1e-9 && non_qual > *b_non_qual + 1e-6)
                     });
                     if better {
-                        let disp = next_stock
-                            .get(&key)
-                            .map_or_else(|| mat.clone(), |(d, _)| d.clone());
                         best = Some((key, disp, avail, per_run, non_qual));
                     }
                 }
+                let sort_candidates = |list: &mut Vec<CraftInputCandidate>, primary: Option<&str>| {
+                    let rank = |c: &CraftInputCandidate| -> (u8, u8) {
+                        let is_primary = primary
+                            .is_some_and(|p| p.eq_ignore_ascii_case(&c.material));
+                        let group = if is_primary {
+                            0
+                        } else if !c.kept && c.qualifying > 1e-6 {
+                            1
+                        } else if c.kept {
+                            2
+                        } else if c.non_qualifying > 1e-6 {
+                            3
+                        } else {
+                            4
+                        };
+                        (group, 0)
+                    };
+                    list.sort_by(|a, b| {
+                        rank(a)
+                            .cmp(&rank(b))
+                            .then_with(|| {
+                                let ar = if a.needed > 0.0 { a.qualifying / a.needed } else { 0.0 };
+                                let br = if b.needed > 0.0 { b.qualifying / b.needed } else { 0.0 };
+                                br.total_cmp(&ar)
+                            })
+                            .then_with(|| b.non_qualifying.total_cmp(&a.non_qualifying))
+                            .then_with(|| a.material.cmp(&b.material))
+                    });
+                };
                 let Some((key, disp, avail, per_run, non_qual)) = best else {
-                    let fallback_per = inp["per_run"]
-                        .as_f64()
-                        .or_else(|| inp["quantity"].as_f64())
-                        .unwrap_or(0.0);
                     if fallback_per > 0.0 {
                         min_achievable = 0;
+                        sort_candidates(&mut candidates, None);
                         shortages.push((
                             idx,
                             CraftInputShortage {
@@ -2481,6 +2620,7 @@ pub async fn check_mission_craft_inputs(
                                 non_qualifying: 0.0,
                                 material: None,
                                 kept_only: had_kept_stock,
+                                candidates,
                             },
                         ));
                     }
@@ -2503,6 +2643,8 @@ pub async fn check_mission_craft_inputs(
                         *q = (*q - avail).max(0.0);
                     }
                     *next_consumed.entry(key).or_default() += avail;
+                    let primary = (avail > 1e-6 || non_qual > 1e-6).then_some(disp);
+                    sort_candidates(&mut candidates, primary.as_deref());
                     shortages.push((
                         idx,
                         CraftInputShortage {
@@ -2514,8 +2656,9 @@ pub async fn check_mission_craft_inputs(
                             needed: need_total,
                             have: avail,
                             non_qualifying: non_qual,
-                            material: (avail > 1e-6 || non_qual > 1e-6).then_some(disp),
+                            material: primary,
                             kept_only: avail <= 1e-6 && non_qual <= 1e-6 && had_kept_stock,
+                            candidates,
                         },
                     ));
                 }
@@ -3450,6 +3593,136 @@ pub mod tests {
         assert!(err.contains("have 650.6 qualifying Pyroxene"), "{err}");
         assert!(err.contains("12143 in cargo does not qualify"), "{err}");
         assert!(err.contains("short 10829.4"), "{err}");
+        assert!(err.contains("Chromite-spinel 3922.2 kept"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn check_mission_craft_inputs_lists_all_aboard_candidates_and_reasons_when_short() {
+        let log_path = std::env::temp_dir().join(format!(
+            "gmind-craft-shortages-cands-{}.ndjson",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&log_path);
+        let sink = gmind_spec::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+        let opts = RunOptions {
+            log: Some(sink.clone()),
+            ..RunOptions::default()
+        };
+
+        let mut client = MockClient::new();
+        client.set_default(
+            "list_industry",
+            json!({"modules": [{"module_id": 60, "name": "Printer", "job": {"state": "idle"}}]}),
+        );
+        client.set_default(
+            "list_cargo",
+            json!({"items": [
+                {"item_id": 2001, "type_name": "Water", "quantity": 699.0, "volume": 0.7},
+                {"item_id": 2002, "type_name": "Carbon Dioxide", "quantity": 386.7, "volume": 0.4},
+                {"item_id": 2003, "type_name": "Magnetite", "quantity": 2000.0, "volume": 0.5},
+                {"item_id": 2004, "type_name": "Salts", "quantity": 3048.0, "volume": 1.3},
+            ]}),
+        );
+        client.set_default(
+            "list_recipes",
+            json!({"recipes": [{
+                "recipe_id": 73,
+                "name": "Oxidiser",
+                "output_name": "Oxidiser",
+                "output_qty": 100.0,
+                "inputs_per_run": [{
+                    "name": "Any item carrying: Electrolysis",
+                    "per_run": 1125.0,
+                    "qualifying_types": [
+                        {"type_id": 96701, "type_name": "Carbon Dioxide"},
+                        {"type_id": 96717, "type_name": "Water"},
+                        {"type_id": 97997, "type_name": "Magnetite"},
+                        {"type_id": 97999, "type_name": "Salts"},
+                    ],
+                    "stacks": [
+                        {"item_id": 2001, "type_name": "Water", "quantity": 699.0},
+                        {"item_id": 2002, "type_name": "Carbon Dioxide", "quantity": 386.7},
+                        {"item_id": 2003, "type_name": "Magnetite", "quantity": 2000.0},
+                    ]
+                }]
+            }]}),
+        );
+        let steps = crate::parse_mission_str(
+            r#"[{"do": "craft", "module": "Printer", "recipe_id": 73, "runs": 1, "keep": ["Magnetite"]}]"#,
+        )
+        .unwrap();
+        let err = check_mission_craft_inputs(
+            &mut client,
+            &collect_craft_checks_from_steps(steps.iter().map(|ps| &ps.step)),
+            None,
+            Some(&opts),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        sink.flush();
+
+        assert!(err.contains("have 699 Water, short 426"), "{err}");
+        assert!(err.contains("Carbon Dioxide 386.7 short"), "{err}");
+        assert!(err.contains("Magnetite 2000 kept"), "{err}");
+        assert!(err.contains("Salts 3048 does not qualify"), "{err}");
+
+        let log_text = std::fs::read_to_string(&log_path).unwrap();
+        let rec = log_text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|v| v["kind"] == "decision" && v["name"] == "craft_shortages")
+            .expect("craft_shortages decision logged");
+        let cands = rec["payload"]["shortages"][0]["candidates"]
+            .as_array()
+            .expect("candidates array");
+        assert_eq!(cands.len(), 4, "{cands:?}");
+        assert_eq!(
+            cands.iter().map(|c| (c["material"].as_str().unwrap(), c["reason"].as_str().unwrap())).collect::<Vec<_>>(),
+            vec![
+                ("Water", "short"),
+                ("Carbon Dioxide", "short"),
+                ("Magnetite", "kept"),
+                ("Salts", "non_qualifying"),
+            ]
+        );
+        assert_eq!(cands[3]["qualifying"].as_f64(), Some(0.0));
+        assert_eq!(cands[3]["non_qualifying"].as_f64(), Some(3048.0));
+        assert_eq!(cands[2]["kept"].as_bool(), Some(true));
+        let _ = std::fs::remove_file(&log_path);
+
+        // When qualifying Salts stacks cover the run (even while Water is short), preflight passes.
+        client.set_default(
+            "list_recipes",
+            json!({"recipes": [{
+                "recipe_id": 73,
+                "name": "Oxidiser",
+                "output_name": "Oxidiser",
+                "output_qty": 100.0,
+                "inputs_per_run": [{
+                    "name": "Any item carrying: Electrolysis",
+                    "per_run": 1125.0,
+                    "qualifying_types": [
+                        {"type_id": 96701, "type_name": "Carbon Dioxide"},
+                        {"type_id": 96717, "type_name": "Water"},
+                        {"type_id": 97997, "type_name": "Magnetite"},
+                        {"type_id": 97999, "type_name": "Salts"},
+                    ],
+                    "stacks": [
+                        {"item_id": 2001, "type_name": "Water", "quantity": 699.0},
+                        {"item_id": 2004, "type_name": "Salts", "quantity": 3048.0},
+                    ]
+                }]
+            }]}),
+        );
+        check_mission_craft_inputs(
+            &mut client,
+            &collect_craft_checks_from_steps(steps.iter().map(|ps| &ps.step)),
+            None,
+            None,
+        )
+        .await
+        .expect("qualifying Salts covering the run should pass preflight");
     }
 
     #[tokio::test]
