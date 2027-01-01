@@ -62,7 +62,8 @@ pub use offers::{Offer, accept_offer, decline_offer, waiting_offers};
 pub use room::{Member, Room, our_room};
 pub use ship::{
     REPORT_EVERY, ShipAccess, Viewer, format_utc_timestamp, latest_peer_report, latest_ship_access,
-    share_ship, share_ship_for, ship_viewers, show_ship, show_ship_read_only, unshare_ship,
+    share_ship, share_ship_for, ship_viewers, show_ship, show_ship_read_only,
+    show_ship_read_only_until, show_ship_until, unshare_ship,
 };
 pub use tribe::{Joined, join, joined, keep_proof, leave, new_claim, shut_out};
 

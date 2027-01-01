@@ -1443,3 +1443,106 @@ async fn call_serve_reuses_one_connection_and_reports_control_writer_on_busy() {
     assert_eq!(replies[4]["ok"], json!(true));
     assert_eq!(replies[4]["id"], json!(5));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn daemon_writes_daemon_stopped_on_sigterm_sigint_and_supervised_swap() {
+    let run_case = |label: &'static str, mode: &'static str| async move {
+        let game = FakeGame::start(ControlLoss::Never, label);
+        let home = &game.home;
+        let log = home.join("watch.ndjson");
+        let status_path = home.join("status");
+        let control_path = home.join("control");
+        std::fs::write(home.join("stack"), "format = 1\n").unwrap();
+
+        let mut cmd = game.gmind();
+        cmd.args(["daemon", "run", "--log"]).arg(&log);
+        for file in ["stack", "control", "status", "atlas", "overlay"] {
+            cmd.arg(format!("--{file}")).arg(home.join(file));
+        }
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id();
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if let Ok(raw) = std::fs::read_to_string(&status_path)
+                && let Ok(v) = serde_json::from_str::<Value>(&raw)
+                && v["ticks"].as_u64().unwrap_or(0) >= 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            status_path.exists(),
+            "{label}: daemon never reached tick 1 (log={})",
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
+
+        let (want_code, want_reason) = match mode {
+            "TERM" => {
+                let st = Command::new("kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .status()
+                    .unwrap();
+                assert!(st.success(), "kill -TERM failed");
+                (0, "signal: SIGTERM")
+            }
+            "INT" => {
+                let st = Command::new("kill")
+                    .args(["-INT", &pid.to_string()])
+                    .status()
+                    .unwrap();
+                assert!(st.success(), "kill -INT failed");
+                (0, "signal: SIGINT")
+            }
+            "SWAP" => {
+                gmind_mission::write_swap_request_full(
+                    &control_path,
+                    "supervised test swap",
+                    false,
+                    true,
+                )
+                .unwrap();
+                (gmind_mission::SWAP_RELAUNCH_EXIT_CODE, "swap: supervised test swap")
+            }
+            other => panic!("unexpected mode {other}"),
+        };
+
+        let exit_deadline = Instant::now() + Duration::from_secs(15);
+        while child.try_wait().unwrap().is_none() && Instant::now() < exit_deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if child.try_wait().unwrap().is_none() {
+            let _ = child.kill();
+            panic!("{label}: daemon did not exit within 15 s after {mode}");
+        }
+        let ended = child.wait_with_output().unwrap();
+        assert_eq!(
+            ended.status.code(),
+            Some(want_code),
+            "{label}: unexpected exit status {:?}, stdout={}, stderr={}",
+            ended.status,
+            String::from_utf8_lossy(&ended.stdout),
+            String::from_utf8_lossy(&ended.stderr)
+        );
+
+        let log_raw = std::fs::read_to_string(&log).unwrap_or_default();
+        let records: Vec<Value> = log_raw
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect();
+        let stopped = records
+            .iter()
+            .find(|r| r["kind"] == "decision" && r["name"] == "daemon_stopped");
+        assert!(
+            stopped.is_some_and(|r| r["payload"]["reason"].as_str() == Some(want_reason)),
+            "{label}: expected decision/daemon_stopped with reason {want_reason:?}, log={log_raw}"
+        );
+    };
+
+    run_case("stop_sigterm", "TERM").await;
+    run_case("stop_sigint", "INT").await;
+    run_case("stop_swap", "SWAP").await;
+}

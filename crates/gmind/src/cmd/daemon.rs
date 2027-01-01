@@ -453,7 +453,7 @@ pub(crate) async fn cmd_daemon_shadow(
     let mut logged = LoggingClient::new(poll_client, sink.clone());
 
     #[cfg(feature = "comms")]
-    let share_task = if share {
+    let share_guard = if share {
         let (comms_cfg, roster) = comms_files(None, None)?;
         let share_sink = sink.clone();
         let tell = move |who: &str, failed: Option<&str>| {
@@ -463,17 +463,25 @@ pub(crate) async fn cmd_daemon_shadow(
                 Some(why) => eprintln!("shadow cannot show the ship to {who}: {why}"),
             }
         };
-        let task = tokio::spawn(gmind_comms::show_ship_read_only(
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(gmind_comms::show_ship_read_only_until(
             comms_cfg,
             roster,
             log_path.to_owned(),
             gmind_comms::REPORT_EVERY,
+            async move {
+                let _ = shutdown_rx.await;
+            },
             tell,
         ));
         tokio::task::yield_now().await;
-        Some(task)
+        ShareGuard {
+            shutdown: Some(shutdown_tx),
+            show_task: Some(task),
+            orders_task: None,
+        }
     } else {
-        None
+        ShareGuard::default()
     };
 
     let cfg = ShadowConfig {
@@ -492,9 +500,7 @@ pub(crate) async fn cmd_daemon_shadow(
     event_task.abort();
     sink.flush();
     #[cfg(feature = "comms")]
-    if let Some(task) = share_task {
-        task.abort();
-    }
+    share_guard.flush_and_stop().await;
     let rep = report?;
 
     if as_json {
@@ -512,6 +518,75 @@ pub(crate) async fn cmd_daemon_shadow(
     Ok(())
 }
 
+#[derive(Default)]
+struct ShareGuard {
+    #[cfg(feature = "comms")]
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    #[cfg(feature = "comms")]
+    show_task: Option<tokio::task::JoinHandle<()>>,
+    #[cfg(feature = "comms")]
+    orders_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ShareGuard {
+    #[allow(unused_mut)]
+    async fn flush_and_stop(mut self) {
+        #[cfg(feature = "comms")]
+        {
+            if let Some(orders) = self.orders_task.take() {
+                orders.abort();
+            }
+            if let Some(tx) = self.shutdown.take() {
+                let _ = tx.send(());
+            }
+            if let Some(mut task) = self.show_task.take()
+                && tokio::time::timeout(std::time::Duration::from_secs(6), &mut task)
+                    .await
+                    .is_err()
+            {
+                task.abort();
+            }
+        }
+    }
+}
+
+async fn flush_stop_and_share(
+    sink: Option<&LogSink>,
+    share_guard: ShareGuard,
+    write_reason: Option<&str>,
+) {
+    if let Some(sink) = sink {
+        if let Some(reason) = write_reason {
+            sink.write("decision", "daemon_stopped", json!({"reason": reason}));
+        }
+        sink.flush();
+    }
+    share_guard.flush_and_stop().await;
+}
+
+async fn wait_shutdown_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => "signal: SIGINT",
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => "signal: SIGTERM",
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "signal: SIGINT"
+    }
+}
+
 /// Hands what the daemon logs to those to whom the owner shows the ship, and puts on its stack what those of them order
 /// who may fly it, whoever that is at the time.
 #[cfg(feature = "comms")]
@@ -520,7 +595,7 @@ async fn serve_shares(
     overlay: &gmind_mission::LocalOverlay,
     shields_out: Option<PathBuf>,
     log: Option<(&Path, &LogSink)>,
-) -> Result<()> {
+) -> Result<ShareGuard> {
     let (config, roster) = comms_files(None, None)?;
     let cockpit = gmind_comms::Cockpit {
         config: config.clone(),
@@ -542,8 +617,10 @@ async fn serve_shares(
     };
     // Nothing that has lapsed while no daemon ran may fly now.
     cockpit.take_off_lapsed(&tell).await?;
-    let Some((log, sink)) = log else { return Ok(()) };
-    tokio::spawn(cockpit.take_orders(tell));
+    let Some((log, sink)) = log else {
+        return Ok(ShareGuard::default());
+    };
+    let orders_task = tokio::spawn(cockpit.take_orders(tell));
 
     let sink = sink.clone();
     let tell = move |who: &str, failed: Option<&str>| {
@@ -553,8 +630,23 @@ async fn serve_shares(
             Some(why) => eprintln!("the daemon cannot show the ship to {who}: {why}"),
         }
     };
-    tokio::spawn(gmind_comms::show_ship(config, roster, log.to_owned(), gmind_comms::REPORT_EVERY, tell));
-    Ok(())
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let show_task = tokio::spawn(gmind_comms::show_ship_until(
+        config,
+        roster,
+        log.to_owned(),
+        gmind_comms::REPORT_EVERY,
+        async move {
+            let _ = shutdown_rx.await;
+        },
+        tell,
+    ));
+    tokio::task::yield_now().await;
+    Ok(ShareGuard {
+        shutdown: Some(shutdown_tx),
+        show_task: Some(show_task),
+        orders_task: Some(orders_task),
+    })
 }
 
 /// Connects the daemon to a live client matching `(character, pid)`. When `character` is set
@@ -724,13 +816,13 @@ pub(crate) async fn cmd_daemon_run(
     let sink = log_path
         .and_then(|p| LogSink::spawn(p, "gmind-daemon").ok());
     #[cfg(feature = "comms")]
-    {
+    let share_guard = {
         let resolved_shields = ShieldFeed::resolve_path(
             cfg.shields_path.as_deref(),
             overlay.shields_path.as_deref(),
             cfg.overlay_path.as_deref(),
         );
-        serve_shares(&cfg, &overlay, resolved_shields, log_path.zip(sink.as_ref())).await?;
+        let guard = serve_shares(&cfg, &overlay, resolved_shields, log_path.zip(sink.as_ref())).await?;
         if let Some(overlay_file) = cfg.overlay_path.clone()
             && let Ok((comms_cfg, _)) = comms_files(None, None)
         {
@@ -743,7 +835,10 @@ pub(crate) async fn cmd_daemon_run(
             };
             tokio::spawn(gmind_comms::run_fetch_loop(comms_cfg, overlay_file, tell_fetch));
         }
-    }
+        guard
+    };
+    #[cfg(not(feature = "comms"))]
+    let share_guard = ShareGuard::default();
     #[cfg(not(feature = "comms"))]
     if !overlay.fetch.is_empty() {
         let msg = "overlay.toml configures [[fetch]], but this gmind binary was built without the comms feature";
@@ -776,13 +871,12 @@ pub(crate) async fn cmd_daemon_run(
     }
     let mut reconnect = ReconnectState::default();
     let mut session_state = gmind_mission::SessionStateTracker::default();
+    let shutdown_sig = wait_shutdown_signal();
+    tokio::pin!(shutdown_sig);
     loop {
         if let Some(reason) = stop_requested(&cfg.control_file) {
             clear_control_file(&cfg.control_file);
-            if let Some(ref sink) = sink {
-                sink.write("decision", "daemon_stopped", json!({"reason": reason}));
-                sink.flush();
-            }
+            flush_stop_and_share(sink.as_ref(), share_guard, Some(&reason)).await;
             println!("Daemon stopped cleanly: {reason}");
             return Ok(());
         }
@@ -797,7 +891,16 @@ pub(crate) async fn cmd_daemon_run(
         // Before opening control pipes, claim the canonical per-game-client OS lock so a second
         // daemon (even from a different binary or --status path) never flies the same ship.
         let mut connect_state: Option<serde_json::Value> = None;
-        let opened = match connect_daemon_authenticated(program, pinned_character.as_deref(), pid).await {
+        let connect_result = tokio::select! {
+            biased;
+            sig_reason = &mut shutdown_sig => {
+                flush_stop_and_share(sink.as_ref(), share_guard, Some(sig_reason)).await;
+                println!("Daemon stopped cleanly: {sig_reason}");
+                return Ok(());
+            }
+            res = connect_daemon_authenticated(program, pinned_character.as_deref(), pid) => res,
+        };
+        let opened = match connect_result {
             Ok((inst, client)) => {
                 let endpoint = inst.endpoint.to_string();
                 let game_lock_path = gmind_mission::daemon_game_lock_path(inst.pid, &endpoint)?;
@@ -827,8 +930,8 @@ pub(crate) async fn cmd_daemon_run(
                                 "daemon_refused_duplicate",
                                 json!({"game_pid": inst.pid, "reason": msg}),
                             );
-                            sink.flush();
                         }
+                        flush_stop_and_share(sink.as_ref(), share_guard, None).await;
                         drop(_status_lock);
                         std::process::exit(gmind_mission::DAEMON_ALREADY_RUNNING_EXIT_CODE);
                     }
@@ -863,15 +966,36 @@ pub(crate) async fn cmd_daemon_run(
                     options.limits.shield_feed = Some(Arc::new(ShieldFeed::new(sp.clone())));
                 }
                 let (signals, heartbeat) = (Arc::clone(&flown.signals), Arc::clone(&flown.heartbeat));
-                let session = run_arbiter_daemon_session(
-                    &mut flown.client,
-                    &cfg,
-                    &options,
-                    reconnect.reconnects,
-                    signals,
-                    heartbeat,
-                );
-                let ended = session.await;
+                let signaled: Option<&'static str>;
+                let ended = {
+                    let session = run_arbiter_daemon_session(
+                        &mut flown.client,
+                        &cfg,
+                        &options,
+                        reconnect.reconnects,
+                        signals,
+                        heartbeat,
+                    );
+                    tokio::pin!(session);
+                    tokio::select! {
+                        biased;
+                        sig_reason = &mut shutdown_sig => {
+                            signaled = Some(sig_reason);
+                            None
+                        }
+                        res = &mut session => {
+                            signaled = None;
+                            Some(res)
+                        }
+                    }
+                };
+                if let Some(sig_reason) = signaled {
+                    flown.close().await;
+                    flush_stop_and_share(sink.as_ref(), share_guard, Some(sig_reason)).await;
+                    println!("Daemon stopped cleanly: {sig_reason}");
+                    return Ok(());
+                }
+                let ended = ended.expect("session branch completed");
                 if ended.is_err() && let Some(sink) = &sink { sink.disconnected(); }
                 flown.close().await;
                 if ended.is_ok() && let Some(sink) = &sink { sink.flush(); }
@@ -881,11 +1005,14 @@ pub(crate) async fn cmd_daemon_run(
         };
         let err = match ended {
             Ok(rep) => {
+                let extra_reason = rep.stop_reason.is_none().then_some("session ended cleanly");
+                flush_stop_and_share(sink.as_ref(), share_guard, extra_reason).await;
                 if let Some(code) = rep.exit_code {
                     println!(
                         "Daemon exiting for supervised swap (code={}, ticks={}, escapes={}, stack_runs={})",
                         code, rep.ticks, rep.guard_escapes, rep.stack_runs
                     );
+                    drop(_status_lock);
                     std::process::exit(code);
                 }
                 println!(
@@ -939,6 +1066,14 @@ pub(crate) async fn cmd_daemon_run(
                 eprintln!("daemon --on-client-exit failed: {spawn_err:#}");
             }
         }
-        wait_for_client(wait).await;
+        tokio::select! {
+            biased;
+            sig_reason = &mut shutdown_sig => {
+                flush_stop_and_share(sink.as_ref(), share_guard, Some(sig_reason)).await;
+                println!("Daemon stopped cleanly: {sig_reason}");
+                return Ok(());
+            }
+            _ = wait_for_client(wait) => {}
+        }
     }
 }

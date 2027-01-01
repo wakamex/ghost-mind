@@ -2084,6 +2084,11 @@ async fn automatic_update_installs_with_harmless_stranger_and_resumes_interrupte
             log1_text.contains("\"name\":\"swap_holding_missions\""),
             "expected swap_holding_missions decision in ship log while holding active mission for swap: {log1_text}"
         );
+        assert!(
+            log1_text.contains("\"name\":\"daemon_stopped\"")
+                && log1_text.contains("swap: auto-update to edge-newsha2"),
+            "expected decision/daemon_stopped with swap reason before supervised swap exit: {log1_text}"
+        );
         assert_eq!(rep1.exit_code, Some(crate::daemon::SWAP_RELAUNCH_EXIT_CODE));
         let st1 = read_daemon_status(&status).unwrap().unwrap();
         assert_eq!(st1.state, "ready_for_swap");

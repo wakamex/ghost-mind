@@ -980,7 +980,21 @@ pub async fn show_ship(
     every: Duration,
     tell: impl Fn(&str, Option<&str>),
 ) {
-    show_ship_inner(config, roster, log, every, false, tell).await;
+    show_ship_inner(config, roster, log, every, false, std::future::pending(), tell).await;
+}
+
+/// Like [`show_ship`], stopping once `shutdown` resolves after draining any final records from
+/// `log` and publishing one last report (bypassing the normal cadence so urgent exit records such
+/// as `daemon_stopped` reach viewers before the process exits).
+pub async fn show_ship_until(
+    config: PathBuf,
+    roster: PathBuf,
+    log: PathBuf,
+    every: Duration,
+    shutdown: impl std::future::Future<Output = ()>,
+    tell: impl Fn(&str, Option<&str>),
+) {
+    show_ship_inner(config, roster, log, every, false, shutdown, tell).await;
 }
 
 /// Like [`show_ship`], for a read-only `gmind daemon shadow` observer: streams the ship's log to
@@ -993,8 +1007,22 @@ pub async fn show_ship_read_only(
     every: Duration,
     tell: impl Fn(&str, Option<&str>),
 ) {
-    show_ship_inner(config, roster, log, every, true, tell).await;
+    show_ship_inner(config, roster, log, every, true, std::future::pending(), tell).await;
 }
+
+/// Like [`show_ship_read_only`], flushing any trailing log records once `shutdown` resolves.
+pub async fn show_ship_read_only_until(
+    config: PathBuf,
+    roster: PathBuf,
+    log: PathBuf,
+    every: Duration,
+    shutdown: impl std::future::Future<Output = ()>,
+    tell: impl Fn(&str, Option<&str>),
+) {
+    show_ship_inner(config, roster, log, every, true, shutdown, tell).await;
+}
+
+const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 async fn show_ship_inner(
     config: PathBuf,
@@ -1002,6 +1030,7 @@ async fn show_ship_inner(
     log: PathBuf,
     every: Duration,
     read_only: bool,
+    shutdown: impl std::future::Future<Output = ()>,
     tell: impl Fn(&str, Option<&str>),
 ) {
     let (mut lines, mut ship, mut sender) = (LogLines::from_now_on(&log), Ship::default(), Sender::default());
@@ -1015,24 +1044,42 @@ async fn show_ship_inner(
     let mut last_players: BTreeSet<String> = BTreeSet::new();
     let mut current_players: BTreeSet<String> = BTreeSet::new();
     let mut has_urgent_news = false;
+    tokio::pin!(shutdown);
     loop {
-        ticks.tick().await;
+        let mut shutting_down = false;
+        tokio::select! {
+            _ = ticks.tick() => {}
+            _ = &mut shutdown => {
+                shutting_down = true;
+            }
+        }
+        let mut saw_new_records = false;
         for line in lines.by_ref() {
             if let Some(ids) = player_ball_ids(&line) {
                 current_players = ids;
             }
             if let Some(record) = Record::of(&line) {
+                saw_new_records = true;
                 if is_urgent_news_record(record.name.as_str()) {
                     has_urgent_news = true;
                 }
                 ship.take(record);
             }
         }
-        let has_new_player = current_players.iter().any(|id| !last_players.contains(id));
-        let due_regular = last_sent.is_none_or(|at| at.elapsed() >= every);
-        let due_active = ship.has_changed_state && last_sent.is_none_or(|at| at.elapsed() >= active_pace);
-        let due_alert = (has_new_player || has_urgent_news) && last_sent.is_none_or(|at| at.elapsed() >= alert_pace);
-        if !due_regular && !due_active && !due_alert {
+        let should_send = if shutting_down {
+            saw_new_records || has_urgent_news || ship.has_changed_state || last_sent.is_none()
+        } else {
+            let has_new_player = current_players.iter().any(|id| !last_players.contains(id));
+            let due_regular = last_sent
+                .map_or(saw_new_records || ship.has_changed_state, |at| at.elapsed() >= every);
+            let due_active = ship.has_changed_state && last_sent.is_none_or(|at| at.elapsed() >= active_pace);
+            let due_alert = (has_new_player || has_urgent_news) && last_sent.is_none_or(|at| at.elapsed() >= alert_pace);
+            due_regular || due_active || due_alert
+        };
+        if !should_send {
+            if shutting_down {
+                break;
+            }
             continue;
         }
         last_sent = Some(Instant::now());
@@ -1052,9 +1099,25 @@ async fn show_ship_inner(
             Ok((list, cfg))
         };
         let went = match known() {
+            Ok((viewers, cfg)) if shutting_down => {
+                match tokio::time::timeout(
+                    SHUTDOWN_FLUSH_TIMEOUT,
+                    sender.send(&cfg, &viewers, &ship, every * LIST_WAITS),
+                )
+                .await
+                {
+                    Ok(went) => went,
+                    Err(_) => vec![("everybody".to_owned(), Err(anyhow!("timed out flushing final ship report")))],
+                }
+            }
             Ok((viewers, cfg)) => sender.send(&cfg, &viewers, &ship, every * LIST_WAITS).await,
             // Without settings there is nobody to show it to.
-            Err(_) if !config.exists() => continue,
+            Err(_) if !config.exists() => {
+                if shutting_down {
+                    break;
+                }
+                continue;
+            }
             Err(why) => vec![("everybody".to_owned(), Err(why))],
         };
         told.retain(|who, _| went.iter().any(|(name, _)| name == who));
@@ -1065,6 +1128,12 @@ async fn show_ship_inner(
                 told.insert(who, why);
             }
         }
+        if shutting_down {
+            break;
+        }
+    }
+    if let Some(old) = sender.post.take() {
+        let _ = tokio::time::timeout(Duration::from_secs(1), old.close()).await;
     }
 }
 
@@ -2377,5 +2446,78 @@ mod tests {
         show_task.abort();
         bob_watcher.abort();
         carol_watcher.abort();
+    }
+
+    #[tokio::test]
+    async fn show_ship_until_flushes_daemon_stopped_immediately_on_shutdown_bypassing_cadence() {
+        use gmind_mission::telemetry::LogSink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (_relay, url) = relay(LocalRelayBuilder::default).await;
+        let alice = Member::new(dir.path(), "alice", &[&url]).await;
+        let bob = Member::new(dir.path(), "bob", &[&url]).await;
+        alice.knows(&[("bob", &bob)]);
+        bob.knows(&[("Alice", &alice)]);
+        bob.publishes(&[], &[]).await;
+        share_ship(&alice.config, &alice.roster, "bob", 1, None).unwrap();
+
+        let log_path = dir.path().join("watch.ndjson");
+        let sink = LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+        sink.flush();
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        // Long cadence (300 s) so normal ticks and even alert_pace (3 s) cannot publish the
+        // shutdown record immediately unless show_ship_until flushes on shutdown.
+        let show_task = tokio::spawn(show_ship_until(
+            alice.config.clone(),
+            alice.roster.clone(),
+            log_path.clone(),
+            Duration::from_secs(300),
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            |_, _| {},
+        ));
+        let bob_watcher = watches(&bob);
+        tokio::task::yield_now().await;
+
+        // First record triggers the initial report (last_sent is now fresh).
+        sink.write("decision", "mode", json!({"from": "Init", "to": "Rest"}));
+        sink.flush();
+
+        let bob_seen = CommsConfig::load(&bob.config)
+            .unwrap()
+            .inbox_path
+            .with_file_name("ships")
+            .join("Alice.ndjson");
+        until("bob receives initial report", || {
+            std::fs::read_to_string(&bob_seen)
+                .is_ok_and(|raw| raw.contains("\"name\":\"mode\""))
+        })
+        .await;
+
+        // Immediately write daemon_stopped and signal shutdown while alert_pace (3 s) is still hot.
+        let started = Instant::now();
+        sink.write("decision", "daemon_stopped", json!({"reason": "signal: SIGTERM"}));
+        sink.flush();
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), show_task)
+            .await
+            .expect("show_ship_until must finish promptly on shutdown")
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "shutdown flush must bypass alert_pace (elapsed {:?})",
+            started.elapsed()
+        );
+
+        until("bob receives flushed daemon_stopped record", || {
+            std::fs::read_to_string(&bob_seen).is_ok_and(|raw| {
+                raw.contains("\"name\":\"daemon_stopped\"")
+                    && raw.contains("\"reason\":\"signal: SIGTERM\"")
+            })
+        })
+        .await;
+        bob_watcher.abort();
     }
 }

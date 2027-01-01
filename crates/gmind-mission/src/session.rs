@@ -4937,6 +4937,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.save_atlas();
         let event = format!("swap: {reason}");
         self.status.last_event = Some(event.clone());
+        self.options
+            .log_decision("daemon_stopped", json!({"reason": event}));
         let mut report = self.end("ready_for_swap", Some(event));
         if no_relaunch {
             report.exit_code = Some(SWAP_RELAUNCH_EXIT_CODE);
