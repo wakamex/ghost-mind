@@ -514,6 +514,26 @@ pub fn validate_switch_wait_s(switch_wait_s: Option<f64>) -> Result<()> {
     Ok(())
 }
 
+/// Validates mission-level `raider_outlook_s` override (between 0.0, which is off, and an hour).
+pub fn validate_raider_outlook_s(raider_outlook_s: Option<f64>) -> Result<()> {
+    if let Some(secs) = raider_outlook_s
+        && !(0.0..=3_600.0).contains(&secs)
+    {
+        bail!("raider_outlook_s must be between 0.0 and 3600.0, got {secs}");
+    }
+    Ok(())
+}
+
+/// Validates mission-level `max_gear_loss_chance` override (between 0.0 and 1.0, which is off).
+pub fn validate_max_gear_loss_chance(max_gear_loss_chance: Option<f64>) -> Result<()> {
+    if let Some(chance) = max_gear_loss_chance
+        && !(0.0..=1.0).contains(&chance)
+    {
+        bail!("max_gear_loss_chance must be between 0.0 and 1.0, got {chance}");
+    }
+    Ok(())
+}
+
 /// Periodic progress report emitted by gmind during a coordinator mission (default every 2 minutes).
 /// Carries either one number for what is left to do (`remaining`) or the stated Unix-ms end time
 /// of an active planned wait (`wait_until_ms`).
@@ -564,11 +584,15 @@ pub enum ScriptRequest {
         order_id: String,
         steps: Vec<MissionStep>,
         #[serde(default)]
-        requires: Requirements,
+        requires: Box<Requirements>,
         #[serde(default)]
         when_attacked: Option<WhenAttacked>,
         #[serde(default)]
         max_death_chance: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raider_outlook_s: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_gear_loss_chance: Option<f64>,
         #[serde(default)]
         avoid_zones: Vec<AvoidZone>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]

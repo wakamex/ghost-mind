@@ -118,7 +118,7 @@ impl Execution {
         self.progress = Value::Null;
         let (kind, slot, expected) = match step {
             GoalKind::RechargeCap { target_mj, .. } => ("recharge", None, json!({"capacitor_mj_at_least":target_mj})),
-            GoalKind::WaitUntil { duration_ms, until_ms, reason, until } => {
+            GoalKind::WaitUntil { duration_ms, until_ms, reason, until, .. } => {
                 let mut exp = json!({"duration_ms": duration_ms, "until_ms": until_ms});
                 if let Some(r) = reason {
                     exp["reason"] = json!(r);
@@ -366,7 +366,7 @@ impl Operations {
                 e.hold(Wait::MissingResources, Hold::Blocked, json!({"requires":goal.requires}))
             }
             GoalTick::Blocked(_) => match step {
-                GoalKind::WaitUntil { duration_ms, until_ms, reason, until } => {
+                GoalKind::WaitUntil { duration_ms, until_ms, reason, until, .. } => {
                     let mut detail = json!({"expected_duration_ms": duration_ms, "until_ms": until_ms});
                     if let Some(r) = reason {
                         detail["wait_for"] = json!(r);

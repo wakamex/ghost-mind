@@ -940,6 +940,39 @@ async fn keep_ready_kg_prints_fuel_beside_a_waiting_cast_step() {
     }
 }
 
+/// The fuel falls below 1.5 times the way home (1,020 kg) while the cast charges, and the print is ordered while it forms.
+#[tokio::test(start_paused = true)]
+async fn the_log_tells_why_an_urgent_fuel_print_beside_a_step_failed() {
+    let (dir, (mut game, _)) = (temp_dir("urgent_print_refused"), game_at_rest());
+    game.fit_cast_gear();
+    let overlay = dir.join("overlay.toml");
+    std::fs::write(
+        &overlay,
+        "[fuel]\nhome_system_id = 30000001\nreturn_casts_in_home = 4\nper_cast_fuel_kg = 170.0\nkeep_ready_kg = 1000.0\n",
+    )
+    .unwrap();
+    (game.fuel_kg, game.tank_kg) = (2_400.0, 2_400.0);
+    {
+        let mut p = game.printer.borrow_mut();
+        p.job_s = Some(5.0);
+        p.is_for_emergencies = true;
+        p.refuses = Some(("start_job", "NotEnoughMaterial"));
+        p.stock = Some(FuelStock { dfuel_kg: 0.0, oxidiser: 45.0, organics_kg: 500.0, water_kg: 0.0, ..FuelStock::default() });
+    }
+    game.later = vec![(10.0, |game| game.fuel_kg = 950.0)];
+    let cast = json!([{"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}]).to_string();
+    put_all_on_stack(&dir, &[("trip", cast)]);
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 75, Some(overlay))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let failed = named(&log, "order_failed");
+    let print = failed.iter().position(|order| order["goal_id"] == "P1:fuel_print").expect("a line for the print");
+    let (order, (_, at_s)) = (&failed[print], &told(&log, "order_failed")[print]);
+    assert!(*at_s < game.landed_s, "{order} at {at_s} s, landed at {} s", game.landed_s);
+    assert_eq!(order["command"], "start_craft", "{order}");
+    assert!(order["error"].as_str().unwrap().contains("NotEnoughMaterial"), "{order}");
+    assert!(order["seconds"].is_number(), "{order}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn slug_floor_prints_full_chain_on_parked_full_printer_counting_loaded_plus_spare() {
     // 1. Offline Railgun holds 8 loaded slugs + 16 spare in hold (= 24 < floor 50) with a full Printer and

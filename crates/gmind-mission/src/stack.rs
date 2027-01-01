@@ -133,6 +133,10 @@ pub struct StackedMissionSummary {
     pub when_attacked: Option<crate::duel::WhenAttacked>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_death_chance: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raider_outlook_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_gear_loss_chance: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avoid_zones: Vec<crate::overlay::AvoidZone>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -424,7 +428,7 @@ pub(crate) fn step_resources(step: &Step) -> Vec<ResourceClaim> {
         Step::DetachSection { .. } | Step::MergeSection { .. } | Step::MoveCargo { .. } => {
             claims.push(ResourceClaim::Hull);
         }
-        Step::Uninstall { module_type, module_id } => {
+        Step::Uninstall { module_type, module_id, .. } => {
             if let Some(module_type) = module_type {
                 claims.push(ResourceClaim::Material(format!("module:{}", module_type.to_ascii_lowercase())));
             } else if let Some(id) = module_id {
@@ -542,6 +546,8 @@ pub(crate) fn merge_mission_stack(
             requires: sm.mission.requires.clone(),
             when_attacked: sm.mission.when_attacked,
             max_death_chance: sm.mission.max_death_chance,
+            raider_outlook_s: sm.mission.raider_outlook_s,
+            max_gear_loss_chance: sm.mission.max_gear_loss_chance,
             avoid_zones: sm.mission.avoid_zones.clone(),
             fuel_reserve_kg: sm.mission.fuel_reserve_kg,
             return_casts: sm.mission.return_casts,

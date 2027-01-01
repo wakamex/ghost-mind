@@ -710,6 +710,9 @@ pub struct RunOptions {
     /// Last jettison can `ball_id` put out by `Step::CanPut` in this mission, used by `Step::CanTake`
     /// when `ball_id` is omitted.
     pub last_can_ball_id: Arc<std::sync::Mutex<Option<String>>>,
+    /// The Sections that the last `Step::MergeSection` of this mission brought, which later steps
+    /// with `merged: true` go by.
+    pub merged_section_ids: Vec<u64>,
     /// Recent jettison timestamps shared across steps and missions in this session to pace `can_put`
     /// and jettison helpers under the game's 5-in-5-minutes rate limit.
     pub jettison_times: Arc<std::sync::Mutex<std::collections::VecDeque<tokio::time::Instant>>>,
@@ -871,6 +874,7 @@ impl Default for RunOptions {
             client_pid: None,
             character_name: None,
             last_can_ball_id: Arc::new(std::sync::Mutex::new(None)),
+            merged_section_ids: Vec::new(),
             jettison_times: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             last_sunlit_k: Arc::new(std::sync::Mutex::new(None)),
             poll_interval: Duration::from_secs(2),

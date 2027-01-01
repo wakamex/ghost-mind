@@ -854,6 +854,58 @@ mod tests {
         }
     }
 
+    /// Three raiders are listed 9.6 km away and come nearer at 55 m/s, 74 s before their first hit.
+    #[tokio::test(start_paused = true)]
+    async fn only_an_unarmed_ship_without_a_shield_leaves_raiders_that_close_in_before_their_first_hit() {
+        for (what, velocity, is_unarmed, is_shielded, leaves) in [
+            ("they close in", [0.0, -55.0, 0.0], true, false, true),
+            ("behind a raised shield", [0.0, -55.0, 0.0], true, true, false),
+            ("with guns", [0.0, -55.0, 0.0], false, false, false),
+            ("they move away", [0.0, 55.0, 0.0], true, false, false),
+            ("they pass by", [55.0, 0.0, 0.0], true, false, false),
+            ("they stay where they are", [0.0; 3], true, false, false),
+        ] {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+            game.raiders = vec![("Grave Caird", [500_000.0, 9_600.0, 0.0], velocity); 3];
+            // No sun that would be a reason to leave as well.
+            (game.sunny_k, game.sun_k) = (200.0, 22.7);
+            game.shield = is_shielded.then(crate::exec::leap_game::Shield::up);
+            // As during the cut of a harvest.
+            let limits = SafetyLimits { stands_raiders: true, is_unarmed, turn_s: 12.0, ..SafetyLimits::default() };
+            let first = read_safety_snapshot(&mut game, &limits).await.unwrap();
+            assert!(evaluate_inflight(&first, 0.0, &limits).is_safe(), "{what}: one look tells of no motion");
+            game.pass(3.0).await;
+            let snap = read_safety_snapshot(&mut game, &limits).await.unwrap();
+            let verdict = evaluate_inflight(&snap, 0.0, &limits);
+            assert_eq!((!verdict.is_safe(), snap.hull_damage), (leaves, 0.0), "{what}: {:?}", verdict.reasons());
+        }
+    }
+
+    /// Three raiders who stand still are 60 km away at one look and 9.1 km at the next.
+    #[tokio::test(start_paused = true)]
+    async fn raiders_who_stand_still_do_not_close_in_when_the_ship_comes_to_them_or_they_appear_beside_it() {
+        type Case = (&'static str, fn(&mut LeapGame));
+        let moves: [Case; 2] = [
+            ("the ship has come to them", |game| game.position[1] += 50_900.0),
+            ("they have appeared there", |game| game.raiders.iter_mut().for_each(|raider| raider.1[1] = 9_100.0)),
+        ];
+        for (what, comes_near) in moves {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+            game.raiders = vec![("Grave Caird", [500_000.0, 60_000.0, 0.0], [0.0; 3]); 3];
+            (game.sunny_k, game.sun_k) = (200.0, 22.7);
+            let limits = SafetyLimits { stands_raiders: true, is_unarmed: true, turn_s: 12.0, ..SafetyLimits::default() };
+            read_safety_snapshot(&mut game, &limits).await.unwrap();
+            comes_near(&mut game);
+            for _ in 0..2 {
+                game.pass(3.0).await;
+                let snap = read_safety_snapshot(&mut game, &limits).await.unwrap();
+                let verdict = evaluate_inflight(&snap, 0.0, &limits);
+                assert!((snap.npcs[0].distance_m - 9_100.0).abs() < 10.0, "{what}: {:?}", snap.npcs);
+                assert!(verdict.is_safe() && !snap.npcs[0].closing, "{what}: {:?}", verdict.reasons());
+            }
+        }
+    }
+
     #[test]
     fn inflight_aborts_on_hull_damage_or_sunlit_heat() {
         let limits = SafetyLimits::default();

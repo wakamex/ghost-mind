@@ -1155,6 +1155,8 @@ pub fn validate_remote_script_request(req: &ScriptRequest) -> Result<()> {
             check_in_every_s,
             stuck_after_check_ins,
             switch_wait_s,
+            raider_outlook_s,
+            max_gear_loss_chance,
             ..
         } => {
             gmind_mission::script_ipc::validate_check_in_settings(
@@ -1162,6 +1164,8 @@ pub fn validate_remote_script_request(req: &ScriptRequest) -> Result<()> {
                 *stuck_after_check_ins,
             )?;
             gmind_mission::script_ipc::validate_switch_wait_s(*switch_wait_s)?;
+            gmind_mission::script_ipc::validate_raider_outlook_s(*raider_outlook_s)?;
+            gmind_mission::script_ipc::validate_max_gear_loss_chance(*max_gear_loss_chance)?;
             lint_live_order_steps(steps.clone()).refuse_errors()?;
             Ok(())
         }
@@ -1399,9 +1403,11 @@ impl ScriptTransport for CommsScriptTransport {
                 claim_seq: self.claim_seq,
                 order_id: order_id.to_owned(),
                 steps: steps.clone(),
-                requires: opts.requires.clone(),
+                requires: Box::new(opts.requires.clone()),
                 when_attacked: opts.when_attacked,
                 max_death_chance: opts.max_death_chance,
+                raider_outlook_s: opts.raider_outlook_s,
+                max_gear_loss_chance: opts.max_gear_loss_chance,
                 avoid_zones: opts.avoid_zones.clone(),
                 override_escape: opts.override_escape,
                 shield_on_failure: opts.shield_on_failure,
@@ -2301,7 +2307,7 @@ mod tests {
             steps: gmind_mission::parse_mission_str(r#"[{"do": "kite_drill", "pilot": 42}]"#).unwrap(),
             requires: Default::default(),
             when_attacked: None,
-            max_death_chance: None,
+            max_death_chance: None, raider_outlook_s: None, max_gear_loss_chance: None,
             avoid_zones: Vec::new(),
             override_escape: false,
             shield_on_failure: false,
@@ -2332,7 +2338,7 @@ mod tests {
             steps: gmind_mission::parse_mission_str(r#"[{"do": "call", "command": "stop"}]"#).unwrap(),
             requires: Default::default(),
             when_attacked: None,
-            max_death_chance: None,
+            max_death_chance: None, raider_outlook_s: None, max_gear_loss_chance: None,
             avoid_zones: Vec::new(),
             override_escape: false,
             shield_on_failure: false,
@@ -2481,7 +2487,7 @@ mod tests {
             .unwrap(),
             requires: Default::default(),
             when_attacked: None,
-            max_death_chance: None,
+            max_death_chance: None, raider_outlook_s: None, max_gear_loss_chance: None,
             avoid_zones: Vec::new(),
             override_escape: false,
             shield_on_failure: false,
@@ -2714,6 +2720,7 @@ mod tests {
             requires: Default::default(),
             when_attacked,
             max_death_chance,
+            raider_outlook_s: None, max_gear_loss_chance: None,
             avoid_zones: Vec::new(),
             override_escape: false,
             shield_on_failure: false,
@@ -2979,7 +2986,7 @@ mod tests {
             .unwrap(),
             requires: Default::default(),
             when_attacked: None,
-            max_death_chance: None,
+            max_death_chance: None, raider_outlook_s: None, max_gear_loss_chance: None,
             avoid_zones: Vec::new(),
             override_escape: false,
             shield_on_failure: true,
@@ -3034,7 +3041,7 @@ mod tests {
             steps,
             requires: Default::default(),
             when_attacked: Some(gmind_mission::WhenAttacked::Leave),
-            max_death_chance: None,
+            max_death_chance: None, raider_outlook_s: None, max_gear_loss_chance: None,
             avoid_zones: Vec::new(),
             override_escape: false,
             shield_on_failure: false,

@@ -219,6 +219,8 @@ const BEAM_RANGE_M: f64 = 14_049.4;
 const PIECE_S: f64 = 8.0;
 /// How far from the ship it lies then, and how long the game takes to reel one in.
 const PIECE_OFF_M: f64 = 800.0;
+/// Within which distance from the surface of a rock its pieces lie beside the ship.
+const PIECES_BESIDE_M: f64 = 2_500.0;
 pub const REEL_S: f64 = 10.0;
 const TAKE_REACH_M: f64 = 2_500.0;
 /// A piece that somebody else takes while this ship reels it in, and one that never comes.
@@ -871,6 +873,8 @@ pub struct LeapGame {
     pub broken_off: usize,
     /// The piece on the harpoon, and since when. Every one that was, in order.
     reel: Option<(String, f64)>,
+    /// How long the game takes to reel one in.
+    pub reel_s: f64,
     pub taken: Vec<String>,
     /// Pieces taken while at least one mining beam was lit, and pieces that arrived in cargo while lit.
     pub taken_while_lit: Vec<String>,
@@ -963,7 +967,7 @@ pub struct LeapGame {
     pub signals: Arc<EventSignals>,
     pub repair_unit: Option<RepairUnit>,
     pub shield: Option<Shield>,
-    /// Whether the ship's breaker has tripped, which leaves it without power, and what the game refuses for now.
+    /// Whether the ship is without power, as when its breaker has tripped, and what the game refuses for now.
     pub is_dark: bool,
     pub refuses: &'static [&'static str],
     /// What an Armilla among the `raiders` brings to the pilot's shell. Without it, one does nothing.
@@ -1373,6 +1377,7 @@ impl LeapGame {
             extra_nearby: Vec::new(),
             broken_off: 0,
             reel: None,
+            reel_s: REEL_S,
             taken: Vec::new(),
             taken_while_lit: Vec::new(),
             reeled_while_lit: Vec::new(),
@@ -1576,6 +1581,11 @@ impl LeapGame {
         self.events.push("prompt_opened");
     }
 
+    /// Puts out every beam without an event.
+    pub fn drop_beams(&mut self) {
+        self.beams.clear();
+    }
+
     pub fn active_beams(&self) -> usize {
         self.beams.len()
     }
@@ -1620,6 +1630,13 @@ impl LeapGame {
     /// Lowers the shield, as another program or the pilot does.
     pub fn lower_shield(&mut self) {
         self.shield = Some(Shield { is_up: false, since_s: self.time_s });
+    }
+
+    /// Stops the shield for lack of power, as the game does by itself, and tells so.
+    pub fn stop_shield(&mut self) {
+        self.lower_shield();
+        let text = "Activation stopped - Insufficient PowerGrid: Displacement Shield";
+        self.signal("game_message", json!({"kind": "notify", "text": text}));
     }
 
     fn shield_reply(&mut self, command: &str, args: &Value) -> Option<Result<Value>> {
@@ -2066,7 +2083,15 @@ impl LeapGame {
                 let pieces = |on_rock_s: f64| (on_rock_s / piece_s).floor();
                 if pieces(self.on_rock_s + STEP_S) > pieces(self.on_rock_s) {
                     self.broken_off += 1;
-                    let place = add(self.position, [0.0, PIECE_OFF_M, 0.0]);
+                    // A piece comes off the near side of the rock. For a ship in reach of that it lies beside the ship.
+                    let (centre, radius_m) = beam.rock;
+                    let away = sub(self.position, centre);
+                    let from = if norm(away) - radius_m > PIECES_BESIDE_M {
+                        add(centre, scale(normalize(away).unwrap(), radius_m))
+                    } else {
+                        self.position
+                    };
+                    let place = add(from, [0.0, PIECE_OFF_M, 0.0]);
                     self.loose.push((format!("piece-{}", self.broken_off), 1.0, place));
                 }
                 self.on_rock_s += STEP_S;
@@ -2421,7 +2446,7 @@ impl LeapGame {
                 (self.position, self.velocity) = ([from_star_m, 0.0, 0.0], [0.0; 3]);
             }
         }
-        if let Some((id, _)) = self.reel.take_if(|(_, since_s)| self.time_s >= *since_s + REEL_S) {
+        if let Some((id, _)) = self.reel.take_if(|(_, since_s)| self.time_s >= *since_s + self.reel_s) {
             self.reeled(&id);
         }
         if self.boards_s.first().is_some_and(|at| self.time_s >= *at) {
@@ -3151,6 +3176,10 @@ impl LeapGame {
                 }
                 json!({"issued": true})
             }
+            "set_ship_power" if args["on"] == false => {
+                let changed = !std::mem::replace(&mut self.is_dark, true);
+                json!({"changed": changed, "issued": true, "on": false, "pending": changed})
+            }
             "set_ship_power" if self.is_dark => {
                 self.is_dark = false;
                 json!({"changed": true, "issued": true, "on": true, "pending": true})
@@ -3234,13 +3263,18 @@ impl LeapGame {
                 self.change_ships();
                 json!({"issued": true, "settled": true})
             }
-            "get_vitals" => json!({
-                "hull_hp": 2_100.0,
-                "fuel": (self.time_s >= self.fuel_unknown_s).then_some(self.fuel_kg),
-                "fuel_capacity": self.tank_kg,
-                "hull_damage": self.hull_damage(),
-                "capacitor": self.capacitor_mj, "capacitor_capacity": self.capacitor_capacity_mj, "power_output": self.generator_mw
-            }),
+            "get_vitals" => {
+                let [charge_mj, capacity_mj] =
+                    if self.is_dark { [0.0; 2] } else { [self.capacitor_mj, self.capacitor_capacity_mj] };
+                json!({
+                    "hull_hp": 2_100.0,
+                    "fuel": (self.time_s >= self.fuel_unknown_s).then_some(self.fuel_kg),
+                    "fuel_capacity": self.tank_kg,
+                    "hull_damage": self.hull_damage(),
+                    "capacitor": charge_mj, "capacitor_capacity": capacity_mj,
+                    "power_output": if self.is_dark { 0.0 } else { self.generator_mw }
+                })
+            }
             "get_temperature" if self.shaded() => {
                 json!({"external": self.shade_k, "internal": self.ship.internal_k, "overheat_at": 500.0})
             }
@@ -3967,8 +4001,16 @@ impl LeapGame {
         if let (Ok(told), "list_abilities" | "list_modules", Some(shield)) = (&mut told, command, &self.shield) {
             told["modules"].as_array_mut().unwrap().push(shield.told(self.time_s));
         }
-        if let (Ok(told), "list_abilities", true) = (&mut told, command, self.is_dark) {
-            told["ship_powered"] = json!(false);
+        if let (Ok(told), "list_abilities" | "list_modules", true) = (&mut told, command, self.is_dark) {
+            if command == "list_abilities" {
+                told["ship_powered"] = json!(false);
+            }
+            for module in told["modules"].as_array_mut().into_iter().flatten() {
+                module["online"] = json!(false);
+                for ability in module.get_mut("abilities").and_then(Value::as_array_mut).into_iter().flatten() {
+                    (ability["usable"], ability["reason"]) = (json!(false), json!("ship_powered_off"));
+                }
+            }
         }
         told
     }

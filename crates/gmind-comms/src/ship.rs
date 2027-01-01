@@ -102,10 +102,11 @@ const OPERATIONS: [&str; 12] = [
     "wait_exited",
 ];
 /// Decision snapshots kept as latest-state (like `STATE` polls) in every `now` report so
-/// viewers always have the current thermal model without displacing event/decision `NEWS`.
-const LATEST_DECISIONS: [&str; 1] = ["trip_heat_ship"];
+/// viewers always have the current thermal model, and whether the power is off on purpose, without
+/// displacing event/decision `NEWS`.
+const LATEST_DECISIONS: [&str; 2] = ["power_off", "trip_heat_ship"];
 /// What happens to the ship, and what gmind decides. Messages of the game's chat are not among it.
-const NEWS: [&str; 144] = [
+const NEWS: [&str; 147] = [
     "arbiter",
     "cast_quote",
     "client_recovery",
@@ -179,6 +180,7 @@ const NEWS: [&str; 144] = [
     "duo_cast_waiting",
     "duo_cast_waiting_catchup",
     "duo_cast_waiting_payload",
+    "escape_cast",
     "fetch_error",
     "fetch_ok",
     "fight_or_leave",
@@ -216,6 +218,7 @@ const NEWS: [&str; 144] = [
     "never_attack_refused",
     "not_emptied",
     "not_home",
+    "order_failed",
     "pack_callout_received",
     "pack_cone_clear",
     "pack_scan_complete",
@@ -236,6 +239,7 @@ const NEWS: [&str; 144] = [
     "server_shutdown",
     "shell_injured",
     "shield_after_failure",
+    "shield_dropped",
     "ship_immobile",
     "ship_lost",
     "skills_event",
@@ -1833,7 +1837,9 @@ mod tests {
             "drill_cannot_go_round",
             "drill_moves_up",
             "drill_cannot_move_up",
+            "escape_cast",
             "loss_forecast",
+            "order_failed",
             "target_opportunity",
             "target_switch",
         ] {
@@ -2251,6 +2257,27 @@ mod tests {
             assert!(report.contains(&format!("\"name\":\"{name}\"")), "report missing {name}");
         }
         assert!(report.contains("\"name\":\"step_mismatch\""), "report missing step_mismatch");
+    }
+
+    #[test]
+    fn every_report_tells_whether_the_power_is_off_on_purpose() {
+        let mut ship = Ship::default();
+        let mut tell = |name: &str, seq: u64, payload: Value| {
+            let line = serde_json::json!({
+                "kind": "decision", "name": name, "ts_ms": 1_800_000_000_000u64 + seq, "seq": seq, "payload": payload,
+            });
+            ship.take(Record::of(&line.to_string()).unwrap());
+            ship.report(NOW).unwrap().1
+        };
+        let mut rests = tell("power_off", 1, serde_json::json!({"on_purpose": true}));
+        assert!(rests.contains(r#""on_purpose":true"#), "{rests}");
+        // A long rest has more news than a report repeats.
+        for seq in 2..200 {
+            rests = tell("mission_check_in", seq, serde_json::json!({"n": seq}));
+        }
+        assert!(rests.contains(r#""on_purpose":true"#), "{rests}");
+        let is_back = tell("power_off", 200, serde_json::json!({"on_purpose": false}));
+        assert!(is_back.contains(r#""on_purpose":false"#) && !is_back.contains(r#""on_purpose":true"#), "{is_back}");
     }
 
     #[test]

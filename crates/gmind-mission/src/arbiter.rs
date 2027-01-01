@@ -376,6 +376,9 @@ pub enum GoalKind {
         reason: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         until: Option<String>,
+        /// Whether the ship rests with its main power off meanwhile.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        power_off: bool,
     },
     /// Background craft + collect loop on one onboard printer (`target_batches` runs).
     CraftOrder {
@@ -585,6 +588,14 @@ pub struct ActiveGoal {
     /// persisted to `daemon_state.json`, so restarts never carry stale risk limits).
     #[serde(skip)]
     pub max_death_chance: Option<f64>,
+    /// Optional mission-level time in seconds (default 180, 0 is off) that an unarmed ship would go on with its work
+    /// while raiders close in, by which it works out whether to leave before they open fire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raider_outlook_s: Option<f64>,
+    /// Optional mission-level chance (default 0.10, 1 is off) of losing its cast gear by then above which such a ship
+    /// leaves them too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_gear_loss_chance: Option<f64>,
     /// Additional avoid zones carried by this mission (merged with `overlay.toml` while it runs).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avoid_zones: Vec<crate::overlay::AvoidZone>,
@@ -641,6 +652,10 @@ pub struct ActiveGoal {
     /// restarts or supervised swaps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_can_ball_id: Option<String>,
+    /// The Sections that this mission's last `Step::MergeSection` brought, persisted so that later
+    /// steps with `merged: true` name them across daemon restarts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merged_section_ids: Vec<u64>,
     pub goal: GoalKind,
 }
 
@@ -827,9 +842,21 @@ impl ActiveGoal {
             step => std::slice::from_ref(step),
         }
     }
+
+    /// Whether its trip is still to begin, so that it can be held until the fuel for all of it is there. A wait with the
+    /// power off before the trip is none of it, and is not held itself: no fuel is printed until it ends.
+    pub(crate) fn is_before_departure(&self) -> bool {
+        !current_step(&self.goal).is_some_and(GoalKind::waits_dark)
+            && self.steps().iter().take(self.steps_done()).all(GoalKind::waits_dark)
+    }
 }
 
 impl GoalKind {
+    /// Whether it is a wait with the ship's main power off.
+    fn waits_dark(&self) -> bool {
+        matches!(self, GoalKind::WaitUntil { power_off: true, .. })
+    }
+
     /// What a mission calls this step.
     fn name(&self) -> &'static str {
         match self {
@@ -2903,6 +2930,9 @@ pub struct ArbiterState {
     /// persisted so switching it back on by hand keeps it on for that hull across restarts.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub chista_checked_hulls: BTreeSet<u64>,
+    /// Whether the ship's main power is off on purpose, for a `wait` with `power_off`, until it is seen to be back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub power_off: bool,
     pub updated_ms: u64,
     /// The file that [`ArbiterState::save`] writes to, if there is one.
     #[serde(skip)]
@@ -2942,6 +2972,7 @@ impl Default for ArbiterState {
             was_disconnected: false,
             online_modules_by_ship: BTreeMap::new(),
             chista_checked_hulls: BTreeSet::new(),
+            power_off: false,
             updated_ms: now_ms(),
             file: None,
             pending_refine_drop: DropGoods::default(),
@@ -3589,6 +3620,7 @@ pub fn mission_to_active_goal(
         allowed_scopes: Vec::new(),
         when_attacked: None,
         max_death_chance: None,
+        raider_outlook_s: None, max_gear_loss_chance: None,
         avoid_zones: Vec::new(),
         override_escape: false,
         shield_on_failure: false,
@@ -3605,6 +3637,7 @@ pub fn mission_to_active_goal(
         cancelling: false,
         was_home: false,
         last_can_ball_id: None,
+        merged_section_ids: Vec::new(),
         goal,
     })
 }
@@ -3628,6 +3661,8 @@ pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str, overlay: &crate::over
     let goal = mission_to_active_goal(&sm.id, sm.priority, sha, &steps)?;
     let has_fight_opts = sm.mission.when_attacked.is_some()
         || sm.mission.max_death_chance.is_some()
+        || sm.mission.raider_outlook_s.is_some()
+        || sm.mission.max_gear_loss_chance.is_some()
         || sm.mission.override_escape
         || sm.mission.on_stranger.is_some()
         || sm.mission.on_escape.is_some();
@@ -3645,6 +3680,8 @@ pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str, overlay: &crate::over
             .collect(),
         when_attacked: sm.mission.when_attacked,
         max_death_chance: sm.mission.max_death_chance,
+        raider_outlook_s: sm.mission.raider_outlook_s,
+        max_gear_loss_chance: sm.mission.max_gear_loss_chance,
         avoid_zones: sm.mission.avoid_zones.clone(),
         override_escape: sm.mission.override_escape,
         shield_on_failure: sm.mission.shield_on_failure,
@@ -3665,11 +3702,12 @@ pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str, overlay: &crate::over
 /// The loop itself waits and works the machines, and `runner::execute_step` does everything else.
 fn lift(step: &Step) -> GoalKind {
     match step {
-        Step::Wait { seconds, reason, until } => GoalKind::WaitUntil {
+        Step::Wait { seconds, reason, until, power_off } => GoalKind::WaitUntil {
             duration_ms: (*seconds * 1000.0).max(0.0) as u64,
             until_ms: None,
             reason: reason.clone(),
             until: until.clone(),
+            power_off: *power_off,
         },
         Step::Recharge { to } => GoalKind::RechargeCap { target_mj: *to, stays: None },
         Step::Craft { module, module_id, recipe_id, runs, keep, fit, leave } => {
@@ -4269,6 +4307,24 @@ pub(crate) fn active_step_beside_parked(goals: &[ActiveGoal], solar_system_id: u
     )
 }
 
+/// Whether the ship is to rest with its main power off: a mission waits that way, the one that has the ship does not need it
+/// for anything else, and no other works the machines or has a step to do beside it. What a mission requires is checked with
+/// the power on, and its wait begins after that.
+pub(crate) fn wants_power_off(goals: &[ActiveGoal], solar_system_id: u64) -> bool {
+    let waits_dark = |goal: &ActiveGoal| {
+        goal.requires.is_empty() && current_step(&goal.goal).is_some_and(GoalKind::waits_dark)
+    };
+    let does_nothing = |goal: &ActiveGoal| match current_step(&goal.goal) {
+        None | Some(GoalKind::WaitUntil { .. }) => true,
+        Some(GoalKind::CraftOrder { .. } | GoalKind::FinishOrders { .. }) => false,
+        // It has to wait for the ship, or for its next round.
+        Some(_) => goal.needs_ship(),
+    };
+    goals.iter().any(waits_dark)
+        && want_ship(goals, solar_system_id).next().is_none_or(waits_dark)
+        && goals.iter().all(does_nothing)
+}
+
 /// The step that a goal is at.
 pub(crate) fn current_step(goal: &GoalKind) -> Option<&GoalKind> {
     match goal {
@@ -4657,6 +4713,8 @@ impl StackWatch {
                 goal.priority = goal_priority(sm.priority);
                 goal.when_attacked = sm.mission.when_attacked;
                 goal.max_death_chance = sm.mission.max_death_chance;
+                goal.raider_outlook_s = sm.mission.raider_outlook_s;
+                goal.max_gear_loss_chance = sm.mission.max_gear_loss_chance;
                 goal.avoid_zones = sm.mission.avoid_zones.clone();
                 goal.override_escape = sm.mission.override_escape;
                 goal.shield_on_failure = sm.mission.shield_on_failure;
@@ -4671,6 +4729,8 @@ impl StackWatch {
                         .contains(&crate::step::Right::AttackPlayer);
                 if goal.when_attacked.is_some()
                     || goal.max_death_chance.is_some()
+                    || goal.raider_outlook_s.is_some()
+                    || goal.max_gear_loss_chance.is_some()
                     || goal.override_escape
                     || goal.on_stranger.is_some()
                     || goal.on_escape.is_some()
@@ -4744,6 +4804,8 @@ impl StackWatch {
                 goal.priority = goal_priority(sm.priority);
                 goal.when_attacked = sm.mission.when_attacked;
                 goal.max_death_chance = sm.mission.max_death_chance;
+                goal.raider_outlook_s = sm.mission.raider_outlook_s;
+                goal.max_gear_loss_chance = sm.mission.max_gear_loss_chance;
                 goal.avoid_zones = sm.mission.avoid_zones.clone();
                 goal.override_escape = sm.mission.override_escape;
                 goal.shield_on_failure = sm.mission.shield_on_failure;
@@ -4758,6 +4820,8 @@ impl StackWatch {
                         .contains(&crate::step::Right::AttackPlayer);
                 if goal.when_attacked.is_some()
                     || goal.max_death_chance.is_some()
+                    || goal.raider_outlook_s.is_some()
+                    || goal.max_gear_loss_chance.is_some()
                     || goal.override_escape
                     || goal.on_stranger.is_some()
                     || goal.on_escape.is_some()
@@ -4867,6 +4931,80 @@ pub(crate) fn shield_pending_raise(goal: &ActiveGoal) -> bool {
             if matches!(**step, Step::Shield { up: true, .. })
                 && progress["shield_pending_raise"] == true
     )
+}
+
+/// Whether a step may lower the Displacement Shield, or takes the pilot elsewhere.
+pub(crate) fn leaves_shield(step: &Step) -> bool {
+    match step {
+        Step::Shield { up, .. } => !*up,
+        Step::BoardShip { .. }
+        | Step::Flight(_)
+        | Step::Cast { .. }
+        | Step::LaidCast { .. }
+        | Step::DuoCast { .. }
+        | Step::StaticCast { .. }
+        | Step::Jump { .. } => true,
+        Step::Call { command, .. } => command == "deactivate_module",
+        _ => false,
+    }
+}
+
+/// Whether the mission has to leave the ship behind its raised Displacement Shield: its last `shield` step raises it, and
+/// neither a later step nor another order has [left it](leaves_shield) since. A raise that was handed off to the daemon
+/// does not count.
+pub(crate) fn ends_behind_shield(goal: &ActiveGoal) -> bool {
+    for kind in goal.steps().iter().rev() {
+        let GoalKind::DelegatedStep { step, progress, .. } = kind else { continue };
+        if leaves_shield(step) {
+            return false;
+        }
+        if matches!(**step, Step::Shield { .. }) {
+            return progress["left_since"] != true && !shield_pending_raise(goal);
+        }
+    }
+    false
+}
+
+/// Books an order that has [left the shield](leaves_shield): the missions that have raised it by now no longer have to end
+/// behind it.
+pub(crate) fn note_shield_left(goals: &mut [ActiveGoal]) {
+    for goal in goals {
+        let steps = match &mut goal.goal {
+            GoalKind::Sequence { steps, .. } => steps.as_mut_slice(),
+            only => std::slice::from_mut(only),
+        };
+        let raised = steps.iter_mut().rev().find_map(|kind| match kind {
+            GoalKind::DelegatedStep { step, completed: true, progress, .. }
+                if matches!(**step, Step::Shield { up: true, .. }) =>
+            {
+                Some(progress)
+            }
+            _ => None,
+        });
+        if let Some(progress) = raised {
+            progress["left_since"] = json!(true);
+        }
+    }
+}
+
+/// Whether the last step of the mission is one that [`raise_again`] has added.
+pub(crate) fn raises_again(goal: &ActiveGoal) -> bool {
+    matches!(
+        goal.steps().last(),
+        Some(GoalKind::DelegatedStep { progress, .. }) if progress["raises_again"] == true
+    )
+}
+
+/// Adds a step to the mission that raises the shield again, which has gone down without an order.
+pub(crate) fn raise_again(goal: &mut ActiveGoal) {
+    let mut again = lift(&Step::Shield { up: true, beside_parked: None });
+    if let GoalKind::DelegatedStep { progress, .. } = &mut again {
+        *progress = json!({"raises_again": true});
+    }
+    match &mut goal.goal {
+        GoalKind::Sequence { steps, .. } => steps.push(again),
+        only => *only = GoalKind::Sequence { steps: vec![only.clone(), again], cursor: 0 },
+    }
 }
 
 /// Takes a finished goal off the list and remembers its mission, so that the stack file does not bring it back.
@@ -5354,7 +5492,7 @@ pub(crate) mod tests {
             parked_ok: BTreeMap::from([(0, 12)]),
             allowed_scopes: Vec::new(),
             when_attacked: None,
-            max_death_chance: None,
+            max_death_chance: None, raider_outlook_s: None, max_gear_loss_chance: None,
             avoid_zones: Vec::new(),
             override_escape: false,
         shield_on_failure: false,
@@ -5371,6 +5509,7 @@ pub(crate) mod tests {
             cancelling: false,
             was_home: false,
             last_can_ball_id: None,
+            merged_section_ids: Vec::new(),
             goal: GoalKind::CraftOrder {
                 machine_key: "type:emergency printer".into(),
                 recipe_id: 77,
@@ -6665,6 +6804,7 @@ pub(crate) mod tests {
             fuel_by_tank: Vec::new(),
             danger: None,
             stronger: Vec::new(),
+            can_power_up: false,
             stranded: false,
             nearby_players: Vec::new(),
             all_players: Vec::new(),
@@ -6960,6 +7100,7 @@ pub(crate) mod tests {
             fuel_by_tank: Vec::new(),
             danger: None,
             stronger: Vec::new(),
+            can_power_up: false,
             stranded: false,
             nearby_players: Vec::new(),
             all_players: Vec::new(),

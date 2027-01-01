@@ -13,10 +13,10 @@ pub use gmind_nav::exec::pickup::{
 pub use gmind_nav::exec::scan::{check_scan_within, start_scan};
 pub use gmind_spec::run_options::RocksSeen;
 
-use crate::exec::ExecContext;
+use crate::exec::{EarlyBeams, ExecContext};
 use crate::exec::beam::{LivePickup, Rock, RockCutState, cut_many_with_pickup};
 use crate::exec::dock::is_full_hold_error;
-use crate::exec::escape::break_off;
+use crate::exec::escape::{Interrupted, break_off};
 use crate::exec::gate::{check_signals, check_step_snapshot, verify_snapshot};
 use crate::exec::flight::{break_cloak, is_cloak_refusal};
 use crate::exec::nav::{
@@ -1376,6 +1376,8 @@ pub struct HarvestParams<'a> {
     pub min_pieces_per_min: Option<f64>,
     pub search_range_m: Option<f64>,
     pub require_clear_exit: Option<&'a [Value]>,
+    /// Whether the lasers are lit on the way to a rock, see [`EarlyBeams`].
+    pub light_early: bool,
 }
 
 /// Runs a directional scan and returns once it has ended, which takes the game 7.2 s and after which
@@ -1441,6 +1443,7 @@ async fn get_into_reach(
     client: &mut impl GhostClient,
     rock: &Value,
     ball_id: &str,
+    lasers: &[Value],
     ctx: &mut ExecContext<'_>,
 ) -> Result<()> {
     let is_debris = is_debris(rock);
@@ -1457,7 +1460,9 @@ async fn get_into_reach(
     } else {
         compute_anti_sun_shade_point(client, ball_id, ROCK_CLEARANCE_M).await.ok()
     };
+    let mut is_straight = true;
     if let Some(place) = shade.filter(|place| place.distance_from_ship_m > 300.0) {
+        is_straight = false;
         let point = place.shade_point;
         if !go_beside(client, ball_id, |_, _| point, arrive_range_m, ctx).await? {
             // A ship in some other shadow cannot tell how hot the sun is here. When it turns out to be mild, it
@@ -1476,6 +1481,19 @@ async fn get_into_reach(
         left_m = way.ok().and_then(|way| way["distance"].as_f64()).unwrap_or(left_m);
     }
     if left_m > arrive_range_m {
+        // Only on the straight way to the rock. One into the shade or off other players ends with more flight orders.
+        if !lasers.is_empty() && is_straight && !is_debris && let Some(rock) = Rock::see(client, ball_id, &snap).await {
+            ctx.early_beams = Some(EarlyBeams {
+                lasers: lasers.to_vec(),
+                ball_id: ball_id.to_owned(),
+                centre: rock.centre,
+                radius_m: rock.radius_m,
+                aim: ctx.options.faces.of(&rock),
+                is_last_flight: false,
+                lit: Vec::new(),
+                tried: false,
+            });
+        }
         on_heap(|| approach_object_for_harvest(client, ball_id, fly_gap_m, arrive_range_m, ctx)).await?;
     }
     Ok(())
@@ -1816,18 +1834,7 @@ pub async fn execute_harvest(
             );
         }
 
-        if let Err(err) = on_heap(|| get_into_reach(client, &target_obj, &ball_id, ctx)).await {
-            let Some(why) = err.downcast_ref::<NoWay>().map(NoWay::to_string) else {
-                return Err(err);
-            };
-            if let Some(ref sink) = ctx.options.log {
-                sink.write("decision", "rock_left_out", json!({"ball_id": ball_id, "why": why}));
-            }
-            left_out.push(why);
-            skipped_unreachable.insert(ball_id);
-            continue;
-        }
-
+        // Before the flight, on which the lasers are lit already.
         if cuts_this_run > 0 {
             refresh_harvest_lenses(
                 client,
@@ -1840,11 +1847,38 @@ pub async fn execute_harvest(
             )
             .await?;
         }
-        let mut snap = read_safety_snapshot(client, &ctx.limits).await?;
+        let early_lasers: &[Value] = if params.light_early { &laser_ids } else { &[] };
+        if let Err(err) = on_heap(|| get_into_reach(client, &target_obj, &ball_id, early_lasers, ctx)).await {
+            ctx.drop_early_beams(client, err.is::<Interrupted>()).await;
+            let Some(why) = err.downcast_ref::<NoWay>().map(NoWay::to_string) else {
+                return Err(err);
+            };
+            if let Some(ref sink) = ctx.options.log {
+                sink.write("decision", "rock_left_out", json!({"ball_id": ball_id, "why": why}));
+            }
+            left_out.push(why);
+            skipped_unreachable.insert(ball_id);
+            continue;
+        }
+
+        let mut snap = match read_safety_snapshot(client, &ctx.limits).await {
+            Ok(snap) => snap,
+            Err(err) => {
+                ctx.drop_early_beams(client, false).await;
+                return Err(err);
+            }
+        };
         tell_parked_from_moving(client, &mut snap, ctx).await;
-        verify_snapshot(client, &snap, ctx.baseline_hull_damage, &ctx.limits, ctx.options, "aborted before harvest cut").await?;
+        let label = "aborted before harvest cut";
+        if let Err(err) =
+            verify_snapshot(client, &snap, ctx.baseline_hull_damage, &ctx.limits, ctx.options, label).await
+        {
+            ctx.drop_early_beams(client, err.is::<Interrupted>()).await;
+            return Err(err);
+        }
         let rock = Rock::see(client, &ball_id, &snap).await;
         if rock.is_some_and(|rock| used_up.iter().any(|other| other.is_at(&rock))) {
+            ctx.drop_early_beams(client, false).await;
             rocks_seen.forget(&ball_id);
             haul.spent.insert(ball_id);
             continue;

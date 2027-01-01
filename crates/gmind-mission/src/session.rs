@@ -21,11 +21,11 @@ use crate::arbiter::{
     GoalFailure, GoalKind, GoalTick, IndustrySlot, Outcome, PolicyTickOverride, ResourceSlot,
     ShipCommand, StackWatch,
     active_step_beside_parked, active_step_parked_ok, arbitrate, assess_live_duel, book_craft, book_jobs_gone, book_round, breaks_off_from,
-    current_step, execute_arbiter_command, fight_moves, first_step, flees_locks, flees_raiders, flies_drill, flies_on,
-    goal_contains_craft, is_armed_player_fight, is_indoors, is_safe_but_hurt, leave_lookout, log_order, mark_goal_in_flight,
+    current_step, ends_behind_shield, execute_arbiter_command, fight_moves, first_step, flees_locks, flees_raiders, flies_drill, flies_on,
+    goal_contains_craft, is_armed_player_fight, is_indoors, is_safe_but_hurt, leave_lookout, leaves_shield, log_order, mark_goal_in_flight,
     mark_mission_completed, mark_one_shot_goal_completed, clear_goal_in_flight,
-    mission_to_active_goal, parse_industry_slots, partner, pilot_target_for, progress_of, retire, should_use_leap, spars_with,
-    stands_raiders, want_ship,
+    mission_to_active_goal, note_shield_left, parse_industry_slots, partner, pilot_target_for, progress_of, raise_again, raises_again, retire, should_use_leap, spars_with,
+    stands_raiders, want_ship, wants_power_off,
 };
 use crate::daemon::{
     AutoUpdateConfig, CHARACTER_SHEET_POLL_INTERVAL, CharacterSheetTracker, ContactTracker,
@@ -91,8 +91,8 @@ use crate::safety::{
 };
 use crate::step::{FlightTo, MissionStep, RiskOverrides, Step};
 use crate::under_way::{
-    HoldBlocker, HoldStuckTracker, Order, UnderWay, danger_meanwhile_detail, drive, is_for_machine,
-    refuels, takes_long, usual_s,
+    FailedOrders, HoldBlocker, HoldStuckTracker, Order, UnderWay, danger_meanwhile_detail, drive, is_cast,
+    is_for_machine, refuels, takes_long, usual_s,
 };
 use anyhow::Result;
 use ghost_world::atlas::{Atlas, AtlasShade, WreckVisit};
@@ -797,6 +797,18 @@ const CHISTA_OFFLINE: &str = "P1:chista";
 /// How long after it was switched on the loop looks for the gun at every tick until it is online. The game takes one to
 /// two seconds.
 const GUN_SHOWS: Duration = Duration::from_secs(10);
+/// How long after a change to the fit a mission that ends behind the shield waits to see that the shield stays up. The game
+/// stops one that lacks power 5 s after the change, and the loop looks at the modules every 5 s.
+const SHIELD_SETTLES: Duration = Duration::from_secs(12);
+/// How far back the loop looks for the game's message that the shield was stopped. A step can keep it for minutes.
+const SHIELD_STOP_TOLD: Duration = Duration::from_secs(600);
+
+/// Whether the shield is up at the end of a mission. `None` until that is known.
+fn shield_holds(polls: &StaggeredPollCache, fit_changed: Option<Instant>) -> Option<bool> {
+    let is_up = polls.cached_abilities().map(shield::is_up)?;
+    let settles = fit_changed.is_some_and(|at| at.elapsed() < SHIELD_SETTLES);
+    (!is_up || !settles).then_some(is_up)
+}
 /// Consecutive looks that omit a ship a drill broke off from after which it counts as gone.
 const LEFT_MISSING_LOOKS: u8 = 3;
 
@@ -1018,6 +1030,10 @@ struct Session<'a, G: GhostClient> {
     policy_suppress_stranger_escape: bool,
     /// Last logged `(goal_id, event, decision)` tuple to keep policy decision logs deduplicated.
     last_policy_log: Option<(String, String, String)>,
+    /// When a step last changed the fit or switched a module, after which the game may stop the shield for lack of power.
+    fit_changed: Option<Instant>,
+    /// What the game said when it stopped the Displacement Shield by itself, until a step has raised or lowered it since.
+    shield_stopped: Option<String>,
 }
 
 /// Non-blocking waypoint route followed across daemon ticks during a sublight shade escape inside
@@ -1666,10 +1682,13 @@ struct Logged {
     duel_gate: Option<String>,
     heat_guard: bool,
     park: bool,
+    /// Whether the ship's power is off on purpose.
+    power_off: bool,
     /// What an escape gets away from whose first order is still to go out.
     contact: Option<String>,
     /// Last emitted `trip_heat_ship` snapshot and timestamp.
     trip_heat_ship: Option<(Instant, TripHeatLogState)>,
+    failed_orders: FailedOrders,
 }
 
 /// What holds for the ship that the pilot is aboard. Nothing of it holds for another one.
@@ -2094,7 +2113,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 st.character_name = character_name;
                 st
             },
-            logged: Logged { mode: "Rest", chain: None, duel_gate: None, heat_guard: false, park: false, contact: None, trip_heat_ship: None },
+            logged: Logged { mode: "Rest", chain: None, duel_gate: None, heat_guard: false, park: false, power_off: false, contact: None, trip_heat_ship: None, failed_orders: FailedOrders::default() },
             duel_policy_path: None,
             duel_policy_written: None,
             landmarks_path: None,
@@ -2174,6 +2193,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
             policy_override_escape: false,
             policy_suppress_stranger_escape: false,
             last_policy_log: None,
+            fit_changed: None,
+            shield_stopped: None,
         };
         if session.limits.self_character_id.is_none()
             && let Some(sheet) = session.read_character_sheet().await
@@ -2350,6 +2371,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.flush_orphaned_script_failures();
             return Ok(None);
         };
+        self.watch_shield_stop();
         self.last_see_ship = Some(self.build_script_see_ship(&tick.world));
         let had_craft_before_ipc = self.state.goals.iter().any(|g| goal_contains_craft(&g.goal));
         gmind_spec::run_options::on_heap(|| self.service_script_ipc(&tick.world)).await;
@@ -2369,6 +2391,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             return Ok(Some(report));
         }
         let is_parking = gmind_spec::run_options::on_heap(|| self.park(&mut tick)).await;
+        self.note_power_off(&tick);
         let slug_print_active = self.watch_slugs(&mut tick);
         self.watch_fuel(&mut tick, slug_print_active);
         self.watch_debris(&mut tick);
@@ -2416,6 +2439,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if !is_parking && !feral_fighting && !orphan_cast_active && !rejoin_holding && !swap_pending_pre {
             self.watch_chista(&mut tick);
         }
+        self.hold_without_power(&mut tick);
         self.hold_refused(&mut tick);
         self.log_mode(&tick.world);
         self.watch_loss_forecast(&tick);
@@ -3871,6 +3895,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 requires,
                 when_attacked,
                 max_death_chance,
+                raider_outlook_s,
+                max_gear_loss_chance,
                 avoid_zones,
                 override_escape,
                 shield_on_failure,
@@ -3989,6 +4015,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     stuck_after_check_ins,
                 )
                 .and_then(|()| crate::script_ipc::validate_switch_wait_s(switch_wait_s))
+                .and_then(|()| crate::script_ipc::validate_raider_outlook_s(raider_outlook_s))
+                .and_then(|()| crate::script_ipc::validate_max_gear_loss_chance(max_gear_loss_chance))
                 {
                     let outcome = OrderOutcome::refused(&order_id, "invalid_step", format!("{err:#}"), 0);
                     record_outcome_tracked(
@@ -4118,6 +4146,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 let background = steps.iter().all(|ms| ms.step.is_background())
                     && when_attacked.is_none()
                     && max_death_chance.is_none()
+                    && raider_outlook_s.is_none()
+                    && max_gear_loss_chance.is_none()
                     && !override_escape
                     && on_stranger.is_none()
                     && on_escape.is_none();
@@ -4294,9 +4324,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 goal.order_id = Some(order_id.clone());
                 goal.script_id = (!is_repeating_wreck_round).then(|| script_id.clone());
                 goal.background = background;
-                goal.requires = requires;
+                goal.requires = *requires;
                 goal.when_attacked = when_attacked;
                 goal.max_death_chance = max_death_chance;
+                goal.raider_outlook_s = raider_outlook_s;
+                goal.max_gear_loss_chance = max_gear_loss_chance;
                 goal.avoid_zones = avoid_zones;
                 goal.override_escape = override_escape;
                 goal.shield_on_failure = shield_on_failure;
@@ -5561,6 +5593,29 @@ impl<'a, G: GhostClient> Session<'a, G> {
         options.limits = options.overlay.tighten_limits(base);
     }
 
+    /// Puts into `limits` what the ship has to stand raiders with, how fast it turns to leave them, and by what the mission
+    /// that flies has it leave those who close in. That holds during the escape too, which would end at once otherwise.
+    fn tell_of_the_ship(&self, limits: &mut SafetyLimits, solar_system_id: u64) {
+        if let Some(limit) = self.active_max_death_chance_override(solar_system_id) {
+            limits.max_raid_death_chance = limit;
+        }
+        let set_by = |goals: &[ActiveGoal]| {
+            let goal = want_ship(goals, solar_system_id).next();
+            goal.map_or((None, None), |goal| (goal.raider_outlook_s, goal.max_gear_loss_chance))
+        };
+        let (outlook_s, gear_loss_chance) = match self.stack.peek_goals(&self.state, &self.options) {
+            Some(goals) => set_by(&goals),
+            None => set_by(&self.state.goals),
+        };
+        limits.raider_outlook_s = outlook_s.unwrap_or(limits.raider_outlook_s);
+        limits.max_gear_loss_chance = gear_loss_chance.unwrap_or(limits.max_gear_loss_chance);
+        limits.has_cast_gear = self.polls.has_casting_gear();
+        let modules = self.polls.cached_modules();
+        limits.has_repair_unit = modules.is_some_and(has_repair_unit);
+        limits.is_unarmed = modules.is_some_and(|modules| ghost_world::wire::weapons(modules).is_empty());
+        limits.turn_s = self.polls.cached_tau_s().map_or(0.0, ghost_world::safety_filter::half_turn_seconds);
+    }
+
     // ---- The look at the game ----
 
     /// Looks at the game. Nothing comes of it while the ship is between two systems, or when the lease has been claimed
@@ -5629,7 +5684,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let mut limits = self.options.limits.clone();
         let system = self.ship.system.unwrap_or(0);
         limits.indoors = is_indoors(&self.state.goals, system);
-        limits.has_repair_unit = self.polls.cached_modules().is_some_and(has_repair_unit);
+        self.tell_of_the_ship(&mut limits, system);
         // An escape goes on until the raiders in view could not kill the ship any more, and leads away from them.
         limits.flee_raiders |= self.escape.active || flees_raiders(&self.state.goals, system);
         // Once the ship gets away from raiders, each who attacks it counts. So does each when a flight without the daemon
@@ -5654,7 +5709,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             if (!self.escape.active || eff_when_attacked != WhenAttacked::Leave)
                 && let Some(limit) = self.active_max_death_chance_override(system)
             {
-                limits.max_death_chance = limit;
+                limits.accept_death_chance(limit);
             }
             let peeked_armed_order = match self.stack.peek_goals(&self.state, &self.options) {
                 Some(goals) => want_ship(&goals, system).next().is_some_and(|g| is_armed_player_fight(&g.goal)),
@@ -6925,7 +6980,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let mut options = self.options.clone();
         options.when_attacked_override = self.active_when_attacked_override(solar_system_id);
         if let Some(limit) = self.active_max_death_chance_override(solar_system_id) {
-            options.limits.max_death_chance = limit;
+            options.limits.accept_death_chance(limit);
         }
         if self.state.breaks_off_from.is_none() && self.is_asked(park_requested).is_none() {
             let in_fight = match self.stack.peek_goals(&self.state, &self.options) {
@@ -7016,6 +7071,38 @@ impl<'a, G: GhostClient> Session<'a, G> {
         Some(duel)
     }
 
+    /// The armed raiders that attack or lock the ship, or are near enough for a fight, which a gun that reaches
+    /// `weapon_range_m` shortens. 0 stands for no gun, or one that is not known.
+    fn ferals_at_hand(snap: &SafetySnapshot, weapon_range_m: f64) -> Vec<crate::NearbyShipSummary> {
+        let mut seen_ball_ids: HashSet<&str> = HashSet::new();
+        let mut at_hand = Vec::new();
+        for npc in snap
+            .npcs
+            .iter()
+            .chain(snap.aggressors.iter().filter(|a| a.npc))
+        {
+            if is_peaceful(npc) || !is_armed(npc) {
+                continue;
+            }
+            if !npc.ball_id.is_empty() && !seen_ball_ids.insert(npc.ball_id.as_str()) {
+                continue;
+            }
+            let base_engage_m = FeralProfile::of(&npc.type_name).engage_range_m;
+            let engage_m = if weapon_range_m > 0.0 {
+                base_engage_m.min(weapon_range_m)
+            } else {
+                base_engage_m
+            };
+            if npc.attacking_me
+                || npc.targeting_me
+                || (npc.distance_m.is_finite() && npc.distance_m <= engage_m)
+            {
+                at_hand.push(npc.clone());
+            }
+        }
+        at_hand
+    }
+
     /// Decides autonomously whether to fight or leave closing/attacking ferals from live hull,
     /// shell, slugs, capacitor, thermal headroom, fitted weapons, and mid-fight hull-vs-kill pace.
     /// Reports every choice and reason in one line via the `fight_or_leave` decision record.
@@ -7056,32 +7143,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
 
         let weapon_range_m = self.ship.fitted.weapon_range_m;
-        let mut seen_ball_ids: HashSet<&str> = HashSet::new();
-        let mut relevant = Vec::new();
-        for npc in snap
-            .npcs
-            .iter()
-            .chain(snap.aggressors.iter().filter(|a| a.npc))
-        {
-            if is_peaceful(npc) || !is_armed(npc) {
-                continue;
-            }
-            if !npc.ball_id.is_empty() && !seen_ball_ids.insert(npc.ball_id.as_str()) {
-                continue;
-            }
-            let base_engage_m = FeralProfile::of(&npc.type_name).engage_range_m;
-            let engage_m = if weapon_range_m > 0.0 {
-                base_engage_m.min(weapon_range_m)
-            } else {
-                base_engage_m
-            };
-            if npc.attacking_me
-                || npc.targeting_me
-                || (npc.distance_m.is_finite() && npc.distance_m <= engage_m)
-            {
-                relevant.push(npc.clone());
-            }
-        }
+        let relevant = Self::ferals_at_hand(snap, weapon_range_m);
         if relevant.is_empty() {
             self.ship.feral_fight = FeralFightTrack::default();
             return (None, false);
@@ -8885,7 +8947,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let first = want_ship(&self.state.goals, snap.solar_system_id)
             .next()
             .filter(|g| {
-                g.steps_done() == 0
+                g.is_before_departure()
                     && (policy.bingo_enforced() || g.has_fuel_override())
                     && (!self.is_way_home(g, snap.solar_system_id) || g.has_fuel_override())
             })?;
@@ -9048,7 +9110,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     want_ship(&self.state.goals, system)
                         .next()
                         .filter(|g| {
-                            g.steps_done() == 0
+                            g.is_before_departure()
                                 && (policy.bingo_enforced() || g.has_fuel_override())
                                 && (!self.is_way_home(g, system) || g.has_fuel_override())
                         })
@@ -9166,6 +9228,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             {
                 if !tick.world.ws.docked
                     && self.rests(system)
+                    && !wants_power_off(&self.state.goals, system)
                     && !self.has_fuel_resupply_or_home_goal()
                 {
                     self.queue_fuel_resupply(shortage, 2, &headroom, resupply_target, None);
@@ -9310,9 +9373,19 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     || (rest_top_up && kg >= MIN_LOADABLE_FUEL_STACK_KG)
             })
         };
-        let (goal_id, command, why) = if !tick.world.ws.ship_powered && fuel_kg > 10.0 {
+        let rests_dark = self.rests_dark(&tick.world.snap);
+        // Power that is off on purpose comes back with any fuel at all, because the ship had it until then.
+        let can_power = fuel_kg > 10.0 || self.state.power_off && fuel_kg > 0.0;
+        let can_go_dark = tick.world.snap.speed < CRAFT_PARKED_SPEED_MPS
+            && !tick.world.ws.cast_plotted
+            && !self.cast_plotted
+            && !self.is_order_out();
+        let (goal_id, command, why) = if !tick.world.ws.ship_powered && !rests_dark && can_power {
             let why = format!("restore ship power (fuel={fuel_kg:.0} kg, ship_powered=false)");
             ("P1:power", ShipCommand::SetShipPower { powered: true }, why)
+        } else if tick.world.ws.ship_powered && rests_dark && can_go_dark {
+            let why = format!("rest with the power off, as a mission asks (fuel={fuel_kg:.0} kg)");
+            ("P1:power", ShipCommand::SetShipPower { powered: false }, why)
         } else if let Some(cargo_kg) = cargo_kg {
             let why = if fuel_kg < FUEL_GUARD_LOW_KG {
                 format!("auto-refuel bays ({fuel_kg:.0} kg < {FUEL_GUARD_LOW_KG:.0} kg; {cargo_kg:.0} kg fuel in cargo)")
@@ -9342,6 +9415,69 @@ impl<'a, G: GhostClient> Session<'a, G> {
             matches!(current_step(&goal.goal), Some(GoalKind::WaitUntil { .. } | GoalKind::RechargeCap { .. }))
         };
         want_ship(&self.state.goals, solar_system_id).next().is_none_or(waits)
+    }
+
+    /// Whether the daemon keeps the ship's main power off, because a mission [waits without it](wants_power_off). Not while
+    /// the ship still has to get [into shade](Self::park), nor while armed raiders are at hand, since it needs the power to
+    /// fight or leave them. They count from as far away as any gun has them fought, because the ship's own one shows only
+    /// with the power on.
+    fn rests_dark(&self, snap: &SafetySnapshot) -> bool {
+        self.daemon.is_some()
+            && self.seek_shade.is_none()
+            && wants_power_off(&self.state.goals, snap.solar_system_id)
+            && Self::ferals_at_hand(snap, 0.0).is_empty()
+    }
+
+    /// Whether the power is off on purpose and comes back once the ship is needed. With empty tanks it does not.
+    fn power_comes_back(&self, snap: &SafetySnapshot) -> bool {
+        self.state.power_off && snap.fuel.is_none_or(|fuel_kg| fuel_kg > 0.0)
+    }
+
+    /// Books whether the power is off on purpose, and tells the log and those who see the ship of it, again in each session.
+    fn note_power_off(&mut self, tick: &Tick) {
+        let wants_it = !self.escape.active && self.rests_dark(&tick.world.snap);
+        let told = self.polls.cached_abilities().and_then(|v| v["ship_powered"].as_bool());
+        // It stays booked until the power is really back, also while the game still has to carry out the order. Without
+        // power the generator gives nothing and there is no capacitor, so either one shows that it is back. A ship may
+        // have no Capacitor online, or none at all.
+        let snap = &tick.world.snap;
+        let is_back = snap.power_output.is_some_and(|mw| mw > 0.0) || snap.capacitor_capacity > 0.0;
+        let is_off = match told {
+            Some(false) => wants_it || self.state.power_off,
+            Some(true) if is_back => wants_it && self.state.power_off,
+            _ => self.state.power_off,
+        };
+        let has_changed = is_off != self.state.power_off;
+        if has_changed {
+            self.state.power_off = is_off;
+            self.save();
+        }
+        if has_changed || is_off != self.logged.power_off {
+            self.options.log_decision("power_off", json!({"on_purpose": is_off}));
+            self.logged.power_off = is_off;
+        }
+    }
+
+    /// While the power is off on purpose, holds back the daemon's own work that needs it, and every order of a mission until
+    /// the power is back. With empty tanks it does not come back, and a mission may be what brings the fuel.
+    fn hold_without_power(&self, tick: &mut Tick) {
+        let snap = &tick.world.snap;
+        if self.escape.active || !self.power_comes_back(snap) && !self.rests_dark(snap) {
+            return;
+        }
+        let needs_power = |command: &ShipCommand| {
+            matches!(
+                command,
+                ShipCommand::StartCraft { .. }
+                    | ShipCommand::CollectCraft { .. }
+                    | ShipCommand::RepairHull
+                    | ShipCommand::SwitchGun { .. }
+                    | ShipCommand::FlyToPoint { .. }
+                    | ShipCommand::EscapeCast
+            )
+        };
+        // (the modules all show as offline, so that even the safety would switch guns and reactors)
+        tick.orders.retain(|order| order.priority < 2 && !needs_power(&order.command));
     }
 
     /// Has [Debris refined](crate::refine) at rest. During a step the work beside it sees to that.
@@ -9762,6 +9898,22 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.client.log_change("held_still", stays, json!({"reason": stays}));
     }
 
+    /// Records that the game has stopped the Displacement Shield by itself, in the game's words, and has the next look read
+    /// again what the modules do.
+    fn watch_shield_stop(&mut self) {
+        let told = self.signals.feed.recent("game_message", SHIELD_STOP_TOLD);
+        let Some(text) = told.iter().rev().find_map(shield::stop_text) else { return };
+        self.signals.feed.forget("game_message", |event| shield::stop_text(event).is_some());
+        let goals: Vec<&str> = self.state.goals.iter().map(|goal| goal.id.as_str()).collect();
+        let payload = json!({"text": text, "goals": goals});
+        self.options.log_decision("shield_dropped", payload.clone());
+        self.tell_hooks("shield_dropped", &payload);
+        self.options.say(&format!("the shield went down without an order: {text}"));
+        self.status.last_event = Some(format!("shield_dropped: {text}"));
+        self.shield_stopped = Some(text.to_owned());
+        self.polls.forget_abilities();
+    }
+
     /// Raises a fitted Displacement Shield only when `self.state.raise_shield` was explicitly
     /// latched (by a mission's trailing `shield` step waiting on cooldown, a failed mission that
     /// opted into `shield_on_failure: true`, or disconnect/rejoin recovery) and the ship is at rest
@@ -9927,6 +10079,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.craft_checked.retain(|(id, _)| active_ids.contains(id.as_str()));
         self.cast_checked.retain(|(id, _)| active_ids.contains(id.as_str()));
         self.heat_checked.retain(|(id, _)| active_ids.contains(id.as_str()));
+        // Without power the ship shows neither its charge nor what its modules can do, so the checks wait for it.
+        if self.power_comes_back(&world.snap) {
+            return;
+        }
         let system = world.snap.solar_system_id;
         let first = want_ship(&self.state.goals, system).next().map(|goal| goal.id.clone());
         let (mut is_first, mut failed) = (true, None);
@@ -10550,6 +10706,28 @@ impl<'a, G: GhostClient> Session<'a, G> {
             // The first mission has the ship also while it waits in the middle of its way, for a print or for charge,
             // because another one would leave the ship in another place.
             tick.world.ship_is_busy = goal.needs_ship() && first.as_ref() != Some(&goal.id);
+            // A mission that is to end behind the shield is not done while the shield is down.
+            if ends_behind_shield(goal) && matches!(goal.clone().tick(&tick.world), GoalTick::Done) {
+                match shield_holds(&self.polls, self.fit_changed) {
+                    Some(true) => {}
+                    Some(false) if !raises_again(goal) => raise_again(goal),
+                    Some(false) => {
+                        if is_first {
+                            let why = self.shield_stopped.as_deref().unwrap_or("the game gave no reason");
+                            let why = format!("the shield was raised again and did not stay up: {why}");
+                            failed = Some((goal.id.clone(), why));
+                        }
+                        is_first = false;
+                        continue;
+                    }
+                    None => {
+                        self.operations.block(&goal.id, Wait::SchedulerDelay, json!({"requires":"shield_stays_up"}));
+                        tick.held.push(format!("{}: waiting to see that the shield stays up", goal.id));
+                        is_first = false;
+                        continue;
+                    }
+                }
+            }
             let previous = goal.steps_done();
             let told = match &mut self.outcome {
                 Some(outcome) => {
@@ -11646,7 +11824,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let mut options = self.options.clone();
         options.atlas = Some(self.atlas.clone());
         options.wreck_clock = self.state.wreck_clock.clone();
-        options.limits.has_repair_unit = self.polls.cached_modules().is_some_and(has_repair_unit);
+        self.tell_of_the_ship(&mut options.limits, system_id);
         // The stack file does not list the daemon's own orders, its way home, or script orders.
         // Script orders still carry `active_goal_id` so `MachineWork::beside` runs alongside them,
         // while `is_script_order = true` keeps `stop_asked` from treating them as removed from `stack.toml`.
@@ -11656,6 +11834,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         options.last_can_ball_id = Arc::new(std::sync::Mutex::new(
             goal.and_then(|g| g.last_can_ball_id.clone()),
         ));
+        options.merged_section_ids = goal.map(|g| g.merged_section_ids.clone()).unwrap_or_default();
         options.is_script_order = goal.is_some_and(|g| g.order_id.is_some());
         options.override_escape = goal.is_some_and(|g| g.override_escape);
         options.live_policy = goal.and_then(|g| self.build_live_policy_hook(g, &options, &tick.world));
@@ -11678,12 +11857,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
             if (!self.escape.active || options.when_attacked() != WhenAttacked::Leave)
                 && let Some(limit) = self.active_max_death_chance_override(tick.world.snap.solar_system_id)
             {
-                options.limits.max_death_chance = limit;
+                options.limits.accept_death_chance(limit);
             }
         } else if self.state.breaks_off_from.is_none() && self.is_asked(park_requested).is_none() {
             options.when_attacked_override = goal.and_then(|goal| goal.when_attacked);
             if let Some(limit) = goal.and_then(|goal| goal.max_death_chance) {
-                options.limits.max_death_chance = limit;
+                options.limits.accept_death_chance(limit);
             }
         }
         options.limits.flees_locks =
@@ -11758,6 +11937,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         | Step::DetachSection { .. }
                 )
         );
+        let switches_by_call = matches!(
+            &win.command,
+            ShipCommand::ExecuteStep { step, .. }
+                if matches!(step.as_ref(), Step::Call { command, .. } if command == "set_module_online")
+        );
+        if is_in_ship_fitting || switches_by_call {
+            self.fit_changed = Some(Instant::now());
+        }
         if is_read_only_call {
             self.script_wake_budget.charge(ScriptWakeBudget::BASE_ORDER_COST);
         } else if is_in_ship_fitting {
@@ -12045,6 +12232,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     "distance": dist,
                     "go_around": false,
                 });
+                let started_ms = now_ms();
                 let order = match crate::exec::nav::order_flight(self.client, flight.clone()).await {
                     Ok(res) => Ok(res),
                     Err(_) if self.options.has_pending_beam_stops() => {
@@ -12058,12 +12246,28 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         route.current = Some(next);
                         self.ordered_flight = Some((next_wp, false));
                     }
-                    Err(err) if crate::telemetry::operations::failure_code(&format!("{err:#}")) == "docked" => {
-                        self.polls.forget_dock_status();
-                        self.escape.clear_escape_fly();
-                        return;
+                    Err(err) => {
+                        let error = format!("{err:#}");
+                        let leg = CommandProposal {
+                            priority: 0,
+                            goal_id: "P0:safety".into(),
+                            resource: ResourceSlot::HullMotion,
+                            command: ShipCommand::FlyToPoint {
+                                point: next_wp,
+                                distance: dist,
+                                go_around: false,
+                                activate_leap: false,
+                                into_shade: true,
+                            },
+                            reason: "on the way into shade".into(),
+                        };
+                        self.logged.failed_orders.log(&leg, &error, started_ms, &self.options);
+                        if crate::telemetry::operations::failure_code(&error) == "docked" {
+                            self.polls.forget_dock_status();
+                            self.escape.clear_escape_fly();
+                            return;
+                        }
                     }
-                    Err(_) => {}
                 }
                 self.escape_route = Some(route);
             } else if world.snap.speed < 1.0 {
@@ -12110,7 +12314,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 .goals
                 .iter()
                 .find(|g| g.id == win.goal_id)
-                .is_some_and(ActiveGoal::is_on_last_step)
+                .is_some_and(|g| g.is_on_last_step() && !raises_again(g))
             && let Ok(abilities) = self.client.call("list_abilities", json!({})).await
             && shield::has_shield(&abilities)
             && !shield::is_up(&abilities)
@@ -12118,9 +12322,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
         {
             // Hand off a trailing `shield up` on cooldown to daemon pending `raise_shield` so the
             // mission completes immediately instead of sitting out the ~66 s cooldown; the daemon
-            // raises the shield as soon as cooldown ends unless a new mission starts first.
+            // raises the shield as soon as cooldown ends unless a new mission starts first. After the
+            // game has stopped the shield by itself, the step waits and raises it, or fails.
+            self.watch_shield_stop();
             let cur = crate::safety::read_safety_snapshot(self.client, &options.limits).await?;
-            if !shield::in_overheating_sunlight(&cur, &options.limits, options.atlas.as_ref())
+            if self.shield_stopped.is_none()
+                && !shield::in_overheating_sunlight(&cur, &options.limits, options.atlas.as_ref())
                 && !crate::safety::cast_activity(self.client).await.1
             {
                 return Ok(json!({
@@ -12215,6 +12422,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             operations: &mut self.operations,
             state: &mut self.state,
             failures: &mut self.failures,
+            failed_orders: &mut self.logged.failed_orders,
             slots: &mut self.ship.machines,
             stack: &mut self.stack,
             status: &mut self.status,
@@ -12347,6 +12555,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if let Some(outcome) = &mut self.outcome {
             outcome.found(&win.goal_id, found);
         }
+        if let ShipCommand::ExecuteStep { step, .. } = &win.command {
+            if leaves_shield(step) {
+                note_shield_left(&mut self.state.goals);
+            }
+            // (a step that finds the shield down already has not lowered it)
+            if matches!(**step, Step::Shield { up, .. } if up || found["ordered"] == true) {
+                self.shield_stopped = None;
+            }
+        }
         match &win.command {
             ShipCommand::CollectCraft { fit, .. } => {
                 book_craft(&mut self.state, &mut self.ship.machines, win, found, options);
@@ -12410,6 +12627,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
             ShipCommand::SetShipPower { powered: true } => {
                 self.polls.invalidate_modules();
                 self.ship.fitted.leap_id = None;
+            }
+            ShipCommand::SetShipPower { powered: false } => {
+                self.state.power_off = true;
+                self.polls.forget_abilities();
             }
             ShipCommand::SwitchGun { module_ids, online } => {
                 let switched: Vec<Value> = found["switched"]
@@ -12500,6 +12721,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 {
                     goal.last_can_ball_id = Some(ball_id);
                 }
+                if matches!(step.as_ref(), Step::MergeSection { .. })
+                    && let Some(goal) = self.state.goals.iter_mut().find(|g| g.id == win.goal_id)
+                {
+                    let ids = found["new_section_ids"].as_array().into_iter().flatten();
+                    goal.merged_section_ids = ids.filter_map(Value::as_u64).collect();
+                }
                 if let Step::CanTake { ball_id } = step.as_ref() {
                     if found["partial"] == true
                         && let Some(progress) = progress_of(&mut self.state.goals, &win.goal_id)
@@ -12582,6 +12809,17 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if self.state.goals[idx].script_id.is_none() || self.state.breaks_off_from.is_some() {
             return;
         }
+        // Where the shield may have gone down since its step, or still may, `ask_goals` looks at it first.
+        let goal = &self.state.goals[idx];
+        if goal.is_finished() && ends_behind_shield(goal) {
+            let has_just_shown = matches!(
+                goal.steps().last(),
+                Some(GoalKind::DelegatedStep { step, .. }) if matches!(**step, Step::Shield { .. })
+            );
+            if !has_just_shown || self.fit_changed.is_some_and(|at| at.elapsed() < SHIELD_SETTLES) {
+                return;
+            }
+        }
         let (before, after, done) = {
             let goal = &mut self.state.goals[idx];
             let before = goal.steps_done();
@@ -12630,6 +12868,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         world: &ArbiterWorld,
     ) {
         clear_goal_in_flight(&mut self.state.goals, &win.goal_id);
+        self.logged.failed_orders.log(win, error, started_ms, &self.options);
         if matches!(win.command, ShipCommand::EscapeCast) {
             self.escape.note_cast_failed(world.now_ms);
         }
@@ -12642,20 +12881,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 }
             }
         }
-        if matches!(win.command, ShipCommand::EscapeCast)
-            || matches!(
-                &win.command,
-                ShipCommand::ExecuteStep { step, .. }
-                    if matches!(
-                        step.as_ref(),
-                        Step::Cast { .. }
-                            | Step::Flight(FlightTo::Home { .. })
-                            | Step::Jump { .. }
-                            | Step::LaidCast { .. }
-                            | Step::DuoCast { .. }
-                    )
-            )
-        {
+        if is_cast(win) {
             self.check_orphan_cast = true;
             self.orphan_cast_from_cancel = true;
         }

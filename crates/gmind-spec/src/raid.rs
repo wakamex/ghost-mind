@@ -15,6 +15,12 @@
 //! there, though, and a cast takes a while. So the ship Leaps away first when it is likelier to live through both than
 //! through a cast from where it is.
 //!
+//! That a cast now would save the ship is no reason to wait for the first hit, though. Raiders who close in on a ship
+//! that can neither fight them nor raise a shield go on until it is gone. So for such a ship [`Raid::weigh_staying`]
+//! also asks what becomes of it if it goes on with its work, and it leaves when it is unlikely to live through that. The
+//! hits can also destroy the Section with its cast gear long before the ship, which then has no way out any more. So it
+//! leaves as well when it could lose that before its cast has charged.
+//!
 //! A hit of an Armilla or a Mycena also brings Corruption to the pilot's shell, as none of 219 hits of other kinds did.
 //! It rises by 0.5% to 3.5% a second while they go on, and for some 15 s longer. Beside an Armilla it was full after 44 s
 //! and then injured the shell by 10 points every 3 s, of which 100 kill. Once nobody hits the ship any more it falls by
@@ -38,6 +44,15 @@ const CAST_AWAY_S: f64 = 6.0 + 14.4 + FORMS_S;
 const HOP_AWAY_S: f64 = 6.0 + 3.7 + FORMS_S;
 /// From a landing until the game takes the next cast: 19.9 to 21.6 s in 94 readings.
 const NEXT_CAST_S: f64 = 20.5;
+/// How long a ship goes on with its work where it is, as a harvest does at its rocks, before it would leave anyway. A
+/// mission sets its own with `raider_outlook_s`.
+pub const RAIDER_OUTLOOK_S: f64 = 180.0;
+/// The shares of its hull points at which a ship may lose its cast gear, each as likely as the others. In the one case in
+/// the logs it went at some 69%. How far apart they lie is a guess.
+const GEAR_GOES_AT: [f64; 5] = [0.9, 0.8, 0.7, 0.5, 0.25];
+/// The chance of losing the cast gear above which a ship leaves raiders who close in. A mission sets its own with
+/// `max_gear_loss_chance`.
+pub const MAX_GEAR_LOSS_CHANCE: f64 = 0.10;
 /// How much less likely the ship has to die by a Leap first, because that takes it half a minute longer.
 const WORTH_A_LEAP: f64 = 0.01;
 /// From this share of a gun's accuracy falloff every second shot hits. The shots in the logs allow 1/17.6 to 1/14.3.
@@ -519,12 +534,22 @@ pub struct Target {
     pub corruption: Option<f64>,
     /// Whether an inoculation keeps Corruption off right now.
     pub is_immune: bool,
+    /// How long it takes to turn right round, or 0 when nobody knows.
+    pub turn_s: f64,
+    /// Whether it has cast gear that works, and so can lose it.
+    pub has_cast_gear: bool,
 }
 
 impl Target {
     /// In how many seconds a cast takes it away once the game takes one.
     fn cast_s(&self) -> f64 {
         if self.in_mild_sun { HOP_AWAY_S } else { CAST_AWAY_S }
+    }
+
+    /// In how many seconds it is gone when it has to turn right round for its cast, and the first one fails at the end
+    /// of its charge.
+    fn leaves_at_worst_s(&self) -> f64 {
+        next_cast_s(self.since_landing_s) + 2.0 * (self.turn_s + self.cast_s()) - FORMS_S
     }
 }
 
@@ -723,7 +748,8 @@ fn death_chance(raiders: &[NearbyShipSummary], target: &Target, way: Way, case: 
         }
         (lo, hi) = (new_lo, new_hi);
     }
-    chances[0]
+    // (the sum can come out a hair above 1, and a limit of 1 is never to be exceeded)
+    chances[0].min(1.0)
 }
 
 /// The chance that one of `raiders` brings Corruption to the pilot's shell before the ship is gone, in one of the
@@ -747,6 +773,11 @@ pub fn is_armed(ship: &NearbyShipSummary) -> bool {
     Gun::of(&ship.type_name).hit_hp > 0.0
 }
 
+/// How fast a raider of this kind comes nearer at most.
+pub fn top_mps(kind: &str) -> f64 {
+    Gun::of(kind).mps
+}
+
 /// What a pilot has to know of the ships of the game around: which of them could destroy the ship, and which could be
 /// provoked by a laser.
 pub fn warnings(npcs: &[NearbyShipSummary], target: Target) -> Vec<String> {
@@ -764,6 +795,23 @@ pub fn warnings(npcs: &[NearbyShipSummary], target: Target) -> Vec<String> {
 fn listed<'a>(ships: impl Iterator<Item = &'a NearbyShipSummary>) -> String {
     let ships = ships.map(|ship| format!("\"{}\" {:.1} km", ship.label(), ship.distance_m / 1000.0));
     ships.collect::<Vec<_>>().join("; ")
+}
+
+/// What becomes of a ship that can neither fight the raiders who close in on it nor raise a shield.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Staying {
+    /// The chance that they destroy it when it first goes on with its work and leaves after that.
+    pub death_chance: f64,
+    /// Above which such chance it leaves now.
+    pub max_death_chance: f64,
+    /// The chance that it goes on and then loses its cast gear before a cast has charged, or 0 when it has none.
+    pub gear_loss_chance: f64,
+    /// Above which such chance it leaves now.
+    pub max_gear_loss_chance: f64,
+    /// The chance that they destroy it when it leaves now, in `leaves_s`.
+    pub death_chance_if_it_leaves: f64,
+    /// In how many seconds it is gone, with a turn right round and a cast that fails once.
+    pub leaves_s: f64,
 }
 
 /// What the raiders around the ship could do to it before it got away, if they all attacked now. Silphids that leave it
@@ -789,6 +837,9 @@ pub struct Raid {
     pub weapon_overheated: bool,
     /// In how many seconds the ship is usually gone.
     pub gone_s: f64,
+    /// What becomes of the ship if it stays, when [that was asked](Self::weigh_staying).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staying: Option<Staying>,
 }
 
 impl Raid {
@@ -827,8 +878,59 @@ impl Raid {
             leap_first: false,
             weapon_overheated: false,
             gone_s: ways[ways.len() / 2].gone_s,
+            staying: None,
             raiders,
         }
+    }
+
+    /// Works out what becomes of a ship that can neither fight nor raise a shield if it goes on with its work for
+    /// `outlook_s`, and if it leaves now. Only raiders who close in count: others pass by or stay away.
+    pub fn weigh_staying(&mut self, target: &Target, outlook_s: f64, max_death_chance: f64, max_gear_loss_chance: f64) {
+        let comes = |raider: &&NearbyShipSummary| raider.closing && is_armed(raider);
+        let closing: Vec<_> = self.raiders.iter().filter(comes).cloned().collect();
+        if closing.is_empty() {
+            return;
+        }
+        let all_known = closing.iter().all(|raider| Gun::of(&raider.type_name).doubt == 1.0);
+        let dies_within = |target: &Target, gone_s: f64| {
+            let ways = [Way { leap: None, gone_s }; CASES.len()];
+            let ways = if all_known { &ways[..1] } else { &ways[..] };
+            mean(ways, |way, case| death_chance(&closing, target, way, case))
+        };
+        let leaves_s = target.leaves_at_worst_s();
+        // The gear goes when the ship has lost the points above that share. What has outlived a share already goes at one
+        // of the lower ones, or with the ship.
+        let above = |share: f64| {
+            let kept = share * target.hull;
+            Target { hull_left: target.hull_left - kept, hull: target.hull - kept, ..*target }
+        };
+        let mut goes_at: Vec<_> = GEAR_GOES_AT.into_iter().map(above).filter(|above| above.hull_left > 0.0).collect();
+        if goes_at.is_empty() {
+            goes_at.push(*target);
+        }
+        // Once the cast forms, the ship needs the gear no more.
+        let charged_s = outlook_s + leaves_s - FORMS_S;
+        let gear_loss_chance = if target.has_cast_gear {
+            goes_at.iter().map(|above| dies_within(above, charged_s)).sum::<f64>() / goes_at.len() as f64
+        } else {
+            0.0
+        };
+        self.staying = Some(Staying {
+            death_chance: dies_within(target, outlook_s + leaves_s),
+            max_death_chance,
+            gear_loss_chance,
+            max_gear_loss_chance,
+            death_chance_if_it_leaves: dies_within(target, leaves_s),
+            leaves_s,
+        });
+    }
+
+    /// Whether the ship is too likely to be destroyed or to lose its cast gear unless it leaves now, although nobody may
+    /// have hit it yet.
+    pub fn must_not_stay(&self) -> bool {
+        self.staying.is_some_and(|staying| {
+            staying.death_chance > staying.max_death_chance || staying.gear_loss_chance > staying.max_gear_loss_chance
+        })
     }
 
     /// Whether Corruption is in the pilot's shell where another hit is likely to bring more.
@@ -848,12 +950,18 @@ impl Raid {
     }
 
     pub fn must_leave(&self) -> bool {
-        self.death_chance > MAX_DEATH_CHANCE || self.is_corrupting() || self.weapon_overheated
+        self.death_chance > MAX_DEATH_CHANCE
+            || self.is_corrupting()
+            || self.weapon_overheated
+            || self.must_not_stay()
     }
 
     /// Whether these raiders are dangerous enough for the ship to ask whether it can Leap.
     pub fn is_worth_a_leap(&self) -> bool {
-        self.death_chance > WORTH_A_LEAP || self.is_corrupting() || self.weapon_overheated
+        self.death_chance > WORTH_A_LEAP
+            || self.is_corrupting()
+            || self.weapon_overheated
+            || self.must_not_stay()
     }
 
     /// Whether the ship had better not come to where they could do this. A hit that brings Corruption would end what it
@@ -883,6 +991,17 @@ impl Raid {
         if let Some(risen) = self.corruption.filter(|_| self.is_corrupting() && !is_deadly) {
             let risen = 100.0 * risen;
             return format!("Corruption is at {risen:.0}% in the pilot's shell, with raiders in reach ({who})");
+        }
+        if let Some(staying) = self.staying.filter(|_| self.must_not_stay() && !is_deadly) {
+            return format!(
+                "raiders close in on a ship without guns or a raised shield ({who}): {:.0}% estimated chance of dying and \
+                 {:.0}% of losing its cast gear if it goes on, {:.0}% of dying if it leaves now and is gone in {:.0} s at \
+                 worst",
+                100.0 * staying.death_chance,
+                100.0 * staying.gear_loss_chance,
+                100.0 * staying.death_chance_if_it_leaves,
+                staying.leaves_s,
+            );
         }
         if self.is_to_be_avoided() && !is_deadly {
             let chance = 100.0 * self.corruption_chance;
@@ -1490,6 +1609,65 @@ mod tests {
             let raid = snap.raid_by(raiders(&AT_THE_DRILL).into_iter(), &limits);
             assert_eq!((100.0 * raid.death_chance).round(), chance, "{charge_mj} MJ, {has_repair_unit}");
         }
+    }
+
+    #[test]
+    fn a_ship_that_can_neither_fight_nor_stand_raiders_leaves_while_they_still_close_in() {
+        let weighed = |kinds: &[(&str, f64)], closing: bool, hull: f64| {
+            let target = Target { turn_s: 12.0, has_cast_gear: true, ..ship(hull) };
+            let raiders = raiders(kinds).into_iter().map(|raider| NearbyShipSummary { closing, ..raider });
+            let mut raid = Raid::new(raiders, target);
+            raid.weigh_staying(&target, RAIDER_OUTLOOK_S, crate::group_fire::PROBABLE_LOSS, MAX_GEAR_LOSS_CHANCE);
+            raid
+        };
+        // As they were listed 74 s before their first hit.
+        let three = [("Grave Caird", 8.8), ("Grave Caird", 9.6), ("Grave Caird", 10.4)];
+        let raid = weighed(&three, true, 2_100.0);
+        assert!(raid.death_chance <= MAX_DEATH_CHANCE && raid.must_leave(), "{raid:?}");
+        let staying = raid.staying.unwrap();
+        assert!(staying.death_chance > 0.99 && staying.death_chance_if_it_leaves < staying.death_chance, "{staying:?}");
+        // Two turns, two charges, and one cast that forms.
+        assert!((staying.leaves_s - 83.4).abs() < 1e-6, "{staying:?}");
+        assert!(raid.reason().starts_with("raiders close in on a ship without guns"), "{}", raid.reason());
+        // The hull would live through these, but the cast gear would probably not.
+        for (kinds, hull) in [(&[("Caird", 9.0)][..], 2_100.0), (&three, 20_000.0)] {
+            let mut raid = weighed(kinds, true, hull);
+            let staying = raid.staying.unwrap();
+            assert!(staying.death_chance < 0.01 && staying.gear_loss_chance > 0.5 && raid.must_leave(), "{raid:?}");
+            // A mission may accept that, and a ship without such gear has none to lose.
+            raid.staying = Some(Staying { max_gear_loss_chance: 1.0, ..staying });
+            assert!(!raid.must_leave(), "{raid:?}");
+            let target = Target { turn_s: 12.0, ..ship(hull) };
+            raid.weigh_staying(&target, RAIDER_OUTLOOK_S, crate::group_fire::PROBABLE_LOSS, MAX_GEAR_LOSS_CHANCE);
+            assert!(!raid.must_leave(), "{raid:?}");
+        }
+        // Those who do not come nearer, who have no guns or are too far away, or whom a strong hull stands.
+        for (kinds, closing, hull) in [
+            (&three[..], false, 2_100.0),
+            (&[("Grave Caird", 200.0); 3], true, 2_100.0),
+            (&[("Dowser", 1.0); 3], true, 2_100.0),
+            (&three, true, 200_000.0),
+        ] {
+            let raid = weighed(kinds, closing, hull);
+            assert!(!raid.must_leave(), "{raid:?}");
+        }
+    }
+
+    #[test]
+    fn cast_gear_that_has_outlived_hits_goes_at_a_lower_share_of_the_hull() {
+        let chance = |hull_left: f64| {
+            let target = Target { hull_left, turn_s: 12.0, has_cast_gear: true, ..ship(2_100.0) };
+            let closing = raiders(&[("Caird", 9.0)]).into_iter().map(|raider| NearbyShipSummary { closing: true, ..raider });
+            let mut raid = Raid::new(closing, target);
+            raid.weigh_staying(&target, RAIDER_OUTLOOK_S, 1.0, 1.0);
+            raid.staying.unwrap()
+        };
+        // Some 840 of the 2,100 points go. That is enough for three of the five shares from a whole hull, and for two of the
+        // three that are left from 75%. From 20% the ship goes too.
+        let [whole, hit, wreck] = [2_100.0, 1_575.0, 420.0].map(chance);
+        assert!((0.57..0.63).contains(&whole.gear_loss_chance), "{whole:?}");
+        assert!((0.64..0.70).contains(&hit.gear_loss_chance), "{hit:?}");
+        assert!(wreck.gear_loss_chance > 0.99 && wreck.death_chance > 0.99, "{wreck:?}");
     }
 
     #[test]

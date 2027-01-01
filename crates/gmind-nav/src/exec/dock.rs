@@ -9,11 +9,11 @@ use crate::exec::flight::{
 use crate::exec::nav::order_flight;
 use crate::exec::pace::{Patience, SOON, up_to};
 use crate::fuel::{MIN_LOADABLE_FUEL_STACK_KG, tank_fuel_kg};
-use crate::resolve::{ball_id_json_value, object_ball_id, resolve_target_settling};
+use crate::resolve::{ball_id_json_value, object_ball_id, parse_vec3, resolve_target_settling};
 use crate::runner::RunOptions;
 use crate::step::{ModuleTarget, Target};
 use anyhow::{Context, Result, bail};
-use ghost_world::shapes::{Vec3, add, parse_id_string, scale};
+use ghost_world::shapes::{Vec3, add, dot, parse_id_string, scale};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1403,6 +1403,12 @@ pub async fn execute_refuel(
 /// How near to fly to what the ship docks with. The game can call a flight to a port over once that is within 250 m, and
 /// dockings that began some 160 m away broke off at once. All seven that began after a flight to 65 m closed.
 pub const BESIDE_M: f64 = 70.0;
+/// How far from [`BESIDE_M`] a docking at named ports may begin: a flight there does not end to the metre.
+const CLEAR_SLACK_M: f64 = 10.0;
+/// A way in that has ended, on which no magnet pulls, has failed when the gap has not shrunk for this long.
+const STUCK_FOR: Duration = Duration::from_secs(10);
+/// How much less a gap has to be to count as shrunk, in metres.
+const SHRUNK_M: f64 = 0.5;
 /// How often to try a docking before giving it up.
 const DOCK_TRIES: usize = 4;
 /// Maximum immediate connector pair refusals (PortPairBlocked, Behind port, etc.) probed without
@@ -1716,6 +1722,52 @@ pub fn is_docking_module(ports: &Value, chosen: &Value) -> bool {
     ports["lanes"].as_array().into_iter().flatten().any(|lane| !joins_connectors(lane) && holds(lane))
 }
 
+/// Which way the target's port faces. The game names that side in the target's own grid and does not tell how the
+/// target is turned, so only `up` and `down` are known, for a target that lies level.
+fn way_of_target_port(ports: &Value, want: [u64; 2]) -> Option<Vec3> {
+    let lanes = ports["lanes"].as_array().into_iter().flatten();
+    let mut rows = lanes.flat_map(|lane| lane["target_ports"].as_array().into_iter().flatten());
+    match rows.find(|row| parse_port_pair(&row["port"]) == Some(want))?["facing"].as_str()? {
+        "up" => Some([0.0, 1.0, 0.0]),
+        "down" => Some([0.0, -1.0, 0.0]),
+        _ => None,
+    }
+}
+
+/// Brings the ship to the clear distance from its target, for a docking at named ports: a large ship that is flown right
+/// up to another one presses the hulls together before it has turned its port. From nearer it moves out the way the
+/// target's port faces, or straight away from the target when that way is not known or leads towards the target.
+async fn stand_clear(
+    client: &mut impl GhostClient,
+    ball_id: &str,
+    want_target: [u64; 2],
+    ctx: &mut ExecContext<'_>,
+) -> Result<()> {
+    let told = client.call("get_direction", json!({"ball_id": ball_id})).await.unwrap_or_default();
+    let Some(distance_m) = told["distance"].as_f64() else { return Ok(()) };
+    let (hull_damage, options) = (ctx.baseline_hull_damage, ctx.options);
+    if distance_m > BESIDE_M + CLEAR_SLACK_M {
+        let flight = json!({"ball_id": ball_id_json_value(ball_id), "distance": BESIDE_M});
+        order_flight(client, flight).await.context("fly_to dock failed")?;
+        monitor_guided_flight(client, Destination::Object(ball_id), BESIDE_M, hull_damage, options).await?;
+    } else if distance_m < BESIDE_M - CLEAR_SLACK_M {
+        let ports = client.call("list_dock_ports", json!({"ball_id": ball_id_json_value(ball_id)})).await;
+        let state = client.call("get_ship_state", json!({})).await?;
+        let here = parse_vec3(&state["position"]).context("no own position to move clear from")?;
+        let towards = parse_vec3(&told["direction"]).context("no direction to the dock target")?;
+        let way = way_of_target_port(&ports.unwrap_or_default(), want_target)
+            .filter(|way| dot(*way, towards) <= 0.0)
+            .unwrap_or_else(|| scale(towards, -1.0));
+        let clear = add(here, scale(way, BESIDE_M));
+        let [x, y, z] = clear;
+        // Straight, because a flight round obstacles can stall against a hull that is this close.
+        let flight = json!({"ball_id": 0, "x": x, "y": y, "z": z, "distance": 5.0, "go_around": false});
+        order_flight(client, flight).await.context("moving clear of the dock target failed")?;
+        monitor_guided_flight(client, Destination::Point(clear), 5.0, hull_damage, options).await?;
+    }
+    Ok(())
+}
+
 /// Flies up to an object, docks with it, only at a connector with `connect`, and returns once the ship is
 /// clamped on or cannot dock.
 pub async fn dock_at(
@@ -1729,7 +1781,7 @@ pub async fn dock_at(
 
 /// Like [`dock_at`], optionally pinning one named `(ship_port, target_port)` pair
 /// (`[section_id, connector_id]` from `list_dock_ports`). When `pinned` is `Some`, docks only
-/// with that pair and refuses with the list of ready ports if it is not ready or rejected.
+/// with that pair, from [`BESIDE_M`] away, and refuses with the list of ready ports if it is not ready or rejected.
 pub async fn dock_at_ports(
     client: &mut impl GhostClient,
     ball_id: &str,
@@ -1747,12 +1799,16 @@ pub async fn dock_at_ports(
     let mut docking = Err(String::new());
     let rooms = if connect && pinned.is_none() { section_rooms(client).await } else { HashMap::new() };
     for _ in 0..DOCK_TRIES {
-        // `dock` flies straight at the port.
         wait_for_flight_unsuppressed(client, options).await;
-        let flight = json!({"ball_id": ball, "distance": 1});
-        order_flight(client, flight).await.context("fly_to dock failed")?;
-        let to = Destination::Object(ball_id);
-        monitor_guided_flight(client, to, 1.0, hull_damage, options).await?;
+        if let Some((_, want_target)) = pinned {
+            stand_clear(client, ball_id, want_target, ctx).await?;
+        } else {
+            // `dock` flies straight at the port.
+            let flight = json!({"ball_id": ball, "distance": 1});
+            order_flight(client, flight).await.context("fly_to dock failed")?;
+            let to = Destination::Object(ball_id);
+            monitor_guided_flight(client, to, 1.0, hull_damage, options).await?;
+        }
 
         let ports = match client.call("list_dock_ports", json!({"ball_id": ball})).await {
             Err(err) if again(&err.to_string()) => {
@@ -1966,6 +2022,8 @@ async fn docking_ended(client: &mut impl GhostClient, order: Value, ctx: &mut Ex
 async fn way_in_ended(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<Docking> {
     let poll = ctx.options.poll_interval;
     let mut patience = Patience::new(60, poll);
+    // The least gap since the way in ended with no magnet pulling, and when it was seen.
+    let mut least: Option<(f64, Instant)> = None;
     while patience.wait(client, &["dock_changed"], DOCK_LOOK.min(poll)).await {
         ctx.look(client, "docking").await?;
         let status = client.call("get_dock_status", json!({})).await?;
@@ -1981,6 +2039,20 @@ async fn way_in_ended(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) 
         let is_shut = !matches!(state, "captured" | "docked") && status["magnet"] != "captured";
         if approach["ended"] == true && (is_shut || has_let_go) {
             return Ok(Err(format!("the way in to the port ended: {state}")));
+        }
+        // Hulls that touch hold the ship off its port, and the gap then stays as it is.
+        if approach["ended"] == true && status["magnet"].is_null() {
+            let gap_m = status["gap"].as_f64().unwrap_or(f64::INFINITY);
+            match least {
+                Some((least_m, since)) if gap_m > least_m - SHRUNK_M => {
+                    if since.elapsed() >= STUCK_FOR {
+                        return Ok(Err(format!("the way in to the port ended short of it with no magnet pulling: {state}")));
+                    }
+                }
+                _ => least = Some((gap_m, Instant::now())),
+            }
+        } else {
+            least = None;
         }
     }
     Ok(Err("the ship was still on its way in after two minutes".into()))

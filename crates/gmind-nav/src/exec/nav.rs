@@ -2576,7 +2576,11 @@ async fn travel_styled_inner(
             "distance": gap_m,
             "go_around": !use_leap,
         });
+        ctx.darken_early_beams(client).await;
         order_flight(client, flight).await.context("fly_to multi-hop leg failed")?;
+        if !use_leap {
+            ctx.allow_early_beams();
+        }
 
         let use_point_leap_into = !style.leap_into
             && dangerous_sun_now
@@ -2783,7 +2787,7 @@ fn nearest_known_shade_point(
     best.map(|(_, p)| p)
 }
 
-async fn steer_to_shade_without_stop(client: &mut impl GhostClient, shade_pt: Vec3) {
+async fn steer_to_shade_without_stop(client: &mut impl GhostClient, shade_pt: Vec3, ctx: &mut ExecContext<'_>) {
     let flight = json!({
         "ball_id": 0,
         "x": shade_pt[0],
@@ -2792,7 +2796,10 @@ async fn steer_to_shade_without_stop(client: &mut impl GhostClient, shade_pt: Ve
         "distance": 50.0,
         "go_around": true,
     });
-    let _ = order_flight(client, flight).await;
+    if order_flight(client, flight.clone()).await.is_err() && ctx.has_early_beams_lit() {
+        ctx.darken_early_beams(client).await;
+        let _ = order_flight(client, flight).await;
+    }
 }
 
 impl TravelLeg {
@@ -2876,7 +2883,7 @@ impl TravelLeg {
                             .position
                             .is_some_and(|here| norm(sub(shade_pt, here)) < DRILL_LEAP_MIN_M)
                     {
-                        steer_to_shade_without_stop(client, shade_pt).await;
+                        steer_to_shade_without_stop(client, shade_pt, ctx).await;
                         return Err(NoWay(format!(
                             "aborted during multi-hop travel: {}",
                             reasons.join("; ")
@@ -3028,7 +3035,7 @@ impl TravelLeg {
                         && target_exceeds
                         && retreat_safer
                     {
-                        steer_to_shade_without_stop(client, shade_pt).await;
+                        steer_to_shade_without_stop(client, shade_pt, ctx).await;
                         return Err(NoWay(format!(
                             "too_hot: continuing ({:.0} m, grace {:.2}) exceeds Shell grace budget while nearby shade ({:.0} m, grace {:.2}) is safer; retreating to shade",
                             left_m, target_proj.peak_grace, retreat_dist, retreat_proj.peak_grace
@@ -3067,7 +3074,7 @@ impl TravelLeg {
                     snap.position
                         .is_some_and(|here| norm(sub(p, here)) < DRILL_LEAP_MIN_M)
                 }) {
-                    steer_to_shade_without_stop(client, shade_pt).await;
+                    steer_to_shade_without_stop(client, shade_pt, ctx).await;
                 } else {
                     let _ = client.call("stop", json!({})).await;
                 }

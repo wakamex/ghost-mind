@@ -446,6 +446,10 @@ pub enum Step {
         /// How gmind or the caller tells the wait is over (for example "elapsed", "temperature_below_100k").
         #[serde(default, skip_serializing_if = "Option::is_none")]
         until: Option<String>,
+        /// Whether the ship rests with its main power off meanwhile and burns no fuel. The daemon goes on watching, and
+        /// brings the power back for an escape, for a mission that needs the ship, and when the wait ends.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        power_off: bool,
     },
     Use {
         #[serde(rename = "type")]
@@ -547,6 +551,10 @@ pub enum Step {
         /// section has a single joint).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         connector_id: Option<u64>,
+        /// Cut off exactly the Sections that the mission's last `merge_section` step brought, at
+        /// whatever joint they hang on. Takes no Section, module, connector or expectation.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        merged: bool,
         /// When `false` (default), runs only the `confirm: false` dry run and logs what would
         /// leave. When `true`, verifies dry-run guards and detaches, logging the new ship.
         #[serde(default)]
@@ -602,6 +610,9 @@ pub enum Step {
         module_type: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         module_id: Option<u64>,
+        /// Take only a module on the Sections that the mission's last `merge_section` step brought.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        merged: bool,
     },
     SetModuleOnline {
         module: ModuleTarget,
@@ -917,6 +928,10 @@ pub enum Step {
         search_range_m: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         require_clear_exit: Option<Vec<Value>>,
+        /// Whether the lasers are lit on the straight way to an asteroid, as soon as they reach it, instead of after
+        /// the ship has stopped (default true).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        light_early: Option<bool>,
         /// When `true`, enables onboard `P1:refine` of mined ore and `P1:drop` of by-products
         /// (respecting `keep` floors). Requires `Right::Jettison`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1324,7 +1339,9 @@ impl Step {
                 StepSpec { rights: LEAVE_SYS, goes_far: true, ..base("flight", OBS_NAV_SHIP, HullMotion) }
             }
             Step::Flight(_) => base("flight", OBS_NAV_SHIP, HullMotion),
-            Step::Wait { .. } => StepSpec { background: true, ..base("wait", OBS, HullMotion) },
+            Step::Wait { power_off, .. } => {
+                StepSpec { background: true, ..base("wait", if *power_off { OBS_SHIP } else { OBS }, HullMotion) }
+            }
             Step::Use { .. } => StepSpec { background: true, ..base("use", OBS_SHIP, ShipSystem) },
             Step::CreateCrown { .. } => StepSpec { background: true, ..base("create_crown", OBS_CHAR, ShipSystem) },
             Step::CrownShell { .. } => StepSpec { background: true, ..base("crown_shell", OBS_CHAR, ShipSystem) },
@@ -1975,8 +1992,9 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "wait",
         executable: true,
-        fields: "seconds, reason, until",
-        summary: "Hold position for at most seconds while stating what it waits for (reason) and how to tell it is over (until)",
+        fields: "seconds, reason, until, power_off",
+        summary: "Hold position for at most seconds while stating what it waits for (reason) and how to tell it is over (until). \
+            power_off: true has the daemon keep the ship's main power off meanwhile, until the ship is needed",
     },
     StepDoc {
         kind: "recharge",
@@ -2071,8 +2089,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "detach_section",
         executable: true,
-        fields: "section_id?, module_id?, connector_id?, confirm?, expected_sections_leaving?, expected_section_ids?, allow_groups_lost?, allow_links_cut?",
-        summary: "Dry-run a section detach (confirm:false, default) and log what would leave, or verify dry-run guards and detach with confirm:true logging the new ship",
+        fields: "section_id?, module_id?, connector_id?, merged?, confirm?, expected_sections_leaving?, expected_section_ids?, allow_groups_lost?, allow_links_cut?",
+        summary: "Dry-run a section detach (confirm:false, default) and log what would leave, or verify dry-run guards and detach with confirm:true logging the new ship; merged:true cuts off exactly what the last merge_section brought",
     },
     StepDoc {
         kind: "create_crown",
@@ -2113,8 +2131,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "uninstall",
         executable: true,
-        fields: "type?, module_id?",
-        summary: "Uninstall a fitted module back to cargo by type name or module_id",
+        fields: "type?, module_id?, merged?",
+        summary: "Uninstall a fitted module back to cargo by type name or module_id; merged:true only from the Sections that the last merge_section brought",
     },
     StepDoc {
         kind: "set_module_online",
@@ -2251,7 +2269,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "harvest",
         executable: true,
-        fields: "kind, stock?, yields?, target?, max_cuts?, cut_s?, max_rock_s?, min_pieces_per_min?, search_range_m?, require_clear_exit?, drop?",
+        fields: "kind, stock?, yields?, target?, max_cuts?, cut_s?, max_rock_s?, min_pieces_per_min?, search_range_m?, require_clear_exit?, light_early?, drop?",
         summary: "Mine matching asteroids with lens + ghost-world beam-corridor checks until stock or cut limit",
     },
     StepDoc {

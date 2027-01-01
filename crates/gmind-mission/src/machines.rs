@@ -7,7 +7,7 @@
 use crate::arbiter::{
     ActiveGoal, ArbiterState, ArbiterWorld, CollectMode, GoalFailure, GoalKind, GoalTick,
     IndustryJobState, IndustrySlot, Outcome, ShipCommand, StackWatch, arbitrate, book_craft,
-    book_jobs_gone, clear_goal_in_flight, current_step, log_order, mark_goal_in_flight,
+    book_jobs_gone, clear_goal_in_flight, current_step, ends_behind_shield, log_order, mark_goal_in_flight,
     parse_industry_slots, retire, skip_oversized_finish_orders,
 };
 use crate::daemon::{DaemonStatus, EventSignals, now_ms};
@@ -18,7 +18,7 @@ use crate::fuel_print::{FUEL_PRINT, RecipeCache, ensure_mission_recipes, fuel_pr
 use crate::refine::{REFINING, REFUSED_FOR, refining};
 use crate::runner::RunOptions;
 use crate::safety::{SafetySnapshot, read_safety_snapshot};
-use crate::under_way::{Order, UnderWay, danger_meanwhile, usual_s};
+use crate::under_way::{FailedOrders, Order, UnderWay, danger_meanwhile, usual_s};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -48,6 +48,8 @@ pub(crate) struct MachineWork<'a> {
     pub operations: &'a mut crate::telemetry::Operations,
     pub state: &'a mut ArbiterState,
     pub failures: &'a mut HashMap<String, GoalFailure>,
+    /// What the log has of the daemon's own orders that failed.
+    pub failed_orders: &'a mut FailedOrders,
     pub slots: &'a mut HashMap<String, IndustrySlot>,
     pub stack: &'a mut StackWatch,
     pub status: &'a mut DaemonStatus,
@@ -116,6 +118,8 @@ pub(crate) fn accept_script_fly_state(
     requires: crate::mission::Requirements,
     when_attacked: Option<crate::duel::WhenAttacked>,
     max_death_chance: Option<f64>,
+    raider_outlook_s: Option<f64>,
+    max_gear_loss_chance: Option<f64>,
     avoid_zones: Vec<crate::overlay::AvoidZone>,
     override_escape: bool,
     shield_on_failure: bool,
@@ -217,6 +221,8 @@ pub(crate) fn accept_script_fly_state(
     if let Err(err) =
         crate::script_ipc::validate_check_in_settings(check_in_every_s, stuck_after_check_ins)
             .and_then(|()| crate::script_ipc::validate_switch_wait_s(switch_wait_s))
+            .and_then(|()| crate::script_ipc::validate_raider_outlook_s(raider_outlook_s))
+            .and_then(|()| crate::script_ipc::validate_max_gear_loss_chance(max_gear_loss_chance))
     {
         let outcome = OrderOutcome::refused(&order_id, "invalid_step", format!("{err:#}"), 0);
         record_outcome_tracked(&mut state.order_outcomes, &mut state.pruned_order_ids, outcome.clone());
@@ -287,6 +293,8 @@ pub(crate) fn accept_script_fly_state(
     let background = steps.iter().all(|ms| ms.step.is_background())
         && when_attacked.is_none()
         && max_death_chance.is_none()
+        && raider_outlook_s.is_none()
+        && max_gear_loss_chance.is_none()
         && !override_escape
         && on_stranger.is_none()
         && on_escape.is_none();
@@ -421,6 +429,8 @@ pub(crate) fn accept_script_fly_state(
     goal.requires = requires;
     goal.when_attacked = when_attacked;
     goal.max_death_chance = max_death_chance;
+    goal.raider_outlook_s = raider_outlook_s;
+    goal.max_gear_loss_chance = max_gear_loss_chance;
     goal.avoid_zones = avoid_zones;
     goal.override_escape = override_escape;
     goal.shield_on_failure = shield_on_failure;
@@ -590,6 +600,8 @@ pub(crate) fn service_beside_script_ipc(
                 requires,
                 when_attacked,
                 max_death_chance,
+                raider_outlook_s,
+                max_gear_loss_chance,
                 avoid_zones,
                 override_escape,
                 shield_on_failure,
@@ -617,9 +629,11 @@ pub(crate) fn service_beside_script_ipc(
                     claim_seq,
                     order_id,
                     steps,
-                    requires,
+                    *requires,
                     when_attacked,
                     max_death_chance,
+                    raider_outlook_s,
+                    max_gear_loss_chance,
                     avoid_zones,
                     override_escape,
                     shield_on_failure,
@@ -1126,7 +1140,7 @@ impl MachineWork<'_> {
     /// or loses meanwhile counts at once, but for the step's own goal.
     pub async fn beside<T>(self, step: impl Future<Output = T>, other: Option<&impl GhostClient>) -> Flown<T> {
         let Self {
-            operations, state, failures, slots, stack, status, mut outcome, flying, flying_is_script, world, wants_fuel, daemon, recipes, refusals,
+            operations, state, failures, failed_orders, slots, stack, status, mut outcome, flying, flying_is_script, world, wants_fuel, daemon, recipes, refusals,
             options, signals, stacks, script_ipc, see_ship, step_mismatch, cached_modules, cached_cargo, cached_industry, check_in,
         } = self;
         let mut step = pin!(step);
@@ -1180,7 +1194,7 @@ impl MachineWork<'_> {
                     continue;
                 }
                 answer = answer => {
-                    let Some(UnderWay { order: Order { win, action, .. }, .. }) = under_way.take() else { continue };
+                    let Some(UnderWay { order: Order { win, action, started_ms, .. }, .. }) = under_way.take() else { continue };
                     clear_goal_in_flight(&mut state.goals, &win.goal_id);
                     if let Some(action) = action { action.finish(&answer); }
                     match answer {
@@ -1196,6 +1210,7 @@ impl MachineWork<'_> {
                         }
                         Err(error) => {
                             let text = format!("{error:#}");
+                            failed_orders.log(&win, &text, started_ms, options);
                             if let Some(sink) = &options.log {
                                 let what = json!({"goal_id": win.goal_id, "error": text});
                                 sink.write("decision", "craft_refused", what);
@@ -1417,6 +1432,10 @@ impl MachineWork<'_> {
                 }
             }
             for (idx, goal) in state.goals.iter_mut().enumerate() {
+                // The loop looks at the shield before such a mission is done.
+                if ends_behind_shield(goal) && matches!(goal.clone().tick(&world), GoalTick::Done) {
+                    continue;
+                }
                 let previous = goal.steps_done();
                 let told = match &mut outcome {
                     Some(outcome) => outcome.tick(goal, &world),

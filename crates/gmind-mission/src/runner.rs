@@ -13,7 +13,8 @@ use crate::exec::dock::{FuelWanted, docked, execute_refuel, is_full_hold_error, 
 use crate::exec::fit::{
     execute_deliver_section, execute_detach_section, execute_install, execute_install_exterior,
     execute_link_modules, execute_merge_section, execute_move_cargo, execute_move_module,
-    execute_rename_ship, execute_set_module_online, execute_uninstall, execute_unlink_modules,
+    execute_rename_ship, execute_set_module_online, execute_uninstall, execute_uninstall_merged, execute_unlink_modules,
+    merged_joint,
 };
 use crate::exec::flight::{Destination, fly_into_drill_reach, fly_object_guarded_checked};
 use crate::exec::home::execute_go_home;
@@ -146,11 +147,12 @@ pub(crate) async fn look_before(
     let first_mission = first_merged.and_then(|m| missions.iter().find(|s| s.id == m.mission_id));
     let indoors = first.is_some_and(Step::is_indoors);
     let pilot_target = first.and_then(|step| crate::arbiter::pilot_target_for(step, options));
-    let max_death_chance = first
-        .and_then(Step::max_death_chance)
-        .or_else(|| first_mission.and_then(|m| m.max_death_chance))
-        .unwrap_or(options.limits.max_death_chance);
-    let limits = SafetyLimits { indoors, pilot_target, max_death_chance, ..options.limits.clone() };
+    let mut limits = SafetyLimits { indoors, pilot_target, ..options.limits.clone() };
+    let max_death_chance =
+        first.and_then(Step::max_death_chance).or_else(|| first_mission.and_then(|m| m.max_death_chance));
+    if let Some(limit) = max_death_chance {
+        limits.accept_death_chance(limit);
+    }
     let preflight = read_safety_snapshot(client, &limits).await?;
     match evaluate_preflight(&preflight, &limits) {
         SafetyVerdict::Safe => {
@@ -189,6 +191,8 @@ fn goal_of(mission: &StackedMissionSummary, steps: &[MergedStep]) -> Option<Acti
     let goal = mission_to_active_goal(&mission.id, mission.priority, &mission.mission_sha256, &own)?;
     let has_fight_opts = mission.when_attacked.is_some()
         || mission.max_death_chance.is_some()
+        || mission.raider_outlook_s.is_some()
+        || mission.max_gear_loss_chance.is_some()
         || mission.on_stranger.is_some()
         || mission.on_escape.is_some();
     Some(ActiveGoal {
@@ -198,6 +202,8 @@ fn goal_of(mission: &StackedMissionSummary, steps: &[MergedStep]) -> Option<Acti
         allowed_scopes: mission.allowed_scopes.clone(),
         when_attacked: mission.when_attacked,
         max_death_chance: mission.max_death_chance,
+        raider_outlook_s: mission.raider_outlook_s,
+        max_gear_loss_chance: mission.max_gear_loss_chance,
         avoid_zones: mission.avoid_zones.clone(),
         fuel_reserve_kg: mission.fuel_reserve_kg,
         return_casts: mission.return_casts,
@@ -919,6 +925,7 @@ async fn run_step(
             section_id,
             module_id,
             connector_id,
+            merged,
             confirm,
             expected_sections_leaving,
             expected_section_ids,
@@ -926,7 +933,7 @@ async fn run_step(
             allow_links_cut,
         } => {
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
-            let params = crate::exec::fit::DetachSectionParams {
+            let mut params = crate::exec::fit::DetachSectionParams {
                 section_id: *section_id,
                 module_id: *module_id,
                 connector_id: *connector_id,
@@ -936,6 +943,22 @@ async fn run_step(
                 allow_groups_lost: *allow_groups_lost,
                 allow_links_cut: *allow_links_cut,
             };
+            if *merged {
+                if section_id.is_some()
+                    || module_id.is_some()
+                    || connector_id.is_some()
+                    || expected_sections_leaving.is_some()
+                    || !expected_section_ids.is_empty()
+                {
+                    bail!("detach_section with merged: true takes no section_id, module_id, connector_id or expected_*");
+                }
+                let ids = &options.merged_section_ids;
+                let (section, connector) = on_heap(|| merged_joint(client, ids)).await?;
+                params.section_id = Some(section);
+                params.connector_id = Some(connector);
+                // The dry run's guard: these leave, and nothing else.
+                params.expected_section_ids = ids;
+            }
             on_heap(|| execute_detach_section(client, &params, &mut ctx)).await?
         }
         Step::LinkModules {
@@ -991,9 +1014,16 @@ async fn run_step(
         Step::Uninstall {
             module_type,
             module_id,
+            merged,
         } => {
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
-            on_heap(|| execute_uninstall(client, module_type.as_deref(), *module_id, &mut ctx)).await?
+            let module_type = module_type.as_deref();
+            if *merged {
+                let ids = &options.merged_section_ids;
+                on_heap(|| execute_uninstall_merged(client, module_type, *module_id, ids, &mut ctx)).await?
+            } else {
+                on_heap(|| execute_uninstall(client, module_type, *module_id, &mut ctx)).await?
+            }
         }
         Step::Cast {
             gate_to,
@@ -1104,6 +1134,7 @@ async fn run_step(
             min_pieces_per_min,
             search_range_m,
             require_clear_exit,
+            light_early,
             ..
         } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
@@ -1118,6 +1149,7 @@ async fn run_step(
                 min_pieces_per_min: *min_pieces_per_min,
                 search_range_m: *search_range_m,
                 require_clear_exit: require_clear_exit.as_deref(),
+                light_early: light_early.unwrap_or(true),
             };
             on_heap(|| crate::exec::harvest::execute_harvest(client, &params, &mut ctx)).await?
         }
@@ -1465,7 +1497,7 @@ async fn run_step(
             };
             ctx.limits.flees_locks |= params.break_on_lock && params.ship.is_none();
             if let Some(limit) = *max_death_chance {
-                ctx.limits.max_death_chance = limit;
+                ctx.limits.accept_death_chance(limit);
             }
             on_heap(|| combat::execute_kite_drill(client, &params, &mut ctx)).await?
         }

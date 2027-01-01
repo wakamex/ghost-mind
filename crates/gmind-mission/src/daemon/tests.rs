@@ -811,6 +811,7 @@ fn contact_tracker_triggers_pre_hit_evade_and_hostile_pos_inside_15km_fcu_range(
             fuel_by_tank: Vec::new(),
             danger: None,
             stronger: vec![],
+            can_power_up: false,
             stranded: false,
             nearby_players: vec![ship.clone()],
             all_players: vec![ship],

@@ -624,7 +624,7 @@ impl LocalOverlay {
         if let Some(chance) = self.max_death_chance
             && (0.0..=1.0).contains(&chance)
         {
-            base.max_death_chance = chance;
+            base.accept_death_chance(chance);
         }
         if let Some(shell) = self.max_shell_injuries
             && shell.is_finite()

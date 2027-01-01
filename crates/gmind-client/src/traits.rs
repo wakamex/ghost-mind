@@ -91,6 +91,16 @@ pub struct ObservedShipSample {
     pub at: tokio::time::Instant,
 }
 
+/// How far away a raider was at an earlier look, and whether it was closing in on the ship then.
+#[derive(Debug, Clone, Copy)]
+pub struct RaiderRange {
+    pub at: tokio::time::Instant,
+    /// Where our own ship was, if the game told it.
+    pub own_pos: Option<[f64; 3]>,
+    pub distance_m: f64,
+    pub closing: bool,
+}
+
 /// Sorted online Leap engine and Leap Booster module IDs observed from `list_modules`, used to
 /// detect when a ship's Leap/Booster fit changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +118,8 @@ pub struct Kept {
     pub ships: HashMap<String, Value>,
     /// Recent position/distance observations by ship ball id for speed and closing verification.
     pub ship_samples: HashMap<String, ObservedShipSample>,
+    /// The ranges of the raiders in view, by ball id.
+    pub raider_ranges: HashMap<String, RaiderRange>,
     /// The ball id of the ship that last leapt, and how fast its Leap was in m/s.
     pub leap: Option<(String, f64)>,
     /// The ball id of the ship that last released a Leap, and the measured delay (s) from the

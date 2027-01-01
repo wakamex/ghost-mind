@@ -53,7 +53,7 @@ pub use corridor::{
 };
 pub use rollout::{
     ASSEMBLY_ANGULAR_AGILITY, ASSEMBLY_BASE_TORQUE, DEFAULT_ROOT_TURN_RADIUS_M, cast_is_sooner,
-    estimate_align_seconds,
+    estimate_align_seconds, half_turn_seconds,
 };
 
 use backup::*;

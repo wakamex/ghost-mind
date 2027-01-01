@@ -1093,6 +1093,33 @@ mod dock_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_docking_at_named_ports_begins_from_the_clear_distance() {
+        let opts = RunOptions::default();
+        // From where an approach ends it goes straight out, without a flight. From 6 m it first flies clear, and after a
+        // try that hangs 5 m off it does so before the next one.
+        for (distance_m, hangs, tries) in [(65.0, 0, 1), (6.0, 0, 1), (65.0, 1, 2)] {
+            let mut game = ship_at_a_dock(distance_m, quay(|_| true));
+            game.target_section_id = Some(2001);
+            game.hangs = hangs;
+            let mut ctx = ExecContext::new(0.0, &opts);
+            let pinned = Some(([7, 0], [2001, 0]));
+            let docking = dock_at_ports(&mut game, "dock-1", false, pinned, &mut ctx).await.unwrap();
+            assert_eq!((docking, game.is_docked(), game.asked.len()), (Ok(()), true, tries), "from {distance_m} m");
+            let flies = usize::from(distance_m < 60.0 || hangs > 0);
+            assert_eq!(game.ship.flown_from.len(), flies, "from {distance_m} m");
+            if flies > 0 {
+                let off = sub(game.ship.position, PLACE);
+                // The target's port faces up.
+                assert!(norm(off) > 60.0 && off[1] > 50.0, "{off:?}");
+            }
+            if hangs > 0 {
+                let gave_up_s = game.ship.flown_from[0].0 - game.asked[0].0;
+                assert!(gave_up_s < 15.0, "{gave_up_s} s");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_ship_that_the_magnet_let_go_of_flies_in_again_at_once() {
         let mut game = ship_at_a_dock(100.0, quay(|_| true));
         game.lets_go = 1;

@@ -46,6 +46,9 @@ const MIN_RELIGHT_CAP_RATIO: f64 = 0.25;
 const LIVE_TAKE_REACH_M: f64 = 2_400.0;
 /// Maximum time to wait on one in-flight `take` reel before treating it as stuck.
 const LIVE_REEL_TIMEOUT: Duration = Duration::from_secs(25);
+/// Time between looks at a piece on its way while the beams stay lit. Most come in within 2.3 s, so
+/// the next `take` must not wait for the slower look at the ship.
+const LIVE_REEL_LOOK: Duration = Duration::from_millis(500);
 /// Grace period after a reeled piece leaves space for `list_cargo` to reflect the gained units.
 const LIVE_CARGO_SETTLE: Duration = Duration::from_secs(2);
 /// Poll intervals used when finishing an in-flight reel after the beams stop.
@@ -408,12 +411,36 @@ pub async fn cut_many_with_pickup(
         paused,
         blocked_by: None,
     };
-    let is_free = beam.has_free_line(client, ctx).await?;
+    // What the flight has lit burns on. One that the game has put out since is lit again like any other.
+    if let Some(early) = ctx.early_beams.take() {
+        for (laser, at) in early.lit {
+            let state = client.call("get_beam_state", json!({"module_id": laser})).await.unwrap_or_default();
+            if state["firing"] != false
+                && let Some(idx) = lasers.iter().position(|other| *other == laser)
+            {
+                (beam.lit[idx], beam.ever_lit[idx], beam.lit_since[idx]) = (true, true, Some(at));
+                beam.aim = early.aim;
+            }
+        }
+    }
+    let is_free = match beam.has_free_line(client, ctx).await {
+        Ok(is_free) => is_free,
+        Err(err) => {
+            beam.stop_or_defer_for_escape(client, ctx, err.is::<Interrupted>()).await;
+            return Err(err);
+        }
+    };
+    if !is_free {
+        beam.stop_all_urgent(client).await;
+    }
     let (waited, mut cut) = (since.elapsed(), Cut::default());
     if is_free {
         let zones = &options.overlay.avoid_zones;
-        let start = certify_start_mining_live(client, &beam.snap, ball_id, beam.target(aim), zones).await;
-        ensure_certified("harvest", start)?;
+        let start = certify_start_mining_live(client, &beam.snap, ball_id, beam.target(beam.aim), zones).await;
+        if let Err(err) = ensure_certified("harvest", start) {
+            beam.stop_all_urgent(client).await;
+            return Err(err);
+        }
         match beam.turn_on(client, ctx).await {
             Ok(true) => {
                 let mut active_reel: Option<ActiveReel> = None;
@@ -863,7 +890,10 @@ impl Beam<'_> {
         loop {
             let ends = length + searched + self.paused;
             let left = ends.saturating_sub(started.elapsed());
-            let tick_wait = if poll.is_zero() { Duration::ZERO } else { ctx.look_due().min(poll) };
+            let mut tick_wait = if poll.is_zero() { Duration::ZERO } else { ctx.look_due().min(poll) };
+            if active_reel.is_some() {
+                tick_wait = tick_wait.min(LIVE_REEL_LOOK);
+            }
             let events: &[&str] = if active_reel.is_some() {
                 &["prompt_opened", "beam_failed", "beam_hit_changed", "module_empty"]
             } else {
@@ -878,6 +908,15 @@ impl Beam<'_> {
             }
             if started.elapsed() >= ends {
                 break;
+            }
+            // Between two looks at the ship only the piece on its way is looked at.
+            if event.is_none() && active_reel.is_some() && !ctx.look_due().is_zero() {
+                if let Some(pick) = pickup.as_deref_mut()
+                    && !self.step_live_pickup(client, pick, active_reel, &mut cut).await?
+                {
+                    break;
+                }
+                continue;
             }
             refused = event.as_ref().and_then(not_activated).or(refused);
             let look = self.look(client, None, ctx).await?;
@@ -1146,6 +1185,7 @@ impl Beam<'_> {
         let mut patience = Patience::new(SHIP_LOOKS, look);
         let mut blocked = None;
         while let Some(who) = near_the_beam(client, &self.snap, self.target(self.aim)).await {
+            self.stop_all_urgent(client).await;
             if let Some(log) = &ctx.options.log {
                 blocked.get_or_insert_with(|| crate::telemetry::Interval::new(log, crate::telemetry::Wait::AnotherAsset,
                     json!({"until":"beam_line_clear","timeout_ms":look.as_millis()*SHIP_LOOKS as u128})));

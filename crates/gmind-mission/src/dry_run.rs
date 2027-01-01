@@ -175,13 +175,16 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             let snap = read_safety_snapshot(client, &options.limits).await?;
             shade::preview(client, &snap, *radius, options).await
         }
-        Step::Wait { seconds, reason, until } => {
+        Step::Wait { seconds, reason, until, power_off } => {
             let mut v = json!({"action": "wait", "seconds": seconds});
             if let Some(r) = reason {
                 v["reason"] = json!(r);
             }
             if let Some(u) = until {
                 v["until"] = json!(u);
+            }
+            if *power_off {
+                v["power_off"] = json!(true);
             }
             v
         }
@@ -334,6 +337,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             section_id,
             module_id,
             connector_id,
+            merged,
             confirm,
             expected_sections_leaving,
             expected_section_ids,
@@ -344,6 +348,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             "section_id": section_id,
             "module_id": module_id,
             "connector_id": connector_id,
+            "merged": merged,
             "confirm": confirm,
             "expected_sections_leaving": expected_sections_leaving,
             "expected_section_ids": expected_section_ids,
@@ -392,8 +397,9 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
         Step::Uninstall {
             module_type,
             module_id,
+            merged,
         } => {
-            json!({"action": "uninstall_module", "type": module_type, "module_id": module_id})
+            json!({"action": "uninstall_module", "type": module_type, "module_id": module_id, "merged": merged})
         }
         Step::Cast {
             gate_to,

@@ -313,6 +313,7 @@ pub async fn execute_acquire(
                     min_pieces_per_min: None,
                     search_range_m: Some(150_000.0),
                     require_clear_exit: None,
+                    light_early: true,
                 };
                 match execute_harvest(client, &harvest_params, ctx).await {
                     Ok(_) => {

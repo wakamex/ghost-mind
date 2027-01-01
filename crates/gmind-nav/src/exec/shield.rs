@@ -27,8 +27,17 @@ const RAISE_STOP_NUDGE_AFTER: Duration = Duration::from_secs(22);
 const COOLS_WITHIN: Duration = Duration::from_secs(90);
 /// How long it repeats an order of which nothing comes, as in the first seconds after a landing.
 const TAKES_WITHIN: Duration = Duration::from_secs(10);
-/// The game sends no event for any of this.
+/// How long after a landing the game may still hold the ship, which takes 6.1 s. It takes an order for the shield then,
+/// but nothing comes of it.
+const LANDING_HOLDS: Duration = Duration::from_secs(7);
+/// The game sends no event for any of this, except a message when it stops the shield by itself.
 const LOOKS_EVERY: Duration = Duration::from_millis(500);
+
+/// What the game says in a `game_message` event that tells that it has stopped the shield by itself.
+pub fn stop_text(event: &Value) -> Option<&str> {
+    let text = event["payload"]["text"].as_str()?;
+    (text.contains("Activation stopped") && text.contains("Displacement Shield")).then_some(text)
+}
 
 /// The shields of the ship, by the answer to `list_abilities` or `list_modules`.
 fn shields(modules: &Value) -> impl Iterator<Item = &Value> {
@@ -301,13 +310,26 @@ pub async fn execute_shield(
     // Nothing gets the ship away once the order is out, so in danger as well the step sees it through.
     let ends = Instant::now() + TAKES_WITHIN;
     let mut broke_cloak = false;
+    // Whether the game has taken an order, and whether one that it does not pass over.
+    let (mut is_taken, mut takes_effect) = (false, false);
     while seen.is_up != up {
         ensure!(Instant::now() < ends, "nothing comes of the order for the shield to go {goes}");
         if up {
             check_raise_allowed(client, start_sys, start_pos, step_started, ctx).await?;
         }
+        // The shield can take seconds to show what it does, and a second order meanwhile is refused.
+        if takes_effect {
+            seen = see_again(client, options).await?;
+            continue;
+        }
+        let is_held = client.since_landing().is_some_and(|since| since < LANDING_HOLDS);
         let started = Instant::now();
         if let Err(err) = client.call(command, json!({"module_id": seen.module_id})).await {
+            // The one before may have had its effect after all.
+            if is_taken {
+                seen = see_again(client, options).await?;
+                continue;
+            }
             if up
                 && !broke_cloak
                 && is_cloak_refusal(
@@ -324,6 +346,7 @@ pub async fn execute_shield(
             }
             return Err(err);
         }
+        (is_taken, takes_effect) = (true, !is_held);
         seen = see_again(client, options).await?;
     }
     let wait_started = Instant::now();
@@ -352,6 +375,12 @@ pub async fn execute_shield(
                     cur.external_k,
                     cur.internal_k
                 );
+            }
+        }
+        if up && !seen.is_up {
+            let told = client.recent_events("game_message", step_started.elapsed()).unwrap_or_default();
+            if let Some(text) = told.iter().rev().find_map(stop_text) {
+                bail!("the game stopped the shield while it went up: {text}");
             }
         }
         ensure!(seen.is_up == up, "somebody has ordered the shield back while it went {goes}");
@@ -727,6 +756,37 @@ mod tests {
             .expect_err("shield down with max_speed stuck at 0 must still fail")
             .to_string();
         assert!(err.contains("does not show it"), "{err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_second_order_goes_out_while_the_first_takes_effect() {
+        let opts = RunOptions::default();
+        let mut slow = AdvancingMock(gmind_client::MockClient::new());
+        gmind_testgame::seed_safe_space(&mut slow.0);
+        slow.0.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+        );
+        slow.0.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "solar_system_id": 1, "position": [0.0, 0.0, 0.0], "speed": 0.0, "max_speed": 0.0}),
+        );
+        let shows = |active: bool| {
+            json!({"ship_powered": true, "modules": [
+                {"module_id": 42, "type_name": "Displacement Shield", "active": active, "cooldown": false}
+            ]})
+        };
+        // The module shows only some looks after the order that the shield goes up.
+        for _ in 0..12 {
+            slow.0.push_reply("list_abilities", shows(false));
+        }
+        slow.0.set_default("list_abilities", shows(true));
+        slow.0.set_default("activate_module", json!({"active": false, "issued": true, "pending": true}));
+
+        let out = execute_shield(&mut slow, true, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+        assert_eq!((&out["shield"], &out["ordered"]), (&json!("up"), &json!(true)));
+        let orders = slow.0.history().iter().filter(|c| c.command == "activate_module").count();
+        assert_eq!(orders, 1, "a second order went out while the first took effect");
     }
 
     #[tokio::test(start_paused = true)]
