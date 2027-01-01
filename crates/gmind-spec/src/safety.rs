@@ -518,7 +518,7 @@ pub struct LiveTickExtras {
     pub new_ship: bool,
 }
 
-/// When to ask again for Sections that the game has not told, or not as they are now.
+/// How long a list of the Sections holds. The pilot may change the hull in the game itself, which no order of ours tells.
 const SECTIONS_AGAIN: Duration = Duration::from_secs(60);
 
 type SectionsAnswer = Pin<Box<dyn Future<Output = Result<Value>>>>;
@@ -526,40 +526,46 @@ type SectionsAnswer = Pin<Box<dyn Future<Output = Result<Value>>>>;
 /// The question for the ship's Sections, by whose root it turns. It goes on beside the looks and never in them: after a
 /// change of the hull the game is silent for 5 to 15 s and more on the connection that asks it, and answers on others.
 #[derive(Default)]
-struct SectionsAsked(Option<(u64, SectionsAnswer)>);
+struct SectionsAsked {
+    /// The answer that is awaited, and how many changes of the hull the question came after.
+    awaited: Option<(u64, SectionsAnswer)>,
+    /// Whether something has happened since the last question that may have changed the hull.
+    is_stale: bool,
+}
 
 impl std::fmt::Debug for SectionsAsked {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("SectionsAsked").field(&self.0.as_ref().map(|(changes, _)| changes)).finish()
+        let awaited = self.awaited.as_ref().map(|(changes, _)| changes);
+        f.debug_struct("SectionsAsked").field("awaited", &awaited).field("is_stale", &self.is_stale).finish()
     }
 }
 
 impl SectionsAsked {
-    /// Asks when the turn radius of this ship is not known or orders of ours have changed its hull, and keeps the answer
-    /// once it is there. Does not wait for it. A step that waits for the Sections itself has asked already.
+    /// Asks once a minute, and at once after something that may have changed the hull, and keeps the answer with the turn
+    /// radius of this ship once it is there. Does not wait for it. A step that waits for the Sections itself has asked
+    /// already.
     async fn go_on(&mut self, client: &mut impl GhostClient, ship: &str) {
         let Some((changes, is_due)) = client.kept().map(|kept| {
-            let is_radius_known = kept.turn_radius_m.as_ref().is_some_and(|told| told.0 == ship);
-            let is_wanted = kept.hull != HullSince::Listed || !is_radius_known;
-            let is_due = kept.sections_asked.is_none_or(|at| at.elapsed() >= SECTIONS_AGAIN);
-            (kept.hull_changes, is_wanted && is_due)
+            (kept.hull_changes, self.is_stale || kept.sections_asked.is_none_or(|at| at.elapsed() >= SECTIONS_AGAIN))
         }) else {
             return;
         };
-        self.0.take_if(|(asked, _)| *asked != changes);
-        if is_due && self.0.is_none() {
+        self.awaited.take_if(|(asked, _)| *asked != changes);
+        if is_due && self.awaited.is_none() {
+            self.is_stale = false;
             if let Some(mut kept) = client.kept() {
                 kept.sections_asked = Some(Instant::now());
             }
             if let Ok(mut other) = client.beside().await {
-                self.0 = Some((changes, Box::pin(async move { other.call("list_sections", json!({})).await })));
+                self.awaited = Some((changes, Box::pin(async move { other.call("list_sections", json!({})).await })));
             }
         }
-        let Some((_, answer)) = &mut self.0 else { return };
+        let Some((_, answer)) = &mut self.awaited else { return };
         let Poll::Ready(listed) = poll_fn(|cx| Poll::Ready(answer.as_mut().poll(cx))).await else { return };
-        self.0 = None;
+        self.awaited = None;
+        let Some(mut kept) = client.kept() else { return };
+        kept.sections_asked = Some(Instant::now());
         if let Ok(listed) = listed
-            && let Some(mut kept) = client.kept()
             && kept.note_sections(&listed, changes)
             && let Some(radius_m) = ghost_world::wire::parse_root_turn_radius(&listed)
         {
@@ -826,6 +832,7 @@ impl StaggeredPollCache {
 
     /// Invalidates cached module/dock/ability/stats state (for example after `dock_changed` or fitting changes).
     pub fn invalidate_modules(&mut self) {
+        self.sections.is_stale = true;
         self.cached_modules = None;
         self.cached_stats = None;
         self.observed_burns = ghost_world::thermal::ShipFuelBurns::default();

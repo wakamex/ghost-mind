@@ -3905,6 +3905,12 @@ mod fit_tests {
             }
             assert_eq!(game.kept().unwrap().hull, HullSince::Listed, "{case}");
             assert_eq!(game.kept().unwrap().sections.len(), left.len(), "{case}");
+            // The pilot may change the hull in the game itself, so the list is asked for again within a minute or so.
+            let asked = game.sections_asked.get();
+            for _ in 0..looks + 65 {
+                look(&mut game, &mut cache).await;
+            }
+            assert!(game.sections_asked.get() > asked, "{case}: the list was not asked for again");
             // Sections that came may have changed the root, so the ship counts as slow until the list is there.
             game.kept().unwrap().turn_radius_m.as_mut().unwrap().1 = 8.62;
             game.kept().unwrap().note_grown();
@@ -3985,6 +3991,57 @@ mod fit_tests {
         kept.note_cut(&[4, 5]);
         assert!(kept.note_sections(&listed(&[1]), 1), "those that came have left again");
         assert_eq!(kept.hull, HullSince::Listed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_order_that_brought_no_sections_is_forgotten_after_two_minutes() {
+        use gmind_client::{HullSince, Kept};
+        let listed = json!({"sections": [{"section_id": 1, "root": true}]});
+        let mut kept = Kept::default();
+        assert!(kept.note_sections(&listed, 0));
+        kept.note_grown();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(!kept.note_sections(&listed, 1), "they may still come");
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(kept.note_sections(&listed, 1), "the game has not carried out the order");
+        assert_eq!((kept.hull, kept.sections.len()), (HullSince::Listed, 1));
+    }
+
+    #[test]
+    fn after_a_raw_order_that_changes_the_hull_only_a_new_list_counts() {
+        use gmind_client::{HullSince, Kept};
+        let listed = json!({"sections": [{"section_id": 1, "root": true}, {"section_id": 2}]});
+        for (command, arguments, hull) in [
+            ("merge_section", json!({}), HullSince::Grown),
+            ("deliver_section", json!({}), HullSince::Grown),
+            ("set_root_section", json!({"section_id": 2}), HullSince::Grown),
+            ("detach_section", json!({"section_id": 2, "confirm": true}), HullSince::Cut),
+            ("detach_section", json!({"section_id": 2}), HullSince::Listed),
+            ("list_cargo", json!({}), HullSince::Listed),
+        ] {
+            let mut kept = Kept::default();
+            assert!(kept.note_sections(&listed, 0));
+            kept.note_raw_order(command, &arguments);
+            let is_changed = hull != HullSince::Listed;
+            assert_eq!((kept.hull, kept.sections.is_empty()), (hull, is_changed), "{command} {arguments}");
+            assert_eq!(kept.note_sections(&listed, 0), !is_changed, "{command}: asked for before the order");
+            assert!(kept.note_sections(&listed, u64::from(is_changed)), "{command}: the next list counts");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_mission_that_detaches_by_the_raw_command_has_the_sections_listed_anew() {
+        use gmind_client::HullSince;
+        let options = RunOptions { allow_raw_call: true, ..RunOptions::default() };
+        for (confirm, hull) in [(true, HullSince::Cut), (false, HullSince::Listed)] {
+            let mut game = ship(false, |_| 16.6);
+            game.outfit.as_mut().unwrap().fit_into(8, "Cargo Hold");
+            game.kept().unwrap().note_sections(&json!({"sections": [{"section_id": 7, "root": true}, {"section_id": 8}]}), 0);
+            let arguments = json!({"section_id": 8, "connector_id": 1, "confirm": confirm});
+            let step = json!([{"do": "call", "command": "detach_section", "arguments": arguments}]).to_string();
+            run_mission(&mut game, &parse_mission_str(&step).unwrap(), &options).await.unwrap();
+            assert_eq!(game.kept().unwrap().hull, hull, "confirm: {confirm}");
+        }
     }
 
     #[tokio::test]

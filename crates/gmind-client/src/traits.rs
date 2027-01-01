@@ -152,6 +152,10 @@ pub struct KillLeft {
     pub since: tokio::time::Instant,
 }
 
+/// How long after an order that adds Sections a list without new ones counts as too old. Later it is the truth: the game
+/// has refused the order late, or never carried it out.
+const GROWN_SHOWS_WITHIN: Duration = Duration::from_secs(120);
+
 fn section_id(named: &Value) -> Option<u64> {
     let id = &named["section_id"];
     id.as_u64().or_else(|| id.as_str()?.parse().ok())
@@ -165,6 +169,8 @@ pub struct Kept {
     pub hull: HullSince,
     /// How many orders of ours have changed the hull. Tells an answer about the hull as it is from one about an older.
     pub hull_changes: u64,
+    /// When an order of ours last changed the hull.
+    pub hull_changed: Option<Instant>,
     /// When the game was last asked for the Sections of the hull as it is.
     pub sections_asked: Option<Instant>,
     /// The last temperature reading, for callers that can do without a new one while it holds.
@@ -233,11 +239,14 @@ pub struct Kept {
 impl Kept {
     /// Keeps the Sections of a `list_sections` reply, and the reach of the root among them as the turn radius of the ship
     /// whose radius is kept. The question was asked after `changes` changes of the hull. Returns false for a reply that
-    /// tells of an older hull: one that was changed since, or to which Sections came that the reply still lacks.
+    /// tells of an older hull: one that was changed since, or to which Sections came within the last two minutes that the
+    /// reply still lacks.
     pub fn note_sections(&mut self, listed: &Value, changes: u64) -> bool {
         let Some(sections) = listed["sections"].as_array() else { return false };
         let is_kept = |section: &Value| self.sections.iter().any(|kept| section_id(kept) == section_id(section));
-        let lacks_some = self.hull == HullSince::Grown && !self.sections.is_empty() && sections.iter().all(is_kept);
+        let may_still_come = self.hull_changed.is_some_and(|at| at.elapsed() < GROWN_SHOWS_WITHIN);
+        let lacks_some =
+            self.hull == HullSince::Grown && may_still_come && !self.sections.is_empty() && sections.iter().all(is_kept);
         if changes != self.hull_changes || lacks_some {
             return false;
         }
@@ -261,6 +270,7 @@ impl Kept {
 
     fn note_change(&mut self) {
         self.hull_changes += 1;
+        self.hull_changed = Some(Instant::now());
         self.sections_asked = None;
     }
 
@@ -301,6 +311,18 @@ impl Kept {
             *radius_m = slowest_turn_radius();
         }
         self.note_change();
+    }
+
+    /// Notes an order that a mission gave by itself, by its raw command, if it changes the hull. Nobody waits to see what
+    /// came of it, so none of the Sections kept counts until the game has listed them again.
+    pub fn note_raw_order(&mut self, command: &str, arguments: &Value) {
+        match command {
+            "merge_section" | "deliver_section" | "set_root_section" => self.note_grown(),
+            // Without `confirm` the game only tells what would leave.
+            "detach_section" if arguments["confirm"] == true => self.note_cut_ordered(),
+            _ => return,
+        }
+        self.sections.clear();
     }
 
     /// Updates the ship's observed `(online_leap_ids, online_booster_ids)` fit signature and

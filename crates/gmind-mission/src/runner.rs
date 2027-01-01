@@ -1566,6 +1566,11 @@ async fn run_step(
             } else {
                 client.call(command, arguments.clone()).await
             };
+            if answer.is_ok()
+                && let Some(mut kept) = client.kept()
+            {
+                kept.note_raw_order(command, arguments);
+            }
             match answer {
                 Ok(result) => json!({"command": command, "result": result}),
                 Err(err)
