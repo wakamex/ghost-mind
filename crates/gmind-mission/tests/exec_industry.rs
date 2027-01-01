@@ -1972,10 +1972,11 @@ mod creche_tests {
         assert_eq!(plain_game.ship.flown_from.len(), 4);
         assert!(norm(sub(plain_game.ship.position, end)) <= 125.0);
 
-        // 4. Mid-flight NoWay fallback: when direct planning moves the ship partway along the way
-        //    (past pts[2] to x = 2_000) and then fails with NoWay, Way::go_on recomputes its
-        //    fallback checkpoint from the ship's current position and continues forward to pts[3]
-        //    instead of backtracking to pts[0].
+        // 4. Mid-flight NoWay / Unplanned fallback: when direct planning moves the ship partway
+        //    along the way (past pts[2] to x = 2_000) and the replan answers Shut (NoWay),
+        //    UnknownSite (Unplanned), or Clear (Unplanned), Way::go_on recomputes its fallback
+        //    checkpoint from the ship's current position and continues forward to pts[3] instead
+        //    of backtracking to pts[0].
         let straight_pts = [
             there([0.0, 0.0, 800.0]),
             there([800.0, 0.0, 800.0]),
@@ -1991,51 +1992,60 @@ mod creche_tests {
                 || (from_local[1] >= 2_050.0 && to_local[1] <= 2_050.0);
             crosses && from_local[2].min(to_local[2]) < 200.0
         };
-        let mut mid_game = wakes_up(vec![assembly("keeper", "Keeper", BAY, vec![])]);
-        mid_game.ship.wall = mid_wall;
-        let mid_calls: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
-        let mid_calls_c = Arc::clone(&mid_calls);
-        let mid_queried: Arc<Mutex<Vec<Vec3>>> = Arc::new(Mutex::new(Vec::new()));
-        let mid_queried_c = Arc::clone(&mid_queried);
-        let mid_hook = gmind_mission::WaypointDetourHook::in_process(move |q| {
-            let mut n = mid_calls_c.lock().unwrap();
-            *n += 1;
-            mid_queried_c.lock().unwrap().push(q.to);
-            if *n == 1 {
-                // Direct plan takes the ship to x = 2_000, then into the wall at x = 2_050.
-                Ok(gmind_mission::DetourReply::RockPath {
-                    waypoints: vec![there([2_000.0, 0.0, 800.0]), mid_end],
-                    turn_radii_m: None,
-                })
-            } else if *n == 2 {
-                // Retry of the direct plan fails with Shut -> Flight::NoWay after moving to x = 2_000.
-                Ok(gmind_mission::DetourReply::Shut { reason: Some("blocked".into()) })
-            } else {
-                // Fallback checkpoint query routes cleanly around the wall at y = 400 before crossing x = 2_050.
-                Ok(gmind_mission::DetourReply::RockPath {
-                    waypoints: vec![
-                        there([1_900.0, 400.0, 800.0]),
-                        there([2_250.0, 400.0, 800.0]),
-                        q.to,
-                    ],
-                    turn_radii_m: None,
-                })
+        for (label, second_reply) in [
+            ("Shut", gmind_mission::DetourReply::Shut { reason: Some("blocked".into()) }),
+            ("UnknownSite", gmind_mission::DetourReply::UnknownSite),
+            ("Clear", gmind_mission::DetourReply::Clear),
+        ] {
+            let mut mid_game = wakes_up(vec![assembly("keeper", "Keeper", BAY, vec![])]);
+            mid_game.ship.wall = mid_wall;
+            let mid_calls: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+            let mid_calls_c = Arc::clone(&mid_calls);
+            let mid_queried: Arc<Mutex<Vec<Vec3>>> = Arc::new(Mutex::new(Vec::new()));
+            let mid_queried_c = Arc::clone(&mid_queried);
+            let mid_hook = gmind_mission::WaypointDetourHook::in_process(move |q| {
+                let mut n = mid_calls_c.lock().unwrap();
+                *n += 1;
+                mid_queried_c.lock().unwrap().push(q.to);
+                if *n == 1 {
+                    // Direct plan takes the ship to x = 2_000, then into the wall at x = 2_050.
+                    Ok(gmind_mission::DetourReply::RockPath {
+                        waypoints: vec![there([2_000.0, 0.0, 800.0]), mid_end],
+                        turn_radii_m: None,
+                    })
+                } else if *n == 2 {
+                    // Retry of the direct plan returns Shut (NoWay), UnknownSite, or Clear after moving.
+                    Ok(second_reply.clone())
+                } else {
+                    // Fallback checkpoint query routes cleanly around the wall at y = 400 before crossing x = 2_050.
+                    Ok(gmind_mission::DetourReply::RockPath {
+                        waypoints: vec![
+                            there([1_900.0, 400.0, 800.0]),
+                            there([2_250.0, 400.0, 800.0]),
+                            q.to,
+                        ],
+                        turn_radii_m: None,
+                    })
+                }
+            });
+            let mid_opts = RunOptions { detour_hook: Some(mid_hook), ..options() };
+            let mut mid_ctx = ExecContext::new(0.0, &mid_opts);
+            let mut mid_way = Way::new(&straight_ways.into, &straight_ways);
+            let mut mid_steps = 0usize;
+            while mid_way.go_on(&mut mid_game, &mut mid_ctx).await.unwrap() {
+                mid_steps += 1;
             }
-        });
-        let mid_opts = RunOptions { detour_hook: Some(mid_hook), ..options() };
-        let mut mid_ctx = ExecContext::new(0.0, &mid_opts);
-        let mut mid_way = Way::new(&straight_ways.into, &straight_ways);
-        let mut mid_steps = 0usize;
-        while mid_way.go_on(&mut mid_game, &mut mid_ctx).await.unwrap() {
-            mid_steps += 1;
+            assert_eq!(
+                mid_steps, 1,
+                "{label}: mid-flight fallback at x=2000 must continue straight to pts[3], not restart at pts[0]"
+            );
+            assert!(
+                mid_queried.lock().unwrap().iter().all(|q| norm(sub(*q, mid_end)) <= 1.0),
+                "{label}: fallback must target only pts[3], never earlier checkpoints: {:?}",
+                mid_queried.lock().unwrap()
+            );
+            assert!(norm(sub(mid_game.ship.position, mid_end)) <= 125.0, "{label}: ended at {:?}", mid_game.ship.position);
         }
-        assert_eq!(mid_steps, 1, "mid-flight NoWay at x=2000 must continue straight to pts[3], not restart at pts[0]");
-        assert!(
-            mid_queried.lock().unwrap().iter().all(|q| norm(sub(*q, mid_end)) <= 1.0),
-            "fallback must target only pts[3], never earlier checkpoints: {:?}",
-            mid_queried.lock().unwrap()
-        );
-        assert!(norm(sub(mid_game.ship.position, mid_end)) <= 125.0);
     }
 
     #[tokio::test(start_paused = true)]

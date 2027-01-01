@@ -766,7 +766,15 @@ impl<'a> Way<'a> {
                         }),
                     );
                 }
-                Flight::Unplanned => {}
+                Flight::Unplanned => {
+                    // Unplanned can also arrive after the ship has already moved partway along the
+                    // way (e.g. a missed leg followed by UnknownSite, Clear, LeapVia, or no walls).
+                    tries = self.starts(client).await?;
+                    let Some(&next_first) = tries.first() else {
+                        return Ok(false);
+                    };
+                    first = next_first;
+                }
             }
         }
         let mut reached = None;
