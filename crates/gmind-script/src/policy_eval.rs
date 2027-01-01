@@ -4,7 +4,9 @@
 use anyhow::{Result, anyhow, bail};
 use gmind_spec::policy_fn::{PolicyDecision, PolicyFn, PolicyOutcome, has_top_level_def};
 use monty::MontyRun;
-use monty_types::{CompileOptions, MontyObject, PrintWriter, ResourceLimits, ResourceTracker};
+use monty_types::{
+    CompileOptions, ExecutionClock, MontyObject, PrintWriter, ResourceLimits, ResourceTracker,
+};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -329,6 +331,11 @@ impl CompiledPolicyFn {
     }
 
     /// Evaluates the compiled policy function against `ctx` with tight compute/memory limits.
+    ///
+    /// Uses thread CPU time (`ExecutionClock::Cpu`) where available (Linux) so host scheduling
+    /// stalls cannot drop a valid policy decision, and falls back to wall time with one retry on
+    /// platforms without a thread CPU clock so a transient scheduling pause does not drop an
+    /// answer while runaway loops are still cut off.
     pub fn evaluate(&mut self, ctx: &Value) -> Result<PolicyOutcome> {
         let ctx_json = serde_json::to_string(ctx)?;
         let limits = ResourceLimits {
@@ -337,14 +344,41 @@ impl CompiledPolicyFn {
             max_memory: Some(POLICY_MAX_MEMORY_BYTES),
             ..Default::default()
         };
-        let inputs = vec![
-            MontyObject::string(self.args_json.clone()),
-            MontyObject::string(ctx_json),
-        ];
-        let obj = self
-            .runner
-            .run(inputs, ResourceTracker::new(limits), PrintWriter::Disabled)
-            .map_err(|e| anyhow!("policy function `{}` failed: {e}", self.entry))?;
+        let clock = if ExecutionClock::Cpu.is_available() {
+            ExecutionClock::Cpu
+        } else {
+            ExecutionClock::Wall
+        };
+        let max_attempts = if clock == ExecutionClock::Cpu { 1 } else { 2 };
+        let mut obj = None;
+        let mut last_err = None;
+        for attempt in 0..max_attempts {
+            let inputs = vec![
+                MontyObject::string(self.args_json.clone()),
+                MontyObject::string(ctx_json.clone()),
+            ];
+            let tracker = ResourceTracker::new(limits.clone()).with_execution_clock(clock);
+            match self.runner.run(inputs, tracker, PrintWriter::Disabled) {
+                Ok(val) => {
+                    obj = Some(val);
+                    break;
+                }
+                Err(e) => {
+                    let is_time_limit = e.to_string().contains("time limit exceeded");
+                    last_err = Some(e);
+                    if !is_time_limit || attempt + 1 >= max_attempts {
+                        break;
+                    }
+                }
+            }
+        }
+        let obj = match obj {
+            Some(val) => val,
+            None => {
+                let err = last_err.expect("failed evaluation recorded an error");
+                return Err(anyhow!("policy function `{}` failed: {err}", self.entry));
+            }
+        };
         let raw_json = obj
             .as_ref()
             .as_str()
@@ -463,5 +497,56 @@ if not t.done:
 
         let bad = PolicyFn::from_source("def decide(ctx):\n    return 'dance'\n", Value::Null).unwrap();
         assert!(evaluate_policy_fn(&bad, &json!({})).is_err());
+    }
+
+    #[test]
+    fn policy_fn_cuts_off_infinite_loop_and_survives_cpu_contention() {
+        #[cfg(target_os = "linux")]
+        assert!(
+            ExecutionClock::Cpu.is_available(),
+            "Linux builds should use monty's thread CPU clock for policy evaluation"
+        );
+
+        let runaway = PolicyFn::from_source(
+            "def decide(ctx):\n    while True:\n        pass\n",
+            Value::Null,
+        )
+        .unwrap();
+        let err = evaluate_policy_fn(&runaway, &json!({}))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("time limit exceeded"),
+            "runaway policy loop must still be cut off: {err}"
+        );
+
+        // Concurrent policy evaluations under heavy thread contention must never drop answers.
+        let handles: Vec<_> = (0..24)
+            .map(|i| {
+                std::thread::spawn(move || {
+                    let policy = PolicyFn::from_source(
+                        "def decide(ctx):\n    return 'stay' if ctx['forecast_shell_injuries'] <= args['cap'] else 'escape'\n",
+                        json!({"cap": 1.0}),
+                    )
+                    .unwrap();
+                    let mut compiled = CompiledPolicyFn::compile(&policy).unwrap();
+                    for step in 0..40 {
+                        let inj = if (i + step) % 2 == 0 { 0.4 } else { 1.6 };
+                        let out = compiled
+                            .evaluate(&json!({"forecast_shell_injuries": inj}))
+                            .expect("policy evaluation should not time out under contention");
+                        let expected = if inj <= 1.0 {
+                            PolicyDecision::Stay
+                        } else {
+                            PolicyDecision::Escape
+                        };
+                        assert_eq!(out.decision, expected);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }

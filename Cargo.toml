@@ -44,7 +44,7 @@ futures-util = { version = "0.3", default-features = false, features = ["alloc"]
 getrandom = "0.2"
 monty = "=1.7.0"
 monty-alloc = { version = "=1.7.0", features = ["exit-code"] }
-monty-types = "=1.7.0"
+monty-types = { version = "=1.7.0", features = ["cpu-clock"] }
 nostr = { version = "0.45", default-features = false, features = ["std", "os-rng", "nip44", "nip59"] }
 nostr-sdk = { version = "0.45", default-features = false, features = ["ring", "rustls-tls-webpki-roots"] }
 schemars = "1.2"
