@@ -1162,6 +1162,7 @@ fn lint_steps_with_system(
                 stock,
                 yields,
                 min_pieces_per_min,
+                min_fuel_kg,
                 ..
             } => {
                 if let Some(s) = stock {
@@ -1169,6 +1170,9 @@ fn lint_steps_with_system(
                 }
                 if let Some(rate) = min_pieces_per_min {
                     check_positive(*rate, idx, "min_pieces_per_min", &mut diagnostics);
+                }
+                if let Some(kg) = min_fuel_kg {
+                    check_positive(*kg, idx, "min_fuel_kg", &mut diagnostics);
                 }
                 if !yields.is_empty() {
                     let known = ghost_world::chemistry::regoliths_for_asteroid(kind);

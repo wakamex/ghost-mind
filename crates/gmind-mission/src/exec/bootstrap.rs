@@ -311,6 +311,7 @@ pub async fn execute_acquire(
                     cut_s: Some(15),
                     max_rock_s: None,
                     min_pieces_per_min: None,
+                    min_fuel_kg: None,
                     search_range_m: Some(150_000.0),
                     require_clear_exit: None,
                     light_early: true,

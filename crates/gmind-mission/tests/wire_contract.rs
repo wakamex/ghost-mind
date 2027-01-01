@@ -357,6 +357,8 @@ async fn live_wire_replay_mission1_refuel_cast_harvest_and_cooldown_return_cast(
         "list_nearby",
         json!({"objects": [{"ball_id": "9000000000000000040", "type_name": "Grist", "group_name": "Asteroid", "distance": 1_200.0}]}),
     );
+    // The look for the next rock during the cut finds none.
+    client.push_reply("list_nearby", json!({"objects": []}));
     client.push_reply(
         "list_nearby",
         json!({"objects": [{"ball_id": "9000000000000000041", "type_name": "Grist Ore", "group_name": "Ore", "distance": 800.0}]}),
