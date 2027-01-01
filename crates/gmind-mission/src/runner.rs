@@ -1935,6 +1935,165 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn take_nearby_ore_hold_only_counts_for_ore_not_other_items() {
+        struct PromptMock {
+            inner: MockClient,
+            events: std::collections::VecDeque<Option<Value>>,
+        }
+        impl GhostClient for PromptMock {
+            type Beside = Self;
+            async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+                self.inner.call(command, arguments).await
+            }
+            async fn beside(&self) -> Result<Self::Beside> {
+                anyhow::bail!("unused")
+            }
+            async fn wait_event(&mut self, names: &[&str], _timeout: Duration) -> Result<Option<Value>> {
+                if names.is_empty() {
+                    return Ok(None);
+                }
+                Ok(self.events.pop_front().flatten())
+            }
+            fn holds_lease(&self) -> bool {
+                self.inner.holds_lease()
+            }
+            async fn try_claim(&mut self, reason: &str, timeout_s: u32) -> Result<Value> {
+                self.inner.try_claim(reason, timeout_s).await
+            }
+            async fn release(&mut self) -> Result<()> {
+                self.inner.release().await
+            }
+            fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+                self.inner.kept()
+            }
+            fn since_landing(&self) -> Option<Duration> {
+                self.inner.since_landing()
+            }
+            fn recent_events(&self, name: &str, within: Duration) -> Option<Vec<Value>> {
+                self.inner.recent_events(name, within)
+            }
+            fn set_harmless(&self, ids: std::collections::HashSet<String>) {
+                self.inner.set_harmless(ids)
+            }
+            fn is_in_front(&self) -> Option<bool> {
+                self.inner.is_in_front()
+            }
+        }
+
+        let containers = json!([
+            {"container_id": 1, "name": "Cargo Hold", "dedicated": false, "free": 2.0},
+            {"container_id": 2, "name": "Ore Hold", "dedicated": true, "free": 500.0}
+        ]);
+        let full_prompt = json!({
+            "event": "prompt_opened",
+            "payload": {
+                "prompt_id": "message:NotEnoughCargoSpace",
+                "text": "21.00 cargo units would be required to complete this operation."
+            }
+        });
+
+        // 1. Non-ore items (Structural Plate, Power Core, Salvageable Debris) cannot use the
+        //    500 m3 Ore Hold: a real NotEnoughCargoSpace (21 units) refusal against the 2 m3
+        //    general hold ends take_nearby immediately on the first poll and answers the prompt.
+        for non_ore in ["Structural Plate", "Power Core", "Salvageable Debris"] {
+            let mut inner = MockClient::new();
+            seed_safe_space(&mut inner);
+            inner.set_default(
+                "list_nearby",
+                json!({"objects": [
+                    {"ball_id": "piece-1", "type_name": non_ore, "distance": 800.0},
+                    {"ball_id": "piece-2", "type_name": non_ore, "distance": 900.0}
+                ]}),
+            );
+            inner.set_default(
+                "list_cargo",
+                json!({"containers": containers, "items": []}),
+            );
+            inner.set_default("take", json!({"issued": true}));
+            inner.set_default("answer_prompt", json!({"answered": true}));
+            inner.set_default("get_direction", json!({"distance": 800.0, "centre_distance": 805.0}));
+            let mut client = PromptMock {
+                inner,
+                events: std::collections::VecDeque::from([Some(full_prompt.clone())]),
+            };
+
+            let step = json!([{"do": "take_nearby", "type": non_ore, "count": 2}]).to_string();
+            let err = run_steps(
+                &mut client,
+                &parse_mission_str(&step).unwrap(),
+                &RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() },
+            )
+            .await
+            .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("message:NotEnoughCargoSpace"),
+                "{non_ore}: expected immediate full-hold refusal, got {msg}"
+            );
+            let answered = client
+                .inner
+                .history()
+                .iter()
+                .filter(|c| {
+                    c.command == "answer_prompt"
+                        && c.arguments["prompt_id"] == json!("message:NotEnoughCargoSpace")
+                        && c.arguments["option"] == json!("ok")
+                })
+                .count();
+            assert_eq!(answered, 1, "{non_ore}: must answer the full-hold box once");
+            let takes = client.inner.history().iter().filter(|c| c.command == "take").count();
+            assert_eq!(takes, 1, "{non_ore}: must stop after first refused piece, not try piece-2");
+        }
+
+        // 2. Real ore (Pyroxenite and Silicate Ore) DOES fit the 500 m3 Ore Hold: a foreign
+        //    NotEnoughCargoSpace (21 units) prompt is ignored (box NOT answered) and the ore
+        //    is taken cleanly.
+        for ore in ["Pyroxenite", "Silicate Ore"] {
+            let mut inner = MockClient::new();
+            seed_safe_space(&mut inner);
+            inner.set_default(
+                "list_nearby",
+                json!({"objects": [{"ball_id": "ore-1", "type_name": ore, "distance": 800.0}]}),
+            );
+            inner.push_reply("list_cargo", json!({"containers": containers, "items": []}));
+            inner.push_reply("list_cargo", json!({"containers": containers, "items": []}));
+            inner.push_reply("list_cargo", json!({"containers": containers, "items": []}));
+            inner.set_default(
+                "list_cargo",
+                json!({
+                    "containers": containers,
+                    "items": [{"type_name": ore, "quantity": 10.0, "volume": 10.0}]
+                }),
+            );
+            inner.set_default("take", json!({"issued": true}));
+            inner.set_default("answer_prompt", json!({"answered": true}));
+            inner.push_reply("get_direction", json!({"distance": 400.0, "centre_distance": 405.0}));
+            inner.push_reply("get_direction", json!({"distance": 400.0, "centre_distance": 405.0}));
+            inner.push_error(
+                "get_direction",
+                gmind_client::GameError::new(-32000, "unknown_object", "No object ore-1 near your ship"),
+            );
+            let mut client = PromptMock {
+                inner,
+                events: std::collections::VecDeque::from([Some(full_prompt.clone()), None]),
+            };
+
+            let step = json!([{"do": "take_nearby", "type": ore, "count": 1}]).to_string();
+            let report = run_steps(
+                &mut client,
+                &parse_mission_str(&step).unwrap(),
+                &RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() },
+            )
+            .await
+            .unwrap();
+            assert_eq!(report.steps[0].detail["taken"], json!(1), "{ore}: {:?}", report.steps[0].detail);
+            assert_eq!(report.steps[0].detail["left"], Value::Null, "{ore}: {:?}", report.steps[0].detail);
+            let answered = client.inner.history().iter().filter(|c| c.command == "answer_prompt").count();
+            assert_eq!(answered, 0, "{ore}: foreign box while Ore Hold has 500 m3 free must not be answered");
+        }
+    }
+
+    #[tokio::test]
     async fn take_and_loot_nearby_resolve_objects_and_call_commands() {
         let mut client = MockClient::new();
         seed_safe_space(&mut client);

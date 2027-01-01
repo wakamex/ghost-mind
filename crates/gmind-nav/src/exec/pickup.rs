@@ -64,7 +64,7 @@ pub fn accepting_hold_is_short(cargo: &Value, item_type: &str, full_msg: &str) -
     };
     let mut best_free: Option<f64> = None;
     for hold in holds {
-        if !hold_accepts_harvest(hold, item_type) {
+        if !crate::exec::can::container_accepts_item(hold, item_type) {
             continue;
         }
         match hold["free"].as_f64() {

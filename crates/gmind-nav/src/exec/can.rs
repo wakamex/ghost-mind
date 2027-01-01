@@ -281,9 +281,26 @@ async fn move_stack_to_roomy_hold(
     Ok(false)
 }
 
+/// Whether `item_name` is raw asteroid ore/regolith accepted by a dedicated Ore Hold (known
+/// regoliths from `chemistry.json` or explicit `... Ore` loose pieces, never salvage debris or
+/// manufactured items).
+pub fn is_ore_hold_item(item_name: &str) -> bool {
+    let trimmed = item_name.trim();
+    if trimmed.is_empty() || crate::exec::pickup::is_debris_harvest_kind(trimmed) {
+        return false;
+    }
+    if ghost_world::chemistry::is_known_regolith(trimmed) {
+        return true;
+    }
+    trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("ore"))
+}
+
 /// Whether `container` from `list_cargo["containers"]` can hold `item_name`.
 /// Non-dedicated (general) cargo containers accept all items; dedicated Fuel Bays accept cargo
-/// fuel only; dedicated Ore Holds accept known raw regolith ores only.
+/// fuel only; dedicated Ore Holds accept raw asteroid ores/regoliths only (never debris or
+/// manufactured goods).
 pub fn container_accepts_item(container: &Value, item_name: &str) -> bool {
     if container["dedicated"] != true {
         return true;
@@ -296,7 +313,7 @@ pub fn container_accepts_item(container: &Value, item_name: &str) -> bool {
     if name.contains("fuel") {
         crate::safety::StaggeredPollCache::is_cargo_fuel_item(&json!({"type_name": item_name}))
     } else if name.contains("ore") || name.contains("mining") || name.contains("mineral") {
-        ghost_world::chemistry::is_known_regolith(item_name)
+        is_ore_hold_item(item_name)
     } else {
         false
     }
