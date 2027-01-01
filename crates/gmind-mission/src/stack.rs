@@ -298,10 +298,18 @@ impl SavedWork {
                 if self.state.completed_missions.iter().any(is_it) {
                     return Ok(progress);
                 }
-                // (one from before the `flight` that is under way goes on)
+                // (one from before the `flight` that is under way goes on; one that has never
+                // begun shows as failed with its reason so it goes off with the next addition)
                 match parse_kept_mission_file(&entry.file(stack)) {
                     Ok(mission) if goal.is_some() => (mission, true),
-                    _ => return Err(error),
+                    Ok(mission) => {
+                        progress.steps = mission.steps.len();
+                        progress.repeats = mission.steps.iter().any(|step| step.step.repeats());
+                        progress.state = StackedState::Failed;
+                        progress.error = Some(format!("{error:#}"));
+                        return Ok(progress);
+                    }
+                    Err(_) => return Err(error),
                 }
             }
         };
@@ -967,5 +975,66 @@ mod tests {
         let health = crate::daemon::check_daemon_health(&status_file, None, 60);
         assert!(!health.healthy, "dead daemon must fail health check immediately: {health:?}");
         assert!(health.reason.contains("is gone"), "{health:?}");
+    }
+
+    #[test]
+    fn never_begun_pre_flight_mission_shows_as_failed_and_drops_on_share_and_queue_next() {
+        const OLDER: &str = r#"[{"do": "undock"}, {"do": "travel", "point": [1, 2, 3]}]"#;
+        const CURRENT: &str = r#"[{"do": "undock"}, {"do": "wait", "seconds": 5}]"#;
+        const PRINT: &str = r#"[{"do": "wait", "seconds": 10}]"#;
+
+        let dir = tempfile::tempdir().unwrap();
+        let status_file = dir.path().join("daemon.status.json");
+        let stack_path = dir.path().join("stack.toml");
+        std::fs::write(dir.path().join("old.json"), OLDER).unwrap();
+        std::fs::write(dir.path().join("next_fly.json"), CURRENT).unwrap();
+        std::fs::write(dir.path().join("active.json"), PRINT).unwrap();
+
+        let mk = |id: &str, priority: u32, path: &str| StackFileEntry {
+            assignment_id: None,
+            id: id.into(),
+            priority,
+            path: path.into(),
+            params: BTreeMap::new(),
+        };
+
+        // 1. SavedWork::progress shows a never-begun pre-flight entry as Failed with its reason
+        //    instead of returning an error, so stack list succeeds.
+        let saved = SavedWork::load(&status_file).unwrap();
+        let old_entry = mk("old-trip", 1, "old.json");
+        let prog = saved.progress(&stack_path, &old_entry).unwrap();
+        assert_eq!(prog.state, StackedState::Failed);
+        assert!(
+            prog.error.as_deref().is_some_and(|e| !e.is_empty()),
+            "expected failure reason on never-begun pre-flight entry: {prog:?}"
+        );
+
+        // 2. Adding a mission beside the never-begun pre-flight entry via share succeeds and
+        //    drops the failed legacy entry from the stack.
+        let mut stack_share = StackFile {
+            format: 1,
+            missions: vec![old_entry.clone()],
+        };
+        stack_share
+            .share(mk("new-fly", 1, "next_fly.json"), |e| saved.progress(&stack_path, e))
+            .unwrap();
+        let share_ids: Vec<&str> = stack_share.missions.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(share_ids, vec!["new-fly"]);
+
+        // 3. Adding a mission beside both an active entry and the never-begun pre-flight entry
+        //    via queue_next succeeds, keeps the active entry, and drops the failed legacy entry.
+        let mut stack_next = StackFile {
+            format: 1,
+            missions: vec![mk("active", 1, "active.json"), mk("old-trip", 2, "old.json")],
+        };
+        stack_next
+            .queue_next(mk("new-fly", 1, "next_fly.json"), |e| saved.progress(&stack_path, e))
+            .unwrap();
+        let next_entries: Vec<(&str, u32)> = stack_next
+            .missions
+            .iter()
+            .map(|m| (m.id.as_str(), m.priority))
+            .collect();
+        assert_eq!(next_entries, vec![("active", 1), ("new-fly", 2)]);
     }
 }
