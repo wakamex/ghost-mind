@@ -5,7 +5,10 @@
 
 
 
-pub use gmind_nav::exec::pickup::{approach_object_for_harvest, tell_parked_from_moving};
+pub use gmind_nav::exec::pickup::{
+    approach_object_for_harvest, hold_accepts_harvest, is_debris_harvest_kind,
+    tell_parked_from_moving,
+};
 
 pub use gmind_nav::exec::scan::{check_scan_within, start_scan};
 pub use gmind_spec::run_options::RocksSeen;
@@ -290,28 +293,6 @@ fn cargo_yield_worth(cargo: &Value, yields: &BTreeMap<String, f64>) -> f64 {
         }
     }
     total
-}
-
-/// Whether `kind` harvests non-ore salvage debris rather than asteroid ore/regoliths.
-pub fn is_debris_harvest_kind(kind: &str) -> bool {
-    kind.to_ascii_lowercase().contains("debris")
-}
-
-/// Whether a cargo container from `list_cargo` can accept the yield of harvesting `kind`.
-///
-/// General (`dedicated != true`) holds accept everything. Dedicated `Ore Hold`s accept
-/// asteroid ore (and fill first with it), while non-ore salvage debris requires a general hold
-/// and other dedicated holds (such as Crude Matter Hold or Fuel Bay) cannot take asteroid ore.
-pub fn hold_accepts_harvest(hold: &Value, kind: &str) -> bool {
-    if hold["dedicated"] != true {
-        return true;
-    }
-    if is_debris_harvest_kind(kind) {
-        return false;
-    }
-    hold["name"]
-        .as_str()
-        .is_some_and(|n| n.to_ascii_lowercase().contains("ore hold"))
 }
 
 /// Whether a mission step between transit and `Step::Harvest` can legitimately free cargo room,

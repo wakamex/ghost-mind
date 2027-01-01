@@ -498,6 +498,115 @@ mod beam_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn foreign_full_hold_box_at_every_half_second_never_ends_harvest_early() {
+        let mut baseline = asteroid(1_505.0);
+        baseline.ore_room = 50.0;
+        let base_out = harvest(&mut baseline, &RunOptions::default(), 2, 35).await.unwrap();
+        assert_eq!(base_out["cuts"], 2);
+        assert_eq!(base_out["hold_full"], Value::Null);
+        assert_eq!(base_out["pieces_taken"], json!(baseline.aboard as usize));
+        assert!(baseline.aboard >= 8.0, "baseline aboard={}", baseline.aboard);
+        // Confirm the harvest exercises both in-cut and between-cuts pickup reels.
+        assert!(
+            baseline.taken.len() > baseline.taken_while_lit.len(),
+            "expected between-cuts reel_in pickups too: taken={} lit={}",
+            baseline.taken.len(),
+            baseline.taken_while_lit.len()
+        );
+
+        let half_secs = (baseline.time_s * 2.0).ceil() as usize;
+        assert!(half_secs >= 150, "expected full 2-cut harvest span, got {} half-seconds", half_secs);
+
+        // 1. Open somebody else's full-hold box at every 0.5 s across the entire 2-cut harvest
+        //    (covering both in-cut beams and between-cuts pickup::reel_in), with finite room left
+        //    on even steps and unbounded room on odd steps.
+        for step in 1..=half_secs {
+            let at_s = step as f64 * 0.5;
+            let mut game = asteroid(1_505.0);
+            if step % 2 == 0 {
+                game.ore_room = 50.0;
+            }
+            game.later = vec![(at_s, |g| {
+                g.open_foreign_prompt(
+                    "message:NotEnoughCargoSpace",
+                    "21.00 cargo units would be required to complete this operation.",
+                );
+            })];
+            let out = harvest(&mut game, &RunOptions::default(), 2, 35).await.unwrap();
+            assert_eq!(out["cuts"], 2, "foreign box at {at_s:.1} s ended harvest early: {out}");
+            assert_eq!(out["hold_full"], Value::Null, "foreign box at {at_s:.1} s set hold_full: {out}");
+            assert_eq!(
+                out["pieces_taken"],
+                json!(game.aboard as usize),
+                "foreign box at {at_s:.1} s mismatched pieces_taken vs aboard={}: {out}",
+                game.aboard
+            );
+            assert_eq!(
+                game.aboard, baseline.aboard,
+                "foreign box at {at_s:.1} s lost ore: got {} vs baseline {}",
+                game.aboard, baseline.aboard
+            );
+        }
+
+        // 2. Repeated foreign full-hold boxes firing every 0.5 s inside a single 2-cut harvest
+        //    (both finite roomy hold with NotEnoughCargoSpace and 12.3 m3 hold with type-mismatched
+        //    NotEnoughCargoSpaceFor1Unit for Cargo Blister) complete both cuts with all ore aboard.
+        let mut storm = asteroid(1_505.0);
+        storm.ore_room = 50.0;
+        storm.later = (1..=half_secs)
+            .map(|step| {
+                (step as f64 * 0.5, (|g: &mut LeapGame| {
+                    g.open_foreign_prompt(
+                        "message:NotEnoughCargoSpace",
+                        "21.00 cargo units would be required to complete this operation.",
+                    );
+                }) as fn(&mut LeapGame))
+            })
+            .collect();
+        let out = harvest(&mut storm, &RunOptions::default(), 2, 35).await.unwrap();
+        assert_eq!(out["cuts"], 2, "foreign prompt storm ended harvest early: {out}");
+        assert_eq!(out["hold_full"], Value::Null, "foreign prompt storm set hold_full: {out}");
+        assert_eq!(out["pieces_taken"], json!(storm.aboard as usize), "{out}");
+        assert_eq!(storm.aboard, baseline.aboard, "{out}");
+
+        let mut blister_storm = asteroid(1_505.0);
+        blister_storm.ore_room = 12.3;
+        blister_storm.later = (1..=half_secs)
+            .map(|step| {
+                (step as f64 * 0.5, (|g: &mut LeapGame| {
+                    g.open_foreign_prompt(
+                        "message:NotEnoughCargoSpaceFor1Unit",
+                        "One unit of Cargo Blister would take 16.00 units of space. This container only has 12.30 units free.",
+                    );
+                }) as fn(&mut LeapGame))
+            })
+            .collect();
+        let out = harvest(&mut blister_storm, &RunOptions::default(), 2, 35).await.unwrap();
+        assert_eq!(out["cuts"], 2, "foreign Cargo Blister storm ended harvest early: {out}");
+        assert_eq!(out["hold_full"], Value::Null, "foreign Cargo Blister storm set hold_full: {out}");
+        assert_eq!(out["pieces_taken"], json!(blister_storm.aboard as usize), "{out}");
+        assert_eq!(blister_storm.aboard, baseline.aboard, "{out}");
+
+        // 3. A hold that really fills still ends the harvest, reports hold_full, and answers any
+        //    real full-hold prompt (both filling mid-reel and hitting the cut-start reserve).
+        for (room, expected_aboard, expected_why) in [
+            (3.0, 3.0, "NotEnoughCargoSpace"),
+            (5.0, 4.0, "no hold has room"),
+        ] {
+            let mut full = asteroid(1_505.0);
+            full.ore_room = room;
+            let out = harvest(&mut full, &RunOptions::default(), 2, 35).await.unwrap();
+            assert!(
+                out["hold_full"].as_str().is_some_and(|s| s.contains(expected_why)),
+                "room={room} must end harvest with {expected_why:?}: {out}"
+            );
+            assert_eq!(full.aboard, expected_aboard, "room={room} aboard mismatch: {out}");
+            assert_eq!(out["pieces_taken"], json!(expected_aboard as usize), "room={room}: {out}");
+            assert!(!full.full_box, "room={room} left real full-hold prompt unanswered");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn rock_analysis_judges_leftovers_stall_relights_and_ten_second_aim_hold() {
         let lasers = [106, 201, 202, 203, 204];
 

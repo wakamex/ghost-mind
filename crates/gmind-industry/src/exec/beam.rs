@@ -5,12 +5,13 @@
 pub use gmind_spec::run_options::{Faces, Rock};
 
 use crate::exec::ExecContext;
-use crate::exec::dock::{is_full_hold_error, room_needed_m3};
+use crate::exec::dock::is_full_hold_error;
 use crate::exec::escape::{Interrupted, break_off};
 use crate::exec::gate::{check_signals, check_step_snapshot};
-use crate::exec::harvest::{hold_accepts_harvest, tell_parked_from_moving};
+use crate::exec::harvest::tell_parked_from_moving;
 use crate::exec::pace::{Patience, SOON, up_to, wait_for};
-use crate::resolve::{cargo_qty, count_cargo_qty};
+use crate::exec::pickup::{FullHoldPrompt, check_reel_full_hold_prompt};
+use crate::resolve::count_cargo_qty;
 use crate::safety::{
     SafetySnapshot, certify_aim_mining_live, certify_start_mining_live,
     ensure_certified, near_the_beam,
@@ -346,91 +347,40 @@ async fn read_rock_solid(client: &mut impl GhostClient, ball_id: &str) -> RockSo
     }
 }
 
-/// Returns true when `cargo` reports bounded free space across holds accepting `item_type` and
-/// the largest accepting hold cannot fit the space required by `full_msg`.
-fn accepting_hold_is_short(cargo: &Value, item_type: &str, full_msg: &str) -> bool {
-    let Some(holds) = cargo["containers"].as_array() else {
-        return false;
-    };
-    let mut best_free: Option<f64> = None;
-    for hold in holds {
-        if !hold_accepts_harvest(hold, item_type) {
-            continue;
-        }
-        match hold["free"].as_f64() {
-            Some(f) if f.is_finite() => {
-                best_free = Some(best_free.map_or(f.max(0.0), |cur| cur.max(f.max(0.0))));
-            }
-            _ => return false,
-        }
-    }
-    let Some(free) = best_free else {
-        return false;
-    };
-    match room_needed_m3(full_msg) {
-        Some(needed) => free + 1e-6 < needed,
-        None => free < 1.0,
-    }
-}
-
 /// Checks whether a `prompt_opened` event is a full-hold refusal caused by our own in-flight
-/// `active_reel` (ignoring boxes from other orders, type-mismatched `NotEnoughCargoSpaceFor1Unit`
-/// prompts, boxes arriving after our piece already came aboard, or boxes while our accepting holds
-/// still have room). Credits any units already brought aboard by the in-flight reel.
+/// `active_reel`, sharing the same prompt check as `pickup::reel_in`. Credits any units already
+/// brought aboard by the in-flight reel.
 async fn handle_full_hold_prompt(
     client: &mut impl GhostClient,
     event: Option<&Value>,
     active_reel: &mut Option<ActiveReel>,
     cut: &mut Cut,
 ) -> Option<String> {
-    let event = event?;
-    if event["event"].as_str() != Some("prompt_opened") {
-        return None;
-    }
     let reel = active_reel.as_ref()?;
-    let payload = &event["payload"];
-    let id = payload["prompt_id"].as_str().unwrap_or("");
-    if !is_full_hold_error(id) {
-        return None;
-    }
-    let text = payload["text"].as_str().unwrap_or("");
-    if id.to_ascii_lowercase().contains("notenoughcargospacefor1unit")
-        && !text.is_empty()
-        && !text
-            .to_ascii_lowercase()
-            .contains(&reel.type_name.to_ascii_lowercase())
+    match check_reel_full_hold_prompt(
+        client,
+        event,
+        &reel.ball_id,
+        &reel.type_name,
+        reel.before_qty,
+        reel.gone_since.is_some(),
+    )
+    .await
     {
-        return None;
+        FullHoldPrompt::Ignored => None,
+        FullHoldPrompt::PieceAboard { .. } => {
+            cut.pieces_taken += 1;
+            *active_reel = None;
+            None
+        }
+        FullHoldPrompt::HoldFull { message, units } => {
+            if units > 0.0 {
+                cut.pieces_taken += 1;
+            }
+            *active_reel = None;
+            Some(message)
+        }
     }
-    let full_msg = format!("{id}: {text}");
-    let cargo = client.call("list_cargo", json!({})).await.ok();
-    let units = cargo
-        .as_ref()
-        .map(|c| (cargo_qty(c, &reel.type_name) - reel.before_qty).max(0.0))
-        .unwrap_or(0.0);
-    let is_gone = matches!(
-        client.call("get_direction", json!({"ball_id": reel.ball_id})).await,
-        Err(err) if err.to_string().contains("No object")
-    );
-    if is_gone && units > 0.0 {
-        cut.pieces_taken += 1;
-        *active_reel = None;
-        return None;
-    }
-    if !cargo
-        .as_ref()
-        .is_some_and(|c| accepting_hold_is_short(c, &reel.type_name, &full_msg))
-    {
-        return None;
-    }
-    if units > 0.0 {
-        cut.pieces_taken += 1;
-    }
-    *active_reel = None;
-    let _ = client
-        .call("answer_prompt", json!({"prompt_id": id, "option": "ok"}))
-        .await;
-    Some(full_msg)
 }
 
 /// Waits for an already-in-flight `take` reel to finish after the beams stop, without sending a

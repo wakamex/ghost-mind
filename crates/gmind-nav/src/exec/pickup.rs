@@ -5,11 +5,11 @@
 //! space then, but also when it has joined another one or somebody else has taken it. So only the hold tells.
 
 use crate::exec::ExecContext;
-use crate::exec::dock::{is_full_hold_error, see_emptied};
+use crate::exec::dock::{is_full_hold_error, room_needed_m3, see_emptied};
 use crate::exec::flight::{break_cloak, ensure_uncloaked, is_cloak_refusal};
 use crate::exec::nav::{NoWay, check_here};
 use crate::exec::pace::{Patience, up_to};
-use crate::resolve::{ball_id_json_value, count_cargo_qty};
+use crate::resolve::{ball_id_json_value, cargo_qty, count_cargo_qty};
 use anyhow::Result;
 use ghost_world::shapes::parse_id_string;
 use gmind_client::{GhostClient, MAX_BATCH_CALLS};
@@ -32,6 +32,128 @@ const CARGO_SETTLE_LOOKS: usize = 6;
 pub struct Reeled {
     pub units: f64,
     pub left: Option<String>,
+}
+
+/// Whether `kind` harvests non-ore salvage debris rather than asteroid ore/regoliths.
+pub fn is_debris_harvest_kind(kind: &str) -> bool {
+    kind.to_ascii_lowercase().contains("debris")
+}
+
+/// Whether a cargo container from `list_cargo` can accept the yield of harvesting `kind`.
+///
+/// General (`dedicated != true`) holds accept everything. Dedicated `Ore Hold`s accept
+/// asteroid ore (and fill first with it), while non-ore salvage debris requires a general hold
+/// and other dedicated holds (such as Crude Matter Hold or Fuel Bay) cannot take asteroid ore.
+pub fn hold_accepts_harvest(hold: &Value, kind: &str) -> bool {
+    if hold["dedicated"] != true {
+        return true;
+    }
+    if is_debris_harvest_kind(kind) {
+        return false;
+    }
+    hold["name"]
+        .as_str()
+        .is_some_and(|n| n.to_ascii_lowercase().contains("ore hold"))
+}
+
+/// Returns true when `cargo` reports bounded free space across holds accepting `item_type` and
+/// the largest accepting hold cannot fit the space required by `full_msg`.
+pub fn accepting_hold_is_short(cargo: &Value, item_type: &str, full_msg: &str) -> bool {
+    let Some(holds) = cargo["containers"].as_array() else {
+        return false;
+    };
+    let mut best_free: Option<f64> = None;
+    for hold in holds {
+        if !hold_accepts_harvest(hold, item_type) {
+            continue;
+        }
+        match hold["free"].as_f64() {
+            Some(f) if f.is_finite() => {
+                best_free = Some(best_free.map_or(f.max(0.0), |cur| cur.max(f.max(0.0))));
+            }
+            _ => return false,
+        }
+    }
+    let Some(free) = best_free else {
+        return false;
+    };
+    match room_needed_m3(full_msg) {
+        Some(needed) => free + 1e-6 < needed,
+        None => free < 1.0,
+    }
+}
+
+/// Outcome of checking a `prompt_opened` event against an in-flight `take` reel.
+#[derive(Debug, PartialEq)]
+pub enum FullHoldPrompt {
+    /// Not a full-hold box caused by this reel (no event, non-full prompt, type-mismatched
+    /// `NotEnoughCargoSpaceFor1Unit`, or accepting holds still have room).
+    Ignored,
+    /// The piece already left space and added units to the hold before or as the prompt arrived.
+    PieceAboard { units: f64 },
+    /// Our accepting holds cannot fit the piece; the prompt has been answered and the reel ended.
+    HoldFull { message: String, units: f64 },
+}
+
+/// Checks whether a `prompt_opened` event is a full-hold refusal caused by our own in-flight
+/// `take` reel (ignoring boxes from other orders, type-mismatched `NotEnoughCargoSpaceFor1Unit`
+/// prompts, boxes arriving after our piece already came aboard, or boxes while our accepting holds
+/// still have room). Answers the prompt only when it belongs to this reel.
+pub async fn check_reel_full_hold_prompt(
+    client: &mut impl GhostClient,
+    event: Option<&Value>,
+    ball_id: &str,
+    type_name: &str,
+    before_qty: f64,
+    already_gone: bool,
+) -> FullHoldPrompt {
+    let Some(event) = event else {
+        return FullHoldPrompt::Ignored;
+    };
+    if event["event"].as_str() != Some("prompt_opened") {
+        return FullHoldPrompt::Ignored;
+    }
+    let payload = &event["payload"];
+    let id = payload["prompt_id"].as_str().unwrap_or("");
+    if !is_full_hold_error(id) {
+        return FullHoldPrompt::Ignored;
+    }
+    let text = payload["text"].as_str().unwrap_or("");
+    if id.to_ascii_lowercase().contains("notenoughcargospacefor1unit")
+        && !text.is_empty()
+        && !text
+            .to_ascii_lowercase()
+            .contains(&type_name.to_ascii_lowercase())
+    {
+        return FullHoldPrompt::Ignored;
+    }
+    let full_msg = format!("{id}: {text}");
+    let cargo = client.call("list_cargo", json!({})).await.ok();
+    let units = cargo
+        .as_ref()
+        .map(|c| (cargo_qty(c, type_name) - before_qty).max(0.0))
+        .unwrap_or(0.0);
+    let is_gone = already_gone
+        || matches!(
+            client.call("get_direction", json!({"ball_id": ball_id})).await,
+            Err(err) if err.to_string().contains("No object")
+        );
+    if is_gone && units > 0.0 {
+        return FullHoldPrompt::PieceAboard { units };
+    }
+    if !cargo
+        .as_ref()
+        .is_some_and(|c| accepting_hold_is_short(c, type_name, &full_msg))
+    {
+        return FullHoldPrompt::Ignored;
+    }
+    let _ = client
+        .call("answer_prompt", json!({"prompt_id": id, "option": "ok"}))
+        .await;
+    FullHoldPrompt::HoldFull {
+        message: full_msg,
+        units,
+    }
 }
 
 /// Takes one piece in reach aboard, and waits until it is in.
@@ -73,9 +195,27 @@ pub async fn reel_in(
     let mut gone_since: Option<Patience> = None;
     loop {
         let step = if gone_since.is_some() { settle_look } else { look };
-        let news = ctx.watch(client, &["prompt_opened"], step, "reeling in a piece").await?.unwrap_or_default();
-        let text = |field: &str| news["payload"][field].as_str().unwrap_or("");
-        let full = Some(text("prompt_id")).filter(|id| is_full_hold_error(id));
+        let started = tokio::time::Instant::now();
+        let news = ctx.watch(client, &["prompt_opened"], step, "reeling in a piece").await?;
+        let waited = if news.is_some() { started.elapsed().min(step) } else { step };
+        match check_reel_full_hold_prompt(
+            client,
+            news.as_ref(),
+            ball_id,
+            type_name,
+            before,
+            gone_since.is_some(),
+        )
+        .await
+        {
+            FullHoldPrompt::HoldFull { message, units } => {
+                return Ok(Reeled { units, left: Some(message) });
+            }
+            FullHoldPrompt::PieceAboard { units } => {
+                return Ok(Reeled { units, left: None });
+            }
+            FullHoldPrompt::Ignored => {}
+        }
         // The hold after the piece: one that is gone has come aboard by then, or arrives in
         // `list_cargo` a few hundred milliseconds later.
         let is_gone = if gone_since.is_some() {
@@ -88,20 +228,17 @@ pub async fn reel_in(
             }
         };
         let units = (count_cargo_qty(client, type_name).await? - before).max(0.0);
-        let left = if let Some(id) = full {
-            let _ = client.call("answer_prompt", json!({"prompt_id": id, "option": "ok"})).await;
-            Some(format!("{id}: {}", text("text")))
-        } else if is_gone {
+        let left = if is_gone {
             if units > 0.0 {
                 None
             } else {
                 let settle = gone_since.get_or_insert_with(|| Patience::new(CARGO_SETTLE_LOOKS, settle_look));
-                if settle.lasts(settle_look) {
+                if settle.lasts(waited) {
                     continue;
                 }
                 Some("it was gone, and the hold had gained nothing".to_owned())
             }
-        } else if patience.lasts(look) {
+        } else if patience.lasts(waited) {
             continue;
         } else if units > 0.0 {
             Some("not enough cargo room for the rest of it".to_owned())
