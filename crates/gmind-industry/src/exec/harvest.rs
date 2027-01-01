@@ -25,10 +25,11 @@ use crate::exec::nav::{
 };
 use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, up_to, wait_out};
 use crate::exec::pickup::pick_up;
+use crate::fuel::tank_fuel_kg;
 use crate::resolve::{
     ResolvedModule, compute_anti_sun_shade_point, parse_vec3, resolve_mining_modules, resolve_target,
 };
-use crate::runner::{POINT_GAP_M, on_heap};
+use crate::runner::{POINT_GAP_M, RunOptions, on_heap};
 use crate::safety::read_safety_snapshot;
 use crate::step::{FlightTo, Step, Target};
 use anyhow::{Context, Result, bail};
@@ -36,7 +37,7 @@ use ghost_world::shapes::{norm, parse_id_string, sub};
 use gmind_client::GhostClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -63,6 +64,8 @@ const SCAN_LONGEST: Duration = Duration::from_secs(10);
 const CAST_SETTLES: Duration = Duration::from_secs(30);
 /// Pause before the next try.
 const SETTLE_LOOK: Duration = Duration::from_secs(1);
+/// How many of the last seconds of cutting on a rock tell whether it is worth more of them.
+const MIN_YIELD_SAMPLE_S: f64 = 60.0;
 
 /// Whether a harvest round should take another cut.
 pub fn another_cut_with_cap(
@@ -1371,9 +1374,11 @@ pub struct HarvestParams<'a> {
     pub max_cuts: Option<usize>,
     pub cut_s: Option<u64>,
     pub max_rock_s: Option<u64>,
-    /// Optional minimum pieces-per-minute yield required to stay on a rock.
+    /// Optional minimum pieces-per-minute yield of the last minute of cutting required to stay on a rock.
     /// When `None`, harvest never leaves a rock for low yield rate.
     pub min_pieces_per_min: Option<f64>,
+    /// With less fuel (kg) in the tanks the ship flies to no other rock, and the harvest ends with what it has.
+    pub min_fuel_kg: Option<f64>,
     pub search_range_m: Option<f64>,
     pub require_clear_exit: Option<&'a [Value]>,
     /// Whether the lasers are lit on the way to a rock, see [`EarlyBeams`].
@@ -1437,6 +1442,49 @@ fn is_debris(object: &Value) -> bool {
 
 /// How near to a rock's surface the ship cuts it, so that it can also take what breaks off.
 pub const CUT_REACH_M: f64 = 2_500.0;
+/// How near it comes to a piece of a container.
+const DEBRIS_REACH_M: f64 = 250.0;
+
+/// From how far the ship cuts `object` without a flight.
+fn reach_m(object: &Value) -> f64 {
+    if is_debris(object) { DEBRIS_REACH_M } else { CUT_REACH_M }
+}
+
+/// The rock that the ship goes to when the one it cuts has nothing more to give. It is chosen while the lasers cut.
+pub struct NextRock<'a> {
+    pub kind: &'a str,
+    pub range_m: f64,
+    /// The rock that is being cut, and those that are not worth a flight.
+    pub skip: BTreeSet<String>,
+    pub chosen: &'a mut Option<String>,
+    /// Whether this cut still has to choose.
+    pub is_due: bool,
+}
+
+impl NextRock<'_> {
+    /// Chooses once in a cut, and logs a choice that differs from the last.
+    pub async fn choose(&mut self, client: &mut impl GhostClient, options: &RunOptions) {
+        if !std::mem::take(&mut self.is_due) {
+            return;
+        }
+        let near = json!({"distance": self.range_m, "skip_category_ids": [2]});
+        let mut found = None;
+        for (command, args) in [("list_nearby", near), ("list_overview", json!({"limit": 200}))] {
+            let Ok(listing) = client.call(command, args).await else { continue };
+            found = find_harvest_target(&listing, self.kind, None, &self.skip, self.range_m);
+            if found.is_some() {
+                break;
+            }
+        }
+        let ball_id = found.as_ref().and_then(|rock| parse_id_string(&rock["ball_id"]));
+        if let (Some(rock), Some(id)) = (&found, &ball_id)
+            && self.chosen.as_ref() != Some(id)
+        {
+            options.log_decision("next_rock", json!({"ball_id": id, "distance_m": rock["distance"]}));
+        }
+        *self.chosen = ball_id;
+    }
+}
 
 /// Brings the ship to where it can cut `rock` and take what the cut breaks off, or fails with [`NoWay`].
 async fn get_into_reach(
@@ -1447,7 +1495,7 @@ async fn get_into_reach(
     ctx: &mut ExecContext<'_>,
 ) -> Result<()> {
     let is_debris = is_debris(rock);
-    let (arrive_range_m, fly_gap_m) = if is_debris { (250.0, 180.0) } else { (CUT_REACH_M, 1_500.0) };
+    let (arrive_range_m, fly_gap_m) = (reach_m(rock), if is_debris { 180.0 } else { 1_500.0 });
     let mut left_m = rock["distance"].as_f64().unwrap_or(0.0);
     if left_m <= arrive_range_m {
         return Ok(());
@@ -1513,6 +1561,9 @@ pub struct Haul {
     /// Rocks that are not worth another cut. Uses `BTreeSet` so progress JSON serialization is
     /// deterministic across retries and does not falsely reset consecutive failure counts.
     pub spent: BTreeSet<String>,
+    /// How many of them had not run out, but gave fewer pieces than the mission wants in a minute.
+    #[serde(default)]
+    pub slow_rocks: usize,
 }
 
 /// Executes `Step::Harvest`: checks lens & optional clear exit, approaches rocks into laser range,
@@ -1609,7 +1660,10 @@ pub async fn execute_harvest(
     let mut last_rocks_by_type: BTreeMap<String, usize> = BTreeMap::new();
     let mut search_logged = false;
     let mut no_targets_left = false;
-    let mut rock_yield: BTreeMap<String, (usize, f64)> = BTreeMap::new();
+    // The pieces and seconds of the last cuts on each rock.
+    let mut rock_yield: BTreeMap<String, VecDeque<(usize, f64)>> = BTreeMap::new();
+    let mut next_rock: Option<String> = None;
+    let mut is_low_on_fuel = false;
     let mut heat_zero_cuts: BTreeMap<String, usize> = BTreeMap::new();
     let mut cuts_this_run: usize = 0;
 
@@ -1649,10 +1703,13 @@ pub async fn execute_harvest(
         let mut skip_now = haul.spent.clone();
         skip_now.extend(skipped_unreachable.iter().cloned());
         let mut overview: Option<Value> = None;
+        // Done with the last rock, the ship goes to the one chosen during its cuts, if that is still there.
+        let chosen = next_rock.clone().filter(|_| skip_now.contains(&last_ball_id));
+        let wanted_id = explicit_ball_id.clone().filter(|id| !skip_now.contains(id)).or(chosen);
         let mut pick = find_harvest_target(
             &nearby,
             params.kind,
-            explicit_ball_id.as_deref(),
+            wanted_id.as_deref(),
             &skip_now,
             search_range_m,
         );
@@ -1662,7 +1719,7 @@ pub async fn execute_harvest(
             pick = find_harvest_target(
                 &ov,
                 params.kind,
-                explicit_ball_id.as_deref(),
+                wanted_id.as_deref(),
                 &skip_now,
                 search_range_m,
             );
@@ -1700,11 +1757,24 @@ pub async fn execute_harvest(
                 }
             }
         }
+        if let Some(min_kg) = params.min_fuel_kg
+            && !pick.as_ref().is_some_and(|rock| {
+                parse_id_string(&rock["ball_id"]).as_deref() == Some(last_ball_id.as_str())
+                    || rock["distance"].as_f64().is_some_and(|away_m| away_m <= reach_m(rock))
+            })
+            && let Ok(vitals) = client.call("get_vitals", json!({})).await
+            && let Some(fuel_kg) = tank_fuel_kg(&vitals)
+            && fuel_kg < min_kg
+        {
+            ctx.options.log_decision("harvest_low_fuel", json!({"fuel_kg": fuel_kg, "min_fuel_kg": min_kg}));
+            is_low_on_fuel = true;
+            break;
+        }
         if pick.is_none()
             && let Some((system, here)) = place
             && let known = rocks_seen.listing(system, here)
             && let Some(rock) =
-                find_harvest_target(&known, params.kind, explicit_ball_id.as_deref(), &skip_now, search_range_m)
+                find_harvest_target(&known, params.kind, wanted_id.as_deref(), &skip_now, search_range_m)
             && let Some(ball_id) = parse_id_string(&rock["ball_id"])
             && let Some(from) = rocks_seen.forget(&ball_id)
         {
@@ -1806,9 +1876,16 @@ pub async fn execute_harvest(
             .map(str::to_owned)
             .or_else(|| target_obj["ball_id"].as_u64().map(|n| n.to_string()))
             .context("harvest target missing ball_id")?;
+        let dist = target_obj["distance"].as_f64().unwrap_or(0.0);
+        if cuts_this_run > 0 && ball_id != last_ball_id && next_rock.as_ref() != Some(&ball_id) {
+            ctx.options.log_decision(
+                "next_rock",
+                json!({"ball_id": ball_id, "distance_m": dist, "instead_of": next_rock}),
+            );
+            next_rock = Some(ball_id.clone());
+        }
         last_ball_id = ball_id.clone();
 
-        let dist = target_obj["distance"].as_f64().unwrap_or(0.0);
         if !search_logged
             && let Some(ref sink) = ctx.options.log
         {
@@ -1901,6 +1978,13 @@ pub async fn execute_harvest(
         let mut live_pickup = LivePickup {
             yields: &effective_yields,
             missed: &mut missed,
+            next_rock: NextRock {
+                kind: params.kind,
+                range_m: search_range_m,
+                skip: skip_now.into_iter().chain([ball_id.clone()]).collect(),
+                chosen: &mut next_rock,
+                is_due: true,
+            },
         };
         let cut = on_heap(|| {
             cut_many_with_pickup(
@@ -2108,6 +2192,9 @@ pub async fn execute_harvest(
                 }
             } else {
                 haul.spent.insert(ball_id.clone());
+                if params.min_pieces_per_min.is_some() && cut.hit && !cut.used_up && !is_debris(&target_obj) {
+                    haul.slow_rocks += 1;
+                }
             }
         } else if let Some(min_rate) = params
             .min_pieces_per_min
@@ -2115,24 +2202,30 @@ pub async fn execute_harvest(
             && hold_full.is_none()
             && !cut.used_up
         {
-            const MIN_YIELD_SAMPLE_S: f64 = 60.0;
-            let entry = rock_yield.entry(ball_id.clone()).or_insert((0, 0.0));
-            entry.0 += cut_pieces;
-            entry.1 += cut.seconds.max(0.0);
-            if entry.1 >= MIN_YIELD_SAMPLE_S {
-                let rate_per_min = (entry.0 as f64) * 60.0 / entry.1;
+            let last_cuts = rock_yield.entry(ball_id.clone()).or_default();
+            last_cuts.push_back((cut_pieces, cut.seconds.max(0.0)));
+            let mut cut_s: f64 = last_cuts.iter().map(|(_, seconds)| seconds).sum();
+            while let Some((_, oldest_s)) = last_cuts.front()
+                && cut_s - oldest_s >= MIN_YIELD_SAMPLE_S
+            {
+                cut_s -= oldest_s;
+                last_cuts.pop_front();
+            }
+            if cut_s >= MIN_YIELD_SAMPLE_S {
+                let pieces: usize = last_cuts.iter().map(|(pieces, _)| pieces).sum();
+                let rate_per_min = (pieces as f64) * 60.0 / cut_s;
                 if rate_per_min < min_rate {
                     haul.spent.insert(ball_id.clone());
+                    haul.slow_rocks += 1;
                     let why = format!(
-                        "slow rock: {rate_per_min:.1} pieces/min < {min_rate:.1} ({} piece(s) in {:.0} s)",
-                        entry.0, entry.1
+                        "slow rock: {rate_per_min:.1} pieces/min < {min_rate:.1} ({pieces} piece(s) in the last {cut_s:.0} s)"
                     );
                     ctx.options.log_decision(
                         "rock_left_slow",
                         json!({
                             "ball_id": ball_id,
-                            "pieces": entry.0,
-                            "cut_seconds": entry.1,
+                            "pieces": pieces,
+                            "cut_seconds": cut_s,
                             "pieces_per_min": rate_per_min,
                             "min_pieces_per_min": min_rate,
                         }),
@@ -2196,14 +2289,14 @@ pub async fn execute_harvest(
             break;
         }
     }
-    let Haul { cuts, pieces_taken, .. } = haul;
+    let Haul { cuts, pieces_taken, slow_rocks, .. } = haul;
 
     if gained <= 0.0
         && let Some(full) = &hold_full
     {
         bail!("harvest of \"{}\" brought nothing aboard in {cuts} cut(s): {full}", params.kind);
     }
-    if cuts == 0 && gained == 0.0 {
+    if cuts == 0 && gained == 0.0 && !is_low_on_fuel {
         let seen_summary = if last_rocks_by_type.is_empty() {
             "none".to_owned()
         } else {
@@ -2268,7 +2361,7 @@ pub async fn execute_harvest(
             last_scan_summary.signatures_seen,
         );
     }
-    if gained <= 0.0 {
+    if gained <= 0.0 && !is_low_on_fuel {
         let why_note = last_cut_why
             .as_deref()
             .map_or_else(String::new, |w| format!(": {w}"));
@@ -2288,6 +2381,7 @@ pub async fn execute_harvest(
         && gained < target
         && hold_full.is_none()
         && no_targets_left
+        && slow_rocks == 0
     {
         let used_up_count = used_up
             .len()
@@ -2316,8 +2410,16 @@ pub async fn execute_harvest(
         );
     }
 
+    let reason = if is_low_on_fuel {
+        Some("low_fuel")
+    } else if no_targets_left && slow_rocks > 0 {
+        Some("only_slow_rocks_left")
+    } else {
+        None
+    };
     let summary = json!({
         "kind": params.kind,
+        "reason": reason,
         "target_ball_id": last_ball_id,
         "laser_module_id": laser.module_id,
         "laser_module_ids": &laser_ids,

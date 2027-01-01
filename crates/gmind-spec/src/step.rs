@@ -919,11 +919,15 @@ pub enum Step {
         cut_s: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_rock_s: Option<u64>,
-        /// Minimum pieces-per-minute yield required to stay on a rock (e.g. `4.0` on Eris).
+        /// Minimum pieces-per-minute yield of the last minute of cutting required to stay on a rock (e.g. `4.0`).
         /// When omitted, harvest never leaves a rock for low yield rate.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(extend("exclusiveMinimum" = 0))]
         min_pieces_per_min: Option<f64>,
+        /// With less fuel (kg) in the tanks the ship flies to no other rock, and the step ends as done with what it has.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("exclusiveMinimum" = 0))]
+        min_fuel_kg: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         search_range_m: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2269,7 +2273,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "harvest",
         executable: true,
-        fields: "kind, stock?, yields?, target?, max_cuts?, cut_s?, max_rock_s?, min_pieces_per_min?, search_range_m?, require_clear_exit?, light_early?, drop?",
+        fields: "kind, stock?, yields?, target?, max_cuts?, cut_s?, max_rock_s?, min_pieces_per_min?, min_fuel_kg?, search_range_m?, require_clear_exit?, light_early?, drop?",
         summary: "Mine matching asteroids with lens + ghost-world beam-corridor checks until stock or cut limit",
     },
     StepDoc {

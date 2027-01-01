@@ -17,7 +17,9 @@ mod beam_tests {
     use gmind_mission::runner::RunOptions;
     use gmind_mission::safety::{SafetyLimits, read_safety_snapshot};
     use ghost_world::safety_filter::{NearbyPlayer, check_beam_corridor};
+    use std::cell::RefCell;
     use std::collections::BTreeMap;
+    use std::rc::Rc;
     use std::sync::Arc;
 
     const CENTRE: Vec3 = [500_000.0, 0.0, 0.0];
@@ -54,6 +56,7 @@ mod beam_tests {
             cut_s: Some(cut_s),
             max_rock_s: None,
             min_pieces_per_min: None,
+            min_fuel_kg: None,
             search_range_m: None,
             require_clear_exit: None,
             light_early: true,
@@ -824,6 +827,162 @@ mod beam_tests {
         );
     }
 
+    /// Mines with a log, `meanwhile` something else happens in the game, and tells what came of it, the rocks in the
+    /// order of their cuts, and the log.
+    async fn harvest_while(
+        game: &mut LeapGame,
+        min_rate: Option<f64>,
+        min_fuel_kg: Option<f64>,
+        max_cuts: usize,
+        meanwhile: impl AsyncFnOnce(Rc<RefCell<LeapGame>>),
+    ) -> (Result<Value>, Vec<String>, Vec<Value>) {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("harvest.ndjson");
+        let sink = gmind_mission::telemetry::LogSink::spawn(&log_path, "gmind-test").unwrap();
+        let opts = RunOptions { log: Some(sink.clone()), ..RunOptions::default() };
+        let yields = BTreeMap::from([("Silicate Ore".to_owned(), 1.0)]);
+        let params = HarvestParams {
+            target: None,
+            kind: "Silicate",
+            stock: Some(1_000.0),
+            yields: &yields,
+            max_cuts: Some(max_cuts),
+            cut_s: Some(35),
+            max_rock_s: None,
+            min_pieces_per_min: min_rate,
+            min_fuel_kg,
+            search_range_m: None,
+            require_clear_exit: None,
+            light_early: true,
+        };
+        let out = game
+            .share(async |mut link| {
+                let shared = link.game();
+                let happens = async {
+                    meanwhile(shared).await;
+                    std::future::pending::<()>().await;
+                };
+                let mut ctx = ExecContext::new(0.0, &opts);
+                tokio::select! {
+                    out = Box::pin(execute_harvest(&mut link, &params, &mut ctx)) => out,
+                    () = happens => unreachable!(),
+                }
+            })
+            .await;
+        sink.flush();
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        let log = log.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+        (out, game.cut_at.iter().map(|(id, _)| id.clone()).collect(), log)
+    }
+
+    /// Waits until the lasers have burnt for 15 s in the cut with this number.
+    async fn during_cut(game: &Rc<RefCell<LeapGame>>, number: usize) {
+        while game.borrow().cut_at.len() < number {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(15)).await;
+    }
+
+    fn told<'a>(log: &'a [Value], name: &str) -> Vec<&'a Value> {
+        log.iter().filter(|line| line["name"] == name).map(|line| &line["payload"]).collect()
+    }
+
+    /// A rock beside the ship, and a second one beside it that is 2 km farther off.
+    fn two_rocks() -> LeapGame {
+        let mut game = asteroid(1_505.0);
+        game.parts = vec![];
+        game.others = vec![("rock-2", [501_505.0, 2_300.0, 0.0], 300.0)];
+        game
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rock_that_was_rich_and_became_poor_is_left_although_its_average_is_still_good() {
+        let mut game = two_rocks();
+        game.piece_s = Some(5.0);
+        let runs_dry = async |game: Rc<RefCell<LeapGame>>| {
+            during_cut(&game, 5).await;
+            game.borrow_mut().piece_s = Some(30.0);
+        };
+        let (out, cut, log) = harvest_while(&mut game, Some(4.0), None, 9, runs_dry).await;
+        out.unwrap();
+        let on_first = cut.iter().take_while(|id| *id == "rock-1").count();
+        assert!((6..=8).contains(&on_first) && cut[on_first] == "rock-2", "{cut:?}");
+        let cycles = told(&log, "mining_cycle");
+        let sum = |key: &str| cycles[..on_first].iter().map(|cycle| cycle[key].as_f64().unwrap()).sum::<f64>();
+        let average = sum("pieces_taken") * 60.0 / sum("beam_seconds");
+        assert!(average > 4.0, "{average}");
+        let left = told(&log, "rock_left_slow");
+        assert!(left[0]["pieces_per_min"].as_f64().unwrap() < 4.0, "{left:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_harvest_ends_as_done_when_only_slow_rocks_are_left() {
+        let mut game = two_rocks();
+        game.piece_s = Some(25.0);
+        let (out, cut, _) = harvest_while(&mut game, Some(4.0), None, 20, async |_| ()).await;
+        let out = out.unwrap();
+        assert_eq!(cut, ["rock-1", "rock-1", "rock-2", "rock-2"]);
+        assert_eq!(out["reason"], "only_slow_rocks_left", "{out}");
+        assert!(out["gained_stock"].as_f64().unwrap() > 0.0, "{out}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_next_rock_is_chosen_during_the_cut_and_anew_when_it_has_gone() {
+        for goes in [false, true] {
+            let mut game = two_rocks();
+            game.others.push(("rock-3", [501_505.0, 0.0, 2_400.0], 300.0));
+            game.piece_s = Some(25.0);
+            let meanwhile = async |game: Rc<RefCell<LeapGame>>| {
+                during_cut(&game, 2).await;
+                if goes {
+                    game.borrow_mut().others.retain(|other| other.0 != "rock-2");
+                }
+            };
+            let (out, cut, log) = harvest_while(&mut game, Some(4.0), None, 3, meanwhile).await;
+            out.unwrap();
+            let next = if goes { "rock-3" } else { "rock-2" };
+            assert_eq!(cut, ["rock-1", "rock-1", next]);
+            let at = |name: &str| log.iter().position(|line| line["name"] == name).unwrap();
+            assert!(at("next_rock") < at("mining_cycle"), "it was chosen only after the cut");
+            let chosen = told(&log, "next_rock");
+            assert_eq!(chosen[0]["ball_id"], "rock-2", "{chosen:?}");
+            assert!(chosen[0]["distance_m"].as_f64().is_some_and(|away_m| away_m < 2_500.0), "{chosen:?}");
+            let anew = chosen.iter().find(|choice| choice["instead_of"] == "rock-2");
+            assert_eq!(anew.map(|choice| &choice["ball_id"]), goes.then(|| &chosen[1]["ball_id"]), "{chosen:?}");
+            assert!(!goes || chosen[1]["ball_id"] == "rock-3", "{chosen:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_little_fuel_a_harvest_flies_to_no_other_rock_and_ends_as_done() {
+        for (min_fuel_kg, flies) in [(5_000.0, false), (1.0, true)] {
+            let mut game = two_rocks();
+            (game.sunny_k, game.sun_k) = (200.0, 22.7);
+            game.others = vec![("rock-2", [500_000.0, 0.0, -25_000.0], 500.0)];
+            game.piece_s = Some(25.0);
+            let (out, cut, log) = harvest_while(&mut game, Some(4.0), Some(min_fuel_kg), 3, async |_| ()).await;
+            let out = out.unwrap();
+            let on_first = ["rock-1", "rock-1"];
+            assert_eq!(cut[..2], on_first);
+            assert_eq!(cut.get(2).map(String::as_str), flies.then_some("rock-2"));
+            assert_eq!(out["reason"], if flies { Value::Null } else { json!("low_fuel") }, "{out}");
+            assert!(out["gained_stock"].as_f64().unwrap() > 0.0, "{out}");
+            assert_eq!(told(&log, "harvest_low_fuel").len(), usize::from(!flies));
+        }
+        // Nor does it set out to the first one.
+        let mut game = far_asteroid();
+        let (out, cut, _) = harvest_while(&mut game, None, Some(5_000.0), 3, async |_| ()).await;
+        assert_eq!(out.unwrap()["reason"], "low_fuel");
+        assert!(cut.is_empty() && game.flown_from.is_empty(), "{cut:?}");
+
+        let bad = gmind_mission::mission::parse_mission_doc_str(
+            r#"{"format": 1, "name": "bad-fuel", "steps": [{"do": "harvest", "kind": "Spar", "min_fuel_kg": -1.0}]}"#,
+        )
+        .unwrap();
+        let report = gmind_mission::lint::lint_mission(&bad, gmind_mission::lint::LintOptions { strict: false });
+        assert!(report.diagnostics.iter().any(|d| d.message.contains("min_fuel_kg")), "{:?}", report.diagnostics);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn harvest_leaves_slow_rock_only_when_mission_sets_min_pieces_per_min() {
         let yields = BTreeMap::from([("Silicate Ore".to_owned(), 1.0)]);
@@ -844,6 +1003,7 @@ mod beam_tests {
                     cut_s: Some(35),
                     max_rock_s: None,
                     min_pieces_per_min: min_rate,
+                    min_fuel_kg: None,
                     search_range_m: None,
                     require_clear_exit: None,
                     light_early: true,
@@ -5435,6 +5595,7 @@ mod harvest_tests {
                 cut_s: Some(2),
                 max_rock_s: Some(20),
                 min_pieces_per_min: None,
+                min_fuel_kg: None,
                 search_range_m: None,
                 require_clear_exit: None,
                 light_early: true,
@@ -5485,6 +5646,7 @@ mod harvest_tests {
                 cut_s: Some(2),
                 max_rock_s: Some(20),
                 min_pieces_per_min: None,
+                min_fuel_kg: None,
                 search_range_m: None,
                 require_clear_exit: None,
                 light_early: true,
@@ -5529,6 +5691,7 @@ mod harvest_tests {
             cut_s: Some(37),
             max_rock_s: None,
             min_pieces_per_min: None,
+            min_fuel_kg: None,
             search_range_m: None,
             require_clear_exit: None,
             light_early: true,
@@ -5582,6 +5745,7 @@ mod harvest_tests {
             cut_s: Some(20),
             max_rock_s: None,
             min_pieces_per_min: None,
+            min_fuel_kg: None,
             search_range_m: None,
             require_clear_exit: None,
             light_early: true,
@@ -5650,6 +5814,7 @@ mod harvest_tests {
                 cut_s: Some(1),
                 max_rock_s: None,
                 min_pieces_per_min: None,
+                min_fuel_kg: None,
                 search_range_m: Some(500.0),
                 require_clear_exit: None,
                 light_early: true,
@@ -5677,6 +5842,7 @@ mod harvest_tests {
             seconds,
             cut_seconds: seconds,
             spent: spent.iter().map(|&id| id.to_owned()).collect(),
+            slow_rocks: 0,
         };
         let yields = BTreeMap::from([("Silicate Ore".to_owned(), 1.0)]);
         for (so_far, stock, cut_at) in [
@@ -5698,6 +5864,7 @@ mod harvest_tests {
                 cut_s: Some(20),
                 max_rock_s: Some(90),
                 min_pieces_per_min: None,
+                min_fuel_kg: None,
                 search_range_m: None,
                 require_clear_exit: None,
                 light_early: true,
@@ -5763,6 +5930,7 @@ mod harvest_tests {
             cut_s: Some(10),
             max_rock_s: None,
             min_pieces_per_min: None,
+            min_fuel_kg: None,
             search_range_m: None,
             require_clear_exit: None,
             light_early: true,
@@ -6084,6 +6252,7 @@ mod harvest_tests {
                 cut_s: Some(2),
                 max_rock_s: Some(20),
                 min_pieces_per_min: None,
+                min_fuel_kg: None,
                 search_range_m: None,
                 require_clear_exit: None,
                 light_early: true,
@@ -6182,6 +6351,7 @@ mod harvest_tests {
                 cut_s: Some(2),
                 max_rock_s: Some(20),
                 min_pieces_per_min: None,
+                min_fuel_kg: None,
                 search_range_m: None,
                 require_clear_exit: None,
                 light_early: true,
@@ -6270,6 +6440,7 @@ mod harvest_tests {
                 cut_s: Some(2),
                 max_rock_s: Some(20),
                 min_pieces_per_min: None,
+                min_fuel_kg: None,
                 search_range_m: Some(150_000.0),
                 require_clear_exit: None,
                 light_early: true,
@@ -6337,6 +6508,7 @@ mod harvest_tests {
                 cut_s: Some(2),
                 max_rock_s: Some(20),
                 min_pieces_per_min: None,
+                min_fuel_kg: None,
                 search_range_m: Some(150_000.0),
                 require_clear_exit: None,
                 light_early: true,
@@ -6407,6 +6579,7 @@ mod harvest_tests {
                 cut_s: Some(1),
                 max_rock_s: Some(10),
                 min_pieces_per_min: None,
+                min_fuel_kg: None,
                 search_range_m: None,
                 require_clear_exit: None,
                 light_early: true,
@@ -6465,6 +6638,7 @@ mod harvest_tests {
                 cut_s: Some(1),
                 max_rock_s: Some(10),
                 min_pieces_per_min: None,
+                min_fuel_kg: None,
                 search_range_m: None,
                 require_clear_exit: None,
                 light_early: true,
@@ -6791,6 +6965,7 @@ mod harvest_tests {
                 require_clear_exit: None,
                 light_early: true,
                 min_pieces_per_min: None,
+                min_fuel_kg: None,
             },
             &mut ctx_worn,
         )
@@ -6907,6 +7082,7 @@ mod harvest_tests {
                 require_clear_exit: None,
                 light_early: true,
                 min_pieces_per_min: None,
+                min_fuel_kg: None,
             },
             &mut ctx_null,
         )
@@ -7004,6 +7180,7 @@ mod harvest_tests {
                 require_clear_exit: None,
                 light_early: true,
                 min_pieces_per_min: None,
+                min_fuel_kg: None,
             },
             &mut ctx2,
         )
@@ -7179,6 +7356,7 @@ mod harvest_tests {
                 require_clear_exit: None,
                 light_early: true,
                 min_pieces_per_min: None,
+                min_fuel_kg: None,
             },
             &mut ctx,
         )
