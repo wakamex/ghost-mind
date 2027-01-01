@@ -5447,6 +5447,43 @@ mod harvest_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_harvest_right_after_a_cast_waits_for_the_laser_and_cuts_the_same_rock() {
+        let yields = BTreeMap::from([("Silicate Ore".to_owned(), 1.0)]);
+        let params = HarvestParams {
+            target: None,
+            kind: "Silicate",
+            stock: Some(1.0),
+            yields: &yields,
+            max_cuts: Some(1),
+            cut_s: Some(20),
+            max_rock_s: None,
+            min_pieces_per_min: None,
+            search_range_m: None,
+            require_clear_exit: None,
+        };
+        for (at_order, settles_s) in [(false, 20.0), (true, 20.0), (false, f64::INFINITY), (true, f64::INFINITY)] {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [502_000.0, 0.0, 0.0], 0.0);
+            (game.rock, game.sunny_k) = (Some(([502_000.0, 0.0, 0.0], 500.0)), 200.0);
+            (game.landed_s, game.laser_settles_s, game.refuses_at_order) = (0.0, settles_s, at_order);
+            // The tries add up to more waiting for room than one step has.
+            game.may_wait_s = f64::INFINITY;
+            let opts = RunOptions::default();
+            let out = execute_harvest(&mut game, &params, &mut ExecContext::new(0.0, &opts)).await;
+            assert!(game.cut_at.len() > 1, "tried once");
+            assert!(game.cut_at.iter().all(|(rock, _)| rock == "rock-1"), "{:?}", game.cut_at);
+            if settles_s.is_finite() {
+                let out = out.unwrap();
+                assert!(game.time_s >= settles_s && game.aboard > 0.0, "{out}");
+                assert_eq!((&out["cuts"], &out["gained_stock"]), (&json!(1), &json!(game.aboard)), "{out}");
+            } else {
+                let err = format!("{:#}", out.unwrap_err());
+                assert!(err.contains("CreationError_CannotActivate"), "{err}");
+                assert!(!err.contains("no harvestable") && !err.contains("yielded"), "{err}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn harvest_fails_short_of_stock_when_nothing_remains_to_cut() {
         let mut client = MockClient::new();
         seed_clean(&mut client);

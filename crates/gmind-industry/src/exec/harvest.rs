@@ -22,7 +22,7 @@ use crate::exec::nav::{
     NoWay, cast_out_cold_space, fly_into_shade, go_beside,
     travel_point_multihop,
 };
-use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, up_to};
+use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, up_to, wait_out};
 use crate::exec::pickup::pick_up;
 use crate::resolve::{
     ResolvedModule, compute_anti_sun_shade_point, parse_vec3, resolve_mining_modules, resolve_target,
@@ -57,6 +57,11 @@ const MAX_DSCAN_ANGLE_DEG: f64 = ghost_world::MAX_DSCAN_HALF_ANGLE_DEG;
 const ROCK_CLEARANCE_M: f64 = 1_200.0;
 /// Longest wait for a scan to end.
 const SCAN_LONGEST: Duration = Duration::from_secs(10);
+/// How long a laser that the game cannot activate is tried again. For some seconds after a landing it
+/// refuses; cuts that began 16 s after one worked.
+const CAST_SETTLES: Duration = Duration::from_secs(30);
+/// Pause before the next try.
+const SETTLE_LOOK: Duration = Duration::from_secs(1);
 
 /// Whether a harvest round should take another cut.
 pub fn another_cut_with_cap(
@@ -1126,6 +1131,7 @@ pub async fn execute_harvest(
     let poll = ctx.options.poll_interval;
     let mut empty_nearby_retries = 0u32;
     let mut max_cut_vol_m3 = 0.0_f64;
+    let mut gives_up_on_laser: Option<Instant> = None;
     let want_stock = params.stock.filter(|&s| s.is_finite() && s > 0.0);
     while want_stock.is_none_or(|target| gained <= 0.0 || gained < target)
         && ((want_stock.is_none() && params.max_cuts.is_none())
@@ -1345,6 +1351,7 @@ pub async fn execute_harvest(
         };
         let missed_before: HashSet<String> = missed.keys().cloned().collect();
         let length = Duration::from_secs(cut_duration);
+        let fled_raiders = ctx.limits.flee_raiders;
         ctx.limits.flee_raiders = ctx.options.limits.flee_raiders;
         let mut live_pickup = LivePickup {
             yields: &effective_yields,
@@ -1362,7 +1369,22 @@ pub async fn execute_harvest(
                 ctx,
             )
         })
-        .await?;
+        .await;
+        let cut = match cut {
+            Ok(cut) => cut,
+            // The rock stays on the list, so the next round picks it again.
+            Err(err) if is_cannot_activate(&format!("{err:#}")) => {
+                let until = *gives_up_on_laser.get_or_insert_with(|| Instant::now() + CAST_SETTLES);
+                if Instant::now() >= until {
+                    return Err(err);
+                }
+                ctx.limits.flee_raiders = fled_raiders;
+                wait_out(client, up_to(SETTLE_LOOK, poll)).await;
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        gives_up_on_laser = None;
         if cut.used_up {
             rocks_seen.forget(&ball_id);
             used_up.extend(rock);
@@ -1772,7 +1794,7 @@ async fn count_crude_matter(client: &mut impl GhostClient) -> Result<f64> {
     Ok(total)
 }
 
-fn is_cannot_activate(reason: &str) -> bool {
+pub(crate) fn is_cannot_activate(reason: &str) -> bool {
     reason.contains("CannotActivate") || reason.contains("cannot activate")
 }
 

@@ -8,7 +8,7 @@ use crate::exec::ExecContext;
 use crate::exec::dock::is_full_hold_error;
 use crate::exec::escape::{Interrupted, break_off};
 use crate::exec::gate::{check_signals, check_step_snapshot};
-use crate::exec::harvest::tell_parked_from_moving;
+use crate::exec::harvest::{is_cannot_activate, tell_parked_from_moving};
 use crate::exec::pace::{Patience, SOON, up_to, wait_for};
 use crate::exec::pickup::{FullHoldPrompt, check_reel_full_hold_prompt};
 use crate::resolve::count_cargo_qty;
@@ -230,6 +230,12 @@ struct Beam<'a> {
 
 fn is_rock_vanished(why: &str) -> bool {
     why.contains("no object") || why.contains("unknown_object") || why.contains("near your ship")
+}
+
+/// The reason of a `beam_failed` event by which the game says that it cannot activate the laser now.
+fn not_activated(event: &Value) -> Option<String> {
+    let why = event["payload"]["reason"].as_str()?;
+    (event["event"] == "beam_failed" && is_cannot_activate(why)).then(|| why.to_owned())
 }
 
 fn is_shield_sealed(why: &str) -> bool {
@@ -765,6 +771,7 @@ impl Beam<'_> {
         let mut patience = Patience::new(looks as usize, up_to(Duration::from_secs(2), poll));
         let mut searched = Duration::ZERO;
         let mut cut = Cut::default();
+        let mut refused: Option<String> = None;
         loop {
             let ends = length + searched + self.paused;
             let left = ends.saturating_sub(started.elapsed());
@@ -784,7 +791,18 @@ impl Beam<'_> {
             if started.elapsed() >= ends {
                 break;
             }
+            refused = event.as_ref().and_then(not_activated).or(refused);
             let look = self.look(client, None, ctx).await?;
+            // A beam that the game would not activate has cut nothing, which says nothing about the rock.
+            if !look.any_firing && !cut.hit && cut.pieces_taken == 0 {
+                if refused.is_none() {
+                    let queued = client.wait_event(&["beam_failed"], Duration::ZERO).await;
+                    refused = queued.ok().flatten().as_ref().and_then(not_activated);
+                }
+                if let Some(why) = &refused {
+                    bail!("beam_failed: {why}");
+                }
+            }
             if !look.any_firing || !self.spares_ships(client, ctx).await? {
                 break;
             }

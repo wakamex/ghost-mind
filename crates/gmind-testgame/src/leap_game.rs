@@ -88,6 +88,8 @@ const DEFAULT_RELEASED_S: f64 = 0.12;
 const NEAREST_STOP_M: f64 = 2.8;
 /// How far from the star a ship is as cold as in the shade.
 const COLD_BEYOND_M: f64 = 1.0e11;
+/// Why the game does not fire a laser shortly after a landing.
+const NOT_ACTIVATED: &str = "CreationError_CannotActivate";
 const REQUESTS_PER_S: f64 = 20.0;
 const REQUESTS_AT_ONCE: f64 = 40.0;
 /// How long requests may wait for room in a whole test, unless it says otherwise. The start of a step with players around asks for more at once
@@ -856,6 +858,10 @@ pub struct LeapGame {
     pub mining_order_s: Option<f64>,
     /// Timestamps (`time_s`) when each `cast_plot` command executed.
     pub cast_plot_times_s: Vec<f64>,
+    /// For how long after a landing the game cannot activate a mining laser, and whether it says so by refusing
+    /// `start_mining` rather than by a `beam_failed` event after it took the order.
+    pub laser_settles_s: f64,
+    pub refuses_at_order: bool,
     /// How often the laser was told to fire while it cooled.
     pub fired_hot: usize,
     /// Loose pieces of ore, with their units and places, and how many a cut has broken off.
@@ -1348,6 +1354,8 @@ impl LeapGame {
             laser_hot_until_s: BTreeMap::new(),
             mining_order_s: None,
             cast_plot_times_s: Vec::new(),
+            laser_settles_s: 0.0,
+            refuses_at_order: false,
             fired_hot: 0,
             ship,
             names: Vec::new(),
@@ -3401,6 +3409,13 @@ impl LeapGame {
                 if self.lasers.len() == 1 || laser_id == self.lasers[0] {
                     self.cut_at.push((id.into(), aim));
                 }
+                if self.time_s < self.landed_s + self.laser_settles_s {
+                    if self.refuses_at_order {
+                        return Some(Err(anyhow!(GameError::new(-32000, "game_error", NOT_ACTIVATED))));
+                    }
+                    self.events.push("beam_failed");
+                    return Some(Ok(json!({"issued": true})));
+                }
                 let elsewhere = self.others.iter().find(|other| other.0 == id).map(|other| (other.1, other.2));
                 let rock = elsewhere.or(self.rock).expect("there is a rock to mine");
                 self.beams.insert(
@@ -4002,6 +4017,7 @@ impl LeapGame {
             "prompt_opened" => box_of_full_hold,
             "scan_finished" => json!({"outcome": self.scan_outcome.0, "reason": self.scan_outcome.1}),
             "module_empty" => json!({"module_id": emptied, "charge_type_id": 98687}),
+            "beam_failed" => json!({"reason": NOT_ACTIVATED}),
             _ => json!({}),
         };
         Some(json!({"event": name, "payload": payload}))
