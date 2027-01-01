@@ -460,6 +460,11 @@ pub struct CrecheGame {
     pub short_flights: usize,
     /// How many of the next dockings the magnet lets go of again, so that the ship drifts off.
     pub lets_go: usize,
+    /// How many of the next dockings press the hulls together: the ship ends 5 m off, the way in has ended, no magnet
+    /// pulls, and the gap stays.
+    pub hangs: usize,
+    /// Whether the ship hangs like that on this way in.
+    hung: bool,
     /// Whether a flight that is still on when the ship begins to dock cancels the docking as it ends.
     pub flight_cancels_docking: bool,
     /// How long the magnet still pulls after the way in counts as captured.
@@ -511,6 +516,8 @@ impl CrecheGame {
             taken: Vec::new(),
             short_flights: 0,
             lets_go: 0,
+            hangs: 0,
+            hung: false,
             flight_cancels_docking: false,
             pulls_s: 0.0,
             stops_in_reach: false,
@@ -594,6 +601,7 @@ impl CrecheGame {
         let hangs = json!({"ended": true, "gap": 41.4, "state": "blocked", "tilt_degrees": 2.0});
         let (approach, magnet) = match self.way_in {
             None => (self.ended.clone(), Value::Null),
+            Some(_) if self.hung => (json!({"ended": true, "gap": 5.0, "state": "captured"}), Value::Null),
             Some((_, since, closes)) => match self.ship.time_s - since {
                 s if closes && s >= CAPTURED_S => {
                     let magnet = if s < CAPTURED_S + self.pulls_s { "pulling" } else { "captured" };
@@ -608,7 +616,7 @@ impl CrecheGame {
         };
         json!({
             "approach": approach, "docked": self.is_docked(), "docking_mode": self.way_in.is_some(),
-            "magnet": magnet, "gap": self.way_in.map(|_| 60.0)
+            "magnet": magnet, "gap": self.way_in.map(|_| if self.hung { 5.0 } else { 60.0 })
         })
     }
 
@@ -684,7 +692,12 @@ impl CrecheGame {
                 let away_m = norm(sub(self.docks[dock].place, self.ship.position));
                 self.slips = self.lets_go > 0;
                 self.lets_go = self.lets_go.saturating_sub(1);
-                let closes = !self.slips && away_m <= CLOSES_FROM_M && (self.docks[dock].closes)(pair);
+                self.hung = self.hangs > 0;
+                self.hangs = self.hangs.saturating_sub(1);
+                if self.hung {
+                    self.ship.position = sub(self.docks[dock].place, [0.0, 0.0, 5.0]);
+                }
+                let closes = !self.slips && !self.hung && away_m <= CLOSES_FROM_M && (self.docks[dock].closes)(pair);
                 self.way_in = Some((dock, now_s, closes));
                 if std::mem::take(&mut self.flies) && self.flight_cancels_docking {
                     self.way_in = None;
