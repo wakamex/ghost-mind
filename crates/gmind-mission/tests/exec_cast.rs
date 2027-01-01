@@ -700,7 +700,6 @@ mod cast_tests {
     }
 
     #[tokio::test(start_paused = true)]
-    #[ignore = "tracked in cq #52: update 'a hot sun' fixture for 450 K cutoff removal without triggering pre-cast escape or 800 K ceiling"]
     async fn a_blocked_cast_goes_by_open_space_when_the_ship_cannot_leap_out_of_the_way() {
         const HERE: Vec3 = [60.0e9, 0.0, 0.0];
         let home = [82.0e9, 0.0, 0.0];
@@ -712,22 +711,48 @@ mod cast_tests {
             position: HERE,
             radius_m: 60_000.0,
         };
-        type Change = fn(&mut LeapGame);
+        type Change = fn(&mut LeapGame, &mut RunOptions);
         let cases: [(&str, usize, Vec<AvoidZone>, Change); 4] = [
-            ("no Leap", 0, vec![], LeapGame::strip),
-            ("no place to go", 0, vec![all_round], |_| {}),
-            ("a hot sun", 0, vec![], |game| {
-                game.rock = Some((add(HERE, [0.0, 0.0, 3_000.0]), 60.0));
-                (game.sun_k, game.sunny_k) = (560.0, 490.0);
+            ("no Leap", 0, vec![], |game, _| game.strip()),
+            ("no place to go", 0, vec![all_round], |_, _| {}),
+            ("a hot sun", 0, vec![], |game, options| {
+                // Ship is safely in shade behind a rock (no pre-cast heat escape), already warm
+                // with 0.65 Shell heat grace, and the atlas records a 780 K sun outside at HERE
+                // (667 K at home, below the 800 K cast ceiling) so Leaping out of shade exceeds
+                // SAFE_PEAK_GRACE in stands_the_sun and go_round casts via open space instead.
+                game.rock = Some((add(HERE, [-200.0, 0.0, 0.0]), 120.0));
+                game.ship.internal_k = 490.0;
+                game.mock.set_default(
+                    "get_shell_status",
+                    json!({
+                        "shell_points": 2.0,
+                        "shell_points_cap": 100.0,
+                        "effects": [{
+                            "key": "heat",
+                            "name": "Overheating",
+                            "armed": true,
+                            "grace": 0.65,
+                            "immune": false,
+                            "triggered": false
+                        }]
+                    }),
+                );
+                let mut atlas = ghost_world::Atlas::default();
+                let sys = atlas.system_mut(game.ship.solar_system_id);
+                sys.stars = vec![[0.0, 0.0, 0.0]];
+                sys.frostline_m = Some(norm(HERE) * (780.0_f64 / 150.0).powi(2));
+                options.atlas = Some(atlas);
             }),
-            ("still in the way", 2, vec![], |game| game.cover = Some((add(HERE, [1e5, 0.0, 0.0]), 80_000.0))),
+            ("still in the way", 2, vec![], |game, _| {
+                game.cover = Some((add(HERE, [1e5, 0.0, 0.0]), 80_000.0));
+            }),
         ];
         for (why, leaps, avoid_zones, change) in cases {
             let mut game = LeapGame::new(HERE, home, 40.0);
             game.ship.internal_k = 40.0;
             game.cover = Some((ahead(5_000.0), 2_000.0));
-            change(&mut game);
-            let options = RunOptions::out_of(avoid_zones);
+            let mut options = RunOptions::out_of(avoid_zones);
+            change(&mut game, &mut options);
             let report = run_mission(&mut game, &cast, &options).await.unwrap();
             assert_eq!((game.engaged.len(), game.casts.len(), game.casts.last()), (leaps, 2, Some(&home)), "{why}");
             assert_eq!(report.steps[0].detail["legs"], 2, "{why}");
