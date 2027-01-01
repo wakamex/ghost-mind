@@ -13,7 +13,7 @@ use crate::group_fire::Arms;
 use crate::runner::RunOptions;
 pub(crate) use gmind_spec::safety::{HoldBlocker, danger_meanwhile_detail};
 use crate::safety::{NearbyShipSummary, SafetyLimits, SafetySnapshot};
-use crate::step::Step;
+use crate::step::{FlightTo, Step};
 use anyhow::Result;
 use ghost_world::shapes::{Vec3, norm, sub};
 use gmind_client::GhostClient;
@@ -40,6 +40,60 @@ pub(crate) struct Order {
 impl Order {
     pub fn new(win: CommandProposal, options: RunOptions, action: Option<crate::telemetry::Action>) -> Self {
         Self { action, before: options.progress.value(), win, options, started_ms: now_ms() }
+    }
+}
+
+/// For how long the same failure of an order is counted and not logged again, because an escape repeats its orders at
+/// every tick.
+const SAME_FAILURE: Duration = Duration::from_secs(10);
+
+/// The last `order_failed` line of each goal and command: when, its error, and how often that came again since.
+#[derive(Default)]
+pub(crate) struct FailedOrders(HashMap<String, (Instant, String, u32)>);
+
+impl FailedOrders {
+    /// Logs why an order of the safety or of the daemon's own failed, and for a cast how far it had come and its last
+    /// quote. Those of missions have their own records.
+    pub fn log(&mut self, win: &CommandProposal, error: &str, started_ms: u64, options: &RunOptions) {
+        if win.priority > 1 {
+            return;
+        }
+        let command = match &win.command {
+            ShipCommand::ExecuteStep { step, .. } => json!(step.kind()),
+            command => serde_json::to_value(command).map_or(Value::Null, |told| told["cmd"].clone()),
+        };
+        let key = format!("{} {command}", win.goal_id);
+        let mut repeats = 0;
+        if let Some((since, last, again)) = self.0.get_mut(&key) {
+            if last.as_str() == error && since.elapsed() < SAME_FAILURE {
+                *again += 1;
+                return;
+            }
+            repeats = *again;
+        }
+        self.0.insert(key, (Instant::now(), error.to_owned(), 0));
+        let mut what = json!({
+            "priority": win.priority,
+            "goal_id": win.goal_id,
+            "command": command,
+            "error": error,
+            "seconds": now_ms().saturating_sub(started_ms) as f64 / 1e3,
+            "repeats_of_last": repeats,
+        });
+        if let Some(log) = options.log.as_ref().filter(|_| is_cast(win)) {
+            let watch = log.flight_watch();
+            if let Some((_, cast)) = watch.last_cast.filter(|(at_ms, _)| *at_ms >= started_ms) {
+                what["cast"] = if cast.under_way() {
+                    json!({"stage": cast.phase_name.as_deref().unwrap_or("charge"), "left_s": cast.phase_left_s})
+                } else {
+                    json!({"stage": "turning", "off_rad": cast.off_rad})
+                };
+            }
+            if let Some((_, quote)) = watch.last_cast_quote.filter(|(at_ms, _)| *at_ms >= started_ms) {
+                what["quote"] = quote;
+            }
+        }
+        options.log_decision("order_failed", what);
     }
 }
 
@@ -271,6 +325,22 @@ pub(crate) fn refuels(order: &CommandProposal) -> bool {
 
 pub(crate) fn is_for_machine(order: &CommandProposal) -> bool {
     matches!(order.resource, ResourceSlot::Printer { .. })
+}
+
+/// Whether the order can leave a cast behind when it fails.
+pub(crate) fn is_cast(order: &CommandProposal) -> bool {
+    match &order.command {
+        ShipCommand::EscapeCast => true,
+        ShipCommand::ExecuteStep { step, .. } => matches!(
+            **step,
+            Step::Cast { .. }
+                | Step::Flight(FlightTo::Home { .. })
+                | Step::Jump { .. }
+                | Step::LaidCast { .. }
+                | Step::DuoCast { .. }
+        ),
+        _ => false,
+    }
 }
 
 #[cfg(test)]

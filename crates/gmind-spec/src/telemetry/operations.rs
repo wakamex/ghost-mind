@@ -144,6 +144,10 @@ pub struct FlightWatch {
     pub cast_plotted: bool,
     pub cast_under_way: bool,
     pub cast_phase_left_s: Option<f64>,
+    /// The last look that showed a cast plotted or under way, and when that was.
+    pub last_cast: Option<(u64, ghost_world::cast::CastStatus)>,
+    /// What the last quote, asked for or of a plot, told of whether the cast can go, and when that was.
+    pub last_cast_quote: Option<(u64, Value)>,
     pub casts_completed: u64,
     pub leap_active: bool,
     pub flight_target: Option<[f64; 3]>,
@@ -254,6 +258,22 @@ impl LogSink {
 
     pub(super) fn activity_poll_with_args(&self, at: u64, name: &str, args: &Value, reply: &Value) {
         let at_ms = at / 1000;
+        let quote = match name {
+            "get_cast_quote" => reply,
+            "cast_plot" | "get_cast_status" => &reply["plot"]["quote"],
+            _ => &Value::Null,
+        };
+        if quote.is_object()
+            && let Ok(mut w) = self.source.health.flight.try_lock()
+        {
+            let told = json!({
+                "why_not": quote["why_not"],
+                "payload_kg": quote["payload_kg"],
+                "capacity_kg": quote["capacity_kg"],
+                "arrival": quote["arrival"],
+            });
+            w.last_cast_quote = Some((at_ms, told));
+        }
         match name {
             "get_ship_state" => {
                 if let Some(speed) = reply["speed"].as_f64() {
@@ -360,6 +380,9 @@ impl LogSink {
                             .map(|s| ((s.clamp(5.0, 300.0) + 15.0) * 1_000.0) as u64)
                             .unwrap_or(25_000);
                         w.cast_busy_until_ms = w.cast_busy_until_ms.max(at_ms.saturating_add(extra_ms));
+                    }
+                    if let Some(cast) = parsed.filter(|_| under_way || plotted) {
+                        w.last_cast = Some((at_ms, cast));
                     }
                 }
             }

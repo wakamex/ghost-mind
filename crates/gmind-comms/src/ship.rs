@@ -106,7 +106,7 @@ const OPERATIONS: [&str; 12] = [
 /// displacing event/decision `NEWS`.
 const LATEST_DECISIONS: [&str; 2] = ["power_off", "trip_heat_ship"];
 /// What happens to the ship, and what gmind decides. Messages of the game's chat are not among it.
-const NEWS: [&str; 145] = [
+const NEWS: [&str; 147] = [
     "arbiter",
     "cast_quote",
     "client_recovery",
@@ -180,6 +180,7 @@ const NEWS: [&str; 145] = [
     "duo_cast_waiting",
     "duo_cast_waiting_catchup",
     "duo_cast_waiting_payload",
+    "escape_cast",
     "fetch_error",
     "fetch_ok",
     "fight_or_leave",
@@ -217,6 +218,7 @@ const NEWS: [&str; 145] = [
     "never_attack_refused",
     "not_emptied",
     "not_home",
+    "order_failed",
     "pack_callout_received",
     "pack_cone_clear",
     "pack_scan_complete",
@@ -1835,7 +1837,9 @@ mod tests {
             "drill_cannot_go_round",
             "drill_moves_up",
             "drill_cannot_move_up",
+            "escape_cast",
             "loss_forecast",
+            "order_failed",
             "target_opportunity",
             "target_switch",
         ] {

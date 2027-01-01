@@ -703,7 +703,7 @@ pub async fn cast_away(
 ) -> Result<String> {
     let casts_anyway = state.cap_mj < ESCAPE_LEAP_MIN_CAP_MJ;
     let options = &RunOptions { is_fleeing: true, casts_anyway, ..options.clone() };
-    match cast_to_cold_space(client, state, options).await {
+    let cold_space_error = match cast_to_cold_space(client, state, options).await {
         Ok(pt) => {
             return Ok(format!(
                 "CastToColdSpace [{:.0}, {:.0}, {:.0}]",
@@ -717,8 +717,8 @@ pub async fn cast_away(
         {
             return Err(err);
         }
-        Err(_) => {}
-    }
+        Err(err) => err,
+    };
 
     let mut refueled = false;
 
@@ -908,7 +908,7 @@ pub async fn cast_away(
         execute_escape_cast(client, json!({"target_id": id}), options).await?;
         return Ok(format!("CastAway to \"{name}\" (target_id {id})"));
     }
-    bail!("no safe destination available for cast_away")
+    bail!("no safe destination available for cast_away, and the cast to cold space failed: {cold_space_error:#}")
 }
 
 /// How near to its goal a Leap away comes to rest. It ends 2 to 4 km short, and up to 4 km beside its line because it

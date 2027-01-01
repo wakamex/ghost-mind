@@ -91,8 +91,8 @@ use crate::safety::{
 };
 use crate::step::{FlightTo, MissionStep, RiskOverrides, Step};
 use crate::under_way::{
-    HoldBlocker, HoldStuckTracker, Order, UnderWay, danger_meanwhile_detail, drive, is_for_machine,
-    refuels, takes_long, usual_s,
+    FailedOrders, HoldBlocker, HoldStuckTracker, Order, UnderWay, danger_meanwhile_detail, drive, is_cast,
+    is_for_machine, refuels, takes_long, usual_s,
 };
 use anyhow::Result;
 use ghost_world::atlas::{Atlas, AtlasShade, WreckVisit};
@@ -1688,6 +1688,7 @@ struct Logged {
     contact: Option<String>,
     /// Last emitted `trip_heat_ship` snapshot and timestamp.
     trip_heat_ship: Option<(Instant, TripHeatLogState)>,
+    failed_orders: FailedOrders,
 }
 
 /// What holds for the ship that the pilot is aboard. Nothing of it holds for another one.
@@ -2112,7 +2113,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 st.character_name = character_name;
                 st
             },
-            logged: Logged { mode: "Rest", chain: None, duel_gate: None, heat_guard: false, park: false, power_off: false, contact: None, trip_heat_ship: None },
+            logged: Logged { mode: "Rest", chain: None, duel_gate: None, heat_guard: false, park: false, power_off: false, contact: None, trip_heat_ship: None, failed_orders: FailedOrders::default() },
             duel_policy_path: None,
             duel_policy_written: None,
             landmarks_path: None,
@@ -12200,6 +12201,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     "distance": dist,
                     "go_around": false,
                 });
+                let started_ms = now_ms();
                 let order = match crate::exec::nav::order_flight(self.client, flight.clone()).await {
                     Ok(res) => Ok(res),
                     Err(_) if self.options.has_pending_beam_stops() => {
@@ -12213,12 +12215,28 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         route.current = Some(next);
                         self.ordered_flight = Some((next_wp, false));
                     }
-                    Err(err) if crate::telemetry::operations::failure_code(&format!("{err:#}")) == "docked" => {
-                        self.polls.forget_dock_status();
-                        self.escape.clear_escape_fly();
-                        return;
+                    Err(err) => {
+                        let error = format!("{err:#}");
+                        let leg = CommandProposal {
+                            priority: 0,
+                            goal_id: "P0:safety".into(),
+                            resource: ResourceSlot::HullMotion,
+                            command: ShipCommand::FlyToPoint {
+                                point: next_wp,
+                                distance: dist,
+                                go_around: false,
+                                activate_leap: false,
+                                into_shade: true,
+                            },
+                            reason: "on the way into shade".into(),
+                        };
+                        self.logged.failed_orders.log(&leg, &error, started_ms, &self.options);
+                        if crate::telemetry::operations::failure_code(&error) == "docked" {
+                            self.polls.forget_dock_status();
+                            self.escape.clear_escape_fly();
+                            return;
+                        }
                     }
-                    Err(_) => {}
                 }
                 self.escape_route = Some(route);
             } else if world.snap.speed < 1.0 {
@@ -12373,6 +12391,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             operations: &mut self.operations,
             state: &mut self.state,
             failures: &mut self.failures,
+            failed_orders: &mut self.logged.failed_orders,
             slots: &mut self.ship.machines,
             stack: &mut self.stack,
             status: &mut self.status,
@@ -12818,6 +12837,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         world: &ArbiterWorld,
     ) {
         clear_goal_in_flight(&mut self.state.goals, &win.goal_id);
+        self.logged.failed_orders.log(win, error, started_ms, &self.options);
         if matches!(win.command, ShipCommand::EscapeCast) {
             self.escape.note_cast_failed(world.now_ms);
         }
@@ -12830,20 +12850,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 }
             }
         }
-        if matches!(win.command, ShipCommand::EscapeCast)
-            || matches!(
-                &win.command,
-                ShipCommand::ExecuteStep { step, .. }
-                    if matches!(
-                        step.as_ref(),
-                        Step::Cast { .. }
-                            | Step::Flight(FlightTo::Home { .. })
-                            | Step::Jump { .. }
-                            | Step::LaidCast { .. }
-                            | Step::DuoCast { .. }
-                    )
-            )
-        {
+        if is_cast(win) {
             self.check_orphan_cast = true;
             self.orphan_cast_from_cancel = true;
         }

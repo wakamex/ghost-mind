@@ -526,6 +526,59 @@ async fn a_player_who_attacks_during_any_cast_is_left_by_leap_while_the_game_sti
     }
 }
 
+/// The player's hit comes while the escape cast charges, which breaks it off, or while it forms, when nothing stops it.
+#[tokio::test(start_paused = true)]
+async fn the_log_tells_why_an_escape_cast_failed_and_how_far_it_came() {
+    const HERE: Vec3 = [600_000.0, 0.0, 0.0];
+    let shoots: Change = |game| {
+        game.ship.hull_damage += 26.0;
+        game.tell_of_hit("26 from Stranger [TAG] - Cutting Laser - Hits");
+    };
+    let comes: Change = |game| game.players = vec![("Stranger", add(HERE, [0.0, 8_000.0, 0.0]), [0.0; 3])];
+    let drill = json!([{"do": "kite_drill", "break_on_lock": true, "max_shots": 1, "max_range_m": 10_000, "move_up_m": 0, "watch_s": 60}]);
+    for (tag, hit_s, fails) in [("failed_cast_is_told", 14.0, true), ("good_cast_is_not_told", 28.0, false)] {
+        let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 0.0], 0.0);
+        game.fit_cast_gear();
+        game.gun = Some(Gun::default());
+        game.raiders = vec![("Frail Mycena", add(HERE, [0.0, -20_000.0, 0.0]), [0.0; 3])];
+        game.hits = vec![(5.0, 41.0)];
+        game.later = vec![(7.0, comes), (hit_s, shoots)];
+        let (_, log) = watch_game(&mut game, tag, 90, Some(&drill.to_string())).await;
+        let mut failed = named(&log, "order_failed");
+        failed.retain(|order| order["command"] == "escape_cast");
+        assert_eq!(!failed.is_empty(), fails, "{tag}: {failed:?}");
+        let Some(order) = failed.first() else { continue };
+        assert_eq!(order["goal_id"], "P0:safety", "{order}");
+        assert!(order["error"].as_str().unwrap().contains("broke off"), "{order}");
+        assert!((3.0..15.0).contains(&order["seconds"].as_f64().unwrap()), "{order}");
+        assert_eq!(order["cast"]["stage"], "charge", "{order}");
+        assert!((0.1..14.0).contains(&order["cast"]["left_s"].as_f64().unwrap()), "{order}");
+        assert_eq!(order["quote"]["arrival"], 1.0, "{order}");
+        assert!(order["quote"]["payload_kg"].is_number(), "{order}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_log_tells_the_last_quote_of_an_escape_cast_that_could_go_nowhere() {
+    const HERE: Vec3 = [600_000.0, 0.0, 0.0];
+    let mut quote = json!({"why_not": "over capacity", "payload_kg": 3.0e6, "capacity_kg": 2.0e6, "arrival": 1.0});
+    let drill = json!([{"do": "kite_drill", "break_on_lock": true, "max_shots": 1, "max_range_m": 10_000, "move_up_m": 0, "watch_s": 60}]);
+    let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 0.0], 0.0);
+    game.fit_cast_gear();
+    game.gun = Some(Gun::default());
+    game.raiders = vec![("Frail Mycena", add(HERE, [0.0, -20_000.0, 0.0]), [0.0; 3])];
+    game.hits = vec![(5.0, 41.0)];
+    game.mock.set_default("list_cast_targets", json!({"targets": []}));
+    quote["castable"] = json!(false);
+    game.cast_quote_override = Some(quote.clone());
+    let (_, log) = watch_game(&mut game, "no_quote_is_clean", 60, Some(&drill.to_string())).await;
+    let failed = named(&log, "order_failed");
+    let order = failed.iter().find(|order| order["command"] == "escape_cast").expect("a line for the cast");
+    assert!(order["error"].as_str().unwrap().contains("the cast to cold space failed"), "{order}");
+    quote.as_object_mut().unwrap().remove("castable");
+    assert_eq!(order["quote"], quote, "{order}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn from_its_drill_on_a_mission_leaves_raiders_only_when_they_could_kill_the_ship() {
     // Through the shadow. The raider hits the ship twice while it charges up for the first Leap.
@@ -2564,6 +2617,35 @@ async fn sublight_shade_escape_inside_enclosing_structure_uses_detour_hook_and_b
         "ship must reach shade_open via detour_hook waypoints, ended at {:?}",
         game.position
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_log_tells_why_a_flight_on_a_planned_way_into_shade_failed() {
+    let (dir, config) = in_folder("refused_leg");
+    let log_path = dir.join("watch.ndjson");
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+    let mut game = game_in_sunlight(150.0);
+    let leg = Turn { point: add(game.position, [0.0, 1_500.0, 0.0]), near_m: 5.0 };
+    let mut session = begin(&mut game, &config, &LocalOverlay::default()).await;
+    session.options.log = Some(sink.clone());
+    let mut world = session.observe().await.unwrap().unwrap().world;
+    world.snap.external_k = 400.0;
+    let cases: [(&'static [&'static str], usize); 2] = [(&[], 0), (&["fly_to"], 1)];
+    for (refuses, lines) in cases {
+        session.client.refuses = refuses;
+        session.escape_route = Some(EscapeRoute { target: leg.point, waypoints: [leg].into(), current: None, replans: 0 });
+        session.advance_escape_route(&world).await;
+        assert_eq!(session.escape_route.as_ref().unwrap().current.is_none(), lines > 0, "{refuses:?}");
+        sink.flush();
+        let failed = named(&decisions(&log_path), "order_failed");
+        assert_eq!(failed.len(), lines, "{refuses:?}: {failed:?}");
+        for order in failed {
+            assert_eq!((&order["goal_id"], &order["command"]), (&json!("P0:safety"), &json!("fly_to_point")), "{order}");
+            assert!(order["error"].as_str().unwrap().contains("Breaker tripped"), "{order}");
+            assert!(order["seconds"].is_number(), "{order}");
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

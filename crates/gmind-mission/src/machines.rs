@@ -18,7 +18,7 @@ use crate::fuel_print::{FUEL_PRINT, RecipeCache, ensure_mission_recipes, fuel_pr
 use crate::refine::{REFINING, REFUSED_FOR, refining};
 use crate::runner::RunOptions;
 use crate::safety::{SafetySnapshot, read_safety_snapshot};
-use crate::under_way::{Order, UnderWay, danger_meanwhile, usual_s};
+use crate::under_way::{FailedOrders, Order, UnderWay, danger_meanwhile, usual_s};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -48,6 +48,8 @@ pub(crate) struct MachineWork<'a> {
     pub operations: &'a mut crate::telemetry::Operations,
     pub state: &'a mut ArbiterState,
     pub failures: &'a mut HashMap<String, GoalFailure>,
+    /// What the log has of the daemon's own orders that failed.
+    pub failed_orders: &'a mut FailedOrders,
     pub slots: &'a mut HashMap<String, IndustrySlot>,
     pub stack: &'a mut StackWatch,
     pub status: &'a mut DaemonStatus,
@@ -1126,7 +1128,7 @@ impl MachineWork<'_> {
     /// or loses meanwhile counts at once, but for the step's own goal.
     pub async fn beside<T>(self, step: impl Future<Output = T>, other: Option<&impl GhostClient>) -> Flown<T> {
         let Self {
-            operations, state, failures, slots, stack, status, mut outcome, flying, flying_is_script, world, wants_fuel, daemon, recipes, refusals,
+            operations, state, failures, failed_orders, slots, stack, status, mut outcome, flying, flying_is_script, world, wants_fuel, daemon, recipes, refusals,
             options, signals, stacks, script_ipc, see_ship, step_mismatch, cached_modules, cached_cargo, cached_industry, check_in,
         } = self;
         let mut step = pin!(step);
@@ -1180,7 +1182,7 @@ impl MachineWork<'_> {
                     continue;
                 }
                 answer = answer => {
-                    let Some(UnderWay { order: Order { win, action, .. }, .. }) = under_way.take() else { continue };
+                    let Some(UnderWay { order: Order { win, action, started_ms, .. }, .. }) = under_way.take() else { continue };
                     clear_goal_in_flight(&mut state.goals, &win.goal_id);
                     if let Some(action) = action { action.finish(&answer); }
                     match answer {
@@ -1196,6 +1198,7 @@ impl MachineWork<'_> {
                         }
                         Err(error) => {
                             let text = format!("{error:#}");
+                            failed_orders.log(&win, &text, started_ms, options);
                             if let Some(sink) = &options.log {
                                 let what = json!({"goal_id": win.goal_id, "error": text});
                                 sink.write("decision", "craft_refused", what);
