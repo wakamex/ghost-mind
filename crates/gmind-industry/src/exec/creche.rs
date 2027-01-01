@@ -1402,6 +1402,9 @@ async fn merge_with_leave_off(
         }
     };
     let merged = client.call("merge_section", json!({})).await?;
+    if let Some(mut kept) = client.kept() {
+        kept.note_grown();
+    }
     let [sections, modules_count] = ["section_count", "module_count"].map(|count| &preview[count]);
     ctx.options.say(&format!(
         "Merged: the ship has {sections} Sections and {modules_count} modules now. They need a minute or so to come online."

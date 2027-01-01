@@ -109,9 +109,25 @@ pub struct LeapFitSig {
     pub online_boosters: Vec<u64>,
 }
 
+/// What our orders have done to the ship's Sections since the game last listed them. After such an order the game
+/// takes long over the next list, and answers nothing else meanwhile.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HullSince {
+    /// Nothing.
+    #[default]
+    Listed,
+    /// Some were cut off, so the list kept is right without them.
+    Cut,
+    /// Others came, of which the list kept does not tell.
+    Grown,
+}
+
 /// What a client keeps from earlier replies.
 #[derive(Debug, Clone, Default)]
 pub struct Kept {
+    /// The ship's Sections as the game last listed them, less those cut off since.
+    pub sections: Vec<Value>,
+    pub hull: HullSince,
     /// The last temperature reading, for callers that can do without a new one while it holds.
     pub temperature: Option<KeptReply>,
     /// The last entry of `list_ships` that told what a ship is, by ball id.
@@ -171,6 +187,35 @@ pub struct Kept {
 }
 
 impl Kept {
+    /// Keeps the Sections of a `list_sections` reply.
+    pub fn note_sections(&mut self, listed: &Value) {
+        if let Some(sections) = listed["sections"].as_array() {
+            (self.sections, self.hull) = (sections.clone(), HullSince::Listed);
+        }
+    }
+
+    /// Notes that the Sections `leaving` were cut off. The root, by which the ship turns, is never among them.
+    pub fn note_cut(&mut self, leaving: &[u64]) {
+        let leaves = |named: &Value| {
+            let id = &named["section_id"];
+            id.as_u64().or_else(|| id.as_str()?.parse().ok()).is_some_and(|id| leaving.contains(&id))
+        };
+        self.sections.retain(|section| !leaves(section));
+        for section in &mut self.sections {
+            if let Some(joints) = section.get_mut("joints").and_then(Value::as_array_mut) {
+                joints.retain(|joint| !leaves(joint));
+            }
+        }
+        if self.hull == HullSince::Listed {
+            self.hull = HullSince::Cut;
+        }
+    }
+
+    /// Notes that Sections were added to the ship. It may be steered from another one now.
+    pub fn note_grown(&mut self) {
+        (self.hull, self.turn_radius_m) = (HullSince::Grown, None);
+    }
+
     /// Updates the ship's observed `(online_leap_ids, online_booster_ids)` fit signature and
     /// clears any remembered permanent Leap refusal if the ship or its Leap/Booster fit changed.
     pub fn note_leap_fit(

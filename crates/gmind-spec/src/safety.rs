@@ -29,7 +29,7 @@ use ghost_world::safety_filter::{
 use ghost_world::shadow::ShadowCandidate;
 use ghost_world::shapes::parse_id_string;
 use ghost_world::thermal::is_sunlight;
-use gmind_client::{GameError, GhostClient, KeptReply, MAX_BATCH_CALLS, RaiderRange};
+use gmind_client::{GameError, GhostClient, HullSince, KeptReply, MAX_BATCH_CALLS, RaiderRange};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -2722,17 +2722,34 @@ async fn build_live_world_state_inner(
     let (mut mods, mut stats) = (None, None);
     if cache.as_deref().is_none_or(StaggeredPollCache::need_modules) {
         let mut calls = vec![("list_modules", json!({})), ("get_ship_stats", json!({}))];
-        if cache.is_some() {
-            // Also for the log, and for those to whom its owner shows the ship. The steps go by what is kept of it.
+        if extras.is_some_and(|e| e.new_ship)
+            && let Some(mut kept) = client.kept()
+        {
+            // What our orders did was to the ship before.
+            (kept.sections, kept.hull) = (Vec::new(), HullSince::Listed);
+        }
+        // Only for a ship whose turn radius is not kept yet, and never after an order of ours has changed its hull:
+        // then the game takes long over the Sections, and answers nothing else meanwhile, on no connection. Also for the
+        // log, and for those to whom its owner shows the ship. The steps go by what is kept of it.
+        let radius_unknown = cache.is_some()
+            && snapshot.ship_ball_id.as_ref().is_some_and(|id| {
+                client.kept().is_none_or(|kept| {
+                    kept.hull == HullSince::Listed && kept.turn_radius_m.as_ref().is_none_or(|told| told.0 != *id)
+                })
+            });
+        if radius_unknown {
             calls.push(("list_sections", json!({})));
         }
         let mut replies = client.call_batch(&calls).await.unwrap_or_default().into_iter().map(Result::ok);
         (mods, stats) = (replies.next().flatten(), replies.next().flatten());
-        let radius_m = replies.next().flatten().as_ref().and_then(ghost_world::wire::parse_root_turn_radius);
-        if let Some(told) = snapshot.ship_ball_id.clone().zip(radius_m)
+        if let Some(listed) = replies.next().flatten()
             && let Some(mut kept) = client.kept()
         {
-            kept.turn_radius_m = Some(told);
+            kept.note_sections(&listed);
+            let radius_m = ghost_world::wire::parse_root_turn_radius(&listed);
+            if let Some(told) = snapshot.ship_ball_id.clone().zip(radius_m) {
+                kept.turn_radius_m = Some(told);
+            }
         }
     }
     let fresh_mods = mods.is_some();
@@ -2769,12 +2786,13 @@ async fn build_live_world_state_inner(
     let of_this_ship = |told: Option<(String, f64)>| {
         told.filter(|(id, _)| Some(id) == snapshot.ship_ball_id.as_ref()).map(|(_, value)| value)
     };
-    let (last_leap, turn_radius_m, kept_online_leaps, kept_release_s, kept_reply_s) = client
+    let (last_leap, turn_radius_m, hull, kept_online_leaps, kept_release_s, kept_reply_s) = client
         .kept()
         .map(|kept| {
             (
                 kept.leap.clone(),
                 kept.turn_radius_m.clone(),
+                kept.hull,
                 kept.online_leaps.clone(),
                 kept.leap_release_s.clone(),
                 kept.leap_reply_s.clone(),
@@ -2782,7 +2800,11 @@ async fn build_live_world_state_inner(
         })
         .unwrap_or_default();
     count_with(&mut ws.ship_params, stats.as_ref(), of_this_ship(last_leap));
-    ws.turn_radius_m = of_this_ship(turn_radius_m).unwrap_or(ws.turn_radius_m);
+    // After Sections came to the ship, it counts as one that turns slowly until the game lists them again.
+    ws.turn_radius_m = of_this_ship(turn_radius_m).unwrap_or_else(|| match hull {
+        HullSince::Listed => ws.turn_radius_m,
+        HullSince::Cut | HullSince::Grown => ghost_world::wire::slowest_turn_radius(),
+    });
     // Prefer Kept::online_leaps when it matches this ship so trimming spare Leaps from N -> 1
     // updates leap_cap_drain_mw immediately even while cached_modules still holds the 60-tick list.
     let mut online_leaps_count = 1usize;

@@ -270,7 +270,12 @@ pub fn parse_root_turn_radius(sections_val: &Value) -> Option<f64> {
     let sections = sections_val.get("result").unwrap_or(sections_val)["sections"].as_array()?;
     let root = sections.iter().find(|section| section["root"] == true)?;
     let reach_m = SECTION_REACH_M.iter().find(|(type_id, _)| root["type_id"] == *type_id).map(|(_, reach_m)| *reach_m);
-    reach_m.or_else(|| SECTION_REACH_M.iter().map(|(_, reach_m)| *reach_m).reduce(f64::max))
+    Some(reach_m.unwrap_or_else(slowest_turn_radius))
+}
+
+/// That of the slowest root, for a ship whose root is not known.
+pub fn slowest_turn_radius() -> f64 {
+    SECTION_REACH_M.iter().map(|(_, reach_m)| *reach_m).fold(0.0, f64::max)
 }
 
 /// Parses a `list_abilities` response, supporting both the real live `{"modules": [...]}` layout

@@ -14,7 +14,7 @@ use crate::runner::RunOptions;
 use crate::step::{ModuleTarget, Target};
 use anyhow::{Context, Result, bail};
 use ghost_world::shapes::{Vec3, add, dot, parse_id_string, scale};
-use gmind_client::GhostClient;
+use gmind_client::{GhostClient, HullSince};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub use gmind_spec::dock_types::{DropGoods, JUNK, Keep, METAL, goods};
@@ -1468,11 +1468,24 @@ fn outwardness(port: &Value, middle: Vec3) -> f64 {
 /// What can still be merged at a joint of each of the ship's Sections, in tonnes. Empty when the game does not say.
 /// That is at most 1.6 times the Section's limit, and no more than the Section and every one between it and the root
 /// can still take, each up to twice its limit.
+///
+/// After a merge the last list lacks the Sections that came, which are then tried last, and the load that they added.
 async fn section_rooms(client: &mut impl GhostClient) -> HashMap<u64, f64> {
-    let listed = client.call("list_sections", json!({})).await.unwrap_or_default();
-    let listed = listed["sections"].as_array().into_iter().flatten();
+    // After a change of the hull the game takes long to list them, and answers nothing else meanwhile. Then the last list
+    // has to do, in which the limits still hold. The preview of the merge tells whether a joint is overloaded.
+    let kept = client.kept().filter(|kept| kept.hull != HullSince::Listed).map(|kept| kept.sections.clone());
+    let listed = match kept {
+        Some(sections) => sections,
+        None => {
+            let listed = client.call("list_sections", json!({})).await.unwrap_or_default();
+            if let Some(mut kept) = client.kept() {
+                kept.note_sections(&listed);
+            }
+            listed["sections"].as_array().cloned().unwrap_or_default()
+        }
+    };
     let sections: HashMap<u64, &Value> =
-        listed.filter_map(|section| Some((parse_u64_id(&section["section_id"])?, section))).collect();
+        listed.iter().filter_map(|section| Some((parse_u64_id(&section["section_id"])?, section))).collect();
     let is_root = |id: u64| sections.get(&id).is_some_and(|section| section["root"] == true);
     let mut parents: HashMap<u64, u64> = HashMap::new();
     let mut next: Vec<u64> = sections.keys().copied().filter(|&id| is_root(id)).collect();

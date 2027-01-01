@@ -3667,6 +3667,130 @@ mod fit_tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_detach_and_the_looks_after_it_do_not_wait_for_the_section_list() {
+        assert!(gmind_client::time_limit("list_sections").as_secs_f64() > 20.0, "the connection drops");
+        let (limits, overlay) = (gmind_mission::SafetyLimits::default(), gmind_mission::LocalOverlay::default());
+        // A look of the telemetry reads the ship, then builds the world state from that. Returns the turn radius in it.
+        let look = async |game: &mut CrecheGame, cache: &mut gmind_mission::StaggeredPollCache| {
+            let (snap, extras) = gmind_mission::read_live_tick_batch(game, &limits, cache).await.unwrap();
+            gmind_mission::build_live_world_state_from_tick(game, &snap, &extras, &overlay, cache).await.turn_radius_m
+        };
+        // How long the game takes over the Sections and over the modules, and whether the server refuses the detach late.
+        for (sections_take_s, modules_take_s, fails) in
+            [(20.0, 0.0, false), (60.0, 0.0, false), (20.0, 10.0, false), (20.0, 0.0, true)]
+        {
+            let case = format!("Sections {sections_take_s} s, modules {modules_take_s} s, fails: {fails}");
+            let mut game = ship(false, |_| 16.6);
+            let outfit = game.outfit.as_mut().unwrap();
+            outfit.fit_into(8, "Cargo Hold");
+            outfit.detach_fails = fails;
+            game.sections_take_s = sections_take_s;
+            let mut cache = gmind_mission::StaggeredPollCache::default();
+            // The first look at a ship asks for its Sections.
+            look(&mut game, &mut cache).await;
+            assert_eq!(game.ship.calls.get("list_sections"), Some(&1));
+            // (the test game does not tell of which type the root is)
+            game.kept().unwrap().turn_radius_m.as_mut().unwrap().1 = 8.62;
+
+            // As after an earlier detach, so the connector is found in the last list.
+            let params = DetachSectionParams {
+                section_id: Some(8),
+                module_id: None,
+                connector_id: None,
+                confirm: true,
+                expected_sections_leaving: Some(1),
+                expected_section_ids: &[8],
+                allow_groups_lost: false,
+                allow_links_cut: false,
+            };
+            game.kept().unwrap().hull = gmind_client::HullSince::Cut;
+            game.modules_take_s = modules_take_s;
+            let options = RunOptions::default();
+            let mut ctx = ExecContext::new(0.0, &options);
+            let from_s = game.ship.time_s;
+            let out = execute_detach_section(&mut game, &params, &mut ctx).await.unwrap();
+            let took_s = game.ship.time_s - from_s;
+            assert!(modules_take_s > 0.0 || took_s < 20.0, "{case}: the detach took {took_s} s");
+            assert_eq!((&out["confirmed"], out["reason"].is_null()), (&json!(!fails), !fails), "{case}: {out}");
+            let left: &[u64] = if fails { &[7, 8] } else { &[7] };
+            assert_eq!(game.outfit.as_ref().unwrap().section_ids(), left, "{case}");
+            assert_eq!(game.kept().unwrap().sections.len(), left.len(), "{case}: a detach that failed can be tried again");
+
+            // As after `dock_changed` or a step that changes the fit.
+            for _ in 0..3 {
+                cache.invalidate_modules();
+                let from_s = game.ship.time_s;
+                assert_eq!(look(&mut game, &mut cache).await, 8.62, "{case}: the root is still there");
+                let took_s = game.ship.time_s - from_s;
+                assert!(took_s < 2.0 + modules_take_s, "{case}: a look took {took_s} s");
+                game.ship.pass(1.0).await;
+            }
+            // Sections that came may have changed the root, so the ship counts as slow.
+            game.kept().unwrap().note_grown();
+            cache.invalidate_modules();
+            assert_eq!(look(&mut game, &mut cache).await, 26.65, "{case}");
+            assert_eq!(game.ship.calls.get("list_sections"), Some(&1), "{case}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_merge_tells_which_sections_it_brought_without_the_section_list() {
+        use gmind_testgame::creche_game::{Dock, Find};
+        let place = [2.0e12, 0.0, 0.0];
+        let outside = vec![("Thruster", "y-"); 3];
+        let mut outfit = Outfit::new(vec![Find { id: "piece", owner: "Keeper", place, cargo: Vec::new(), outside }]);
+        outfit.pieces.insert("piece", 3);
+        let dock = Dock { id: "piece", place, lane: "connect", ready: [1, 1], closes: |_| true, hold: Vec::new() };
+        let mut game = CrecheGame::new(LeapGame::new(place, [0.0; 3], 0.0), vec![dock]).with_outfit(outfit);
+        game.set_docked(Some(0));
+        game.sections_take_s = 20.0;
+
+        let options = RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &options);
+        let from_s = game.ship.time_s;
+        let out = execute_merge_section(&mut game, None, None, false, &mut ctx).await.unwrap();
+        // The game shows what was merged after 33 s.
+        let took_s = game.ship.time_s - from_s;
+        assert!(took_s < 40.0, "the merge took {took_s} s");
+        assert_eq!(out["new_section_ids"], json!([101, 102, 103]));
+        assert_eq!(game.ship.calls.get("list_sections"), None);
+        assert_eq!(game.kept().unwrap().hull, gmind_client::HullSince::Grown);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_merge_that_brings_no_modules_is_not_waited_for() {
+        let mut client = MockClient::new();
+        client.set_default("list_modules", json!({"modules": [{"module_id": 1, "placement": {"section_id": 100}}]}));
+        client.set_default("get_merge_preview", json!({"mergeable": true, "module_count": 1}));
+        client.set_default("merge_section", json!({"merged": "asm-1", "modules": 1}));
+        let options = RunOptions::default();
+        let from = tokio::time::Instant::now();
+        let out = execute_merge_section(&mut client, None, None, false, &mut ExecContext::new(0.0, &options)).await.unwrap();
+        assert!(from.elapsed() < Duration::from_secs(1), "{:?}", from.elapsed());
+        assert_eq!(out["new_section_ids"], json!([]));
+    }
+
+    #[test]
+    fn the_sections_kept_are_the_listed_ones_less_those_cut_off() {
+        use gmind_client::{HullSince, Kept};
+        let mut kept = Kept::default();
+        kept.note_sections(&json!({"sections": [
+            {"section_id": 1, "root": true, "joints": [{"connector": 1, "section_id": 2}, {"connector": 2, "section_id": "3"}]},
+            {"section_id": 2, "joints": [{"connector": 1, "section_id": 1}]},
+            {"section_id": "3", "joints": [{"connector": 1, "section_id": 1}]}
+        ]}));
+        kept.note_cut(&[3]);
+        let rest = json!([
+            {"section_id": 1, "root": true, "joints": [{"connector": 1, "section_id": 2}]},
+            {"section_id": 2, "joints": [{"connector": 1, "section_id": 1}]}
+        ]);
+        assert_eq!((json!(kept.sections), kept.hull), (rest, HullSince::Cut));
+        kept.note_grown();
+        kept.note_cut(&[2]);
+        assert_eq!(kept.hull, HullSince::Grown, "the list still lacks those that came");
+    }
+
     #[tokio::test]
     async fn a_need_that_cannot_be_read_is_an_error() {
         let mut client = MockClient::new();
@@ -4292,11 +4416,12 @@ mod fit_tests {
         assert!(err.to_string().contains("links_cut is non-empty"), "{err}");
         assert_eq!(client.history().iter().filter(|c| c.command == "detach_section").count(), 1);
 
-        // 4. Clean dry run proceeds to confirm:true, waits for section count drop, and reports new_ship.
+        // 4. Clean dry run proceeds to confirm:true, waits for the leaving modules to go, and reports new_ship.
+        //    With the connector named, the Sections are never asked for.
         let mut client = MockClient::new();
         client.set_default("get_ship_state", json!({"ball_id": "100"}));
-        client.push_reply("list_sections", json!({"sections": [{"section_id": 200}, {"section_id": 300}, {"section_id": 301}]}));
-        client.set_default("list_sections", json!({"sections": [{"section_id": 200}]}));
+        client.push_reply("list_modules", json!({"modules": [{"module_id": 8801}]}));
+        client.set_default("list_modules", json!({"modules": []}));
         client.push_reply("list_nearby", json!({"objects": []}));
         client.set_default(
             "list_nearby",
@@ -4309,7 +4434,10 @@ mod fit_tests {
         );
         client.push_error(
             "detach_section",
-            confirm_err(json!({"sections_leaving": [300, 301], "groups_lost": [], "links_cut": []})),
+            confirm_err(json!({
+                "sections_leaving": [300, 301], "modules_leaving": [{"module_id": 8801}],
+                "groups_lost": [], "links_cut": []
+            })),
         );
         client.push_reply("detach_section", json!({"detached": true, "creation_id": 777001}));
         let out = execute_detach_section(
@@ -4337,6 +4465,8 @@ mod fit_tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].arguments["confirm"], false);
         assert_eq!(calls[1].arguments["confirm"], true);
+        assert!(!client.history().iter().any(|c| c.command == "list_sections"));
+        assert_eq!(client.history().iter().filter(|c| c.command == "list_modules").count(), 2);
     }
 
     #[tokio::test]
@@ -4506,8 +4636,9 @@ mod fit_tests {
 
         // 3. Clean preview proceeds to merge_section.
         let mut client = MockClient::new();
-        client.push_reply("list_sections", json!({"sections": [{"section_id": 100}]}));
-        client.set_default("list_sections", json!({"sections": [{"section_id": 100}, {"section_id": 200}]}));
+        let on = |section_id: u64| json!({"module_id": section_id + 1, "placement": {"section_id": section_id}});
+        client.push_reply("list_modules", json!({"modules": [on(100)]}));
+        client.set_default("list_modules", json!({"modules": [on(100), on(200), on(200)]}));
         client.set_default(
             "get_merge_preview",
             json!({"mergeable": true, "exterior_modules": {"now": 8, "after": 10, "limit": 15}, "sections": [{"section_id": 100, "load_mark": ""}]}),
@@ -4518,6 +4649,27 @@ mod fit_tests {
             .unwrap();
         assert_eq!(out["result"]["merged"], true);
         assert!(client.history().iter().any(|c| c.command == "merge_section"));
+        assert_eq!(out["new_section_ids"], json!([200]));
+        assert!(!client.history().iter().any(|c| c.command == "list_sections"));
+    }
+
+    #[tokio::test]
+    async fn a_section_without_modules_next_to_the_merged_ones_is_not_left_behind() {
+        // 300 came with the merge, and hangs on 200. It is cut off there only when 200 is surely the ship's own.
+        for (root, with_modules, is_cut) in [(200, vec![300], true), (100, vec![200, 300], true), (100, vec![300], false)] {
+            let mut client = MockClient::new();
+            client.set_default("list_sections", json!({"sections": [
+                {"section_id": 100, "root": root == 100, "joints": [{"connector": 1, "section_id": 200}]},
+                {"section_id": 200, "root": root == 200, "joints": [
+                    {"connector": 2, "section_id": 100}, {"connector": 3, "section_id": 300}
+                ]},
+                {"section_id": 300, "root": false, "joints": [{"connector": 4, "section_id": 200}]}
+            ]}));
+            let modules: Vec<_> = with_modules.iter().map(|id| json!({"placement": {"section_id": id}})).collect();
+            client.set_default("list_modules", json!({"modules": modules}));
+            let joint = merged_joint(&mut client, &[300]).await;
+            assert_eq!(joint.ok(), is_cut.then_some((300, 4)), "root {root}, modules on {with_modules:?}");
+        }
     }
 
     #[test]

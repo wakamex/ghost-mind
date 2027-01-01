@@ -110,6 +110,8 @@ pub struct Outfit {
     /// spread over them.
     pub pieces: std::collections::HashMap<&'static str, u64>,
     sections: Vec<Section>,
+    /// Whether the server refuses a detach after the game has answered it, so that nothing leaves.
+    pub detach_fails: bool,
     /// Set when what a merge brings stays offline without a reason until it is switched on: for how many seconds after a
     /// module shows the server refuses that.
     pub merged_stays_off: Option<f64>,
@@ -159,6 +161,7 @@ impl Outfit {
                 Section { id: 7, parent: None, shows_s: 0.0 },
                 Section { id: 8, parent: Some(7), shows_s: 0.0 },
             ],
+            detach_fails: false,
             merged_stays_off: None,
             merge_turns_off_own: Vec::new(),
             merge_syncs_s: 0.0,
@@ -187,6 +190,12 @@ impl Outfit {
         let id = self.last_id;
         self.modules.push(Module { id, kind, side, shows_s, works_s, gone_s: f64::INFINITY, section: 7 });
         id
+    }
+
+    /// Puts a module that works inside this Section.
+    pub fn fit_into(&mut self, section: u64, kind: &'static str) {
+        self.fit(kind, "", 0.0, 0.0);
+        self.modules.last_mut().unwrap().section = section;
     }
 
     /// The ids of the ship's Sections.
@@ -230,14 +239,19 @@ impl Outfit {
             }
         }
         if args["confirm"] == true {
+            if self.detach_fails {
+                return Ok(json!({"issued": true}));
+            }
             self.sections.retain(|section| !leaving.contains(&section.id));
             for module in self.modules.iter_mut().filter(|m| leaving.contains(&m.section)) {
                 module.gone_s = module.gone_s.min(now_s);
             }
             return Ok(json!({"issued": true}));
         }
+        let on = self.modules.iter().filter(|m| m.shows_s <= now_s && now_s < m.gone_s && leaving.contains(&m.section));
+        let modules: Vec<Value> = on.map(|m| json!({"module_id": m.id, "type_name": m.kind})).collect();
         let leaving: Vec<Value> = leaving.iter().map(|id| json!({"section_id": id})).collect();
-        Ok(json!({"sections_leaving": leaving, "modules_leaving": [], "groups_lost": [], "links_cut": []}))
+        Ok(json!({"sections_leaving": leaving, "modules_leaving": modules, "groups_lost": [], "links_cut": []}))
     }
 
     /// Puts things into the hold, where they show from a time on.
@@ -565,6 +579,10 @@ pub struct CrecheGame {
     pub inside: bool,
     pub hull_type: &'static str,
     pub outfit: Option<Outfit>,
+    /// How long the game takes to list the ship's Sections, in seconds.
+    pub sections_take_s: f64,
+    /// The same for its modules.
+    pub modules_take_s: f64,
     /// When the game last gave geometry.
     geometry_s: f64,
     /// The dock the ship flies in to, since when, and whether it will get there.
@@ -610,6 +628,8 @@ impl CrecheGame {
             inside: true,
             hull_type: "Old Hull",
             outfit: None,
+            sections_take_s: 0.0,
+            modules_take_s: 0.0,
             geometry_s: f64::NEG_INFINITY,
             way_in: None,
             docked: None,
@@ -642,6 +662,15 @@ impl CrecheGame {
     pub fn set_docked(&mut self, dock: Option<usize>) {
         self.way_in = None;
         self.docked = dock.map(|d| (d, self.ship.time_s));
+    }
+
+    /// How much longer than other reads the game takes for this one.
+    fn slow_s(&self, command: &str) -> f64 {
+        match command {
+            "list_sections" => self.sections_take_s,
+            "list_modules" => self.modules_take_s,
+            _ => 0.0,
+        }
     }
 
     /// Adds to a reading of the ship what only its outfit tells.
@@ -877,6 +906,10 @@ impl GhostClient for CrecheGame {
                 arguments["distance"] = json!(DOCK_REACH_M);
             }
         }
+        let slow_s = self.slow_s(command);
+        if slow_s > 0.0 {
+            self.ship.pass(slow_s).await;
+        }
         let flown = if command == "loot" && self.outfit.is_some() {
             self.ship.pass(CARGO_S).await;
             Ok(Value::Null)
@@ -903,6 +936,11 @@ impl GhostClient for CrecheGame {
     }
 
     async fn call_batch(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
+        // A batch is answered as a whole, so what is slow in it holds up the rest.
+        let slow_s: f64 = calls.iter().map(|(command, _)| self.slow_s(command)).sum();
+        if slow_s > 0.0 {
+            self.ship.pass(slow_s).await;
+        }
         let mut replies = self.ship.call_batch(calls).await?;
         self.settle();
         for (reply, (command, arguments)) in replies.iter_mut().zip(calls) {

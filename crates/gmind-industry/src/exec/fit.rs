@@ -9,7 +9,7 @@ use crate::exec::pace::{Patience, Trend, up_to};
 use crate::resolve::{find_cargo_item, resolve_module, resolve_module_for_online};
 use crate::step::{ExteriorSpot, InteriorSpot, ModuleTarget};
 use anyhow::{Context, Result, bail};
-use gmind_client::{GameError, GhostClient};
+use gmind_client::{GameError, GhostClient, HullSince};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::time::Duration;
@@ -32,23 +32,34 @@ fn is_fit_busy(err: &anyhow::Error) -> bool {
     msg.contains("change is already waiting") || msg.contains("already waiting")
 }
 
+/// Waits until the modules are as `check` wants them, and returns whether they came to be.
 async fn wait_for_module_change(
     client: &mut impl GhostClient,
     ctx: &mut ExecContext<'_>,
     check: impl Fn(&[Value]) -> bool,
-) {
+) -> bool {
     let delay = ctx.options.poll_interval.min(Duration::from_millis(250));
     for _ in 0..FIT_CONFIRM_POLLS {
-        let Ok(mods) = modules(client).await else { return };
+        let Ok(mods) = modules(client).await else { return false };
         if check(&mods) {
-            return;
+            return true;
         }
         fit_delay(delay).await;
     }
+    false
 }
 
+/// The ship's Sections. After a detach these are the ones last listed, less those that left: the game takes long over a
+/// new list then, and answers nothing else meanwhile.
 async fn sections(client: &mut impl GhostClient) -> Result<Vec<Value>> {
+    let kept = client.kept().filter(|kept| kept.hull == HullSince::Cut).map(|kept| kept.sections.clone());
+    if let Some(sections) = kept.filter(|sections| !sections.is_empty()) {
+        return Ok(sections);
+    }
     let listed = client.call("list_sections", json!({})).await?;
+    if let Some(mut kept) = client.kept() {
+        kept.note_sections(&listed);
+    }
     Ok(listed["sections"].as_array().cloned().unwrap_or_default())
 }
 
@@ -1286,7 +1297,8 @@ struct UninstallCandidate {
     list_index: usize,
 }
 
-const NO_MERGED_SECTIONS: &str = "merged: true, but no earlier merge_section step of this mission brought Sections";
+const NO_MERGED_SECTIONS: &str = "merged: true, but no earlier merge_section step of this mission brought Sections with \
+                                  modules: name the section_id and connector_id, or the module_id";
 
 /// Executes `Step::Uninstall` with `merged: true`: takes one matching module off the `merged`
 /// Sections, and none from anywhere else.
@@ -1328,27 +1340,47 @@ pub async fn execute_uninstall_merged(
     Ok(json!({"type": chosen["type_name"], "module_id": chosen["module_id"]}))
 }
 
+/// The ids of the Sections that carry these modules, each once.
+fn sections_with_modules(mods: &[Value]) -> Vec<u64> {
+    let section = |m: &Value| parse_u64_id(&m["placement"]["section_id"]).or_else(|| parse_u64_id(&m["section_id"]));
+    let mut ids: Vec<u64> = mods.iter().filter_map(section).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 /// The Section and connector at which the `merged` Sections hang on the rest of the ship.
 pub async fn merged_joint(client: &mut impl GhostClient, merged: &[u64]) -> Result<(u64, u64)> {
     if merged.is_empty() {
         bail!(NO_MERGED_SECTIONS);
     }
+    let listed = sections(client).await?;
+    let is_root = |id: u64| listed.iter().any(|s| s["root"] == true && parse_u64_id(&s["section_id"]) == Some(id));
     let mut joints = Vec::new();
-    for section in sections(client).await? {
+    for section in &listed {
         let Some(id) = parse_u64_id(&section["section_id"]).filter(|id| merged.contains(id)) else {
             continue;
         };
         for joint in section["joints"].as_array().into_iter().flatten() {
-            if parse_u64_id(&joint["section_id"]).is_some_and(|other| !merged.contains(&other)) {
+            if let Some(other) = parse_u64_id(&joint["section_id"]).filter(|other| !merged.contains(other)) {
                 let connector = parse_u64_id(&joint["connector"])
                     .or_else(|| parse_u64_id(&joint["connector_id"]))
                     .with_context(|| format!("detach_section: joint on section {id} has no connector id"))?;
-                joints.push((id, connector));
+                joints.push((id, connector, other));
             }
         }
     }
     match joints[..] {
-        [joint] => Ok(joint),
+        [(id, connector, other)] => {
+            // A merge tells only of Sections with modules, so one without any may have come with it.
+            if !is_root(other) && !sections_with_modules(&modules(client).await?).contains(&other) {
+                bail!(
+                    "detach_section: section {other}, next to the merged Sections {merged:?}, has no modules, so it may \
+                     have come with them: pass section_id and connector_id instead of merged"
+                );
+            }
+            Ok((id, connector))
+        }
         _ => bail!(
             "detach_section: the merged Sections {merged:?} hang on the rest of the ship by {} joints, not by one",
             joints.len()
@@ -1659,6 +1691,9 @@ pub async fn execute_deliver_section(
         "rotation": rot,
     });
     let result = call_with_fit_retry(client, "deliver_section", order, ctx).await?;
+    if let Some(mut kept) = client.kept() {
+        kept.note_grown();
+    }
     let after_secs = wait_for_section_change(client, ctx, |secs| {
         secs.iter()
             .filter_map(|s| s["section_id"].as_u64())
@@ -1933,11 +1968,11 @@ pub async fn execute_detach_section(
         (None, None) => unreachable!(),
     };
 
-    let current_sections = sections(client).await.unwrap_or_default();
-    let before_count = current_sections.len();
+    // The game can take long over the Sections, and answers nothing else meanwhile: ask only for a joint not named.
     let connector_id = match params.connector_id {
         Some(cid) => cid,
         None => {
+            let current_sections = sections(client).await.unwrap_or_default();
             let sec = current_sections
                 .iter()
                 .find(|s| parse_u64_id(&s["section_id"]) == Some(section_id))
@@ -2063,18 +2098,18 @@ pub async fn execute_detach_section(
         "confirm": true,
     });
     let result = call_with_fit_retry(client, "detach_section", confirm_args, ctx).await?;
-    if before_count > 0 {
-        let leaving_set: HashSet<u64> = leaving_ids.iter().copied().collect();
-        wait_for_section_change(client, ctx, |secs| {
-            secs.len() < before_count
-                || (!leaving_set.is_empty()
-                    && secs
-                        .iter()
-                        .filter_map(|s| parse_u64_id(&s["section_id"]))
-                        .all(|id| !leaving_set.contains(&id)))
-        })
-        .await;
+    // The hull may be another one from now on. Which Sections are gone is noted once that is seen.
+    if let Some(mut kept) = client.kept() {
+        kept.note_cut(&[]);
     }
+    // Confirmed by the modules, not by the Sections: right after the hull changed, the game takes long to list those.
+    let leaving: HashSet<u64> = modules_leaving
+        .iter()
+        .filter_map(|m| parse_u64_id(&m["module_id"]).or_else(|| parse_u64_id(m)))
+        .collect();
+    let are_gone =
+        |mods: &[Value]| !mods.iter().filter_map(|m| parse_u64_id(&m["module_id"])).any(|id| leaving.contains(&id));
+    let has_left = !leaving.is_empty() && wait_for_module_change(client, ctx, are_gone).await;
 
     let poll = up_to(Duration::from_secs(1), ctx.options.poll_interval);
     let mut new_ship = None;
@@ -2106,8 +2141,29 @@ pub async fn execute_detach_section(
         }
     }
 
+    let not_seen = if has_left {
+        None
+    } else {
+        // The game may have taken its time, or refused the detach after its answer.
+        let last = if leaving.is_empty() { None } else { modules(client).await.ok() };
+        // Only what is listed around the ship has a distance. The rest comes from the answer to the order.
+        let is_listed = new_ship.as_ref().is_some_and(|ship| !ship["distance_m"].is_null());
+        match last.map(|mods| are_gone(&mods)) {
+            Some(true) => None,
+            Some(false) => Some("list_modules still shows modules of the Sections that were to leave"),
+            None if is_listed => None,
+            None => Some("neither list_modules nor list_ships shows that the Sections have left"),
+        }
+    };
+    if not_seen.is_none()
+        && let Some(mut kept) = client.kept()
+    {
+        kept.note_cut(&leaving_ids);
+    }
+
     let detail = json!({
-        "confirmed": true,
+        "confirmed": not_seen.is_none(),
+        "reason": not_seen,
         "section_id": section_id,
         "connector_id": connector_id,
         "sections_leaving": leaving_raw,
@@ -2353,10 +2409,10 @@ pub async fn execute_merge_section(
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
     ensure_uncloaked(client, ctx, "merge_section").await?;
-    let section_ids = |secs: &[Value]| -> Vec<u64> {
-        secs.iter().filter_map(|s| parse_u64_id(&s["section_id"])).collect()
-    };
-    let before_ids = section_ids(&sections(client).await.unwrap_or_default());
+    // By the modules, not by the Sections: after a change of the hull the game takes long to list those, and answers
+    // nothing else meanwhile.
+    let before_mods = modules(client).await.unwrap_or_default();
+    let before_ids = sections_with_modules(&before_mods);
     let mut args = json!({});
     if let Some(bid) = ball_id.map(str::trim).filter(|s| !s.is_empty()) {
         args["ball_id"] = crate::resolve::ball_id_json_value(bid);
@@ -2424,15 +2480,20 @@ pub async fn execute_merge_section(
     }
 
     let result = call_with_fit_retry(client, "merge_section", args, ctx).await?;
+    if let Some(mut kept) = client.kept() {
+        kept.note_grown();
+    }
     // Sections keep their ids through a merge, so the ids that are new are the ones it brought.
     // The game answers a merge at once, and may show them only much later. Without the ids from
-    // before, none is taken to be new.
+    // before, none is taken to be new. The preview tells how many modules the ship will have: when
+    // that is no more than before, none will show.
+    let brings_modules = preview["module_count"].as_u64().is_none_or(|count| count > before_mods.len() as u64);
     let mut new_ids = Vec::new();
-    if !before_ids.is_empty() {
+    if !before_ids.is_empty() && brings_modules {
         let poll = ctx.options.poll_interval;
         let mut patience = Patience::new(60, poll);
         loop {
-            new_ids = section_ids(&sections(client).await.unwrap_or_default());
+            new_ids = sections_with_modules(&modules(client).await.unwrap_or_default());
             new_ids.retain(|id| !before_ids.contains(id));
             if !new_ids.is_empty() || !patience.wait(client, &[], Duration::from_secs(1).min(poll)).await {
                 break;

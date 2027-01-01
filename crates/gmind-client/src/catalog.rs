@@ -35,6 +35,9 @@ pub fn time_limit(asked: &str) -> Duration {
         // (worked out anew for the whole hull after each change of it, which stops the game for over 15 s when
         // the ship has many Sections; asked again after giving up, it has to finish that first)
         "list_exterior_spots" => 55,
+        // (likewise worked out anew after a change of the hull: 5 to 15 s and more. The game answers nothing else
+        // meanwhile, on no connection, so giving up sooner would only cost this one)
+        "list_sections" => 55,
         "buy_lenses" | "exchange_currency" | "pair" | "set_structure_extension" | "sign_dapp_transaction" => 60,
         "publish_move_package" | "self_destruct" => 90,
         "ask_player" | "create_ghost" => 120,
