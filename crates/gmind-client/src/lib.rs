@@ -24,6 +24,7 @@ pub use registry::{
 };
 pub use token_store::{TokenRecord, default_token_dir, lease_file, load_token, save_token};
 pub use traits::{
+    KillLeft, Listed, Struck,
     GameError, GhostClient, Kept, KeptGuard, KeptReply, LeapFitSig, MAX_BATCH_CALLS,
     ObservedShipSample, RaiderRange, SolidKey, SolidPart, StoodHullBase, rate_limit_wait,
 };

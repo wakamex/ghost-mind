@@ -374,7 +374,9 @@ impl LeapGame {
                     }
                     npc.kind
                 });
-                gun.told.push((at + 0.2, format!("{} to {kind} - {} - Hits", gun.damage, gun.name)));
+                let told = format!("{} to {kind} - {} - Hits", gun.damage, gun.name);
+                self.tell_of_hit(&told);
+                gun.told.push((at + 0.2, told));
             }
             to_come
         });

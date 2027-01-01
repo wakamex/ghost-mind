@@ -3465,6 +3465,7 @@ async fn see_surroundings_inner(
     client.set_harmless(snap.harmless(limits));
     know_tribe(client, &snap, limits).await;
     set_friends_apart(client, &mut snap, limits);
+    crate::kills::note_kills(client, &snap, limits).await;
     populate_target_shields(&mut snap, limits);
     if snap.all_players.iter().any(|ship| !ship.friend)
         && let Some(mut kept) = client.kept()

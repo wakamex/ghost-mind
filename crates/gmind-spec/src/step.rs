@@ -854,6 +854,9 @@ pub enum Step {
         object_type: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         radius: Option<f64>,
+        /// A place where a ship was destroyed, in m: the step loots only what lies nearest to it. `radius` is 1 km then.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<[f64; 3]>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         room: Option<f64>,
         /// How much of which goods stays aboard when the ship throws some out to make room, besides what stays anyway and
@@ -2027,8 +2030,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "loot_nearby",
         executable: true,
-        fields: "type?, radius?, room?, keep?, drop?",
-        summary: "Fly within reach of the containers and wrecks within `radius`, 30 km by default, and of what dead raiders left there, the nearest first, and loot them",
+        fields: "type?, radius?, at?, room?, keep?, drop?",
+        summary: "Fly within reach of the containers and wrecks within `radius`, 30 km by default, and of what dead raiders left there, the nearest first, and loot them. With `at`, [x, y, z] in m, only the wreck or spawn container nearest to that place, or the nearest thing of `type`, within `radius` of it, 1 km by default",
     },
     StepDoc {
         kind: "can_put",

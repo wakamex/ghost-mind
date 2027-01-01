@@ -793,6 +793,8 @@ pub struct RunOptions {
     /// Runtime least-privilege scope ceiling from the active mission's `allow.scopes` block.
     /// Empty for internal daemon duties or unrestricted CLI `--step` commands.
     pub allowed_scopes: Vec<String>,
+    /// What the mission that flies says of looting its kills (`None` = use `overlay.loot_kills`).
+    pub loot_kills_override: Option<crate::kills::LootKills>,
     /// Optional fight-back policy override scoped to the currently active mission (`None` = use
     /// `overlay.when_attacked`). Never persisted; reverts automatically when the mission ends.
     pub when_attacked_override: Option<crate::duel::WhenAttacked>,
@@ -903,6 +905,7 @@ impl Default for RunOptions {
             planned_flight: Arc::default(),
             has_cast_gear: Arc::default(),
             allowed_scopes: Vec::new(),
+            loot_kills_override: None,
             when_attacked_override: None,
             fuel_reserve_kg: None,
             return_casts: None,
@@ -1012,6 +1015,12 @@ impl RunOptions {
     /// Effective `when_attacked` rule: active mission override when present, else `overlay.when_attacked`.
     pub fn when_attacked(&self) -> crate::duel::WhenAttacked {
         self.when_attacked_override.unwrap_or(self.overlay.when_attacked)
+    }
+
+    /// Whether the ship loots what its kills leave, and its limits for that: what the mission that flies says, or else the
+    /// overlay.
+    pub fn loot_kills(&self) -> crate::kills::LootKills {
+        self.loot_kills_override.unwrap_or(self.overlay.loot_kills)
     }
 
     /// True when the active mission explicitly replaces either `fuel_reserve_kg` or `return_casts`.

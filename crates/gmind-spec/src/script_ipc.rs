@@ -592,6 +592,8 @@ pub enum ScriptRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         raider_outlook_s: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        loot_kills: Option<Box<crate::kills::LootKills>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         max_gear_loss_chance: Option<f64>,
         #[serde(default)]
         avoid_zones: Vec<AvoidZone>,

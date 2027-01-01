@@ -2195,7 +2195,7 @@ async fn automatic_update_installs_with_harmless_stranger_and_resumes_interrupte
             requires: Default::default(),
             when_attacked: None,
             max_death_chance: None,
-            raider_outlook_s: None, max_gear_loss_chance: None,
+            raider_outlook_s: None, loot_kills: None, max_gear_loss_chance: None,
             avoid_zones: Vec::new(),
             override_escape: false,
             shield_on_failure: false,

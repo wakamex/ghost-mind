@@ -7,6 +7,7 @@
 use crate::duel::WhenAttacked;
 use crate::dock_types::{DropGoods, Keep};
 use crate::fuel::FuelPolicy;
+use crate::kills::LootKills;
 use crate::group_fire::Arms;
 use crate::resolve::{norm, sub};
 use crate::safety::{NearbyShipSummary, SafetyLimits, SafetySnapshot};
@@ -418,8 +419,11 @@ pub struct LocalOverlay {
     /// `kite_drill` with `hunt_players = true` to enforce the minimum hours-played floor.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pilot_hours: BTreeMap<String, f64>,
+    /// Whether the ship loots what its kills leave, and its limits for that. A mission may set its own.
+    #[serde(default, skip_serializing_if = "LootKills::is_default")]
+    pub loot_kills: LootKills,
     /// Opt-in overlay setting: when `true`, the daemon automatically engages qualifying solo
-    /// on-grid player targets of opportunity (`P0:opportunistic_attack`, `loot_kills: true`)
+    /// on-grid player targets of opportunity (`P0:opportunistic_attack`), whose kill is looted as `loot_kills` says
     /// during any mission and resumes the mission afterwards. Defaults to `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub opportunistic_attack: bool,
@@ -1092,6 +1096,9 @@ pub fn starter_overlay_toml() -> &'static str {
      # Bulk goods to leave behind on wreck_round / loot_nearby (including Debris refine products).\n\
      # drop = [\"Feldspar\", \"Carbon\", \"Silica\"]\n\
      # \"Iron sulfide\" = 5000\n\
+     \n\
+     # The ship loots what its kills leave. `false` turns that off, and a table sets from how far away and for how long.\n\
+     # loot_kills = { within_m = 50000, within_s = 600 }\n\
      \n\
      # The daemon tells `reserve_low` once when the ship has less fuel than this, with what it can make of its hold.\n\
      # `keep_ready_kg` keeps that much ready fuel (tanks and hold together) printed in the background.\n\

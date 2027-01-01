@@ -109,6 +109,35 @@ pub struct LeapFitSig {
     pub online_boosters: Vec<u64>,
 }
 
+/// A ship that ours has just hit, where it was at the last look, and how fast it may fly in m/s.
+#[derive(Debug, Clone)]
+pub struct Struck {
+    pub type_name: String,
+    pub at: [f64; 3],
+    pub mps: f64,
+    pub solar_system_id: u64,
+    pub seen: tokio::time::Instant,
+}
+
+/// A ship that the game listed at the last look, and by what name its messages call it.
+#[derive(Debug, Clone)]
+pub struct Listed {
+    pub name: String,
+    pub type_name: String,
+    pub solar_system_id: u64,
+}
+
+/// A ship that ours destroyed, and how far at most from `at` lies what it left.
+#[derive(Debug, Clone)]
+pub struct KillLeft {
+    pub ball_id: String,
+    pub type_name: String,
+    pub at: [f64; 3],
+    pub within_m: f64,
+    pub solar_system_id: u64,
+    pub since: tokio::time::Instant,
+}
+
 /// What a client keeps from earlier replies.
 #[derive(Debug, Clone, Default)]
 pub struct Kept {
@@ -118,6 +147,11 @@ pub struct Kept {
     pub ships: HashMap<String, Value>,
     /// Recent position/distance observations by ship ball id for speed and closing verification.
     pub ship_samples: HashMap<String, ObservedShipSample>,
+    /// The ships of the last look that ours may fire at, those it has just hit, by ball id, and its kills that nobody has
+    /// seen to yet.
+    pub listed: HashMap<String, Listed>,
+    pub struck: HashMap<String, Struck>,
+    pub kills: Vec<KillLeft>,
     /// The ranges of the raiders in view, by ball id.
     pub raider_ranges: HashMap<String, RaiderRange>,
     /// The ball id of the ship that last leapt, and how fast its Leap was in m/s.

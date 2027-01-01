@@ -18,6 +18,7 @@ pub mod group_fire;
 pub mod gun_power;
 pub mod helm;
 pub mod industry_types;
+pub mod kills;
 pub mod lint;
 pub mod mission;
 pub mod overlay;

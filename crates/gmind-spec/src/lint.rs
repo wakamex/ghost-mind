@@ -1314,7 +1314,10 @@ fn lint_steps_with_system(
                     check_vec3(p, idx, "point", &mut diagnostics);
                 }
             }
-            Step::LootNearby { keep, drop, .. } => {
+            Step::LootNearby { at, keep, drop, .. } => {
+                if let Some(at) = at {
+                    check_vec3(at, idx, "at", &mut diagnostics);
+                }
                 for good in drop.iter() {
                     if keep.contains(good) {
                         diagnostics.push(Diagnostic {

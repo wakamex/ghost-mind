@@ -136,6 +136,8 @@ pub struct StackedMissionSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raider_outlook_s: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loot_kills: Option<gmind_spec::kills::LootKills>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_gear_loss_chance: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avoid_zones: Vec<crate::overlay::AvoidZone>,
@@ -547,6 +549,7 @@ pub(crate) fn merge_mission_stack(
             when_attacked: sm.mission.when_attacked,
             max_death_chance: sm.mission.max_death_chance,
             raider_outlook_s: sm.mission.raider_outlook_s,
+            loot_kills: sm.mission.loot_kills,
             max_gear_loss_chance: sm.mission.max_gear_loss_chance,
             avoid_zones: sm.mission.avoid_zones.clone(),
             fuel_reserve_kg: sm.mission.fuel_reserve_kg,

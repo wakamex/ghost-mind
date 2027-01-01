@@ -1,7 +1,7 @@
 //! What a dry run tells of each step, without an order to the ship.
 
 use crate::exec::jump::{Gate, casts_to_gate};
-use crate::exec::pickup::{lootable_within, matching_loot_targets, wants_cargo_container};
+use crate::exec::pickup::{left_at, lootable_within, matching_loot_targets, wants_cargo_container};
 use crate::exec::shade;
 use crate::resolve::{
     DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, resolve_mining_module, resolve_module,
@@ -11,7 +11,7 @@ use crate::runner::{OBJECT_GAP_M, POINT_GAP_M, RunOptions, StepOutcome};
 use crate::safety::read_safety_snapshot;
 use crate::stack::MergedStep;
 use crate::step::{FlightTo, ModuleTarget, Step, Target, TypeTarget};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 
@@ -149,16 +149,19 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
         Step::LootNearby {
             object_type,
             radius,
+            at,
             ..
         } => {
-            let lootable = lootable_within(
-                client,
-                radius.unwrap_or(30_000.0),
-                wants_cargo_container(object_type.as_deref()),
-            )
-            .await?;
-            let found = matching_loot_targets(&lootable, object_type.as_deref());
-            let found: Vec<String> = found.into_iter().map(|(ball_id, _)| ball_id).collect();
+            let kind = object_type.as_deref();
+            let found: Vec<String> = if let Some(at) = at {
+                let here = read_safety_snapshot(client, &options.limits).await?.position;
+                let here = here.context("ship position unavailable")?;
+                let radius_m = radius.unwrap_or(gmind_spec::kills::LEFT_WITHIN_M);
+                left_at(client, *at, radius_m, here, kind).await?.into_iter().map(|(ball_id, ..)| ball_id).collect()
+            } else {
+                let lootable = lootable_within(client, radius.unwrap_or(30_000.0), wants_cargo_container(kind)).await?;
+                matching_loot_targets(&lootable, kind).into_iter().map(|(ball_id, _)| ball_id).collect()
+            };
             json!({"action": "loot_nearby", "type": object_type, "matched": found.len(), "targets": found})
         }
         Step::CanPut { items, require_friend, clear_m } => json!({

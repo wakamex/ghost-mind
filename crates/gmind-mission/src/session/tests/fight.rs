@@ -1139,3 +1139,180 @@ async fn wreck_round_without_combat_scope_yields_to_daemon_feral_fight_then_loot
     );
     assert!(no_pwr.gun.as_ref().unwrap().shots.is_empty(), "must not fire when gun lacks power");
 }
+
+/// A ship at rest in the shade with a loaded Railgun, and a Frail Mycena so far away that one slug destroys.
+fn beside_a_feral(off_m: f64) -> LeapGame {
+    let mut game = attacked("fire_weapon", [0.0; 3]);
+    (game.players, game.later) = (Vec::new(), Vec::new());
+    let gun = game.gun.as_mut().unwrap();
+    (gun.damage, gun.loaded, gun.spare) = (1_500.0, 4, 36);
+    game.mock.set_default("list_cargo", json!({"items": [{"type_name": "Railgun Slug", "quantity": 36}]}));
+    let at = add(game.position, [0.0, off_m, 0.0]);
+    game.npcs = vec![Npc { seen_s: Some(-10.0), ..Npc::new("fm-0", "Frail Mycena", at) }];
+    game
+}
+
+/// What a test of looting needs to know when it fails.
+fn about_kills(log: &[Value]) -> String {
+    let start_ms = log.first().and_then(|line| line["ts_ms"].as_f64()).unwrap_or_default();
+    let tells = |line: &&Value| {
+        let name = line["name"].as_str().unwrap_or_default();
+        let of_note = ["arbiter", "mode", "park", "fight_or_leave", "goal_error", "mission_done", "held_still", "drill_kill"];
+        name.contains("kill") || name.contains("loot") || name.contains("step") || of_note.contains(&name)
+    };
+    let told = log.iter().filter(tells).map(|line| {
+        let at_s = (line["ts_ms"].as_f64().unwrap_or_default() - start_ms) / 1e3;
+        let what: String = line["payload"].to_string().chars().take(400).collect();
+        format!("{at_s:.1} s {}: {what}", line["name"])
+    });
+    told.take(60).collect::<Vec<_>>().join("\n")
+}
+
+/// Somebody else than gmind, such as the pilot by hand, hits the Frail Mycena now and destroys it a while later, which
+/// leaves a wreck where it was.
+fn shot_by_hand(game: &mut LeapGame, hit_s: f64) {
+    game.later = vec![
+        (hit_s, |game: &mut LeapGame| game.tell_of_hit("57 to Frail Mycena - Cutting Laser - Hits")),
+        (hit_s + 5.0, |game: &mut LeapGame| {
+            game.tell_of_hit("57 to Frail Mycena - Cutting Laser - Hits");
+            let at = game.npcs[0].from;
+            game.npcs.clear();
+            game.wrecks.push(("wreck-of-fm-0", "Wreck", at));
+        }),
+    ];
+}
+
+async fn watch_with(game: &mut LeapGame, tag: &str, ticks: u64, mission: Option<&str>, overlay: &str) -> Vec<Value> {
+    let beside = temp_dir(&format!("{tag}_overlay"));
+    let path = beside.join("overlay.toml");
+    std::fs::write(&path, overlay).unwrap();
+    let (_, log) = watch_game_with(game, tag, ticks, mission, Some(path)).await;
+    let _ = std::fs::remove_dir_all(&beside);
+    log
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_a_drill_without_loot_kills_destroyed_is_looted_before_the_mission_goes_on() {
+    let mut game = beside_a_feral(20_000.0);
+    let end = add(game.position, [0.0, 0.0, 8_000.0]);
+    let mission = json!([
+        {"do": "kite_drill", "types": ["Frail Mycena"], "max_kills": 1, "max_shots": 4},
+        {"do": "flight", "to": "point", "point": end}
+    ]);
+    let log = watch_with(&mut game, "drill_kill_looted", 150, Some(&mission.to_string()), "").await;
+    assert_eq!(game.looted, ["wreck-of-fm-0"], "{}", about_kills(&log));
+    assert_eq!(named(&log, "kill_looted").len(), 1);
+    let left_m = norm(sub(game.position, end));
+    assert!(left_m < 1_000.0, "the mission has to go on after that: {left_m} m from its end");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_kill_that_a_drill_could_not_loot_is_looted_once_that_passes() {
+    let mut game = beside_a_feral(20_000.0);
+    game.veiled = vec!["wreck-of-fm-0"];
+    game.later = vec![(60.0, |game: &mut LeapGame| game.veiled.clear())];
+    let mission = json!([
+        {"do": "kite_drill", "types": ["Frail Mycena"], "max_kills": 1, "max_shots": 4, "loot_kills": true},
+        {"do": "wait", "seconds": 120, "reason": "hold_in_shade", "until": "timer_elapsed"}
+    ]);
+    let log = watch_with(&mut game, "drill_kill_retried", 200, Some(&mission.to_string()), "").await;
+    let refused = named(&log, "kill_not_looted");
+    assert!(refused.len() == 1 && refused[0]["why"] == "nothing lies where it was destroyed", "{}", about_kills(&log));
+    assert_eq!(game.looted, ["wreck-of-fm-0"], "{}", about_kills(&log));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_ends_only_after_its_last_kills_are_looted() {
+    let mut game = beside_a_feral(6_000.0);
+    game.gun = None;
+    let at = add(game.position, [0.0, 0.0, 6_000.0]);
+    game.npcs.push(Npc { seen_s: Some(-10.0), ..Npc::new("m-1", "Mycena", at) });
+    game.later = vec![
+        (5.0, |game: &mut LeapGame| {
+            game.tell_of_hit("57 to Frail Mycena - Cutting Laser - Hits");
+            game.tell_of_hit("57 to Mycena - Cutting Laser - Hits");
+        }),
+        (10.0, |game: &mut LeapGame| {
+            game.tell_of_hit("57 to Frail Mycena - Cutting Laser - Hits");
+            game.tell_of_hit("57 to Mycena - Cutting Laser - Hits");
+            let places: Vec<_> = game.npcs.drain(..).map(|npc| npc.from).collect();
+            game.wrecks = vec![("wreck-of-fm-0", "Wreck", places[0]), ("wreck-of-m-1", "Wreck", places[1])];
+        }),
+    ];
+    let mission = json!([{"do": "wait", "seconds": 14, "reason": "hold_in_shade", "until": "timer_elapsed"}]);
+    let log = watch_with(&mut game, "last_kills_looted", 200, Some(&mission.to_string()), "").await;
+    game.looted.sort();
+    assert_eq!(game.looted, ["wreck-of-fm-0", "wreck-of-m-1"], "{}", about_kills(&log));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_kill_in_self_defence_is_looted_without_an_order() {
+    let mut game = beside_a_feral(20_000.0);
+    game.npcs[0].locks_s = 0.0;
+    let log = watch_fight_by(&mut game, "defence_kill_looted", "defend", 0.05, 3_600, 120, None).await;
+    assert!(!game.gun.as_ref().unwrap().shots.is_empty(), "{:?}", named(&log, "fight_or_leave"));
+    assert_eq!(game.looted, ["wreck-of-fm-0"], "{}", about_kills(&log));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_kill_by_hand_during_a_mission_is_looted_and_the_mission_goes_on() {
+    let mut game = beside_a_feral(6_000.0);
+    game.gun = None;
+    shot_by_hand(&mut game, 5.0);
+    // (neither somebody else's wreck beside it nor what lay there before is ours)
+    let beside_m = |off_m| add(game.position, [0.0, 6_000.0, off_m]);
+    game.wrecks = vec![("wreck-of-another", "Wreck", beside_m(600.0)), ("site-cache", "Exclave Cache", beside_m(10.0))];
+    let end = add(game.position, [0.0, 0.0, 8_000.0]);
+    let mission = json!([
+        {"do": "wait", "seconds": 20, "reason": "hold_in_shade", "until": "timer_elapsed"},
+        {"do": "flight", "to": "point", "point": end}
+    ]);
+    let log = watch_with(&mut game, "hand_kill_looted", 150, Some(&mission.to_string()), "").await;
+    assert_eq!(game.looted, ["wreck-of-fm-0"], "{}", about_kills(&log));
+    let left_m = norm(sub(game.position, end));
+    assert!(left_m < 1_000.0, "the mission has to go on after that: {left_m} m from its end");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_kill_is_left_and_the_log_says_why_when_the_setting_or_danger_forbids_it() {
+    let off = "loot_kills = false\n";
+    let near = "loot_kills = { within_m = 3000, within_s = 30 }\n";
+    let soon = "loot_kills = { within_s = 30 }\n";
+    let by_mission = json!({
+        "format": 1, "loot_kills": false,
+        "steps": [{"do": "wait", "seconds": 60, "reason": "hold_in_shade", "until": "timer_elapsed"}]
+    });
+    for (tag, overlay, mission, is_guarded, why) in [
+        ("loot_off", off, None, false, "`loot_kills` is off"),
+        ("loot_off_by_mission", "", Some(by_mission.to_string()), false, "`loot_kills` is off"),
+        ("loot_too_far", near, None, false, "beyond the 3 km of `loot_kills`"),
+        ("loot_guarded", soon, None, true, "raiders are too close to it"),
+    ] {
+        let mut game = beside_a_feral(30_000.0);
+        game.gun = None;
+        shot_by_hand(&mut game, 5.0);
+        if is_guarded {
+            // Too far from the ship to bring Corruption there.
+            game.raiders = vec![("Armilla", add(game.position, [0.0, 33_000.0, 0.0]), [0.0; 3])];
+        }
+        let log = watch_with(&mut game, tag, 80, mission.as_deref(), overlay).await;
+        assert!(game.looted.is_empty(), "{tag}: {:?}\n{}", game.looted, about_kills(&log));
+        let left = named(&log, "kill_not_looted");
+        assert_eq!(left.len(), 1, "{tag}: {left:?}\n{}", about_kills(&log));
+        assert!(left[0]["why"].as_str().unwrap().contains(why), "{tag}: {left:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_that_goes_away_after_a_hit_is_no_kill_to_fly_to() {
+    let mut game = beside_a_feral(20_000.0);
+    game.gun = None;
+    shot_by_hand(&mut game, 5.0);
+    game.later.truncate(1);
+    game.later.push((10.0, |game: &mut LeapGame| game.npcs.clear()));
+    let from = game.position;
+    let log = watch_with(&mut game, "no_kill", 150, None, "").await;
+    assert!(norm(sub(game.position, from)) < 1_000.0, "{:?}", named(&log, "arbiter"));
+    let left = named(&log, "kill_not_looted");
+    assert!(left.len() == 1 && left[0]["why"].as_str().unwrap().contains("nothing to loot"), "{left:?}");
+}

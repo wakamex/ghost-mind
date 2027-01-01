@@ -68,6 +68,10 @@ pub struct Mission {
     /// by which it works out whether to leave before they open fire. At 0 it never leaves before that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raider_outlook_s: Option<f64>,
+    /// Whether the ship loots what its kills leave while this mission flies, and its limits for that, instead of what the
+    /// overlay says: `true`, `false`, or a table with `within_m` and `within_s`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loot_kills: Option<crate::kills::LootKills>,
     /// Optional chance (`0.0..=1.0`, default 0.10) of losing its cast gear by then above which such a ship leaves them too.
     /// At 1 it does not leave for that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -130,7 +134,7 @@ impl Mission {
             requires: Requirements::default(),
             when_attacked: None,
             max_death_chance: None,
-            raider_outlook_s: None,
+            raider_outlook_s: None, loot_kills: None,
             max_gear_loss_chance: None,
             avoid_zones: Vec::new(),
             override_escape: false,
@@ -316,6 +320,8 @@ fn parse_mission_doc(input: &str, is_kept: bool) -> Result<Mission> {
             #[serde(default)]
             raider_outlook_s: Option<f64>,
             #[serde(default)]
+            loot_kills: Option<crate::kills::LootKills>,
+            #[serde(default)]
             max_gear_loss_chance: Option<f64>,
             #[serde(default)]
             avoid_zones: Vec<AvoidZone>,
@@ -382,6 +388,7 @@ fn parse_mission_doc(input: &str, is_kept: bool) -> Result<Mission> {
             when_attacked: raw.when_attacked,
             max_death_chance: raw.max_death_chance,
             raider_outlook_s: raw.raider_outlook_s,
+            loot_kills: raw.loot_kills,
             max_gear_loss_chance: raw.max_gear_loss_chance,
             avoid_zones: raw.avoid_zones,
             override_escape: raw.override_escape,
@@ -529,6 +536,13 @@ pub fn explain_mission(mission: &Mission, overlay: &LocalOverlay) -> Result<Stri
     }
     if let Some(secs) = mission.raider_outlook_s {
         out.push(format!("Raider outlook: {secs:.0} s"));
+    }
+    if let Some(set) = mission.loot_kills {
+        out.push(if set.on {
+            format!("Loots its kills: within {:.0} km, for {:.0} s", set.within_m / 1_000.0, set.within_s)
+        } else {
+            "Leaves what its kills drop".to_owned()
+        });
     }
     if let Some(limit) = mission.max_gear_loss_chance {
         out.push(format!("Max chance of losing the cast gear: {limit}"));
@@ -917,15 +931,16 @@ pub fn describe_step(step: &Step) -> String {
             "Pick up up to {} nearby \"{object_type}\"",
             count.unwrap_or(1)
         ),
-        Step::LootNearby { object_type, drop, .. } => {
+        Step::LootNearby { object_type, drop, at, .. } => {
+            let whence = if at.is_some() { " around a given place" } else { "" };
             let dropping = if drop.is_empty() {
                 String::new()
             } else {
                 format!(" (dropping {})", drop.iter().collect::<Vec<_>>().join(", "))
             };
             match object_type {
-                Some(ty) => format!("Loot nearby \"{ty}\" containers{dropping}"),
-                None => format!("Loot nearby containers{dropping}"),
+                Some(ty) => format!("Loot nearby \"{ty}\" containers{whence}{dropping}"),
+                None => format!("Loot nearby containers{whence}{dropping}"),
             }
         }
         Step::CanPut { items, require_friend, clear_m } => {

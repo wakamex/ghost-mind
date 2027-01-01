@@ -546,6 +546,15 @@ fn find_container_stack(
     ContainerStackState::Unknown
 }
 
+/// Whether a stack is of raw or refined matter, which the game measures in kg, and not of made things.
+fn is_bulk(item: &Value) -> bool {
+    let name = item["type_name"].as_str().unwrap_or_default();
+    item["unit"] == "kg"
+        || item["quantity"].as_f64().is_some_and(|quantity| quantity.fract().abs() > 1e-6)
+        || crate::exec::can::is_ore_hold_item(name)
+        || goods().any(|(good, _)| good == name)
+}
+
 fn any_container_item_fits(
     container: &Value,
     holds: &[ShipHold],
@@ -686,7 +695,9 @@ pub async fn take_what_fits_from_container(
         let mut pass_any_feedback = false;
         let mut last_order_at = tokio::time::Instant::now();
 
-        let pass_items = cur_container["items"].as_array().cloned().unwrap_or_default();
+        // Modules, packed parts and other made things first, since a cut brings bulk goods any time.
+        let mut pass_items = cur_container["items"].as_array().cloned().unwrap_or_default();
+        pass_items.sort_by_key(is_bulk);
         for item in &pass_items {
             let Some(item_id) = item["item_id"]
                 .as_u64()

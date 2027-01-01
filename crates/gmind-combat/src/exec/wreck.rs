@@ -1428,6 +1428,8 @@ impl Round {
             max_kills: None,
             kills_wanted: &empty_kills,
             loot_kills: false,
+            loot_limits: None,
+            leaves_kills: false,
             room_m3: self.room_m3,
             min_range_m: if moves.is_some() { None } else { Some(standoff_m) },
             max_range_m,

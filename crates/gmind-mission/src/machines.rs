@@ -119,6 +119,7 @@ pub(crate) fn accept_script_fly_state(
     when_attacked: Option<crate::duel::WhenAttacked>,
     max_death_chance: Option<f64>,
     raider_outlook_s: Option<f64>,
+    loot_kills: Option<gmind_spec::kills::LootKills>,
     max_gear_loss_chance: Option<f64>,
     avoid_zones: Vec<crate::overlay::AvoidZone>,
     override_escape: bool,
@@ -430,6 +431,7 @@ pub(crate) fn accept_script_fly_state(
     goal.when_attacked = when_attacked;
     goal.max_death_chance = max_death_chance;
     goal.raider_outlook_s = raider_outlook_s;
+    goal.loot_kills = loot_kills;
     goal.max_gear_loss_chance = max_gear_loss_chance;
     goal.avoid_zones = avoid_zones;
     goal.override_escape = override_escape;
@@ -601,6 +603,7 @@ pub(crate) fn service_beside_script_ipc(
                 when_attacked,
                 max_death_chance,
                 raider_outlook_s,
+                loot_kills,
                 max_gear_loss_chance,
                 avoid_zones,
                 override_escape,
@@ -633,6 +636,7 @@ pub(crate) fn service_beside_script_ipc(
                     when_attacked,
                     max_death_chance,
                     raider_outlook_s,
+                    loot_kills.map(|set| *set),
                     max_gear_loss_chance,
                     avoid_zones,
                     override_escape,
