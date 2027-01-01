@@ -31,6 +31,13 @@ mod beam_tests {
         game
     }
 
+    /// The same rock, 9 km from a ship in a mild sun, which needs no shade.
+    fn far_asteroid() -> LeapGame {
+        let mut game = LeapGame::new(add(CENTRE, [-9_000.0, 0.0, 0.0]), CENTRE, 0.0);
+        (game.rock, game.sunny_k, game.sun_k) = (Some((CENTRE, RADIUS_M)), 200.0, 22.7);
+        game
+    }
+
     async fn harvest(
         game: &mut LeapGame,
         opts: &RunOptions,
@@ -49,6 +56,7 @@ mod beam_tests {
             min_pieces_per_min: None,
             search_range_m: None,
             require_clear_exit: None,
+            light_early: true,
         };
         // Each is a step of its own.
         let opts = RunOptions { progress: Arc::default(), ..opts.clone() };
@@ -115,6 +123,73 @@ mod beam_tests {
             assert!(game.cuts_s[0] < 7.0, "{:?}", game.cuts_s);
             assert_eq!(game.casts.len(), 1, "stayed: {err}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_lasers_burn_before_the_ship_has_arrived_and_the_cut_takes_them_over() {
+        let mut game = far_asteroid();
+        game.fit_lasers(&[106, 201, 202, 203, 204]);
+        let out = harvest(&mut game, &RunOptions::default(), 1, 20).await.unwrap();
+        assert_eq!(out["cuts"], 1);
+        assert_eq!(game.beams_started.len(), 5, "each is lit once: {:?}", game.beams_started);
+        assert_eq!(game.active_beams(), 0);
+        let longest_s = game.cuts_s.iter().copied().fold(0.0, f64::max);
+        assert!(longest_s > 25.0, "a cut of 20 s and {longest_s:.1} s of light");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_mission_can_keep_the_lasers_dark_until_the_ship_is_there() {
+        let cut = async |light_early: &str| {
+            let mut game = far_asteroid();
+            let steps = format!(
+                r#"[{{"do": "harvest", "kind": "Silicate", "yields": {{"Silicate Ore": 1}}, "stock": 1000, "max_cuts": 1, "cut_s": 20{light_early}}}]"#
+            );
+            let steps = gmind_mission::step::parse_mission_str(&steps).unwrap();
+            let _ = Box::pin(gmind_mission::runner::run_mission(&mut game, &steps, &RunOptions::default())).await;
+            game.cuts_s.iter().copied().fold(0.0, f64::max)
+        };
+        let (early_s, late_s) = (cut("").await, cut(r#", "light_early": false"#).await);
+        assert!(late_s > 15.0 && late_s < 25.0 && early_s > late_s + 5.0, "{early_s:.1} s and {late_s:.1} s of light");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lasers_lit_on_the_way_to_a_rock_without_solid_blocks_go_out() {
+        let mut game = far_asteroid();
+        game.fit_lasers(&[106, 201]);
+        game.rock_solid.insert("rock-1".into(), 0);
+        let _ = harvest(&mut game, &RunOptions::default(), 1, 35).await;
+        let longest_s = game.cuts_s.iter().copied().fold(0.0, f64::max);
+        assert!(longest_s > 40.0, "lit for {longest_s:.1} s, so not on the way");
+        assert_eq!(game.active_beams(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_laser_that_the_game_puts_out_on_the_way_is_lit_again_for_the_cut() {
+        let mut game = far_asteroid();
+        game.later = vec![(60.0, |game| {
+            assert_eq!(game.active_beams(), 1, "no laser was lit yet");
+            game.drop_beams();
+        })];
+        let out = harvest(&mut game, &RunOptions::default(), 1, 20).await.unwrap();
+        assert_eq!((out["cuts"].as_u64(), game.beams_started.len()), (Some(1), 2));
+        assert!(out["pieces_taken"].as_u64() > Some(0), "{out}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hit_on_the_way_to_the_rock_turns_the_lasers_off_before_the_ship_gets_away() {
+        // `LeapGame` takes no cast with the beam on.
+        let mut game = far_asteroid();
+        game.fit_cast_gear();
+        game.hits = vec![(5.0, 30.0)];
+        let signals = Some(game.signals.clone());
+        let opts = RunOptions { signals, ..RunOptions::default() };
+        let cuts = r#"[{"do": "harvest", "kind": "Silicate", "yields": {"Silicate Ore": 1}, "stock": 1000, "cut_s": 35}]"#;
+        let cuts = gmind_mission::step::parse_mission_str(cuts).unwrap();
+        let err = Box::pin(gmind_mission::runner::run_mission(&mut game, &cuts, &opts)).await.unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("displaced by escape Hit"), "{err}");
+        assert!(!game.beams_started.is_empty(), "no laser was lit yet");
+        assert_eq!((game.active_beams(), game.casts.len()), (0, 1), "{err}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -771,6 +846,7 @@ mod beam_tests {
                     min_pieces_per_min: min_rate,
                     search_range_m: None,
                     require_clear_exit: None,
+                    light_early: true,
                 };
                 let out = execute_harvest(&mut game, &params, &mut ExecContext::new(0.0, &opts))
                     .await
@@ -5361,6 +5437,7 @@ mod harvest_tests {
                 min_pieces_per_min: None,
                 search_range_m: None,
                 require_clear_exit: None,
+                light_early: true,
             },
             &mut ctx,
         )
@@ -5410,6 +5487,7 @@ mod harvest_tests {
                 min_pieces_per_min: None,
                 search_range_m: None,
                 require_clear_exit: None,
+                light_early: true,
             },
             &mut ctx2,
         )
@@ -5453,6 +5531,7 @@ mod harvest_tests {
             min_pieces_per_min: None,
             search_range_m: None,
             require_clear_exit: None,
+            light_early: true,
         };
         game.rock = Some(([502_000.0, 0.0, 0.0], 500.0));
         execute_harvest(game, &params, &mut ExecContext::new(0.0, &opts)).await
@@ -5505,6 +5584,7 @@ mod harvest_tests {
             min_pieces_per_min: None,
             search_range_m: None,
             require_clear_exit: None,
+            light_early: true,
         };
         for (at_order, settles_s) in [(false, 20.0), (true, 20.0), (false, f64::INFINITY), (true, f64::INFINITY)] {
             let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [502_000.0, 0.0, 0.0], 0.0);
@@ -5572,6 +5652,7 @@ mod harvest_tests {
                 min_pieces_per_min: None,
                 search_range_m: Some(500.0),
                 require_clear_exit: None,
+                light_early: true,
             },
             &mut ctx,
         )
@@ -5619,6 +5700,7 @@ mod harvest_tests {
                 min_pieces_per_min: None,
                 search_range_m: None,
                 require_clear_exit: None,
+                light_early: true,
             };
             let opts = RunOptions { progress: Arc::new(Progress::from(json!(so_far))), ..RunOptions::default() };
             let out = execute_harvest(&mut game, &params, &mut ExecContext::new(0.0, &opts)).await.unwrap();
@@ -5683,6 +5765,7 @@ mod harvest_tests {
             min_pieces_per_min: None,
             search_range_m: None,
             require_clear_exit: None,
+            light_early: true,
         };
         // Each is a step of its own.
         let opts = RunOptions { progress: Arc::default(), ..opts.clone() };
@@ -6004,6 +6087,7 @@ mod harvest_tests {
                 min_pieces_per_min: None,
                 search_range_m: None,
                 require_clear_exit: None,
+                light_early: true,
             },
             &mut ctx,
         )
@@ -6101,6 +6185,7 @@ mod harvest_tests {
                 min_pieces_per_min: None,
                 search_range_m: None,
                 require_clear_exit: None,
+                light_early: true,
             },
             &mut ctx,
         )
@@ -6188,6 +6273,7 @@ mod harvest_tests {
                 min_pieces_per_min: None,
                 search_range_m: Some(150_000.0),
                 require_clear_exit: None,
+                light_early: true,
             },
             &mut ctx,
         )
@@ -6254,6 +6340,7 @@ mod harvest_tests {
                 min_pieces_per_min: None,
                 search_range_m: Some(150_000.0),
                 require_clear_exit: None,
+                light_early: true,
             },
             &mut ctx,
         )
@@ -6323,6 +6410,7 @@ mod harvest_tests {
                 min_pieces_per_min: None,
                 search_range_m: None,
                 require_clear_exit: None,
+                light_early: true,
             },
             &mut ctx,
         )
@@ -6380,6 +6468,7 @@ mod harvest_tests {
                 min_pieces_per_min: None,
                 search_range_m: None,
                 require_clear_exit: None,
+                light_early: true,
             },
             &mut ctx2,
         )
@@ -6701,6 +6790,7 @@ mod harvest_tests {
                 max_rock_s: None,
                 search_range_m: Some(5_000.0),
                 require_clear_exit: None,
+                light_early: true,
                 min_pieces_per_min: None,
             },
             &mut ctx_worn,
@@ -6816,6 +6906,7 @@ mod harvest_tests {
                 max_rock_s: None,
                 search_range_m: Some(5_000.0),
                 require_clear_exit: None,
+                light_early: true,
                 min_pieces_per_min: None,
             },
             &mut ctx_null,
@@ -6912,6 +7003,7 @@ mod harvest_tests {
                 max_rock_s: None,
                 search_range_m: Some(5_000.0),
                 require_clear_exit: None,
+                light_early: true,
                 min_pieces_per_min: None,
             },
             &mut ctx2,
@@ -7086,6 +7178,7 @@ mod harvest_tests {
                 max_rock_s: None,
                 search_range_m: Some(5_000.0),
                 require_clear_exit: None,
+                light_early: true,
                 min_pieces_per_min: None,
             },
             &mut ctx,

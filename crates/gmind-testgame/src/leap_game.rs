@@ -219,6 +219,8 @@ const BEAM_RANGE_M: f64 = 14_049.4;
 const PIECE_S: f64 = 8.0;
 /// How far from the ship it lies then, and how long the game takes to reel one in.
 const PIECE_OFF_M: f64 = 800.0;
+/// Within which distance from the surface of a rock its pieces lie beside the ship.
+const PIECES_BESIDE_M: f64 = 2_500.0;
 pub const REEL_S: f64 = 10.0;
 const TAKE_REACH_M: f64 = 2_500.0;
 /// A piece that somebody else takes while this ship reels it in, and one that never comes.
@@ -1579,6 +1581,11 @@ impl LeapGame {
         self.events.push("prompt_opened");
     }
 
+    /// Puts out every beam without an event.
+    pub fn drop_beams(&mut self) {
+        self.beams.clear();
+    }
+
     pub fn active_beams(&self) -> usize {
         self.beams.len()
     }
@@ -2076,7 +2083,15 @@ impl LeapGame {
                 let pieces = |on_rock_s: f64| (on_rock_s / piece_s).floor();
                 if pieces(self.on_rock_s + STEP_S) > pieces(self.on_rock_s) {
                     self.broken_off += 1;
-                    let place = add(self.position, [0.0, PIECE_OFF_M, 0.0]);
+                    // A piece comes off the near side of the rock. For a ship in reach of that it lies beside the ship.
+                    let (centre, radius_m) = beam.rock;
+                    let away = sub(self.position, centre);
+                    let from = if norm(away) - radius_m > PIECES_BESIDE_M {
+                        add(centre, scale(normalize(away).unwrap(), radius_m))
+                    } else {
+                        self.position
+                    };
+                    let place = add(from, [0.0, PIECE_OFF_M, 0.0]);
                     self.loose.push((format!("piece-{}", self.broken_off), 1.0, place));
                 }
                 self.on_rock_s += STEP_S;

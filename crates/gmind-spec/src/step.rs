@@ -928,6 +928,10 @@ pub enum Step {
         search_range_m: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         require_clear_exit: Option<Vec<Value>>,
+        /// Whether the lasers are lit on the straight way to an asteroid, as soon as they reach it, instead of after
+        /// the ship has stopped (default true).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        light_early: Option<bool>,
         /// When `true`, enables onboard `P1:refine` of mined ore and `P1:drop` of by-products
         /// (respecting `keep` floors). Requires `Right::Jettison`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2265,7 +2269,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "harvest",
         executable: true,
-        fields: "kind, stock?, yields?, target?, max_cuts?, cut_s?, max_rock_s?, min_pieces_per_min?, search_range_m?, require_clear_exit?, drop?",
+        fields: "kind, stock?, yields?, target?, max_cuts?, cut_s?, max_rock_s?, min_pieces_per_min?, search_range_m?, require_clear_exit?, light_early?, drop?",
         summary: "Mine matching asteroids with lens + ghost-world beam-corridor checks until stock or cut limit",
     },
     StepDoc {

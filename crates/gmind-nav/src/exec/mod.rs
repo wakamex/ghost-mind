@@ -73,6 +73,50 @@ pub struct Lookout {
     pub expected: Vec<String>,
 }
 
+/// How near to a rock its [early beams](EarlyBeams) are lit, and at which speeds. Five lasers hit a rock from 10.5 km
+/// at 347 m/s and stayed on it. A ship that hardly moves may be blocked.
+const EARLY_BEAM_M: f64 = 10_000.0;
+const EARLY_BEAM_MPS: std::ops::RangeInclusive<f64> = 5.0..=350.0;
+/// The share of its heat limit at which a laser is put out in flight.
+const EARLY_BEAM_HEAT: f64 = 0.92;
+
+/// Lasers that are lit at a rock while the ship still brakes towards it. The cut takes them over.
+pub struct EarlyBeams {
+    pub lasers: Vec<Value>,
+    pub ball_id: String,
+    pub centre: Vec3,
+    pub radius_m: f64,
+    /// The point to aim at, from the centre.
+    pub aim: Vec3,
+    /// Whether the ship flies straight to the rock on its engines, with no flight order to come.
+    pub is_last_flight: bool,
+    /// Those that are lit, and since when.
+    pub lit: Vec<(Value, Instant)>,
+    /// They are lit once for each flight: what goes dark after that is for the cut to light again.
+    pub tried: bool,
+}
+
+impl EarlyBeams {
+    /// Puts out a laser that gets hot. The cut lights it again when it has cooled.
+    async fn rest_hot(&mut self, client: &mut impl GhostClient) {
+        for (laser, since) in std::mem::take(&mut self.lit) {
+            let state = client.call("get_beam_state", json!({"module_id": laser})).await.unwrap_or_default();
+            let heat = &state["heat"];
+            if heat["overheated"] == true || heat["level"].as_f64().is_some_and(|level| level >= EARLY_BEAM_HEAT) {
+                let _ = client.call("stop_mining", json!({"module_id": laser})).await;
+            } else {
+                self.lit.push((laser, since));
+            }
+        }
+    }
+
+    async fn put_out(&mut self, client: &mut impl GhostClient) {
+        for (laser, _) in self.lit.drain(..) {
+            let _ = client.call("stop_mining", json!({"module_id": laser})).await;
+        }
+    }
+}
+
 /// Per-run mutable state passed into modular step executors (replacing global statics).
 pub struct ExecContext<'a> {
     pub baseline_hull_damage: f64,
@@ -98,6 +142,8 @@ pub struct ExecContext<'a> {
     pub observed_ship_samples: HashMap<String, ObservedShipSample>,
     /// What a flight that the step set out on looks out for, when the step asks for that.
     pub lookout: Option<Lookout>,
+    /// The lasers that a harvest wants lit on the way to its rock, as soon as they reach it.
+    pub early_beams: Option<EarlyBeams>,
     /// If set, multi-hop point travel stops short as soon as this player `pilot_id` appears in `list_ships`.
     pub stop_on_pilot: Option<u64>,
     /// When the step last [read](Self::read) how the ship is.
@@ -141,6 +187,7 @@ impl<'a> ExecContext<'a> {
             drop: options.overlay.drop.clone(),
             observed_ship_samples: HashMap::new(),
             lookout: None,
+            early_beams: None,
             stop_on_pilot: None,
             looked: Instant::now(),
             seen: None,
@@ -209,9 +256,12 @@ impl<'a> ExecContext<'a> {
                 && dodge.mode == "reactive"
             {
                 let [x, y, z] = dodge.point;
-                let _ = client
-                    .call("fly_to", json!({"x": x, "y": y, "z": z, "distance": 50.0, "go_around": dodge.go_around}))
-                    .await;
+                let flight = json!({"x": x, "y": y, "z": z, "distance": 50.0, "go_around": dodge.go_around});
+                // Lasers take seconds to go out, so they do only when the game refuses the order.
+                if client.call("fly_to", flight.clone()).await.is_err() && self.has_early_beams_lit() {
+                    self.darken_early_beams(client).await;
+                    let _ = client.call("fly_to", flight).await;
+                }
             }
         }
         // Only now, since the look tells whether an attack that the game has told of is a danger.
@@ -274,6 +324,7 @@ impl<'a> ExecContext<'a> {
             );
         }
         (self.looked, self.seen) = (Instant::now(), Some(snap.clone()));
+        Box::pin(self.tend_early_beams(client, &snap)).await;
         if let Some(sightings) = &self.limits.sightings {
             let shielded = snap.cannot_move();
             for shot in sightings.drain_incoming_shots(
@@ -307,6 +358,78 @@ impl<'a> ExecContext<'a> {
             self.record_position(snap.solar_system_id, position);
         }
         Ok(snap)
+    }
+
+    /// Lights the [early beams](Self::early_beams) once the ship is near and slow enough, under the same checks as
+    /// at the start of a cut, and puts them out again while a ship is near their line.
+    pub async fn tend_early_beams(&mut self, client: &mut impl GhostClient, snap: &SafetySnapshot) {
+        let Some(mut beams) = self.early_beams.take() else { return };
+        let left_m = snap.position.map(|here| {
+            ghost_world::shapes::norm(ghost_world::shapes::sub(beams.centre, here)) - beams.radius_m
+        });
+        let in_reach = left_m.is_some_and(|left_m| left_m <= EARLY_BEAM_M) && EARLY_BEAM_MPS.contains(&snap.speed);
+        if beams.lit.is_empty() && !(beams.is_last_flight && in_reach) {
+            self.early_beams = Some(beams);
+            return;
+        }
+        let [x, y, z] = beams.aim;
+        let target = Some(ghost_world::shapes::add(beams.centre, beams.aim));
+        let is_free = crate::safety::near_the_beam(client, snap, target).await.is_none();
+        if !beams.lit.is_empty() {
+            if !is_free {
+                beams.put_out(client).await;
+            }
+            beams.rest_hot(client).await;
+        } else if is_free && !beams.tried {
+            let zones = &self.options.overlay.avoid_zones;
+            let verdict =
+                crate::safety::certify_start_mining_live(client, snap, &beams.ball_id, target, zones).await;
+            if crate::safety::ensure_certified("early beams", verdict).is_ok() {
+                beams.tried = true;
+                for laser in &beams.lasers {
+                    let on = json!({"module_id": laser, "ball_id": beams.ball_id, "x": x, "y": y, "z": z});
+                    if client.call("start_mining", on).await.is_ok() {
+                        beams.lit.push((laser.clone(), Instant::now()));
+                    }
+                }
+                self.options.log_decision(
+                    "early_beams",
+                    json!({"ball_id": beams.ball_id, "lit": beams.lit.len(), "left_m": left_m, "speed": snap.speed}),
+                );
+            }
+        }
+        self.early_beams = Some(beams);
+    }
+
+    /// Puts out the [early beams](Self::early_beams) before a further flight order, as it is not known whether the game
+    /// takes one with a beam on. They stay dark until the cut.
+    pub async fn darken_early_beams(&mut self, client: &mut impl GhostClient) {
+        if let Some(beams) = &mut self.early_beams {
+            beams.is_last_flight = false;
+            beams.put_out(client).await;
+        }
+    }
+
+    pub fn has_early_beams_lit(&self) -> bool {
+        self.early_beams.as_ref().is_some_and(|beams| !beams.lit.is_empty())
+    }
+
+    /// Lets the [early beams](Self::early_beams) be lit on the flight that was just ordered.
+    pub fn allow_early_beams(&mut self) {
+        if let Some(beams) = &mut self.early_beams {
+            beams.is_last_flight = true;
+        }
+    }
+
+    /// Ends the [early beams](Self::early_beams) of a flight that leads to no cut. Before an escape they go out after
+    /// its first order, as those of a cut do.
+    pub async fn drop_early_beams(&mut self, client: &mut impl GhostClient, is_interrupted: bool) {
+        let Some(mut beams) = self.early_beams.take() else { return };
+        if is_interrupted && self.options.defer_beam_stops_on_escape && beams.lit.len() > 1 {
+            self.options.defer_beam_stops(beams.lit.into_iter().map(|(laser, _)| laser).collect());
+        } else {
+            beams.put_out(client).await;
+        }
     }
 
     /// Time until the ship and its company are due for the next look.

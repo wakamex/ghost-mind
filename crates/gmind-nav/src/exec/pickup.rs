@@ -509,10 +509,22 @@ pub async fn approach_object_for_harvest(
     let near_side = |body: &Sphere, here: Vec3| {
         add(body.center, scale(safe_unit_toward(body.center, here), body.radius + fly_gap_m))
     };
+    // A flight off other players keeps the lasers dark.
+    let early_beams = ctx.early_beams.take();
     if on_heap(|| go_beside(client, ball_id, near_side, arrive_range_m, ctx)).await? {
         return Ok(());
     }
+    ctx.early_beams = early_beams;
     travel_near(client, ball_id, fly_gap_m, ctx).await?;
+    // With its lasers lit, a ship that comes to rest in reach needs no further flight order, for which they would go out.
+    if ctx.has_early_beams_lit() {
+        let snap = ctx.look(client, "arriving with the lasers lit").await?;
+        let drift_m = snap.speed * coast_tau_s(client).await;
+        let way = client.call("get_direction", json!({"ball_id": ball_id})).await.unwrap_or_default();
+        if way["distance"].as_f64().is_some_and(|left_m| left_m + drift_m <= arrive_range_m) {
+            return Ok(());
+        }
+    }
     crate::exec::route::check_sunlit_object_approach(
         client,
         ball_id,
@@ -529,7 +541,9 @@ pub async fn approach_object_for_harvest(
     'approach: loop {
         wait_for_flight_unsuppressed(client, ctx.options).await;
         let flight = json!({"ball_id": ball_id, "distance": fly_gap_m, "go_around": true});
+        ctx.darken_early_beams(client).await;
         order_flight(client, flight).await.context("fly_to harvest object failed")?;
+        ctx.allow_early_beams();
 
         let tau_s = coast_tau_s(client).await;
         let poll = ctx.options.poll_interval;
@@ -554,6 +568,7 @@ pub async fn approach_object_for_harvest(
                 "aborted while approaching harvest target",
             )
             .await?;
+            ctx.tend_early_beams(client, &snap).await;
 
             wait = poll;
             if let Ok(dir) = client.call("get_direction", json!({"ball_id": ball_id})).await
@@ -584,6 +599,7 @@ pub async fn approach_object_for_harvest(
                 let is_blocked = end.contains("blocked") || end.contains("no_way_round");
                 if is_blocked && !backed_off {
                     backed_off = true;
+                    ctx.darken_early_beams(client).await;
                     if let Ok(Some(outcome)) =
                         back_off_if_touching(client, 150.0, 120.0, ctx).await
                     {

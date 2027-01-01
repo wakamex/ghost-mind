@@ -411,12 +411,36 @@ pub async fn cut_many_with_pickup(
         paused,
         blocked_by: None,
     };
-    let is_free = beam.has_free_line(client, ctx).await?;
+    // What the flight has lit burns on. One that the game has put out since is lit again like any other.
+    if let Some(early) = ctx.early_beams.take() {
+        for (laser, at) in early.lit {
+            let state = client.call("get_beam_state", json!({"module_id": laser})).await.unwrap_or_default();
+            if state["firing"] != false
+                && let Some(idx) = lasers.iter().position(|other| *other == laser)
+            {
+                (beam.lit[idx], beam.ever_lit[idx], beam.lit_since[idx]) = (true, true, Some(at));
+                beam.aim = early.aim;
+            }
+        }
+    }
+    let is_free = match beam.has_free_line(client, ctx).await {
+        Ok(is_free) => is_free,
+        Err(err) => {
+            beam.stop_or_defer_for_escape(client, ctx, err.is::<Interrupted>()).await;
+            return Err(err);
+        }
+    };
+    if !is_free {
+        beam.stop_all_urgent(client).await;
+    }
     let (waited, mut cut) = (since.elapsed(), Cut::default());
     if is_free {
         let zones = &options.overlay.avoid_zones;
-        let start = certify_start_mining_live(client, &beam.snap, ball_id, beam.target(aim), zones).await;
-        ensure_certified("harvest", start)?;
+        let start = certify_start_mining_live(client, &beam.snap, ball_id, beam.target(beam.aim), zones).await;
+        if let Err(err) = ensure_certified("harvest", start) {
+            beam.stop_all_urgent(client).await;
+            return Err(err);
+        }
         match beam.turn_on(client, ctx).await {
             Ok(true) => {
                 let mut active_reel: Option<ActiveReel> = None;
@@ -1161,6 +1185,7 @@ impl Beam<'_> {
         let mut patience = Patience::new(SHIP_LOOKS, look);
         let mut blocked = None;
         while let Some(who) = near_the_beam(client, &self.snap, self.target(self.aim)).await {
+            self.stop_all_urgent(client).await;
             if let Some(log) = &ctx.options.log {
                 blocked.get_or_insert_with(|| crate::telemetry::Interval::new(log, crate::telemetry::Wait::AnotherAsset,
                     json!({"until":"beam_line_clear","timeout_ms":look.as_millis()*SHIP_LOOKS as u128})));

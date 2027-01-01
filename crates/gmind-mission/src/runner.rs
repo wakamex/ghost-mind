@@ -1129,6 +1129,7 @@ async fn run_step(
             min_pieces_per_min,
             search_range_m,
             require_clear_exit,
+            light_early,
             ..
         } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
@@ -1143,6 +1144,7 @@ async fn run_step(
                 min_pieces_per_min: *min_pieces_per_min,
                 search_range_m: *search_range_m,
                 require_clear_exit: require_clear_exit.as_deref(),
+                light_early: light_early.unwrap_or(true),
             };
             on_heap(|| crate::exec::harvest::execute_harvest(client, &params, &mut ctx)).await?
         }
