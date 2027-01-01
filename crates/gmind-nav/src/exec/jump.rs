@@ -8,7 +8,7 @@ use crate::exec::cast::{CAST_UNREACHABLE, execute_cast};
 use crate::exec::flight::{break_cloak, fly_object_guarded, is_cloak_refusal, wait_for_flight_unsuppressed};
 use crate::exec::nav::{MULTIHOP_LEAP_MIN_M, travel_to_gate};
 use crate::exec::pace::{Patience, SOON};
-use crate::resolve::{place_told, resolve_stargate, resolve_target};
+use crate::resolve::{reach_told, resolve_stargate, resolve_target};
 use crate::runner::{RunOptions, on_heap};
 use crate::safety::{certify_jump_live, ensure_certified, read_safety_snapshot};
 use crate::step::Target;
@@ -432,7 +432,7 @@ pub async fn execute_jump(
     // Long Stargate approaches (e.g. landing 12-500 km off-gate after a site cast) go by Leap first, instead of
     // crawling sublight for minutes and timing out `max_flight_polls`.
     if dist >= MULTIHOP_LEAP_MIN_M
-        && let Some(ball) = snap.position.zip(dir_reply.as_ref()).and_then(|(here, way)| place_told(way, here))
+        && let Some(ball) = snap.position.zip(dir_reply.as_ref()).and_then(|(here, way)| reach_told(way, here))
     {
         wait_for_flight_unsuppressed(client, options).await;
         let mut exec_ctx = ExecContext::new(baseline_hull_damage, options);

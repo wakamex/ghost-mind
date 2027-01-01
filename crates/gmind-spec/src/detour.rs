@@ -14,6 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ObstacleBall {
     pub center: Vec3,
+    /// The object's own radius. A hook adds [`DetourQuery::ship_radius_m`] to it.
     pub radius_m: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ball_id: Option<String>,

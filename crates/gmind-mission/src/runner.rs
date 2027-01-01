@@ -366,8 +366,7 @@ async fn run_step(
                                 .call("get_direction", json!({"ball_id": &resolved.ball_id}))
                                 .await
                                 .ok()
-                                .and_then(|w| crate::resolve::place_told(&w, here))
-                                .map(|b| b.center)
+                                .and_then(|w| crate::resolve::centre_told(&w, here))
                                 .ok_or_else(|| {
                                     crate::exec::nav::NoWay(
                                         "leap_required: cannot resolve target coordinates for Leap".into(),
@@ -395,8 +394,7 @@ async fn run_step(
                                 .call("get_direction", json!({"ball_id": &resolved.ball_id}))
                                 .await
                                 .ok()
-                                .and_then(|w| crate::resolve::place_told(&w, here))
-                                .map(|b| b.center);
+                                .and_then(|w| crate::resolve::centre_told(&w, here));
                             let dist_m = real_dest.map_or(resolved.distance_m, |dest| {
                                 ghost_world::shapes::norm(ghost_world::shapes::sub(dest, here))
                             });

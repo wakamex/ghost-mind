@@ -8,7 +8,7 @@
 //! of the Leap while a gun may fire and starts none until the slug has left.
 
 use crate::daemon_core::now_ms;
-use crate::resolve::{parse_vec3, place_told};
+use crate::resolve::{centre_told, parse_vec3};
 use crate::safety::NearbyShipSummary;
 use crate::sightings::Sightings;
 use anyhow::Result;
@@ -172,9 +172,9 @@ impl FriendTracks {
     pub fn saw(&mut self, ball_id: &Value, asked: Instant, ship: Vec3, way: &Value) {
         let Some(key) = id_key(ball_id) else { return };
         let Some(friend) = self.friends.iter_mut().find(|f| f.key == key) else { return };
-        let Some(body) = place_told(way, ship) else { return };
-        friend.distance_m = norm(sub(body.center, ship));
-        record_sample(&mut friend.samples, asked, body.center);
+        let Some(centre) = centre_told(way, ship) else { return };
+        friend.distance_m = norm(sub(centre, ship));
+        record_sample(&mut friend.samples, asked, centre);
     }
 
     /// Records what one look, asked at `asked`, told of the directions `found` to each of `ships`, in that order, with the

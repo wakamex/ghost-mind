@@ -11,7 +11,7 @@ use crate::exec::nav::{
     check_far_point, fly_point, keep_off_star, order_flight,
 };
 use crate::exec::pace::{Patience, SOON, arrival_due, coast_due, up_to};
-use crate::resolve::{parse_vec3, place_told};
+use crate::resolve::{centre_told, parse_vec3, place_told};
 use crate::safety::SafetySnapshot;
 use anyhow::{Context, Result, bail};
 use ghost_world::safety_filter::point_to_segment_distance;
@@ -236,7 +236,7 @@ pub fn has_walls_within(listed: &Value, reach_m: f64) -> bool {
 pub async fn place_of(client: &mut impl GhostClient, ball_id: &str) -> Result<Option<Vec3>> {
     let ship = client.call("get_ship_state", json!({})).await?;
     let way = client.call("get_direction", json!({"ball_id": ball_id})).await?;
-    Ok(parse_vec3(&ship["position"]).and_then(|here| place_told(&way, here)).map(|body| body.center))
+    Ok(parse_vec3(&ship["position"]).and_then(|here| centre_told(&way, here)))
 }
 
 /// What came of a flight by the hook's plan.
@@ -1209,19 +1209,19 @@ pub async fn collect_nearby_floating_balls(
                 break;
             };
             let mut replies = replies.into_iter();
-            let ship = replies.next().and_then(Result::ok);
-            let here = ship.and_then(|ship| parse_vec3(&ship["position"])).unwrap_or(from);
+            let ship = replies.next().and_then(Result::ok).unwrap_or_default();
+            let here = parse_vec3(&ship["position"]).unwrap_or(from);
+            let ship_radius_m = ship["radius"].as_f64().unwrap_or(0.0);
             for ((_, _, id, type_name), way) in chunk.iter().zip(replies) {
                 if let Ok(way) = way
-                    && let Some(body) = place_told(&way, here)
+                    && let Some(body) = place_told(&way, here, ship_radius_m)
                 {
-                    let radius_m = body
-                        .radius
-                        .max(way["radius"].as_f64().unwrap_or(0.0));
-                    if radius_m.is_finite() && radius_m >= 1.0 {
+                    let radius_m = way["radius"].as_f64().map_or(body.radius, |told_m| told_m.max(body.radius));
+                    // A small object, or one that touches the ship, is still in the way.
+                    if radius_m.is_finite() && radius_m + ship_radius_m >= 1.0 {
                         resolved.push(ObstacleBall {
                             center: body.center,
-                            radius_m,
+                            radius_m: radius_m.max(1.0),
                             ball_id: Some(id.clone()),
                             type_name: type_name.clone(),
                         });
@@ -1303,19 +1303,11 @@ async fn attach_nearby_obstacle_positions(
         };
         for ((_, idx, _), way) in chunk.iter().zip(replies) {
             if let Ok(way) = way
-                && let Some(body) = place_told(&way, here)
+                && let Some(centre) = centre_told(&way, here)
                 && let Some(map) = objects[*idx].as_object_mut()
             {
-                map.insert("position".to_owned(), json!(body.center));
-                if !map
-                    .get("radius")
-                    .and_then(Value::as_f64)
-                    .is_some_and(|r| r.is_finite() && r > 0.0)
-                    && body.radius.is_finite()
-                    && body.radius > 0.0
-                {
-                    map.insert("radius".to_owned(), json!(body.radius));
-                }
+                // Each of them is listed with its own radius already.
+                map.insert("position".to_owned(), json!(centre));
             }
         }
     }
@@ -1991,7 +1983,7 @@ pub async fn check_sunlit_object_approach(
     if dist_m <= arrive_range_m {
         return Ok(());
     }
-    let dest = crate::resolve::place_told(&dir, here).map(|b| b.center);
+    let dest = centre_told(&dir, here);
     check_sunlit_flight_heat_over(
         client,
         here,
@@ -2378,7 +2370,7 @@ async fn check_drifting_obstacle(
                 continue;
             }
             let proj_m = dot(sub(ball.center, a), ab) / ab_len;
-            if proj_m < 0.0 || proj_m > ab_len + ball.radius_m {
+            if proj_m < 0.0 || proj_m > ab_len + hull_gap_m {
                 continue;
             }
             let dist_to_line = point_to_segment_distance(ball.center, a, b);
@@ -4609,6 +4601,53 @@ mod tests {
             assert_eq!(balls.len(), 1);
             let off_m = norm(sub(balls[0].center, hull));
             assert!(off_m < 0.01, "after {flown_m} m of flight the hull is told {off_m} m off its place");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn our_own_hull_counts_once_when_a_drifting_object_is_checked_against_the_way() {
+        const OUR_RADIUS_M: f64 = 83.57;
+        const ITS_RADIUS_M: f64 = 20.0;
+        let opts = RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let snap = ctx.read(&mut LeapGame::new(START, HALL, 60.0)).await.unwrap();
+        let goal = add(START, [0.0, 0.0, 4_000.0]);
+        for (line, is_in_the_way) in [
+            ([120.0, 0.0, 2_000.0], false),
+            ([100.0, 0.0, 2_000.0], true),
+            // Past the goal, where our hull still reaches it from there, or no longer does.
+            ([0.0, 0.0, 4_090.0], true),
+            ([0.0, 0.0, 4_120.0], false),
+        ] {
+            // The game tells the distance from hull to hull.
+            let gap_m = norm(line) - ITS_RADIUS_M - OUR_RADIUS_M;
+            let mut client = gmind_client::MockClient::new();
+            client.set_default("get_ship_state", json!({"position": START, "radius": OUR_RADIUS_M}));
+            client.set_default("list_ships", json!({"ships": []}));
+            client.set_default(
+                "list_nearby",
+                json!({"objects": [{"ball_id": "7", "type_name": "Assembly", "distance": gap_m}]}),
+            );
+            client.set_default(
+                "get_direction",
+                json!({"direction": normalize(line), "centre_distance": norm(line), "distance": gap_m}),
+            );
+            let balls = collect_nearby_floating_balls(&mut client, START, goal, None, None, None).await;
+            assert_eq!(balls.len(), 1);
+            assert!((balls[0].radius_m - ITS_RADIUS_M).abs() < 1e-6, "told as {} m", balls[0].radius_m);
+
+            let mut watch = ObstacleWatch {
+                planned: HashMap::new(),
+                ship_radius_m: OUR_RADIUS_M,
+                own_ball_id: None,
+                exclude_ball_id: None,
+                last_checked_at: None,
+            };
+            let alert = check_drifting_obstacle(
+                &mut client, &snap, Some(START), START, goal, None, 0, 1, 4.0, &mut watch, &ctx,
+            )
+            .await;
+            assert_eq!(alert.is_some(), is_in_the_way, "an object at {line:?} from the ship: {alert:?}");
         }
     }
 

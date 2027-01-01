@@ -22,7 +22,7 @@ use crate::group_fire::Exposure;
 use crate::guard::{cast_to_cold_space, evaluate_guard_chain};
 use crate::raid::{Raid, Target as RaidTarget};
 use crate::resolve::{
-    SHADE_GAP_M, ShadeGeometry, compute_anti_sun_shade_point, parse_vec3, place_told,
+    SHADE_GAP_M, ShadeGeometry, compute_anti_sun_shade_point, parse_vec3, reach_told,
     record_permanent_leap_refusal, resolve_target, resolve_usable_leap_id,
 };
 use crate::runner::{POINT_GAP_M, RunOptions};
@@ -1358,7 +1358,7 @@ pub async fn check_place(
         Destination::Object(ball_id) => {
             let way = client.call("get_direction", json!({"ball_id": ball_id})).await?;
             let here = snap.position.context("ship position unavailable")?;
-            near_side(&place_told(&way, here).context("get_direction does not tell the way")?, here)
+            near_side(&reach_told(&way, here).context("get_direction does not tell the way")?, here)
         }
     };
     keep_off_raiders(client, &snap, place, ctx).await
@@ -1381,7 +1381,8 @@ pub async fn go_beside(
     }
     let way = client.call("get_direction", json!({"ball_id": ball_id})).await?;
     let here = snap.position.context("ship position unavailable")?;
-    let body = place_told(&way, here).context("get_direction does not tell the way")?;
+    // Gaps beside the object are from hull to hull.
+    let body = reach_told(&way, here).context("get_direction does not tell the way")?;
     keep_off_raiders(client, &snap, near_side(&body, here), ctx).await?;
     let Some(company) = company else {
         return Ok(false);
@@ -1975,6 +1976,8 @@ async fn travel_styled_inner(
         };
         let detour_hook = ctx.options.detour_hook.as_ref();
         let solar_system_id = snap.solar_system_id;
+        // The balls do not hold our own hull, so the hook has to know how large that is.
+        let ship_radius_m = snap.ship_radius_m.unwrap_or(0.0).max(30.0);
         let ask_hook = |to: Vec3| {
             let balls = nearby_balls.clone();
             async move {
@@ -1983,7 +1986,7 @@ async fn travel_styled_inner(
                     solar_system_id,
                     from: here,
                     to,
-                    ship_radius_m: 30.0,
+                    ship_radius_m,
                     surroundings: None,
                     saved_site: false,
                     balls,
