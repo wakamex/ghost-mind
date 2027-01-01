@@ -63,6 +63,37 @@ const MAX_STALL_RELIGHTS: usize = 3;
 /// Poll cadence and maximum wait for beams to finish `stopping: true` before relighting.
 const STOP_DARK_LOOK: Duration = Duration::from_secs(1);
 const STOP_DARK_LOOKS: usize = 60;
+/// Turret heat fraction (0..1) at which a mining laser firing with dry coolant rests to cool
+/// before hitting hard `TooHot` lockout.
+pub const LASER_HEAT_REST_LEVEL: f64 = 0.92;
+/// Cooling rest duration when stopping proactively at `>= LASER_HEAT_REST_LEVEL` with dry coolant.
+const LASER_HEAT_COOL_WAIT: Duration = Duration::from_secs(10);
+
+/// Whether `get_beam_state` reports empty coolant (or no online Handling Room) for this turret.
+pub fn beam_coolant_dry(state: &Value) -> bool {
+    let Some(cool) = state.get("coolant").filter(|c| !c.is_null()) else {
+        return false;
+    };
+    cool["room_id"].is_null()
+        || cool["units"].as_f64().is_some_and(|u| u <= 0.0)
+        || cool["percent"].as_f64().is_some_and(|p| p <= 0.0)
+}
+
+/// Returns `Some((heat_level, overheated, release_in_s, coolant_dry))` when `get_beam_state`
+/// shows a laser should rest to cool (`overheated == true`, or `heat.level >= 0.92` while
+/// coolant is dry).
+pub fn beam_needs_heat_rest(state: &Value) -> Option<(f64, bool, f64, bool)> {
+    let dry = beam_coolant_dry(state);
+    let heat = state.get("heat").filter(|h| !h.is_null())?;
+    let level = heat["level"].as_f64().unwrap_or(0.0);
+    let overheated = heat["overheated"] == true;
+    let release_in_s = heat["release_in_s"].as_f64().unwrap_or(0.0).max(0.0);
+    if overheated || (dry && level >= LASER_HEAT_REST_LEVEL) {
+        Some((level, overheated, release_in_s, dry))
+    } else {
+        None
+    }
+}
 
 /// Ore filter and missed-piece state shared between `harvest` and `beam::cut_many_with_pickup`
 /// so freed loose pieces within reach are reeled in while the mining beams stay lit.
@@ -165,6 +196,19 @@ pub struct Cut {
     /// Whether this rock was already 0-solid empty, never hit, cut empty, or still active (`None`
     /// when no beam lit and the rock was not reported empty/vanished).
     pub rock_state: Option<RockCutState>,
+    /// True when any `get_beam_state` sample during this cut reported dry coolant / no Handling Room.
+    pub coolant_dry: bool,
+    /// Number of times a laser rested for turret heat or `overheated` during this cut.
+    pub heat_rests: usize,
+}
+
+/// One laser that needs a turret-heat rest during a cut.
+struct HotLaser {
+    idx: usize,
+    heat_level: f64,
+    overheated: bool,
+    release_in_s: f64,
+    coolant_dry: bool,
 }
 
 /// Summary of one `get_beam_state` poll across all currently lit lasers.
@@ -175,6 +219,7 @@ struct BeamLook {
     hit_empty_leftover: bool,
     hitting_positive_solid: bool,
     dark_lit: Vec<usize>,
+    hot_lit: Vec<HotLaser>,
 }
 
 /// One or more mining lasers held together on a shared point of a rock.
@@ -186,6 +231,12 @@ struct Beam<'a> {
     ever_lit: Vec<bool>,
     /// Lasers that hit a non-transient refusal on `start_mining` and should not be hammered again.
     refused: Vec<bool>,
+    /// Lasers currently resting for turret heat / dry coolant before relighting.
+    heat_rested: Vec<bool>,
+    /// True when any `get_beam_state` sample observed dry coolant / no Handling Room.
+    coolant_dry: bool,
+    /// Total proactive or overheat laser rests taken during this cut.
+    heat_rests: usize,
     /// When each currently lit laser was started.
     lit_since: Vec<Option<Instant>>,
     /// Earliest time to retry lighting an unlit laser after a transient refusal or drop.
@@ -330,6 +381,9 @@ pub async fn cut_many_with_pickup(
         lit: vec![false; n],
         ever_lit: vec![false; n],
         refused: vec![false; n],
+        heat_rested: vec![false; n],
+        coolant_dry: false,
+        heat_rests: 0,
         lit_since: vec![None; n],
         next_retry: vec![None; n],
         last_active_check: None,
@@ -411,6 +465,8 @@ pub async fn cut_many_with_pickup(
         initial_solid,
         final_solid,
         rock_state,
+        coolant_dry: beam.coolant_dry,
+        heat_rests: beam.heat_rests,
         ..cut
     })
 }
@@ -835,16 +891,81 @@ impl Beam<'_> {
                     bail!("beam_failed: {why}");
                 }
             }
-            if !look.any_firing || !self.spares_ships(client, ctx).await? {
-                break;
+            if !look.hot_lit.is_empty() {
+                let now = Instant::now();
+                for hot in look.hot_lit {
+                    if self.lit[hot.idx] {
+                        self.stop_one(client, hot.idx).await;
+                    }
+                    self.heat_rested[hot.idx] = true;
+                    self.heat_rests += 1;
+                    let wait = if hot.release_in_s > 0.0 {
+                        Duration::from_secs_f64((hot.release_in_s + 1.0).min(120.0))
+                    } else {
+                        LASER_HEAT_COOL_WAIT
+                    };
+                    self.next_retry[hot.idx] = Some(now + up_to(wait, poll));
+                    ctx.options.log_decision(
+                        "harvest_laser_heat_rest",
+                        json!({
+                            "module_id": self.lasers[hot.idx],
+                            "heat_level": hot.heat_level,
+                            "overheated": hot.overheated,
+                            "coolant_dry": hot.coolant_dry,
+                            "wait_s": (wait.as_secs_f64() * 10.0).round() / 10.0,
+                        }),
+                    );
+                }
             }
-            if self.lasers.len() > 1 {
+            if !look.dark_lit.is_empty() {
                 let now = Instant::now();
                 for idx in look.dark_lit {
                     self.lit[idx] = false;
                     self.lit_since[idx] = None;
-                    self.next_retry[idx] = Some(now + RETRY_COOLDOWN);
+                    if self.next_retry[idx].is_none() {
+                        self.next_retry[idx] = Some(now + RETRY_COOLDOWN);
+                    }
                 }
+            }
+            if !self.any_lit() {
+                let earliest_cool = self
+                    .heat_rested
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &resting)| resting)
+                    .filter_map(|(i, _)| self.next_retry[i])
+                    .min();
+                let Some(retry_at) = earliest_cool else {
+                    break;
+                };
+                let left_now = ends.saturating_sub(started.elapsed());
+                if left_now.is_zero() {
+                    break;
+                }
+                let cool_wait = retry_at.saturating_duration_since(Instant::now()).min(left_now);
+                if !cool_wait.is_zero() {
+                    let _ = ctx
+                        .watch(client, &[], cool_wait, "resting overheated mining laser")
+                        .await?;
+                }
+                if let Some(pick) = pickup.as_deref_mut()
+                    && !self.step_live_pickup(client, pick, active_reel, &mut cut).await?
+                {
+                    break;
+                }
+                self.relight_dark(client, ctx).await?;
+                if self.any_lit() {
+                    let now = Instant::now();
+                    self.last_block_at = Some(now);
+                    self.aim_since = now;
+                    continue;
+                }
+                break;
+            }
+            if !self.spares_ships(client, ctx).await? {
+                break;
+            }
+            if self.lasers.len() > 1 {
                 self.relight_dark(client, ctx).await?;
             }
             if !look.all_miss {
@@ -1183,15 +1304,17 @@ impl Beam<'_> {
         Ok(relit)
     }
 
-    /// Relights dark lasers during a multi-laser cut once off cooldown and with healthy capacitor.
+    /// Relights dark lasers during a cut once off cooldown/heat-rest and with healthy capacitor.
     async fn relight_dark(&mut self, client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<()> {
-        if self.lasers.len() <= 1 {
+        let any_heat_rested = self.heat_rested.iter().any(|&r| r);
+        if self.lasers.len() <= 1 && !any_heat_rested {
             return Ok(());
         }
         let now = Instant::now();
-        let due_active_check = self
-            .last_active_check
-            .is_none_or(|t| now.saturating_duration_since(t) >= ACTIVE_CHECK_INTERVAL)
+        let due_active_check = self.lasers.len() > 1
+            && self
+                .last_active_check
+                .is_none_or(|t| now.saturating_duration_since(t) >= ACTIVE_CHECK_INTERVAL)
             && self
                 .lit_since
                 .iter()
@@ -1246,6 +1369,7 @@ impl Beam<'_> {
                 Ok(_) => {
                     self.lit[idx] = true;
                     self.ever_lit[idx] = true;
+                    self.heat_rested[idx] = false;
                     self.lit_since[idx] = Some(now);
                     self.next_retry[idx] = None;
                 }
@@ -1432,6 +1556,7 @@ impl Beam<'_> {
                 hit_empty_leftover: false,
                 hitting_positive_solid: false,
                 dark_lit: Vec::new(),
+                hot_lit: Vec::new(),
             });
         }
         let states = self.read_beam_states(client, &lit_indices).await;
@@ -1471,7 +1596,22 @@ impl Beam<'_> {
         let mut hit_empty_leftover = false;
         let mut hitting_positive_solid = false;
         let mut dark_lit = Vec::new();
+        let mut hot_lit = Vec::new();
         for (idx, state) in states {
+            if beam_coolant_dry(&state) {
+                self.coolant_dry = true;
+            }
+            if let Some((heat_level, overheated, release_in_s, coolant_dry)) =
+                beam_needs_heat_rest(&state)
+            {
+                hot_lit.push(HotLaser {
+                    idx,
+                    heat_level,
+                    overheated,
+                    release_in_s,
+                    coolant_dry,
+                });
+            }
             if state["firing"] == false {
                 dark_lit.push(idx);
                 continue;
@@ -1503,6 +1643,7 @@ impl Beam<'_> {
             hit_empty_leftover,
             hitting_positive_solid,
             dark_lit,
+            hot_lit,
         })
     }
 }
@@ -1615,6 +1756,37 @@ mod tests {
             RockSolid::Solid(42)
         );
         assert_eq!(parse_rock_solid(&json!({"lost": false})), RockSolid::Unsupported);
+    }
+
+    #[test]
+    fn beam_heat_and_coolant_helpers_flag_dry_coolant_and_overheat() {
+        assert!(!beam_coolant_dry(&json!({"firing": true})));
+        assert!(!beam_coolant_dry(&json!({"coolant": {"room_id": 10, "units": 40.0, "percent": 0.5}})));
+        assert!(beam_coolant_dry(&json!({"coolant": {"room_id": 10, "units": 0.0, "percent": 0.0}})));
+        assert!(beam_coolant_dry(&json!({"coolant": {"room_id": null, "units": 0.0, "percent": 0.0}})));
+
+        // Healthy coolant at 95% heat does not trigger proactive dry-coolant rest unless overheated.
+        assert!(beam_needs_heat_rest(&json!({
+            "heat": {"level": 0.95, "overheated": false, "release_in_s": 0.0},
+            "coolant": {"room_id": 10, "units": 25.0, "percent": 0.3}
+        })).is_none());
+        // Dry coolant below 92% does not rest yet.
+        assert!(beam_needs_heat_rest(&json!({
+            "heat": {"level": 0.85, "overheated": false, "release_in_s": 0.0},
+            "coolant": {"room_id": 10, "units": 0.0, "percent": 0.0}
+        })).is_none());
+        // Dry coolant at >= 92% rests proactively.
+        let rest = beam_needs_heat_rest(&json!({
+            "heat": {"level": 0.93, "overheated": false, "release_in_s": 0.0},
+            "coolant": {"room_id": 10, "units": 0.0, "percent": 0.0}
+        })).unwrap();
+        assert!(!rest.1 && rest.3 && rest.0 >= 0.92);
+        // Hard overheated always triggers rest with release_in_s.
+        let hot = beam_needs_heat_rest(&json!({
+            "heat": {"level": 1.0, "overheated": true, "release_in_s": 18.0},
+            "coolant": {"room_id": 10, "units": 0.0, "percent": 0.0}
+        })).unwrap();
+        assert!(hot.1 && (hot.2 - 18.0).abs() < 1e-6 && hot.3);
     }
 }
 

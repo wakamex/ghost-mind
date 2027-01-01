@@ -5143,6 +5143,7 @@ mod harvest_tests {
     use gmind_testgame::leap_game::{LeapGame, SCANNER_ID};
     use gmind_mission::runner::RunOptions;
     use gmind_mission::safety::SafetyLimits;
+    use gmind_mission::telemetry::LogSink;
     use ghost_world::shapes::{Vec3, norm, sub};
     use gmind_client::MockClient;
     use std::sync::Arc;
@@ -6478,5 +6479,615 @@ mod harvest_tests {
         }
         assert_eq!(cuts, 6, "expected stop after 6 cuts, got {cuts} with {free_m3:.2} m3 free");
         assert!(free_m3 >= 1.0, "hold must keep >= 1.0 m3 free, got {free_m3:.2}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn harvest_watches_lens_wear_swaps_below_ten_percent_and_drops_depleted_lasers() {
+        // 1. A laser with a worn lens (health 5% < 10%) and a spare in cargo (real game shape:
+        //    `quantity` + `health: null`) swaps via load_charge, waits the 1.5 s reload settle
+        //    before polling, waits past intermediate in-flight replies (`loaded: null`,
+        //    `(new type, health: null)`, and stale `(old lens, 0.05)`), and reads the real
+        //    post-swap health (0.98) without logging harvest_lens_low.
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("lens.ndjson");
+        let opts = RunOptions {
+            poll_interval: Duration::from_millis(250),
+            log: Some(LogSink::spawn(&log_path, "test").unwrap()),
+            ..RunOptions::default()
+        };
+        let mut client = MockClient::new();
+        gmind_testgame::seed_safe_space(&mut client);
+        client.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 1001, "type_name": "Cutting Laser", "group_name": "Mining", "online": true}
+            ]}),
+        );
+        client.push_reply(
+            "list_charges",
+            json!({
+                "loaded": {"type_id": 91001, "type_name": "M-Lens", "health": 0.05},
+                "available": [{"type_id": 91001, "type_name": "M-Lens", "quantity": 2, "health": null}]
+            }),
+        );
+        // Simulate in-flight reload answers: loaded: null, then pending (new type, health: null),
+        // then stale (old lens, 0.05), then the real loaded 0.98 lens.
+        client.push_reply(
+            "list_charges",
+            json!({
+                "loaded": null,
+                "available": [{"type_id": 91001, "type_name": "M-Lens", "quantity": 2, "health": null}]
+            }),
+        );
+        client.push_reply(
+            "list_charges",
+            json!({
+                "loaded": {"type_id": 91001, "type_name": "M-Lens", "health": null},
+                "available": [{"type_id": 91001, "type_name": "M-Lens", "quantity": 2, "health": null}]
+            }),
+        );
+        client.push_reply(
+            "list_charges",
+            json!({
+                "loaded": {"type_id": 91001, "type_name": "M-Lens", "health": 0.05},
+                "available": [{"type_id": 91001, "type_name": "M-Lens", "quantity": 2, "health": null}]
+            }),
+        );
+        client.set_default(
+            "list_charges",
+            json!({
+                "loaded": {"type_id": 91001, "type_name": "M-Lens", "health": 0.98},
+                "available": [{"type_id": 91001, "type_name": "M-Lens", "quantity": 2, "health": null}]
+            }),
+        );
+        client.set_default("load_charge", json!({"ok": true, "pending": true}));
+        let swap_start = tokio::time::Instant::now();
+        let chosen = select_mining_modules_with_lens(&mut client, Some(&opts))
+            .await
+            .unwrap();
+        let swap_elapsed = swap_start.elapsed();
+        assert!(
+            swap_elapsed >= Duration::from_millis(1_500),
+            "must wait >= 1.5 s reload settle after load_charge, elapsed={swap_elapsed:?}"
+        );
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(chosen[0].module_id, json!(1001));
+        let loads: Vec<_> = client
+            .history()
+            .iter()
+            .filter(|c| c.command == "load_charge")
+            .collect();
+        assert_eq!(loads.len(), 1, "worn 5% lens must trigger load_charge");
+        assert_eq!(loads[0].arguments, json!({"module_id": 1001, "type_id": 91001}));
+        let charge_polls = client
+            .history()
+            .iter()
+            .filter(|c| c.command == "list_charges")
+            .count();
+        assert_eq!(
+            charge_polls, 5,
+            "must poll past null, (new type, health: null), and stale (old lens, 0.05) until real 0.98"
+        );
+        if let Some(sink) = opts.log.as_ref() {
+            sink.flush();
+        }
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        assert!(logged.contains("harvest_lens_swapped"), "{logged}");
+        assert!(logged.contains("0.98"), "must log real post-swap health: {logged}");
+        assert!(
+            !logged.contains("harvest_lens_low"),
+            "stale 0.05 before fresh 0.98 must not log harvest_lens_low: {logged}"
+        );
+
+        // 1b. Two worn lenses (loaded 5% and cargo spare also 5%, reported as health: null in cargo),
+        //     with an intermediate pending (new type, health: null) right after load_charge:
+        //     must wait past health: null, confirm real 0.05, log harvest_lens_low, report real
+        //     0.05 lens_health across all 4 cuts, and never ping-pong load_charge on subsequent cuts.
+        let log_path_worn = dir.path().join("both_worn.ndjson");
+        let opts_worn = RunOptions {
+            poll_interval: Duration::ZERO,
+            log: Some(LogSink::spawn(&log_path_worn, "test").unwrap()),
+            ..RunOptions::default()
+        };
+        let mut c_worn = MockClient::new();
+        seed_clean(&mut c_worn);
+        c_worn.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 1001, "type_name": "Cutting Laser", "group_name": "Mining", "online": true}
+            ]}),
+        );
+        // Initial read sees 0.05; first post-load poll sees pending (M-Lens, health: null);
+        // all subsequent polls see real 0.05.
+        c_worn.push_reply(
+            "list_charges",
+            json!({
+                "loaded": {"type_id": 91001, "type_name": "M-Lens", "health": 0.05},
+                "available": [{"type_id": 91001, "type_name": "M-Lens", "quantity": 1, "health": null}]
+            }),
+        );
+        c_worn.push_reply(
+            "list_charges",
+            json!({
+                "loaded": {"type_id": 91001, "type_name": "M-Lens", "health": null},
+                "available": [{"type_id": 91001, "type_name": "M-Lens", "quantity": 1, "health": null}]
+            }),
+        );
+        c_worn.set_default(
+            "list_charges",
+            json!({
+                "loaded": {"type_id": 91001, "type_name": "M-Lens", "health": 0.05},
+                "available": [{"type_id": 91001, "type_name": "M-Lens", "quantity": 1, "health": null}]
+            }),
+        );
+        c_worn.set_default("load_charge", json!({"ok": true}));
+        c_worn.set_default("list_overview", json!({"objects": []}));
+        c_worn.set_default("list_collision_objects", json!({"objects": []}));
+        c_worn.set_default("start_mining", json!({"ok": true}));
+        c_worn.set_default("stop_mining", json!({"ok": true}));
+        c_worn.set_default("get_beam_state", json!({"firing": true, "hitting": true, "reach": 1_200.0}));
+        c_worn.set_default("get_rock_analysis", json!({"solid": 500}));
+        c_worn.set_default("take", json!({"ok": true}));
+        c_worn.set_default("get_direction", json!({"direction": [1.0, 0.0, 0.0]}));
+        c_worn.set_default(
+            "list_nearby",
+            json!({"objects": [
+                {"ball_id": "rock-1", "type_name": "Spar", "group_name": "Asteroid", "distance": 1_200.0},
+                {"ball_id": "rock-2", "type_name": "Spar", "group_name": "Asteroid", "distance": 1_250.0},
+                {"ball_id": "rock-3", "type_name": "Spar", "group_name": "Asteroid", "distance": 1_300.0},
+                {"ball_id": "rock-4", "type_name": "Spar", "group_name": "Asteroid", "distance": 1_350.0}
+            ]}),
+        );
+        // Incremental ore across 4 cuts so harvest completes all 4 cuts cleanly.
+        c_worn.push_reply("list_cargo", json!({"items": []})); // initial
+        c_worn.push_reply("list_cargo", json!({"items": []})); // before cut 1
+        c_worn.push_reply(
+            "list_cargo",
+            json!({"items": [{"item_id": 1, "type_name": "Pyroxenite", "quantity": 10.0, "volume": 1.0}]}),
+        ); // after cut 1
+        c_worn.push_reply(
+            "list_cargo",
+            json!({"items": [{"item_id": 1, "type_name": "Pyroxenite", "quantity": 10.0, "volume": 1.0}]}),
+        ); // before cut 2
+        c_worn.push_reply(
+            "list_cargo",
+            json!({"items": [{"item_id": 1, "type_name": "Pyroxenite", "quantity": 20.0, "volume": 2.0}]}),
+        ); // after cut 2
+        c_worn.push_reply(
+            "list_cargo",
+            json!({"items": [{"item_id": 1, "type_name": "Pyroxenite", "quantity": 20.0, "volume": 2.0}]}),
+        ); // before cut 3
+        c_worn.push_reply(
+            "list_cargo",
+            json!({"items": [{"item_id": 1, "type_name": "Pyroxenite", "quantity": 30.0, "volume": 3.0}]}),
+        ); // after cut 3
+        c_worn.push_reply(
+            "list_cargo",
+            json!({"items": [{"item_id": 1, "type_name": "Pyroxenite", "quantity": 30.0, "volume": 3.0}]}),
+        ); // before cut 4
+        c_worn.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": 1, "type_name": "Pyroxenite", "quantity": 40.0, "volume": 4.0}]}),
+        ); // after cut 4
+        let mut yields_worn = BTreeMap::new();
+        yields_worn.insert("Pyroxenite".into(), 1.0);
+        let mut ctx_worn = ExecContext::new(0.0, &opts_worn);
+        let out_worn = execute_harvest(
+            &mut c_worn,
+            &HarvestParams {
+                kind: "Spar",
+                target: None,
+                stock: Some(50.0),
+                yields: &yields_worn,
+                max_cuts: Some(4),
+                cut_s: Some(1),
+                max_rock_s: None,
+                search_range_m: Some(5_000.0),
+                require_clear_exit: None,
+                min_pieces_per_min: None,
+            },
+            &mut ctx_worn,
+        )
+        .await
+        .expect("both-worn harvest must finish 4 cuts without ping-pong swapping");
+        assert_eq!(out_worn["cuts"], json!(4));
+        let worn_loads = c_worn
+            .history()
+            .iter()
+            .filter(|c| c.command == "load_charge")
+            .count();
+        assert_eq!(
+            worn_loads, 1,
+            "two worn lenses must swap at most once per harvest (no ping-pong), got {worn_loads}"
+        );
+        if let Some(sink) = opts_worn.log.as_ref() {
+            sink.flush();
+        }
+        let logged_worn = std::fs::read_to_string(&log_path_worn).unwrap();
+        assert!(logged_worn.contains("harvest_lens_low"), "{logged_worn}");
+        let cycles: Vec<Value> = logged_worn
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|v| v["name"] == "mining_cycle")
+            .collect();
+        assert_eq!(cycles.len(), 4, "{logged_worn}");
+        for row in &cycles {
+            let h = row["payload"]["lens_health"].as_f64().unwrap_or(-1.0);
+            assert!(
+                (h - 0.05).abs() < 1e-6,
+                "mining_cycle must report real 0.05 lens_health, never fake 1.0: {row}"
+            );
+        }
+
+        // 1c. If list_charges keeps returning (new type, health: null) through the reload poll
+        //     timeout, the laser is added to no_spare_swap so unknown health never causes
+        //     another swap on subsequent cuts even when later cuts read 0.05.
+        let mut c_null = MockClient::new();
+        seed_clean(&mut c_null);
+        c_null.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 1001, "type_name": "Cutting Laser", "group_name": "Mining", "online": true}
+            ]}),
+        );
+        // Initial read sees 0.05; next 20 post-load polls all see health: null (timeout);
+        // subsequent reads (read_mining_fit_info and cut 2 refresh) see 0.05.
+        c_null.push_reply(
+            "list_charges",
+            json!({
+                "loaded": {"type_id": 91001, "type_name": "M-Lens", "health": 0.05},
+                "available": [{"type_id": 91001, "type_name": "M-Lens", "quantity": 1, "health": null}]
+            }),
+        );
+        for _ in 0..20 {
+            c_null.push_reply(
+                "list_charges",
+                json!({
+                    "loaded": {"type_id": 91001, "type_name": "M-Lens", "health": null},
+                    "available": [{"type_id": 91001, "type_name": "M-Lens", "quantity": 1, "health": null}]
+                }),
+            );
+        }
+        c_null.set_default(
+            "list_charges",
+            json!({
+                "loaded": {"type_id": 91001, "type_name": "M-Lens", "health": 0.05},
+                "available": [{"type_id": 91001, "type_name": "M-Lens", "quantity": 1, "health": null}]
+            }),
+        );
+        c_null.set_default("load_charge", json!({"ok": true}));
+        c_null.set_default("list_overview", json!({"objects": []}));
+        c_null.set_default("list_collision_objects", json!({"objects": []}));
+        c_null.set_default("start_mining", json!({"ok": true}));
+        c_null.set_default("stop_mining", json!({"ok": true}));
+        c_null.set_default("get_beam_state", json!({"firing": true, "hitting": true, "reach": 1_200.0}));
+        c_null.set_default("get_rock_analysis", json!({"solid": 500}));
+        c_null.set_default("take", json!({"ok": true}));
+        c_null.set_default("get_direction", json!({"direction": [1.0, 0.0, 0.0]}));
+        c_null.set_default(
+            "list_nearby",
+            json!({"objects": [
+                {"ball_id": "rock-1", "type_name": "Spar", "group_name": "Asteroid", "distance": 1_200.0},
+                {"ball_id": "rock-2", "type_name": "Spar", "group_name": "Asteroid", "distance": 1_250.0}
+            ]}),
+        );
+        c_null.push_reply("list_cargo", json!({"items": []}));
+        c_null.push_reply("list_cargo", json!({"items": []}));
+        c_null.push_reply(
+            "list_cargo",
+            json!({"items": [{"item_id": 1, "type_name": "Pyroxenite", "quantity": 10.0, "volume": 1.0}]}),
+        );
+        c_null.push_reply(
+            "list_cargo",
+            json!({"items": [{"item_id": 1, "type_name": "Pyroxenite", "quantity": 10.0, "volume": 1.0}]}),
+        );
+        c_null.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": 1, "type_name": "Pyroxenite", "quantity": 20.0, "volume": 2.0}]}),
+        );
+        let opts_null = fast_opts();
+        let mut ctx_null = ExecContext::new(0.0, &opts_null);
+        let out_null = execute_harvest(
+            &mut c_null,
+            &HarvestParams {
+                kind: "Spar",
+                target: None,
+                stock: Some(30.0),
+                yields: &yields_worn,
+                max_cuts: Some(2),
+                cut_s: Some(1),
+                max_rock_s: None,
+                search_range_m: Some(5_000.0),
+                require_clear_exit: None,
+                min_pieces_per_min: None,
+            },
+            &mut ctx_null,
+        )
+        .await
+        .expect("unknown-health timeout must not fail harvest");
+        assert_eq!(out_null["cuts"], json!(2));
+        let null_loads = c_null
+            .history()
+            .iter()
+            .filter(|c| c.command == "load_charge")
+            .count();
+        assert_eq!(
+            null_loads, 1,
+            "persistent health: null timeout must set no_spare_swap so cut 2 never swaps again, got {null_loads}"
+        );
+
+        // 2. Across two cuts with 2 lasers, when laser 1001's lens breaks between cut 1 and cut 2
+        //    with no spare in cargo, laser 1001 is dropped (harvest_laser_depleted) and cut 2
+        //    continues with laser 1002 only.
+        let log_path2 = dir.path().join("deplete.ndjson");
+        let opts2 = RunOptions {
+            poll_interval: Duration::ZERO,
+            log: Some(LogSink::spawn(&log_path2, "test").unwrap()),
+            ..RunOptions::default()
+        };
+        let mut c2 = MockClient::new();
+        seed_clean(&mut c2);
+        c2.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 1001, "type_name": "Cutting Laser", "group_name": "Mining", "online": true},
+                {"module_id": 1002, "type_name": "Cutting Laser", "group_name": "Mining", "online": true}
+            ]}),
+        );
+        // Initial select_mining_modules_with_lens (2 calls) + read_mining_fit_info (1 call).
+        for _ in 0..3 {
+            c2.push_reply(
+                "list_charges",
+                json!({"loaded": {"type_id": 91001, "type_name": "M-Lens", "health": 0.50}, "available": []}),
+            );
+        }
+        // Refresh before cut 2: laser 1001 is empty with no spare; laser 1002 still has 40%.
+        c2.push_reply("list_charges", json!({"loaded": null, "available": []}));
+        c2.push_reply(
+            "list_charges",
+            json!({"loaded": {"type_id": 91001, "type_name": "M-Lens", "health": 0.40}, "available": []}),
+        );
+        c2.set_default("list_overview", json!({"objects": []}));
+        c2.set_default("list_collision_objects", json!({"objects": []}));
+        c2.set_default("start_mining", json!({"ok": true}));
+        c2.set_default("stop_mining", json!({"ok": true}));
+        c2.set_default("get_beam_state", json!({"firing": true, "hitting": true, "reach": 1_200.0}));
+        c2.set_default("get_rock_analysis", json!({"solid": 500}));
+        // Give incremental ore after each cut so harvest does not stop early.
+        c2.push_reply("list_cargo", json!({"items": []})); // initial
+        c2.push_reply("list_cargo", json!({"items": []})); // before cut 1
+        c2.push_reply(
+            "list_cargo",
+            json!({"items": [{"item_id": 1, "type_name": "Pyroxenite", "quantity": 10.0, "volume": 1.0}]}),
+        ); // after cut 1
+        c2.push_reply(
+            "list_cargo",
+            json!({"items": [{"item_id": 1, "type_name": "Pyroxenite", "quantity": 10.0, "volume": 1.0}]}),
+        ); // before cut 2
+        c2.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": 1, "type_name": "Pyroxenite", "quantity": 25.0, "volume": 2.5}]}),
+        ); // after cut 2
+        // Make cut 1 pick up a piece so rock-1 is not marked spent between cuts.
+        c2.set_default("take", json!({"ok": true}));
+        c2.set_default("get_direction", json!({"direction": [1.0, 0.0, 0.0]}));
+
+        let mut yields = BTreeMap::new();
+        yields.insert("Pyroxenite".into(), 1.0);
+        let mut ctx2 = ExecContext::new(0.0, &opts2);
+        // Simulate 2 cuts by having rock-1 and rock-2 so cut 2 runs even if rock-1 spent.
+        c2.set_default(
+            "list_nearby",
+            json!({"objects": [
+                {"ball_id": "rock-1", "type_name": "Spar", "group_name": "Asteroid", "distance": 1_200.0},
+                {"ball_id": "rock-2", "type_name": "Spar", "group_name": "Asteroid", "distance": 1_300.0}
+            ]}),
+        );
+        let out = execute_harvest(
+            &mut c2,
+            &HarvestParams {
+                kind: "Spar",
+                target: None,
+                stock: Some(20.0),
+                yields: &yields,
+                max_cuts: Some(2),
+                cut_s: Some(2),
+                max_rock_s: None,
+                search_range_m: Some(5_000.0),
+                require_clear_exit: None,
+                min_pieces_per_min: None,
+            },
+            &mut ctx2,
+        )
+        .await
+        .expect("second cut must proceed on remaining lensed laser 1002");
+        assert_eq!(out["cuts"], json!(2));
+        let start_ids: Vec<Value> = c2
+            .history()
+            .iter()
+            .filter(|c| c.command == "start_mining")
+            .map(|c| c.arguments["module_id"].clone())
+            .collect();
+        // Cut 1 fired both 1001 and 1002; cut 2 fired ONLY 1002.
+        assert_eq!(start_ids, vec![json!(1001), json!(1002), json!(1002)]);
+        if let Some(sink) = opts2.log.as_ref() {
+            sink.flush();
+        }
+        let logged2 = std::fs::read_to_string(&log_path2).unwrap();
+        assert!(logged2.contains("harvest_laser_depleted"), "{logged2}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn harvest_rests_dry_coolant_laser_at_high_heat_and_relights_without_marking_rock_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("coolant.ndjson");
+        let opts = RunOptions {
+            poll_interval: Duration::ZERO,
+            log: Some(LogSink::spawn(&log_path, "test").unwrap()),
+            ..RunOptions::default()
+        };
+        let mut client = MockClient::new();
+        gmind_testgame::seed_safe_space(&mut client);
+        client.set_default("list_abilities", json!({"modules": []}));
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default("start_mining", json!({"ok": true}));
+        client.set_default("stop_mining", json!({"ok": true}));
+        client.set_default("get_rock_analysis", json!({"solid": 400}));
+        // First poll: laser firing with dry coolant at 94% heat -> must rest proactively.
+        client.push_reply(
+            "get_beam_state",
+            json!({
+                "firing": true,
+                "hitting": true,
+                "reach": 1_200.0,
+                "heat": {"level": 0.94, "overheated": false, "release_in_s": 0.0},
+                "coolant": {"room_id": 50, "units": 0.0, "capacity": 100.0, "percent": 0.0}
+            }),
+        );
+        // After cooling and relighting: laser resumes cool at 35% heat.
+        client.set_default(
+            "get_beam_state",
+            json!({
+                "firing": true,
+                "hitting": true,
+                "reach": 1_200.0,
+                "heat": {"level": 0.35, "overheated": false, "release_in_s": 0.0},
+                "coolant": {"room_id": 50, "units": 0.0, "capacity": 100.0, "percent": 0.0}
+            }),
+        );
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let snap = read_safety_snapshot(&mut client, &opts.limits).await.unwrap();
+        let res = cut(
+            &mut client,
+            &json!(1001),
+            "rock-1",
+            None,
+            Duration::from_secs(20),
+            &snap,
+            &mut ctx,
+        )
+        .await
+        .unwrap();
+        assert!(res.coolant_dry, "must record dry coolant: {res:?}");
+        assert_eq!(res.heat_rests, 1, "must rest once at >= 92% heat with dry coolant: {res:?}");
+        assert!(!res.used_up, "heat rest must never mark a good rock used_up: {res:?}");
+        let starts = client
+            .history()
+            .iter()
+            .filter(|c| c.command == "start_mining")
+            .count();
+        assert_eq!(starts, 2, "must relight after cooling rest");
+        if let Some(sink) = opts.log.as_ref() {
+            sink.flush();
+        }
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        assert!(logged.contains("harvest_laser_heat_rest"), "{logged}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn harvest_sweeps_already_loose_ore_within_take_reach_one_chunk_at_a_time() {
+        let mut client = MockClient::new();
+        seed_clean(&mut client);
+        client.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 1001, "type_name": "Cutting Laser", "group_name": "Mining", "online": true}
+            ]}),
+        );
+        client.set_default(
+            "list_charges",
+            json!({"loaded": {"type_id": 91001, "type_name": "M-Lens", "health": 0.80}, "available": []}),
+        );
+        client.set_default("list_overview", json!({"objects": []}));
+        client.set_default("take", json!({"ok": true}));
+        // Two loose Pyroxenite chunks within 2.4 km (and one outside at 3.2 km), zero rocks left.
+        client.push_reply(
+            "list_nearby",
+            json!({"objects": [
+                {"ball_id": "ore-1", "type_name": "Pyroxenite", "group_name": "Silicate Regoliths", "distance": 1_200.0},
+                {"ball_id": "ore-2", "type_name": "Pyroxenite", "group_name": "Silicate Regoliths", "distance": 1_800.0},
+                {"ball_id": "ore-far", "type_name": "Pyroxenite", "group_name": "Silicate Regoliths", "distance": 3_200.0}
+            ]}),
+        );
+        client.push_reply(
+            "list_nearby",
+            json!({"objects": [
+                {"ball_id": "ore-2", "type_name": "Pyroxenite", "group_name": "Silicate Regoliths", "distance": 1_800.0},
+                {"ball_id": "ore-far", "type_name": "Pyroxenite", "group_name": "Silicate Regoliths", "distance": 3_200.0}
+            ]}),
+        );
+        client.set_default(
+            "list_nearby",
+            json!({"objects": [
+                {"ball_id": "ore-far", "type_name": "Pyroxenite", "group_name": "Silicate Regoliths", "distance": 3_200.0}
+            ]}),
+        );
+        // Both taken pieces vanish immediately and appear in cargo.
+        client.set_default(
+            "get_direction",
+            json!({"error": "ignored"}),
+        );
+        client.push_error(
+            "get_direction",
+            gmind_client::GameError::new(-32000, "unknown_object", "No object ore-1"),
+        );
+        client.push_error(
+            "get_direction",
+            gmind_client::GameError::new(-32000, "unknown_object", "No object ore-2"),
+        );
+        // list_cargo replies: initial, before_cut, reel_in(ore-1) before, reel_in(ore-1) after,
+        // reel_in(ore-2) before, reel_in(ore-2) after, cargo_after_sweep.
+        client.push_reply("list_cargo", json!({"items": []}));
+        client.push_reply("list_cargo", json!({"items": []}));
+        client.push_reply("list_cargo", json!({"items": []}));
+        client.push_reply(
+            "list_cargo",
+            json!({"items": [{"item_id": 1, "type_name": "Pyroxenite", "quantity": 12.0, "volume": 1.2}]}),
+        );
+        client.push_reply(
+            "list_cargo",
+            json!({"items": [{"item_id": 1, "type_name": "Pyroxenite", "quantity": 12.0, "volume": 1.2}]}),
+        );
+        client.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": 1, "type_name": "Pyroxenite", "quantity": 24.0, "volume": 2.4}]}),
+        );
+
+        let mut yields = BTreeMap::new();
+        yields.insert("Pyroxenite".into(), 1.0);
+        let opts = fast_opts();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let out = execute_harvest(
+            &mut client,
+            &HarvestParams {
+                kind: "Spar",
+                target: None,
+                stock: Some(20.0),
+                yields: &yields,
+                max_cuts: Some(3),
+                cut_s: Some(5),
+                max_rock_s: None,
+                search_range_m: Some(5_000.0),
+                require_clear_exit: None,
+                min_pieces_per_min: None,
+            },
+            &mut ctx,
+        )
+        .await
+        .expect("loose ore within 2.4 km must satisfy stock cleanly without cutting");
+        assert_eq!(out["pieces_taken"], json!(2));
+        assert_eq!(out["cuts"], json!(0));
+        assert!(out["gained_stock"].as_f64().unwrap() >= 20.0, "{out}");
+        let takes: Vec<Value> = client
+            .history()
+            .iter()
+            .filter(|c| c.command == "take")
+            .map(|c| c.arguments["ball_id"].clone())
+            .collect();
+        assert_eq!(takes, vec![json!("ore-1"), json!("ore-2")]);
+        assert!(
+            !client.history().iter().any(|c| c.command == "fly_to"),
+            "loose ore within 2.4 km must be taken without flying"
+        );
     }
 }

@@ -15,6 +15,7 @@ pub use gmind_spec::run_options::RocksSeen;
 
 use crate::exec::ExecContext;
 use crate::exec::beam::{LivePickup, Rock, RockCutState, cut_many_with_pickup};
+use crate::exec::dock::is_full_hold_error;
 use crate::exec::escape::break_off;
 use crate::exec::gate::{check_signals, check_step_snapshot, verify_snapshot};
 use crate::exec::flight::{break_cloak, is_cloak_refusal};
@@ -154,13 +155,408 @@ async fn read_mining_fit_info(
     }
 }
 
+/// Minimum loaded lens health (0..1) before swapping in a spare lens from cargo.
+pub const LENS_SWAP_HEALTH: f64 = 0.10;
+/// Wait after `load_charge` before believing `list_charges` (Cutting Laser reloadTime is 1,000 ms;
+/// querying earlier can see `loaded: null`, a pending load with `health: null`, or the old slot).
+const LENS_RELOAD_SETTLE: Duration = Duration::from_millis(1_500);
+/// Maximum wall time after settle to poll `list_charges` for a numeric loaded lens health.
+const LENS_RELOAD_WAIT: Duration = Duration::from_secs(4);
+const LENS_RELOAD_POLL: Duration = Duration::from_millis(250);
+const LENS_RELOAD_MAX_POLLS: usize = 20;
+/// Maximum distance (m) for reeling already-loose ore within `take` reach (2.5 km limit minus drift margin).
+const LOOSE_ORE_REACH_M: f64 = 2_400.0;
+
+fn pick_spare_charge(charges: &Value, preferred_name: Option<&str>) -> Option<(u64, String)> {
+    let available = charges["available"].as_array()?;
+    let parse_item = |entry: &Value| -> Option<(u64, String)> {
+        let qty = entry["quantity"].as_u64().or_else(|| entry["count"].as_u64());
+        if qty.is_some_and(|c| c == 0) {
+            return None;
+        }
+        // Cargo charges normally report health: null; skip only if an explicit worn health is present.
+        if entry["health"]
+            .as_f64()
+            .is_some_and(|h| h.is_finite() && h < LENS_SWAP_HEALTH)
+        {
+            return None;
+        }
+        let type_id = entry["type_id"]
+            .as_u64()
+            .or_else(|| entry["type_id"].as_str()?.parse().ok())
+            .filter(|&id| id > 0)?;
+        let name = entry["type_name"]
+            .as_str()
+            .or_else(|| entry["name"].as_str())
+            .unwrap_or("Lens")
+            .to_owned();
+        Some((type_id, name))
+    };
+    if let Some(want) = preferred_name
+        && let Some(found) = available
+            .iter()
+            .filter_map(parse_item)
+            .find(|(_, name)| name.eq_ignore_ascii_case(want))
+    {
+        return Some(found);
+    }
+    available.iter().find_map(parse_item)
+}
+
+/// Swaps a worn (`health < LENS_SWAP_HEALTH`) or empty mining laser's charge with a spare from
+/// cargo via `load_charge`, then re-reads `list_charges` (waiting briefly while a `pending: true`
+/// reload finishes) to report the real loaded lens health. When the newly loaded lens is also below
+/// `LENS_SWAP_HEALTH`, keeps it, logs `harvest_lens_low`, and records the laser in `no_spare_swap`
+/// so two worn lenses are never swapped back and forth in the same harvest.
+async fn maybe_swap_worn_lens(
+    client: &mut impl GhostClient,
+    module_id: &Value,
+    charges: &Value,
+    no_spare_swap: &mut HashSet<String>,
+    low_lens_warned: &mut HashSet<String>,
+    options: Option<&crate::runner::RunOptions>,
+) -> Option<(Option<String>, Option<f64>)> {
+    let loaded = charges.get("loaded").filter(|v| !v.is_null());
+    let loaded_name = loaded
+        .and_then(|l| l["type_name"].as_str().or_else(|| l["name"].as_str()))
+        .map(str::to_owned);
+    let loaded_health = loaded.and_then(|l| l["health"].as_f64()).filter(|h| h.is_finite());
+    let module_key = module_id.to_string();
+    let needs_swap = if loaded.is_none() {
+        true
+    } else if loaded_health.is_some_and(|h| h < LENS_SWAP_HEALTH) {
+        !no_spare_swap.contains(&module_key)
+    } else {
+        false
+    };
+    if !needs_swap {
+        return None;
+    }
+    let (type_id, spare_name) = pick_spare_charge(charges, loaded_name.as_deref())?;
+    let _load_reply = match client
+        .call("load_charge", json!({"module_id": module_id, "type_id": type_id}))
+        .await
+    {
+        Ok(reply) => reply,
+        Err(err) => {
+            if let Some(opts) = options {
+                opts.log_decision(
+                    "harvest_lens_swap_failed",
+                    json!({
+                        "module_id": module_id,
+                        "previous_lens": loaded_name,
+                        "previous_health": loaded_health,
+                        "charge_type": spare_name,
+                        "type_id": type_id,
+                        "error": format!("{err:#}"),
+                    }),
+                );
+            }
+            return None;
+        }
+    };
+
+    let poll = options.map_or(LENS_RELOAD_POLL, |o| o.poll_interval);
+    let settle_wait = up_to(LENS_RELOAD_SETTLE, poll);
+    let step_wait = up_to(LENS_RELOAD_POLL, poll);
+    if !settle_wait.is_zero() {
+        tokio::time::sleep(settle_wait).await;
+    }
+    let deadline = Instant::now() + LENS_RELOAD_WAIT;
+    let mut observed: Option<(Option<String>, Option<f64>)> = None;
+    let mut last_loaded_name: Option<String> = None;
+    let mut saw_loaded_obj = false;
+    let mut saw_list_charges = false;
+    let mut worn_confirmations = 0usize;
+    let need_worn_confirmations = if loaded_health.is_some_and(|h| h < LENS_SWAP_HEALTH) {
+        2
+    } else {
+        1
+    };
+    for _ in 0..LENS_RELOAD_MAX_POLLS {
+        match client
+            .call("list_charges", json!({"module_id": module_id}))
+            .await
+        {
+            Ok(after) if after.as_object().is_some_and(|m| !m.is_empty()) => {
+                saw_list_charges = true;
+                if let Some(obj) = after.get("loaded").filter(|v| !v.is_null()) {
+                    saw_loaded_obj = true;
+                    let name = obj["type_name"]
+                        .as_str()
+                        .or_else(|| obj["name"].as_str())
+                        .map(str::to_owned);
+                    last_loaded_name = name.clone().or(last_loaded_name);
+                    if let Some(health) = obj["health"].as_f64().filter(|h| h.is_finite()) {
+                        if health < LENS_SWAP_HEALTH {
+                            worn_confirmations += 1;
+                            if worn_confirmations >= need_worn_confirmations {
+                                observed = Some((name, Some(health)));
+                                break;
+                            }
+                        } else {
+                            observed = Some((name, Some(health)));
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => break,
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        if !step_wait.is_zero() {
+            tokio::time::sleep(step_wait.min(left)).await;
+        }
+    }
+
+    if observed.is_none() && saw_loaded_obj {
+        // Reloaded slot reported a lens whose health stayed null until timeout: keep it and bar
+        // further swaps in this harvest so unknown health never causes a swap loop.
+        observed = Some((last_loaded_name, None));
+        no_spare_swap.insert(module_key.clone());
+    }
+
+    if observed.is_none() && saw_list_charges {
+        if let Some(opts) = options {
+            opts.log_decision(
+                "harvest_lens_swap_failed",
+                json!({
+                    "module_id": module_id,
+                    "previous_lens": loaded_name,
+                    "previous_health": loaded_health,
+                    "charge_type": spare_name,
+                    "type_id": type_id,
+                    "error": "reload did not finish before timeout",
+                }),
+            );
+        }
+        return None;
+    }
+
+    let (new_name, new_health) = match observed {
+        Some((name, health)) => (name.or(Some(spare_name.clone())), health),
+        None => {
+            no_spare_swap.insert(module_key.clone());
+            (Some(spare_name.clone()), None)
+        }
+    };
+    if let Some(opts) = options {
+        opts.log_decision(
+            "harvest_lens_swapped",
+            json!({
+                "module_id": module_id,
+                "previous_lens": loaded_name,
+                "previous_health": loaded_health,
+                "charge_type": spare_name,
+                "type_id": type_id,
+                "new_lens": new_name,
+                "new_health": new_health,
+            }),
+        );
+    }
+    if let Some(h) = new_health
+        && h < LENS_SWAP_HEALTH
+    {
+        no_spare_swap.insert(module_key.clone());
+        if low_lens_warned.insert(module_key)
+            && let Some(opts) = options
+        {
+            opts.log_decision(
+                "harvest_lens_low",
+                json!({
+                    "module_id": module_id,
+                    "lens": new_name,
+                    "health": h,
+                }),
+            );
+        }
+    }
+    Some((new_name, new_health))
+}
+
+/// Re-checks `list_charges` across active lasers between cuts: swaps worn (`< 10%`) or burned-out
+/// lenses when spares exist in cargo, drops depleted lasers with no spare left, logs a one-time
+/// low-lens warning when worn without a fresh spare, and refreshes `(lens_name, lens_health)`.
+async fn refresh_harvest_lenses(
+    client: &mut impl GhostClient,
+    laser_ids: &mut Vec<Value>,
+    lens_name: &mut Option<String>,
+    lens_health: &mut Option<f64>,
+    no_spare_swap: &mut HashSet<String>,
+    low_lens_warned: &mut HashSet<String>,
+    options: &crate::runner::RunOptions,
+) -> Result<()> {
+    let mut kept = Vec::with_capacity(laser_ids.len());
+    let mut primary_info: Option<(Option<String>, Option<f64>)> = None;
+    for module_id in laser_ids.iter() {
+        match client
+            .call("list_charges", json!({"module_id": module_id}))
+            .await
+        {
+            Ok(charges) if charges.as_object().is_some_and(|m| !m.is_empty()) => {
+                if let Some(swapped) = maybe_swap_worn_lens(
+                    client,
+                    module_id,
+                    &charges,
+                    no_spare_swap,
+                    low_lens_warned,
+                    Some(options),
+                )
+                .await
+                {
+                    if primary_info.is_none() {
+                        primary_info = Some(swapped);
+                    }
+                    kept.push(module_id.clone());
+                    continue;
+                }
+                let loaded = charges.get("loaded").filter(|v| !v.is_null());
+                if let Some(loaded_obj) = loaded {
+                    let name = loaded_obj["type_name"]
+                        .as_str()
+                        .or_else(|| loaded_obj["name"].as_str())
+                        .map(str::to_owned);
+                    let health = loaded_obj["health"].as_f64().filter(|h| h.is_finite());
+                    if let Some(h) = health
+                        && h < LENS_SWAP_HEALTH
+                        && low_lens_warned.insert(module_id.to_string())
+                    {
+                        options.log_decision(
+                            "harvest_lens_low",
+                            json!({
+                                "module_id": module_id,
+                                "lens": name,
+                                "health": h,
+                            }),
+                        );
+                    }
+                    if primary_info.is_none() {
+                        primary_info = Some((name, health));
+                    }
+                    kept.push(module_id.clone());
+                } else {
+                    options.log_decision(
+                        "harvest_laser_depleted",
+                        json!({"module_id": module_id}),
+                    );
+                }
+            }
+            _ => kept.push(module_id.clone()),
+        }
+    }
+    if kept.is_empty() {
+        bail!("Cutting Laser has no loaded lens and no spare lens in cargo");
+    }
+    *laser_ids = kept;
+    if let Some((name, health)) = primary_info {
+        *lens_name = name;
+        *lens_health = health;
+    }
+    Ok(())
+}
+
+/// Reels in already-floating wanted loose ore within `LOOSE_ORE_REACH_M` (2.4 km) one chunk at a
+/// time without moving the ship. Makes zero extra RPC calls when `initial_nearby` has no matching
+/// loose pieces in reach.
+async fn sweep_nearby_loose_ore(
+    client: &mut impl GhostClient,
+    initial_nearby: &Value,
+    yields: &BTreeMap<String, f64>,
+    missed: &mut BTreeMap<String, String>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<crate::exec::pickup::Pickup> {
+    let mut picked = crate::exec::pickup::Pickup::default();
+    if yields.is_empty() {
+        return Ok(picked);
+    }
+    let find_best = |listing: &Value, missed: &BTreeMap<String, String>| -> Option<(String, String)> {
+        let mut best: Option<(f64, f64, String, String)> = None;
+        for object in listing["objects"].as_array().into_iter().flatten() {
+            let Some(id) = parse_id_string(&object["ball_id"]) else {
+                continue;
+            };
+            if missed.contains_key(&id) {
+                continue;
+            }
+            let dist = object["distance"].as_f64().unwrap_or(f64::INFINITY);
+            if dist > LOOSE_ORE_REACH_M {
+                continue;
+            }
+            let Some(name) = object["type_name"].as_str() else {
+                continue;
+            };
+            let Some(&worth) = yields.get(name) else {
+                continue;
+            };
+            let better = best
+                .as_ref()
+                .is_none_or(|cur| worth > cur.0 || (worth == cur.0 && dist < cur.1));
+            if better {
+                best = Some((worth, dist, id, name.to_owned()));
+            }
+        }
+        best.map(|(_, _, id, name)| (id, name))
+    };
+
+    let Some(mut next_piece) = find_best(initial_nearby, missed) else {
+        return Ok(picked);
+    };
+    loop {
+        let (piece_id, type_name) = next_piece;
+        let reeled = crate::exec::pickup::reel_in(client, &piece_id, &type_name, ctx).await?;
+        picked.pieces += usize::from(reeled.units > 0.0);
+        if let Some(why) = reeled.left {
+            if is_full_hold_error(&why) {
+                picked.hold_full = Some(why);
+                return Ok(picked);
+            }
+            missed.insert(piece_id, why);
+        }
+        let Ok(fresh) = client
+            .call(
+                "list_nearby",
+                json!({"distance": LOOSE_ORE_REACH_M + 50.0, "skip_category_ids": [2]}),
+            )
+            .await
+        else {
+            return Ok(picked);
+        };
+        match find_best(&fresh, missed) {
+            Some(piece) => next_piece = piece,
+            None => return Ok(picked),
+        }
+    }
+}
+
 /// Selects every online Cutting Laser / mining module that has a loaded lens (ordered by highest
-/// lens health first). When no laser has a loaded lens, falls back to lasers with a spare lens in
-/// cargo or mock/unsupported `list_charges` replies. Online lasers without a loaded lens are
-/// skipped with `harvest_laser_skipped` as long as at least one usable laser remains.
+/// lens health first). When a loaded lens is worn below [`LENS_SWAP_HEALTH`] (10%) and a spare is
+/// in cargo, swaps it via `load_charge` before cutting. When no laser has a loaded lens, falls
+/// back to lasers with a spare lens in cargo (loading them) or mock/unsupported `list_charges`
+/// replies. Online lasers without a loaded lens are skipped with `harvest_laser_skipped` as long
+/// as at least one usable laser remains.
 pub async fn select_mining_modules_with_lens(
     client: &mut impl GhostClient,
     options: Option<&crate::runner::RunOptions>,
+) -> Result<Vec<ResolvedModule>> {
+    let mut no_spare_swap = HashSet::new();
+    let mut low_lens_warned = HashSet::new();
+    select_mining_modules_with_lens_tracked(
+        client,
+        options,
+        &mut no_spare_swap,
+        &mut low_lens_warned,
+    )
+    .await
+}
+
+async fn select_mining_modules_with_lens_tracked(
+    client: &mut impl GhostClient,
+    options: Option<&crate::runner::RunOptions>,
+    no_spare_swap: &mut HashSet<String>,
+    low_lens_warned: &mut HashSet<String>,
 ) -> Result<Vec<ResolvedModule>> {
     let all = resolve_mining_modules(client).await?;
     let has_online = all.iter().any(|m| m.online);
@@ -170,8 +566,16 @@ pub async fn select_mining_modules_with_lens(
         all
     };
 
+    struct UsableLaser {
+        rank: u8,
+        health: f64,
+        lens_name: Option<String>,
+        charges: Option<Value>,
+        module: ResolvedModule,
+    }
+
     // Rank: 0 = loaded lens (prefer higher health), 1 = spare lens available, 2 = mock/unsupported.
-    let mut usable: Vec<(u8, f64, Option<String>, ResolvedModule)> = Vec::new();
+    let mut usable: Vec<UsableLaser> = Vec::new();
     let mut skipped: Vec<Value> = Vec::new();
 
     for laser in candidates {
@@ -185,45 +589,98 @@ pub async fn select_mining_modules_with_lens(
                     .as_array()
                     .is_some_and(|a| !a.is_empty());
                 if loaded {
-                    let lens_name = charges["loaded"]["type_name"]
+                    let mut lens_name = charges["loaded"]["type_name"]
                         .as_str()
                         .or_else(|| charges["loaded"]["name"].as_str())
                         .map(str::to_owned);
-                    let health = charges["loaded"]["health"].as_f64().unwrap_or(0.0);
-                    usable.push((0, health, lens_name, laser));
+                    let mut health = charges["loaded"]["health"].as_f64().unwrap_or(0.0);
+                    if spare
+                        && charges["loaded"]["health"]
+                            .as_f64()
+                            .is_some_and(|h| h.is_finite() && h < LENS_SWAP_HEALTH)
+                        && let Some((new_name, new_health)) = maybe_swap_worn_lens(
+                            client,
+                            &laser.module_id,
+                            &charges,
+                            no_spare_swap,
+                            low_lens_warned,
+                            options,
+                        )
+                        .await
+                    {
+                        lens_name = new_name;
+                        health = new_health.unwrap_or(0.0);
+                    }
+                    usable.push(UsableLaser {
+                        rank: 0,
+                        health,
+                        lens_name,
+                        charges: None,
+                        module: laser,
+                    });
                 } else if spare {
-                    usable.push((1, 0.0, None, laser));
+                    usable.push(UsableLaser {
+                        rank: 1,
+                        health: 0.0,
+                        lens_name: None,
+                        charges: Some(charges),
+                        module: laser,
+                    });
                 } else {
                     skipped.push(laser.module_id);
                 }
             }
-            _ => usable.push((2, 0.0, None, laser)),
+            _ => usable.push(UsableLaser {
+                rank: 2,
+                health: 0.0,
+                lens_name: None,
+                charges: None,
+                module: laser,
+            }),
         }
     }
 
     // If at least one laser already has a loaded lens, skip unloaded lasers instead of trying to
     // fire an empty laser alongside lensed ones.
-    if usable.iter().any(|(rank, _, _, _)| *rank == 0) {
+    if usable.iter().any(|u| u.rank == 0) {
         let mut kept = Vec::with_capacity(usable.len());
         for item in usable {
-            if item.0 == 1 {
-                skipped.push(item.3.module_id);
+            if item.rank == 1 {
+                skipped.push(item.module.module_id);
             } else {
                 kept.push(item);
             }
         }
         usable = kept;
+    } else {
+        for item in &mut usable {
+            if item.rank == 1
+                && let Some(charges) = item.charges.take()
+                && let Some((new_name, new_health)) = maybe_swap_worn_lens(
+                    client,
+                    &item.module.module_id,
+                    &charges,
+                    no_spare_swap,
+                    low_lens_warned,
+                    options,
+                )
+                .await
+            {
+                item.lens_name = new_name;
+                item.health = new_health.unwrap_or(0.0);
+            }
+        }
     }
 
     if usable.is_empty() {
         bail!("Cutting Laser has no loaded lens and no spare lens in cargo");
     }
 
-    usable.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
-    let primary_rank = usable[0].0;
-    let primary_health = usable[0].1;
-    let primary_lens = usable[0].2.clone();
-    let chosen: Vec<ResolvedModule> = usable.into_iter().map(|(_, _, _, m)| m).collect();
+    usable.sort_by(|a, b| a.rank.cmp(&b.rank).then_with(|| b.health.total_cmp(&a.health)));
+    let primary_rank = usable[0].rank;
+    let primary_health = usable[0].health;
+    let primary_lens = usable[0].lens_name.clone();
+    let chosen: Vec<ResolvedModule> = usable.into_iter().map(|u| u.module).collect();
     if !skipped.is_empty()
         && let Some(opts) = options
     {
@@ -1063,14 +1520,22 @@ pub async fn execute_harvest(
         }));
     }
 
-    let lasers = select_mining_modules_with_lens(client, Some(ctx.options)).await?;
+    let mut no_spare_swap: HashSet<String> = HashSet::new();
+    let mut low_lens_warned: HashSet<String> = HashSet::new();
+    let lasers = select_mining_modules_with_lens_tracked(
+        client,
+        Some(ctx.options),
+        &mut no_spare_swap,
+        &mut low_lens_warned,
+    )
+    .await?;
     let laser = &lasers[0];
-    let laser_ids: Vec<Value> = lasers.iter().map(|m| m.module_id.clone()).collect();
+    let mut laser_ids: Vec<Value> = lasers.iter().map(|m| m.module_id.clone()).collect();
     let MiningFitInfo {
         laser_count,
         laser_module_types,
-        lens_name,
-        lens_health,
+        mut lens_name,
+        mut lens_health,
     } = read_mining_fit_info(client, &laser.module_id, &laser.type_name).await;
 
     let explicit_ball_id = if let Some(t) = params.target {
@@ -1127,6 +1592,8 @@ pub async fn execute_harvest(
     let mut search_logged = false;
     let mut no_targets_left = false;
     let mut rock_yield: BTreeMap<String, (usize, f64)> = BTreeMap::new();
+    let mut heat_zero_cuts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut cuts_this_run: usize = 0;
 
     let poll = ctx.options.poll_interval;
     let mut empty_nearby_retries = 0u32;
@@ -1142,7 +1609,7 @@ pub async fn execute_harvest(
         {
             break;
         }
-        let before_cut = client.call("list_cargo", json!({})).await?;
+        let mut before_cut = client.call("list_cargo", json!({})).await?;
         let required_free_m3 = HARVEST_HOLD_RESERVE_M3 + max_cut_vol_m3;
         if let Some(why) =
             harvest_hold_room_error_with_reserve(&before_cut, params.kind, required_free_m3)
@@ -1182,6 +1649,38 @@ pub async fn execute_harvest(
                 search_range_m,
             );
             overview = Some(ov);
+        }
+        // When no rock is already within cutting/take reach (so we are about to fly away, scan, or
+        // stop), sweep any already-loose wanted ore within 2.4 km one chunk at a time first.
+        let rock_in_cut_reach = pick
+            .as_ref()
+            .is_some_and(|t| t["distance"].as_f64().is_some_and(|d| d <= LOOSE_ORE_REACH_M));
+        if !is_debris_harvest_kind(params.kind) && !rock_in_cut_reach {
+            let swept = sweep_nearby_loose_ore(
+                client,
+                &nearby,
+                &effective_yields,
+                &mut missed,
+                ctx,
+            )
+            .await?;
+            if swept.pieces > 0 || swept.hold_full.is_some() {
+                haul.pieces_taken += swept.pieces;
+                if let Ok(cargo_after_sweep) = client.call("list_cargo", json!({})).await {
+                    let now_worth = cargo_yield_worth(&cargo_after_sweep, &effective_yields);
+                    gained = (now_worth - before).max(0.0);
+                    before_cut = cargo_after_sweep;
+                }
+                haul.seconds = (earlier + started.elapsed()).as_secs_f64();
+                ctx.options.progress.set(&haul);
+                if let Some(why) = swept.hold_full {
+                    hold_full = Some(why);
+                    break;
+                }
+                if want_stock.is_some_and(|target| gained >= target) {
+                    break;
+                }
+            }
         }
         if pick.is_none()
             && let Some((system, here)) = place
@@ -1329,6 +1828,18 @@ pub async fn execute_harvest(
             continue;
         }
 
+        if cuts_this_run > 0 {
+            refresh_harvest_lenses(
+                client,
+                &mut laser_ids,
+                &mut lens_name,
+                &mut lens_health,
+                &mut no_spare_swap,
+                &mut low_lens_warned,
+                ctx.options,
+            )
+            .await?;
+        }
         let mut snap = read_safety_snapshot(client, &ctx.limits).await?;
         tell_parked_from_moving(client, &mut snap, ctx).await;
         verify_snapshot(client, &snap, ctx.baseline_hull_damage, &ctx.limits, ctx.options, "aborted before harvest cut").await?;
@@ -1396,6 +1907,7 @@ pub async fn execute_harvest(
         if cut.hit || !cut.used_up && cut.blocked_by.is_none() {
             haul.cuts += 1;
         }
+        cuts_this_run += 1;
         haul.cut_seconds += cut.seconds.max(0.0);
 
         let is_wanted_piece = |object: &Value| {
@@ -1532,6 +2044,8 @@ pub async fn execute_harvest(
                     "beam_hit": cut.hit,
                     "waited_s": cut.waited_s,
                     "used_up": cut.used_up,
+                    "coolant_dry": cut.coolant_dry,
+                    "heat_rests": cut.heat_rests,
                     "rock_state": effective_rock_state.map(RockCutState::as_str),
                     "initial_solid": cut.initial_solid,
                     "final_solid": cut.final_solid,
@@ -1552,7 +2066,15 @@ pub async fn execute_harvest(
         };
         gained = (now_worth - before).max(0.0);
         if is_debris(&target_obj) || cut_pieces == 0 {
-            haul.spent.insert(ball_id.clone());
+            if !is_debris(&target_obj) && cut.heat_rests > 0 && !cut.used_up {
+                let count = heat_zero_cuts.entry(ball_id.clone()).or_insert(0);
+                *count += 1;
+                if *count >= 2 {
+                    haul.spent.insert(ball_id.clone());
+                }
+            } else {
+                haul.spent.insert(ball_id.clone());
+            }
         } else if let Some(min_rate) = params
             .min_pieces_per_min
             .filter(|rate| rate.is_finite() && *rate > 0.0)
