@@ -16,7 +16,7 @@ use crate::exec::leap::LEAPING_MPS;
 use crate::group_fire::{Company, Exposure, leap_out_mps};
 use crate::guard::{close_armed_attacker_needs_leap_first, open_range_escape_point, place_aside};
 use crate::overlay::LocalOverlay;
-use crate::resolve::{parse_vec3, place_told};
+use crate::resolve::{parse_vec3, reach_told};
 use crate::runner::{POINT_GAP_M, RunOptions};
 use crate::safety::{
     Fight, SafetyLimits, SafetySnapshot, count_with, hull_base, is_told, judge_company, recall_ships,
@@ -298,7 +298,7 @@ struct RollingWireState {
     cargo: Option<Value>,
     landmarks: Option<Value>,
     nearby: Option<Value>,
-    /// Where objects and ships were when the game last told the way to them.
+    /// Where objects and ships were when the game last told the way to them, with our own hull in the radius.
     places: HashMap<String, Sphere>,
     /// The rock that a harvest was sent to and is not done with.
     rock: Option<String>,
@@ -1436,7 +1436,7 @@ pub fn replay_wire_logs(
                         .as_str()
                         .map(str::to_owned)
                         .or_else(|| rec["args"]["ball_id"].as_u64().map(|n| n.to_string()))
-                        && let Some(body) = here.and_then(|here| place_told(result, here))
+                        && let Some(body) = here.and_then(|here| reach_told(result, here))
                     {
                         state.places.insert(bid, body);
                     }

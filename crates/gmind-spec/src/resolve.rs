@@ -10,11 +10,25 @@ use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::time::Duration;
 
-/// Where a `get_direction` reply puts an object for a ship at `here`, and how large it is.
-pub fn place_told(way: &Value, here: Vec3) -> Option<Sphere> {
+/// Where a `get_direction` reply puts the centre of an object for a ship at `here`.
+pub fn centre_told(way: &Value, here: Vec3) -> Option<Vec3> {
     let (line, centre_m) = parse_vec3(&way["direction"]).zip(way["centre_distance"].as_f64())?;
+    Some(add(here, scale(line, centre_m)))
+}
+
+/// How near to an object the centre of our ship at `here` comes before the hulls touch, by a `get_direction` reply. The
+/// game's `distance` is from hull to hull, so this radius is the object's and our own together.
+pub fn reach_told(way: &Value, here: Vec3) -> Option<Sphere> {
+    let centre_m = way["centre_distance"].as_f64()?;
     let radius = centre_m - way["distance"].as_f64().unwrap_or(centre_m);
-    Some(Sphere { center: add(here, scale(line, centre_m)), radius })
+    Some(Sphere { center: centre_told(way, here)?, radius })
+}
+
+/// Where a `get_direction` reply puts an object for a ship of `ship_radius_m` at `here`, and how large the object itself
+/// is. That comes out too small, even below 0, when the hulls overlap, which the game tells as 0 m apart.
+pub fn place_told(way: &Value, here: Vec3, ship_radius_m: f64) -> Option<Sphere> {
+    let reach = reach_told(way, here)?;
+    Some(Sphere { radius: reach.radius - ship_radius_m, ..reach })
 }
 
 /// Default search radius (300 km) for resolving spatial targets by type or category.
@@ -1074,7 +1088,7 @@ pub async fn shades_behind(
     }
     // The outline came as seen from the ship, so the centre has to be read as soon after it as can be.
     let way = client.call("get_direction", json!({"ball_id": ball_id})).await.ok()?;
-    let centre = place_told(&way, here)?.center;
+    let centre = centre_told(&way, here)?;
     let sun = suns.iter().copied().min_by(|a, b| norm(sub(*a, centre)).total_cmp(&norm(sub(*b, centre))))?;
     if is_inside_hollow(here, centre, radius_m) {
         // The shade nearest to the ship is between the walls.

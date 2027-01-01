@@ -1,7 +1,7 @@
 use crate::daemon_core::now_ms;
 use crate::ballistics::*;
 use crate::helm::{self, FriendTracks, Helm, shows_leap};
-use crate::resolve::place_told;
+use crate::resolve::centre_told;
 use crate::run_options::{LAUNCH_S, LONGEST_LOOK_M, RunOptions, SLUG_REACH_M};
 use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
 use std::cell::{Cell, RefCell};
@@ -700,7 +700,7 @@ pub async fn blocker(client: &mut impl GhostClient, ball_id: &Value, range_m: f6
 /// Where the ship or other object that the game lists as `object` is, as seen from `here`.
 pub async fn place_in_view(client: &mut impl GhostClient, object: &Value, here: Vec3) -> Option<Vec3> {
     let way = client.call("get_direction", json!({"ball_id": object["ball_id"]})).await.ok()?;
-    place_told(&way, here).map(|body| body.center)
+    centre_told(&way, here)
 }
 
 /// A ball id as text, which the game gives as a number or a string.

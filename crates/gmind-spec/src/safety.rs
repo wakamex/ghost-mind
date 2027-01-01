@@ -13,7 +13,9 @@ use crate::fuel::{missing_whole_tank, tank_fuel_capacity_kg, tank_fuel_kg};
 use crate::group_fire::{self, Arms, Company, Exposure, Stronger};
 use crate::overlay::{AvoidZone, LocalOverlay, PilotProfile, PilotThreatAction};
 use crate::raid::{self, Raid, Target};
-use crate::resolve::{add, norm, normalize, object_ball_id, parse_vec3, place_told, scale, shades_behind, sub};
+use crate::resolve::{
+    add, centre_told, norm, normalize, object_ball_id, parse_vec3, reach_told, scale, shades_behind, sub,
+};
 use crate::shields::{ShieldFeed, TargetShieldReading};
 use crate::sightings::Sightings;
 use anyhow::{Context, Result};
@@ -2602,7 +2604,8 @@ async fn build_live_world_state_inner(
             let here = parse_vec3(&ship["position"]).unwrap_or(ship_pos);
             let read_at_mps = ship["speed"].as_f64().unwrap_or(snapshot.speed);
             for (id, way) in to_place.into_iter().zip(replies) {
-                let Some(body) = way.ok().and_then(|way| place_told(&way, here)) else {
+                // The place in its shade is kept clear of the body by our own hull too.
+                let Some(body) = way.ok().and_then(|way| reach_told(&way, here)) else {
                     continue;
                 };
                 let outline = covers.get(id).map_or(Outline::Unread, |kept| kept.outline);
@@ -3836,7 +3839,7 @@ pub async fn place_ships(client: &mut impl GhostClient, here: [f64; 3], ships: &
     let asks: Vec<(&str, Value)> = near.map(|ship| ("get_direction", json!({"ball_id": ship.ball_id}))).collect();
     let ways = client.call_batch(&asks).await.unwrap_or_default();
     for (ship, way) in ships.iter_mut().zip(ways) {
-        ship.position = way.ok().and_then(|way| place_told(&way, here)).map(|body| body.center);
+        ship.position = way.ok().and_then(|way| centre_told(&way, here));
     }
 }
 
