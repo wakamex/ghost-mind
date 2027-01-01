@@ -26,6 +26,9 @@ use tokio::time::Instant;
 
 /// Minimum drop in `remaining` that counts as real progress (slow progress is never stuck).
 const PROGRESS_EPS: f64 = 1e-9;
+/// How much nearer (m) than ever before a flight has to come between two check-ins. A ship that circles is now nearer,
+/// now farther, and gets nowhere.
+const NEARER_M: f64 = 0.5;
 /// Conservative upper bound (ms) when estimating an unstated cooling/recharge wait end time.
 const MAX_ESTIMATED_WAIT_MS: u64 = 300_000;
 /// Minimum floor (ms) when estimating an unstated cooling/recharge wait end time.
@@ -317,6 +320,16 @@ struct AnchoredWait {
     until_ms: u64,
 }
 
+/// The least distance left on a leg, as seen at every tick.
+#[derive(Debug, Clone)]
+struct Nearest {
+    /// The step, and where the ship was last sent.
+    leg: (usize, Option<[f64; 3]>),
+    least_m: f64,
+    /// What it was at the last check-in on this leg.
+    before_m: Option<f64>,
+}
+
 #[derive(Debug, Clone)]
 struct GoalCheckInState {
     next_check_in_ms: u64,
@@ -329,6 +342,30 @@ struct GoalCheckInState {
     flat_check_ins: u32,
     step_baselines: HashMap<usize, f64>,
     anchored_wait: Option<AnchoredWait>,
+    nearest: Option<Nearest>,
+}
+
+impl GoalCheckInState {
+    fn note_distance(&mut self, goal: &ActiveGoal, ctx: &CheckInContext<'_>) {
+        let metric = measure_current_step_metric(goal, ctx);
+        let Some((left_m, _, _)) = metric.filter(|(_, unit, _)| is_distance(unit)) else {
+            self.nearest = None;
+            return;
+        };
+        let leg = (goal.steps_done(), ctx.flight_watch.and_then(|fw| fw.flight_target));
+        match &mut self.nearest {
+            Some(nearest) if nearest.leg == leg => nearest.least_m = nearest.least_m.min(left_m),
+            nearest => *nearest = Some(Nearest { leg, least_m: left_m, before_m: None }),
+        }
+    }
+
+    /// Whether the ship has come no nearer on this leg since the last check-in, however much it moved.
+    fn came_no_nearer(&mut self) -> bool {
+        self.nearest.as_mut().is_some_and(|nearest| {
+            let before_m = nearest.before_m.replace(nearest.least_m);
+            before_m.is_some_and(|before_m| nearest.least_m > before_m - NEARER_M)
+        })
+    }
 }
 
 /// True when `goal` participates in Timer 1 coordinator check-ins.
@@ -370,6 +407,11 @@ fn is_primary_progress_unit(unit: &str) -> bool {
         "kg_left" | "m3_left" | "runs_left" | "casts_left" | "k_left" | "mj_left" | "left"
     ) || unit.starts_with("steps+")
         && !unit.ends_with("flight_m_left")
+}
+
+/// Whether a unit counts metres left to fly: `m_left`, `flight_m_left`, and both after `steps+`.
+fn is_distance(unit: &str) -> bool {
+    unit.ends_with("m_left")
 }
 
 /// Deterministic per-goal check-in schedule and no-progress stuck tracker.
@@ -429,8 +471,10 @@ impl CheckInTracker {
                     flat_check_ins: 0,
                     step_baselines: baselines,
                     anchored_wait: None,
+                    nearest: None,
                 }
             });
+            state.note_distance(goal, ctx);
 
             if ctx.now_ms < state.next_check_in_ms {
                 continue;
@@ -502,6 +546,7 @@ impl CheckInTracker {
             if ctx.safety_held_goals.contains(&goal.id) {
                 state.flat_check_ins = 0;
                 state.best_by_unit.clear();
+                state.nearest = None;
                 let report = CheckInReport {
                     goal_id: goal.id.clone(),
                     order_id: goal.order_id.clone(),
@@ -531,13 +576,14 @@ impl CheckInTracker {
 
             let (remaining, unit, detail) =
                 measure_remaining(goal, ctx, &mut state.step_baselines);
+            let circles = state.came_no_nearer() && is_distance(&unit);
             match state.best_by_unit.get(&unit).copied() {
                 None => {
                     // First observation in this phase/unit establishes its baseline.
                     state.best_by_unit.insert(unit.clone(), remaining);
                     state.flat_check_ins = 0;
                 }
-                Some(best) if remaining < best - PROGRESS_EPS => {
+                Some(best) if remaining < best - PROGRESS_EPS && !circles => {
                     state.best_by_unit.insert(unit.clone(), remaining);
                     state.flat_check_ins = 0;
                     if is_primary_progress_unit(&unit) {
@@ -1277,6 +1323,31 @@ mod tests {
                 assert!(evs[0].stuck_reason.is_none());
             }
         }
+    }
+
+    #[test]
+    fn a_ship_that_circles_without_getting_nearer_counts_as_standing_still() {
+        let mut tracker = CheckInTracker::new();
+        let goal = coordinator_goal(r#"[{"do": "flight", "to": "point", "point": [100000, 0, 0]}]"#);
+        let limits = SafetyLimits::default();
+        let empty_prog = HashMap::new();
+
+        // 45 m around a point at 19 m/s, so that the ship happens to be nearer at each check-in than at the last one.
+        let turns_rad_s = (16.0 * std::f64::consts::PI + 0.5) / 120.0;
+        let mut flat = Vec::new();
+        let mut stuck = None;
+        for s in 0..=480u32 {
+            let (sin, cos) = (std::f64::consts::PI + f64::from(s) * turns_rad_s).sin_cos();
+            let now_ms = u64::from(s) * 1_000;
+            let w = sample_world(now_ms, [40_000.0 + 45.0 * cos, 45.0 * sin, 0.0], 2.7, 50.0);
+            for ev in tracker.tick(std::slice::from_ref(&goal), &make_ctx(now_ms, &w, &limits, false, &empty_prog)) {
+                flat.push(ev.report.flat_check_ins);
+                stuck = ev.stuck_reason;
+            }
+        }
+        // The first two minutes show how near the ship gets, and it never gets nearer.
+        assert_eq!(flat, [0, 1, 2, 3]);
+        assert!(stuck.is_some_and(|why| why.starts_with("stuck:")));
     }
 
     #[test]

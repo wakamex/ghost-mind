@@ -27,6 +27,8 @@ use tokio::time::Instant;
 const ROUTE_TRIES: usize = 3;
 /// Maximum in-flight replans triggered by drifting obstacles before giving up.
 const MAX_OBSTACLE_REPLANS: usize = 3;
+/// How often a ship may circle points in one flight, whichever they are. The same point counts up to `ROUTE_TRIES`.
+const MAX_CIRCLED: usize = 12;
 /// How often to plan the corners of a way that also leads over open space, where the ship plans again after each Leap.
 const CORNER_PLANS: usize = 8;
 /// Include floating obstacle balls within this surface distance of the ship at query time.
@@ -85,6 +87,11 @@ const SURROUNDINGS_CACHE_MOVE_M: f64 = 20_000.0;
 /// A hook takes seconds to plan through a large structure (hook self-limits at 25 s).
 pub const PLAN_TIME: Duration = Duration::from_secs(30);
 const AT_REST_MPS: f64 = 2.0;
+/// A ship under way that has come no nearer to its point for this long circles it. At the start of a leg it has as
+/// long again to turn.
+const CIRCLING_AFTER: Duration = Duration::from_secs(5);
+/// By how much the distance to a point has to fall below its least value for the ship to have come nearer.
+const NEARER_M: f64 = 1.0;
 /// An object of more parts than this can have an inside.
 const LARGE_PARTS: u64 = 20;
 /// So can a wide one of fewer boxes, such as a shipyard, and a ship can stand in it.
@@ -277,6 +284,8 @@ enum PlanOutcome {
 enum WayOutcome {
     Arrived,
     Missed,
+    /// The ship is as near to this point as it gets at its speed, and still under way.
+    Circling(Vec3),
     ObstacleReplan(ObstacleAlert),
 }
 
@@ -305,6 +314,7 @@ async fn fly_planned_excluding(
     let mut missed = 0usize;
     let mut replans = 0usize;
     let mut clear_moves = 0usize;
+    let mut circled: Vec<Vec3> = Vec::new();
     let mut prefer_saved = true;
     let mut in_flight_alert: Option<ObstacleAlert> = None;
     loop {
@@ -428,7 +438,7 @@ async fn fly_planned_excluding(
             let last = waypoints.len() - 1;
             let near = far.unwrap_or(last).min(last);
             leads_on = near < last;
-            if leads_on && plans >= CORNER_PLANS {
+            if leads_on && plans - circled.len() >= CORNER_PLANS {
                 return Ok(Flight::NoWay(format!("no way round the walls to {point:?} after {plans} plans")));
             }
             if near == 0 {
@@ -624,6 +634,18 @@ async fn fly_planned_excluding(
                 }
                 back_off(client, ctx).await?;
                 prefer_saved = false;
+            }
+            WayOutcome::Circling(at) => {
+                // The plan from where the ship comes to rest leaves the point out when the next leg is clear from there.
+                come_to_rest(client, ctx).await?;
+                circled.push(at);
+                let times = circled.iter().filter(|past| norm(sub(**past, at)) <= TURN_M).count();
+                if times >= ROUTE_TRIES || circled.len() >= MAX_CIRCLED {
+                    return Ok(Flight::NoWay(format!(
+                        "missed the way to the point: the ship circled {at:?} {times} times, and {} points in all",
+                        circled.len()
+                    )));
+                }
             }
         }
     }
@@ -2274,6 +2296,7 @@ struct ObstacleAlert {
 
 enum LegOutcome {
     Ended(f64),
+    Circling,
     TooHotInSun(SunEdgeRefusal),
     ObstacleInWay(ObstacleAlert),
 }
@@ -2632,6 +2655,7 @@ async fn fly_way(
                 prev = Some(point);
                 i += 1;
             }
+            LegOutcome::Circling => return Ok(WayOutcome::Circling(point)),
             LegOutcome::ObstacleInWay(alert) => {
                 return Ok(WayOutcome::ObstacleReplan(alert));
             }
@@ -2885,8 +2909,8 @@ pub(crate) async fn fly_straight(
 ) -> Result<f64> {
     match fly_straight_leg(client, None, point, near_m, 0.0, false, None, None, None, None, None, 0, 1, ctx).await? {
         LegOutcome::Ended(left_m) => Ok(left_m),
-        LegOutcome::TooHotInSun(_) | LegOutcome::ObstacleInWay(_) => {
-            unreachable!("retreat leg runs without sun-edge guard or obstacle watch")
+        LegOutcome::Circling | LegOutcome::TooHotInSun(_) | LegOutcome::ObstacleInWay(_) => {
+            unreachable!("a single leg runs without sun-edge guard or obstacle watch")
         }
     }
 }
@@ -2933,6 +2957,10 @@ async fn fly_straight_leg(
     let mut prev_pos: Option<Vec3> = None;
     let mut sun_entered_at: Option<Instant> = None;
     let mut sun_exposure_checked = false;
+    // Only the legs of a planned way have a sun guard, and only for those can the ship plan again.
+    let is_planned = sun_guard.is_some();
+    let mut nearest_m = f64::INFINITY;
+    let mut nearer_at = Instant::now() + CIRCLING_AFTER;
     loop {
         let goes_on = patience.wait(client, &["came_to_rest", "collision"], wait).await;
         let snap = ctx.look(client, "flying a route").await?;
@@ -3008,6 +3036,32 @@ async fn fly_straight_leg(
             if norm(step_vec) > 1.0 && dot(step_vec, sub(point, here)) < 0.0 {
                 return Ok(LegOutcome::Ended(left_m));
             }
+        }
+        if left_m < nearest_m - NEARER_M {
+            if nearest_m.is_finite() {
+                nearer_at = Instant::now();
+            }
+            nearest_m = left_m;
+        } else if snap.speed <= AT_REST_MPS {
+            // It turns on the spot before it sets off.
+            nearer_at = Instant::now();
+        } else if is_planned
+            && snap.position.is_some()
+            && Instant::now().saturating_duration_since(nearer_at) >= CIRCLING_AFTER
+        {
+            ctx.options.log_decision(
+                "route_leg_circling",
+                json!({
+                    "leg_index": leg_index,
+                    "leg_count": leg_count,
+                    "to": point,
+                    "at": snap.position,
+                    "remaining_m": left_m.round(),
+                    "nearest_m": nearest_m.round(),
+                    "speed_mps": snap.speed.round(),
+                }),
+            );
+            return Ok(LegOutcome::Circling);
         }
         prev_pos = snap.position;
         let flight = client.call("get_flight_input", json!({})).await?;
@@ -3348,6 +3402,143 @@ mod tests {
             assert!(norm(sub(*turned_at, corner)) <= near_m, "{turned_at:?} for {corner:?}");
         }
         assert!(norm(sub(game.ship.position, END)) <= 100.0);
+    }
+
+    /// Flies to a point by the plans of `plan`. The ship gets no nearer than 45 m to each of `corners` in turn, and circles
+    /// it until it is told to stop or to fly elsewhere. Returns the game, when each circle began, and how the flight ended.
+    async fn fly_in_circles(
+        corners: Vec<Vec3>,
+        point: Vec3,
+        plan: impl Fn(Vec3) -> Vec<Vec3> + Send + Sync + 'static,
+    ) -> (CrecheGame, Vec<f64>, Result<Value>) {
+        const CIRCLE_M: f64 = 45.0;
+        const CIRCLE_MPS: f64 = 18.0;
+
+        struct CirclingGame {
+            inner: CrecheGame,
+            corners: Vec<Vec3>,
+            begun_s: Vec<f64>,
+            flies: bool,
+            circles: bool,
+        }
+
+        impl CirclingGame {
+            fn circle(&mut self) {
+                let Some(&corner) = self.corners.first() else { return };
+                let ship = &mut self.inner.ship;
+                if !self.circles {
+                    if !self.flies || norm(sub(ship.position, corner)) > CIRCLE_M {
+                        return;
+                    }
+                    self.circles = true;
+                    self.begun_s.push(ship.time_s);
+                }
+                let since_s = self.begun_s[self.begun_s.len() - 1];
+                let (sin, cos) = ((ship.time_s - since_s) * CIRCLE_MPS / CIRCLE_M).sin_cos();
+                ship.position = add(corner, scale([sin, 0.0, -cos], CIRCLE_M));
+                ship.velocity = scale([cos, 0.0, sin], CIRCLE_MPS);
+            }
+        }
+
+        impl GhostClient for CirclingGame {
+            type Beside = <CrecheGame as GhostClient>::Beside;
+            async fn beside(&self) -> Result<Self::Beside> {
+                self.inner.beside().await
+            }
+            fn holds_lease(&self) -> bool {
+                self.inner.holds_lease()
+            }
+            async fn try_claim(&mut self, holder: &str, lease_s: u32) -> Result<Value> {
+                self.inner.try_claim(holder, lease_s).await
+            }
+            async fn release(&mut self) -> Result<()> {
+                self.inner.release().await
+            }
+            async fn call(&mut self, command: &str, args: Value) -> Result<Value> {
+                self.circle();
+                if matches!(command, "stop" | "fly_to") {
+                    self.flies = command == "fly_to";
+                    if std::mem::take(&mut self.circles) {
+                        self.corners.remove(0);
+                    }
+                }
+                let reply = self.inner.call(command, args).await;
+                self.circle();
+                reply
+            }
+            async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {
+                let mut left = timeout;
+                while !left.is_zero() {
+                    let slice = left.min(Duration::from_millis(100));
+                    left -= slice;
+                    let event = self.inner.wait_event(names, slice).await?;
+                    self.circle();
+                    if event.is_some() {
+                        return Ok(event);
+                    }
+                }
+                Ok(None)
+            }
+            fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+                self.inner.kept()
+            }
+            fn since_landing(&self) -> Option<Duration> {
+                self.inner.since_landing()
+            }
+            fn set_harmless(&self, ids: std::collections::HashSet<String>) {
+                self.inner.set_harmless(ids);
+            }
+            fn is_in_front(&self) -> Option<bool> {
+                self.inner.is_in_front()
+            }
+            fn recent_events(&self, name: &str, within: Duration) -> Option<Vec<Value>> {
+                self.inner.recent_events(name, within)
+            }
+        }
+
+        // So tight that 45 m from a corner is not there yet.
+        let hook = WaypointDetourHook::in_process(move |query| {
+            let waypoints = plan(query.from);
+            let turn_radii_m = Some(vec![6.0; waypoints.len()]);
+            Ok(DetourReply::RockPath { waypoints, turn_radii_m })
+        });
+        let opts = RunOptions { detour_hook: Some(hook), ..RunOptions::default() };
+        let mut inner = ship_in_the_hull();
+        inner.ship.cruise_mps = CIRCLE_MPS;
+        inner.ship.mass_kg = 1.0 / 2.1e-6; // 1 s of velocity lag
+        inner.ship.may_wait_s = f64::INFINITY;
+        let mut game = CirclingGame { inner, corners, begun_s: Vec::new(), flies: false, circles: false };
+        let flown = fly_route(&mut game, point, 100.0, &mut ExecContext::new(0.0, &opts)).await;
+        (game.inner, game.begun_s, flown)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_that_circles_corner_after_corner_goes_on_to_the_next_leg_each_time() {
+        let corners = [HALL, DOOR, END];
+        let goal = add(END, [800.0, 0.0, 0.0]);
+        // From beside a corner the way to the next one is clear.
+        let plan = move |from: Vec3| {
+            let flown = corners.iter().position(|corner| norm(sub(from, *corner)) <= 90.0).map_or(0, |at| at + 1);
+            corners[flown..].iter().copied().chain([goal]).collect::<Vec<Vec3>>()
+        };
+        let (game, begun_s, flown) = fly_in_circles(corners.to_vec(), goal, plan).await;
+        flown.unwrap();
+
+        let legs = &game.ship.flown_from;
+        assert_eq!((begun_s.len(), legs.len()), (3, 4), "{legs:?}");
+        for (since_s, next) in begun_s.iter().zip(&legs[1..]) {
+            let circled_s = next.0 - since_s;
+            assert!(circled_s <= 15.0, "set off for the next corner after {circled_s:.1} s");
+        }
+        assert!(norm(sub(game.ship.position, goal)) <= 100.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_that_circles_the_same_corner_every_time_gives_up() {
+        let (_, begun_s, flown) = fly_in_circles(vec![HALL; 9], END, |_| vec![HALL, DOOR, END]).await;
+        let err = flown.unwrap_err();
+        assert!(err.to_string().contains("circled"), "{err:#}");
+        assert_eq!(begun_s.len(), ROUTE_TRIES);
     }
 
     #[test]
