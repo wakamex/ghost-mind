@@ -762,8 +762,6 @@ async fn cast_shell_injury_budget_goes_without_limit_or_above_forecast_and_refus
         let mut game = LeapGame::new(start, cast_dest, 0.0);
         game.fit_cast_gear();
         game.set_leap_speed(2_110.0);
-        game.capacitor_capacity_mj = 800.0;
-        game.capacitor_mj = 800.0;
         (game.ship.internal_k, game.sunlight) = (start_internal_k, Some(sunlight));
         game.may_wait_s = f64::INFINITY;
         let mut steps = vec![json!({"do": "cast", "point": cast_dest, "refuel": false})];

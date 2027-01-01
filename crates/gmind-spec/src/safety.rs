@@ -4636,7 +4636,7 @@ mod certify_cast_context_tests {
             (Some(420_000.0), Some(420_000.0))
         );
 
-        // Forecast with 420 km shade covers 420 km + spread, whereas empty atlas stays at 200 km + spread.
+        // The forecast covers 420 km and the spread: as much as a blind landing with 220 km more spread.
         let snap = snapshot_from_values(
             &json!({"in_space": true, "solar_system_id": 999, "position": [0.0, 0.0, 0.0], "speed": 0.0, "max_speed": 78.0}),
             &json!({"external": 2.7, "internal": 20.0, "overheat_at": 500.0}),
@@ -4645,58 +4645,13 @@ mod certify_cast_context_tests {
             &json!({"ships": []}),
             &SafetyLimits::default(),
         );
-        let spread_m = 40_000.0;
-        let (_, far_forecast) = snap.certify_cast_with_budget(
-            Some(target),
-            spread_m,
-            760.0,
-            true,
-            0,
-            &[],
-            Some(&far),
-            Some(2_110.0),
-            None,
-            f64::INFINITY,
-        );
-        let (_, blind_forecast) = snap.certify_cast_with_budget(
-            Some(target),
-            spread_m,
-            760.0,
-            true,
-            0,
-            &[],
-            Some(&empty),
-            Some(2_110.0),
-            None,
-            f64::INFINITY,
-        );
-        let ws = {
-            let mut w = snap.to_world_state(&[]);
-            w.ship_params.leap_speed_mps = 2_110.0;
-            w.ship_params.has_online_leap = true;
-            w
+        let forecast = |atlas, spread_m| {
+            let limit = f64::INFINITY;
+            snap.certify_cast_with_budget(Some(target), spread_m, 760.0, true, 0, &[], Some(atlas), Some(2_110.0), None, limit).1
         };
-        let cal = SafetyCalibration::default();
-        let expected_420 = ghost_world::safety_filter::forecast_cast_commit(
-            &ws,
-            760.0,
-            420_000.0 + spread_m,
-            &cal,
-        );
-        let expected_200 = ghost_world::safety_filter::forecast_cast_commit(
-            &ws,
-            760.0,
-            200_000.0 + spread_m,
-            &cal,
-        );
-        assert!((far_forecast.new_shell_injuries - expected_420.new_shell_injuries).abs() < 1e-6);
-        assert!((blind_forecast.new_shell_injuries - expected_200.new_shell_injuries).abs() < 1e-6);
-        assert!(
-            far_forecast.new_shell_injuries > blind_forecast.new_shell_injuries + 15.0,
-            "420 km forecast ({:.1}) must far exceed 200 km blind forecast ({:.1})",
-            far_forecast.new_shell_injuries,
-            blind_forecast.new_shell_injuries
-        );
+        assert_eq!(forecast(&far, 40_000.0), forecast(&empty, 260_000.0));
+        let (known, blind) = (forecast(&far, 40_000.0), forecast(&empty, 40_000.0));
+        assert!(known.new_shell_injuries > blind.new_shell_injuries + 15.0, "{known:?} {blind:?}");
 
         // 3. Single local shade at 50 km still uses 200 km blind fallback as second cover;
         //    two local shades within 200 km use both.
