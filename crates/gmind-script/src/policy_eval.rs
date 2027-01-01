@@ -2,7 +2,7 @@
 //! (`on_stranger` and `on_escape`) directly inside the daemon on the ship.
 
 use anyhow::{Result, anyhow, bail};
-use gmind_spec::policy_fn::{PolicyDecision, PolicyFn, PolicyOutcome, has_top_level_def};
+use gmind_spec::policy_fn::{ComeBack, EscapeTo, PolicyDecision, PolicyFn, PolicyOutcome, has_top_level_def};
 use monty::MontyRun;
 use monty_types::{
     CompileOptions, ExecutionClock, MontyObject, PrintWriter, ResourceLimits, ResourceTracker,
@@ -16,6 +16,10 @@ pub const POLICY_MAX_TURN_DURATION: Duration = Duration::from_millis(50);
 pub const POLICY_MAX_RECURSION_DEPTH: usize = 32;
 /// Heap memory cap for policy functions (8 MiB).
 pub const POLICY_MAX_MEMORY_BYTES: usize = 8 * 1024 * 1024;
+/// The most that `on_escape` can ask for as `wait_s`, a day, as `clear_m`, and as `max_returns`.
+const MAX_WAIT_S: f64 = 86_400.0;
+const MAX_CLEAR_M: f64 = 2_000_000.0;
+const MAX_RETURNS: f64 = 1_000.0;
 
 /// Host script calls that must never execute inside top-level constant assignments copied into a
 /// policy function's isolated environment.
@@ -427,7 +431,40 @@ fn parse_policy_return(entry: &str, val: &Value) -> Result<PolicyOutcome> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            Ok(PolicyOutcome::new(decision, reason))
+            let to = map.get("to").filter(|to| !to.is_null());
+            let to = to.map(|to| {
+                EscapeTo::parse(to)
+                    .ok_or_else(|| anyhow!("policy function `{entry}` returned `to` {to} (expected \"home\" or [x, y, z])"))
+            });
+            let flag = |name: &str| {
+                let said = map.get(name).filter(|said| !said.is_null());
+                said.map(|said| {
+                    said.as_bool()
+                        .ok_or_else(|| anyhow!("policy function `{entry}` returned `{name}` {said} (expected True or False)"))
+                })
+                .transpose()
+            };
+            let number = |name: &str, least: f64, most: f64| {
+                let said = map.get(name).filter(|said| !said.is_null());
+                said.map(|said| {
+                    said.as_f64().filter(|number| (least..=most).contains(number)).ok_or_else(|| {
+                        anyhow!("policy function `{entry}` returned `{name}` {said} (expected a number from {least} to {most})")
+                    })
+                })
+                .transpose()
+            };
+            let come_back = ComeBack {
+                wait_s: number("wait_s", 0.0, MAX_WAIT_S)?,
+                clear_m: number("clear_m", 0.0, MAX_CLEAR_M)?,
+                max_returns: number("max_returns", 1.0, MAX_RETURNS)?.map(|times| times as u32),
+            };
+            Ok(PolicyOutcome {
+                to: to.transpose()?,
+                may_reveal: flag("may_reveal")?.unwrap_or(false),
+                go_on: flag("go_on")?,
+                come_back,
+                ..PolicyOutcome::new(decision, reason)
+            })
         }
         other => bail!(
             "policy function `{entry}` must return a string (stay/escape/fight/stop/default), dict with `action`, or None; got `{other}`"
@@ -497,6 +534,58 @@ if not t.done:
 
         let bad = PolicyFn::from_source("def decide(ctx):\n    return 'dance'\n", Value::Null).unwrap();
         assert!(evaluate_policy_fn(&bad, &json!({})).is_err());
+    }
+
+    #[test]
+    fn policy_fn_tells_where_an_escape_goes_and_whether_the_mission_goes_on() {
+        let told = |reply: &str| {
+            let policy = PolicyFn::from_source(format!("def away(ctx):\n    return {reply}\n"), Value::Null).unwrap();
+            evaluate_policy_fn(&policy, &json!({})).map(|out| (out.decision, out.to, out.may_reveal, out.go_on))
+        };
+        let (default, home) = (PolicyDecision::Default, Some(EscapeTo::Home));
+        let point = Some(EscapeTo::Point([1.0, 2.5, -3.0]));
+        for (reply, says) in [
+            (r#"{"action": "default"}"#, (default, None, false, None)),
+            (r#"{"action": "default", "to": "home"}"#, (default, home, false, None)),
+            (r#"{"action": "default", "to": "home", "may_reveal": True}"#, (default, home, true, None)),
+            (r#"{"action": "default", "go_on": False}"#, (default, None, false, Some(false))),
+            (
+                r#"{"action": "escape", "to": [1, 2.5, -3], "go_on": True}"#,
+                (PolicyDecision::Escape, point, false, Some(true)),
+            ),
+        ] {
+            assert_eq!(told(reply).unwrap(), says, "{reply}");
+        }
+        for reply in [
+            r#"{"action": "default", "to": "hme"}"#,
+            r#"{"action": "default", "go_on": "yes"}"#,
+            r#"{"action": "default", "to": "home", "may_reveal": 1}"#,
+        ] {
+            assert!(told(reply).is_err(), "{reply}");
+        }
+    }
+
+    #[test]
+    fn policy_fn_tells_how_a_harvest_comes_back_after_raiders() {
+        let told = |more: &str| {
+            let source = format!("def away(ctx):\n    return {{\"action\": \"default\", \"go_on\": True{more}}}\n");
+            let policy = PolicyFn::from_source(source, Value::Null).unwrap();
+            evaluate_policy_fn(&policy, &json!({})).map(|out| out.come_back)
+        };
+        assert_eq!(told("").unwrap(), ComeBack::default());
+        let all = ComeBack { wait_s: Some(1_800.0), clear_m: Some(50_000.0), max_returns: Some(5) };
+        assert_eq!(told(r#", "wait_s": 1800, "clear_m": 50000, "max_returns": 5"#).unwrap(), all);
+        let at_once = ComeBack { wait_s: Some(0.0), ..ComeBack::default() };
+        assert_eq!(told(r#", "wait_s": 0"#).unwrap(), at_once);
+        for more in [
+            r#", "wait_s": -1"#,
+            r#", "wait_s": "long""#,
+            r#", "wait_s": 1e9"#,
+            r#", "clear_m": -1"#,
+            r#", "max_returns": 0"#,
+        ] {
+            assert!(told(more).is_err(), "{more}");
+        }
     }
 
     #[test]

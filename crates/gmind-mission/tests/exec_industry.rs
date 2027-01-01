@@ -6122,7 +6122,7 @@ mod harvest_tests {
             seconds,
             cut_seconds: seconds,
             spent: spent.iter().map(|&id| id.to_owned()).collect(),
-            slow_rocks: 0,
+            ..Haul::default()
         };
         let yields = BTreeMap::from([("Silicate Ore".to_owned(), 1.0)]);
         for (so_far, stock, cut_at) in [
@@ -6156,6 +6156,73 @@ mod harvest_tests {
             let kept: Haul = opts.progress.get();
             assert_eq!(kept.cuts, so_far.cuts + cut.len());
             assert!(kept.seconds >= so_far.seconds + 20.0 * cut.len() as f64, "{} s kept", kept.seconds);
+        }
+    }
+
+    /// The raiders stay at its rocks. From 2,500 km away the ship sees them, and from home it casts to there first. It could
+    /// get away again from each of these packs.
+    #[tokio::test(start_paused = true)]
+    async fn a_harvest_comes_back_to_its_rocks_as_late_and_as_often_as_its_mission_says() {
+        let (place, yields) = ([500_000.0, 0.0, 0.0], BTreeMap::new());
+        let (wrights, caird) = (("Wright", 9_600.0, 3), ("Caird", 80_000.0, 1));
+        for ((kind, raiders_m, count), clear_m, range_m, off_m, wait_s, set_out_back, waits, casts) in [
+            (wrights, 100_000.0, 5.0e5, 2.5e6, 60.0, 0, true, 0),
+            (wrights, 100_000.0, 5.0e5, 2.5e6, 900.0, 1, true, 0),
+            (wrights, 100_000.0, 5.0e5, 2.0e9, 60.0, 0, true, 1),
+            (wrights, 100_000.0, 5.0e5, 2.0e9, 60.0, 2, false, 0),
+            // It would not have to cast back, because its rocks are within the search range.
+            (wrights, 100_000.0, 3.0e6, 2.5e6, 60.0, 0, true, 0),
+            (wrights, 100_000.0, 3.0e6, 2.5e6, 60.0, 2, false, 0),
+            (caird, 100_000.0, 5.0e5, 6.0e4, 60.0, 0, true, 0),
+            // The ship would not live through its work beside them.
+            (wrights, 0.0, 5.0e5, 2.5e6, 60.0, 0, true, 0),
+            // This one hardly hits from there, so that only the mission's distance tells.
+            (caird, 100_000.0, 5.0e5, 2.5e6, 60.0, 0, true, 0),
+            (caird, 50_000.0, 5.0e5, 2.5e6, 60.0, 0, false, 1),
+        ] {
+            let case = format!(
+                "{kind}, {clear_m} m clear, {off_m} m away of {range_m}, {wait_s} s, {set_out_back} times before"
+            );
+            let mut game = LeapGame::new(add(place, [0.0, -off_m, 0.0]), [502_000.0, 0.0, 0.0], 0.0);
+            game.fit_cast_gear();
+            (game.rock, game.fuel_kg) = (Some(([502_000.0, 0.0, 0.0], 500.0)), 5_000.0);
+            (game.sunny_k, game.sun_k) = (200.0, 22.7);
+            game.raiders = vec![(kind, add(place, [0.0, raiders_m, 0.0]), [0.0; 3]); count];
+            let back_to = Some(BackTo { system: game.ship.solar_system_id, place, wait_s, clear_m, max_returns: 2 });
+            let so_far = Haul { back_to, set_out_back, ..Haul::default() };
+            let params = HarvestParams {
+                target: None,
+                kind: "Silicate",
+                stock: Some(12.0),
+                yields: &yields,
+                max_cuts: None,
+                cut_s: None,
+                max_rock_s: None,
+                min_pieces_per_min: None,
+                min_fuel_kg: None,
+                search_range_m: Some(range_m),
+                require_clear_exit: None,
+                light_early: true,
+            };
+            let opts = RunOptions { progress: Arc::new(Progress::from(json!(so_far))), ..RunOptions::default() };
+            let ended = execute_harvest(&mut game, &params, &mut ExecContext::new(0.0, &opts)).await;
+            if clear_m == 50_000.0 {
+                // What it then does at the rock is for other tests.
+                let kept: Haul = opts.progress.get();
+                let is_back = matches!(game.casts[..], [to] if norm(sub(to, place)) < 1_000.0);
+                assert!(is_back && kept.back_to.is_none(), "{case}: {:?}: {ended:?}", game.casts);
+                continue;
+            }
+            let err = format!("{:#}", ended.unwrap_err());
+            assert!(err.contains(RAIDERS_STAY), "{case}: {err}");
+            let waited_s = if waits { wait_s..wait_s + 90.0 } else { 0.0..10.0 };
+            assert!(waited_s.contains(&game.time_s), "{case}: ended after {} s", game.time_s);
+            let from_m: Vec<f64> = game.casts.iter().map(|to| norm(sub(*to, place))).collect();
+            assert!(from_m.len() == casts && from_m.iter().all(|m| (m - 2.5e6).abs() < 1_000.0), "{case}: {from_m:?}");
+            let left_m = norm(sub(game.position, place));
+            assert!(left_m > off_m.min(2.5e6) - 1_000.0, "{case}: went to {left_m} m from it");
+            let kept: Haul = opts.progress.get();
+            assert_eq!((kept.set_out_back, kept.back_to.is_some()), (if waits { set_out_back + 1 } else { 2 }, true), "{case}");
         }
     }
 

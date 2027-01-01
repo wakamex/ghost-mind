@@ -16,6 +16,7 @@ use crate::exec::combat::{FightMoves, SHOT_MIN_CAP_MJ, shoot_back};
 use crate::exec::craft::{collect_output, start_job_with_exact};
 use crate::exec::dock::{DropGoods, effective_drop};
 use crate::exec::fit::fit_collected;
+use crate::exec::harvest::{BackTo, CLEAR_OF_RAIDERS_M, MAX_RETURNS, RAIDERS_LEAVE_WITHIN_S};
 use crate::exec::leap::AT_REST_MPS;
 use crate::exec::nav::{ensure_within_travel, order_flight};
 use crate::exec::repair::repair_hull;
@@ -28,10 +29,10 @@ use crate::guard::{
     leaps_from_a_player, open_range_escape_point, place_aside, should_cast_for_escape, vary_away_escape_point,
 };
 use crate::mission::{Requirements, mission_sha256};
-use crate::policy_fn::PolicyFn;
+use crate::policy_fn::{ComeBack, PolicyFn};
 use crate::raid::cast_away_s;
 use crate::resolve::SHADE_GAP_M;
-use crate::runner::{FailedMission, RunOptions, StepOutcome, execute_step};
+use crate::runner::{EscapePlace, FailedMission, RunOptions, StepOutcome, execute_step};
 use crate::safety::{
     NearbyShipSummary, SafetyLimits, SafetySnapshot, company_in, ensure_certified, evaluate_backup_decision,
     players_in, stays_in_shade,
@@ -328,6 +329,14 @@ impl ArbiterWorld {
     /// Whether a cast could take the ship away.
     pub(crate) fn can_cast_away(&self) -> bool {
         can_cast_away(&self.ws, self.has_cast_gear) && !self.is_held_still()
+    }
+
+    /// Whether no player attacks the ship or is a reason to leave, though some may be in view.
+    fn no_player_threatens(&self) -> bool {
+        self.snap.aggressors.iter().all(|who| who.npc)
+            && !self.ws.threats.known_hostile_evade
+            && self.snap.stronger.is_empty()
+            && !self.snap.danger.as_ref().is_some_and(|danger| danger.must_leave())
     }
 
     /// Whether a player has the ship in reach, or could have it before a cast that is ordered now has taken it away.
@@ -1414,6 +1423,19 @@ pub struct EscapeMode {
     pub stepped_aside: bool,
     /// Whether it is, or was, from anyone, and not from heat or Strain alone.
     pub from_someone: bool,
+    /// Whether it is, or was, from raiders while no player threatened the ship.
+    pub from_raiders: bool,
+    /// Where the mission has such an escape cast first. It is asked at every look, and what it last named holds until the
+    /// escape ends, since its rule may no longer match once a Leap has taken the ship away from them.
+    pub mission_names: Option<EscapePlace>,
+    /// Whether the mission goes on after such an escape, by its last word on that, if it has said so at all.
+    pub mission_goes_on: Option<bool>,
+    /// How its harvest comes back then, likewise.
+    pub mission_comes_back: ComeBack,
+    /// The solar system and the place where the ship was when the escape began.
+    pub began_at: Option<(u64, Vec3)>,
+    /// The place that the mission has named, while the escape is from raiders only.
+    pub goes_to: Option<EscapePlace>,
     /// Whether it is, or was, from anything but heat, also from players whom only the mission's step does not allow.
     pub from_more_than_heat: bool,
     /// Whether the last Leap of the escape is not over yet. The ship may still coast.
@@ -1530,6 +1552,19 @@ impl EscapeMode {
                     || ship.targeting_me
                     || world.snap.stronger.iter().any(|s| s.ball_id == ship.ball_id))
         })
+    }
+
+    /// Whether the ship has only raiders to get away from, in view or left behind by this escape. Players in view who do
+    /// not threaten it do not matter.
+    pub(crate) fn leaves_only_raiders(&self, world: &ArbiterWorld) -> bool {
+        let is_from_raiders = self.active && self.from_raiders || !world.snap.npcs.is_empty();
+        let was_threatened = self.active && !self.fleeing_balls.is_empty() || world.snap.hit_by_another;
+        is_from_raiders && (world.snap.all_players.is_empty() || !was_threatened && world.no_player_threatens())
+    }
+
+    /// Whether the mission has said of the escape under way where it goes or what comes after it.
+    pub(crate) fn mission_has_said(&self) -> bool {
+        self.active && (self.mission_names.is_some() || self.mission_goes_on.is_some())
     }
 
     /// Clears the active escape flight latch and its progress tracker.
@@ -1651,6 +1686,12 @@ pub struct PolicyTickOverride {
     /// True when `on_stranger` or `on_escape` explicitly chose `fight`: forces fight-back
     /// posture (and suppresses flee) against the active attacker or nearest non-friend stranger.
     pub force_fight: bool,
+    /// Where `on_escape` has an escape from raiders cast first.
+    pub to: Option<EscapePlace>,
+    /// Whether `on_escape` has the mission go on after an escape from raiders, when it says so.
+    pub go_on: Option<bool>,
+    /// What it says of how a harvest comes back then.
+    pub come_back: ComeBack,
 }
 
 impl EscapeMode {
@@ -1834,6 +1875,28 @@ impl EscapeMode {
                     }
                 );
             self.grace_sample = None;
+            // (once the ship is away from them, no look tells of raiders any more)
+            let leaves_raiders = (!forced_player_escape || world.snap.all_players.is_empty())
+                && self.leaves_only_raiders(world);
+            // The mission's own rule can have the ship leave raiders before any of them attacks.
+            self.from_raiders = (self.active && self.from_raiders)
+                || raiders_only
+                || (forced_escape.is_some() && leaves_raiders);
+            let only_from_raiders = self.from_raiders && (raiders_only || leaves_raiders);
+            if !self.active {
+                (self.mission_names, self.mission_goes_on) = (None, None);
+                self.mission_comes_back = ComeBack::default();
+                self.began_at = world.snap.position.map(|here| (world.snap.solar_system_id, here));
+            }
+            self.mission_names = policy.to.or(self.mission_names);
+            self.mission_goes_on = policy.go_on.or(self.mission_goes_on);
+            self.mission_comes_back = policy.come_back.or(self.mission_comes_back);
+            self.goes_to = self.mission_names.filter(|_| only_from_raiders);
+            // The mission's word on that goes before whether such an escape would end it.
+            let drops_mission = match self.mission_goes_on.filter(|_| only_from_raiders) {
+                Some(goes_on) => !goes_on,
+                None => drops_mission,
+            };
             let is_recov = options.auto_resume && (!drops_mission || steps_aside || world.is_held_still());
             if !self.active {
                 self.active = true;
@@ -1983,11 +2046,7 @@ impl EscapeMode {
                 self.gun_out = true;
             }
             let certified_duel = certified_duel.filter(|_| !(aimed && self.gun_out));
-            let no_player_threat = raiders_only
-                || (world.snap.aggressors.iter().all(|a| a.npc)
-                    && !world.ws.threats.known_hostile_evade
-                    && world.snap.stronger.is_empty()
-                    && !world.snap.danger.as_ref().is_some_and(|d| d.must_leave()));
+            let no_player_threat = raiders_only || world.no_player_threatens();
             let thermal_safe_for_ferals = world.snap.overheat_at_k <= 0.0
                 || world.ws.internal_k
                     < world.snap.overheat_at_k - crate::raid::AUTO_FIGHT_OVERHEAT_MARGIN_K;
@@ -5306,6 +5365,27 @@ pub(crate) fn progress_of<'a>(goals: &'a mut [ActiveGoal], goal_id: &str) -> Opt
     match current_step_mut(&mut goal.goal)? {
         GoalKind::DelegatedStep { progress, .. } => Some(progress),
         _ => None,
+    }
+}
+
+/// Has the harvest or the extract that the ship is at, if it is at one, [go back](BackTo) to this place in this solar
+/// system before it goes on. When it has not yet come back from an earlier escape, it goes to where that one began.
+pub(crate) fn send_miner_back(goals: &mut [ActiveGoal], (system, place): (u64, Vec3), says: ComeBack) {
+    if !matches!(first_step(goals, system), Some(Step::Harvest { .. } | Step::Extract { .. })) {
+        return;
+    }
+    let Some(goal_id) = want_ship(goals, system).next().map(|goal| goal.id.clone()) else { return };
+    if let Some(so_far) = progress_of(goals, &goal_id) {
+        let back_to = &mut so_far["back_to"];
+        let (system, place) = serde_json::from_value::<BackTo>(back_to.clone())
+            .map_or((system, place), |earlier| (earlier.system, earlier.place));
+        *back_to = json!(BackTo {
+            system,
+            place,
+            wait_s: says.wait_s.unwrap_or(RAIDERS_LEAVE_WITHIN_S),
+            clear_m: says.clear_m.unwrap_or(CLEAR_OF_RAIDERS_M),
+            max_returns: says.max_returns.unwrap_or(MAX_RETURNS),
+        });
     }
 }
 

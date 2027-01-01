@@ -114,7 +114,7 @@ const CHARGES_S: [(f64, f64); 8] = [
 pub const TRANSIT_S: f64 = 3.0;
 /// Within this distance the game lists ships. Raiders were still on the list 2,500 km away, and nobody from where a cast
 /// to a far place had begun.
-const LISTS_WITHIN_M: f64 = 1.0e7;
+pub const LISTS_WITHIN_M: f64 = 1.0e7;
 /// How far from its target a Locus still catches a cast, and how far in front of it the ship then rests.
 const LOCUS_REACH_M: f64 = 1.0e6;
 const LOCUS_FRONT_M: f64 = 5_342.0;
@@ -191,6 +191,8 @@ const REPAIR_ID: u64 = 112;
 pub const SECOND_RAILGUN_ID: u64 = 113;
 pub const REFINER_ID: u64 = 114;
 const SHIELD_ID: u64 = 115;
+const EXTRACTOR_ID: u64 = 116;
+const EXTRACTOR_REACH_M: f64 = 15_000.0;
 /// How long after the order to raise it the shield holds the ship, how long it still does after the order to lower it,
 /// and how long it takes from then until it can go up again.
 const SHIELD_RISES_S: f64 = 12.0;
@@ -870,6 +872,9 @@ pub struct LeapGame {
     pub loose: Vec<(String, f64, Vec3)>,
     /// Extra objects returned by `list_nearby` (for example nearby structures in tests).
     pub extra_nearby: Vec<Value>,
+    /// Where a rift is that the ship's extractor works at, and how much Crude Matter that has brought aboard.
+    pub rift: Option<Vec3>,
+    pub crude: f64,
     pub broken_off: usize,
     /// The piece on the harpoon, and since when. Every one that was, in order.
     reel: Option<(String, f64)>,
@@ -1375,6 +1380,8 @@ impl LeapGame {
             strange_modules: 0,
             loose: Vec::new(),
             extra_nearby: Vec::new(),
+            rift: None,
+            crude: 0.0,
             broken_off: 0,
             reel: None,
             reel_s: REEL_S,
@@ -1566,6 +1573,13 @@ impl LeapGame {
 
     pub fn fit_cast_gear(&mut self) {
         self.gear = vec![(107, "Torchlighter"), (108, "Cast Torch")];
+        self.mock.set_default("list_modules", json!({"modules": self.fitted()}));
+    }
+
+    /// Fits an extractor, and has a rift at this place.
+    pub fn fit_extractor(&mut self, rift: Vec3) {
+        self.rift = Some(rift);
+        self.gear.push((EXTRACTOR_ID, "Crude Matter Extractor"));
         self.mock.set_default("list_modules", json!({"modules": self.fitted()}));
     }
 
@@ -2595,6 +2609,7 @@ impl LeapGame {
         match id {
             "rock-1" => self.rock,
             "7001" => self.gate,
+            "fault-1" => self.rift.map(|place| (place, 0.0)),
             _ if self.parts.iter().any(|part| part.0 == id) => {
                 let radius = self.parts.iter().find(|part| part.0 == id)?.1;
                 self.rock.map(|(centre, _)| (centre, radius))
@@ -3308,7 +3323,11 @@ impl LeapGame {
                     "distance": norm(sub(*place, self.position))
                 }));
                 let within_m = args["distance"].as_f64().unwrap();
-                let near = rocks.chain(pieces).chain(locus).chain(self.extra_nearby.iter().cloned());
+                let rift = self.rift.map(|place| json!({
+                    "ball_id": "fault-1", "group_name": "Crude Rift", "type_name": "Rift Fault",
+                    "distance": norm(sub(place, self.position))
+                }));
+                let near = rocks.chain(pieces).chain(locus).chain(rift).chain(self.extra_nearby.iter().cloned());
                 let near = near.filter(|o| o["distance"].as_f64().unwrap_or(0.0) <= within_m);
                 json!({"objects": near.collect::<Vec<_>>()})
             }
@@ -3419,6 +3438,18 @@ impl LeapGame {
                     .map(|id| json!({"module_id": id, "name": "Cutting Laser", "online": true, "cooldown": true}))
                     .collect();
                 json!({"ship_powered": true, "modules": modules})
+            }
+            "start_mining" if args["module_id"] == EXTRACTOR_ID => {
+                let reaches = self.rift.is_some_and(|rift| norm(sub(rift, self.position)) < EXTRACTOR_REACH_M);
+                assert!(reaches, "extracts out of reach of a rift, at {:?}", self.position);
+                self.crude += 1.0;
+                json!({"issued": true})
+            }
+            "get_beam_state" if args["module_id"] == EXTRACTOR_ID => {
+                json!({"range": EXTRACTOR_REACH_M, "firing": false})
+            }
+            "list_cargo" if self.crude > 0.0 => {
+                json!({"items": [{"type_name": "Crude Matter", "quantity": self.crude, "volume": self.crude}]})
             }
             "start_mining" => {
                 let laser_id = args["module_id"].as_u64().unwrap();

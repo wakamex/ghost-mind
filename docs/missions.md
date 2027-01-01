@@ -36,6 +36,42 @@ Attacking a player requires passing `--allow attack-player` to `gmind run` (and 
 
 Requirements such as `"requires": {"modules": ["Cutting Laser"], "min_salves": 5, "min_fuel": 300}` (or `fly(..., requires={...})` in Python) are checked against the ship before step 1 runs.
 
+### When raiders come
+
+`max_death_chance` (default `0.10`) is the chance of being destroyed above which the ship leaves raiders, as it leaves players. Lower means earlier. `on_escape` decides what it does then:
+
+```python
+def away(ctx):
+    return {"action": "default", "to": "home", "go_on": True}
+
+trip = fly(harvest(kind="Spar"), max_death_chance=0.02, on_escape=away)
+```
+
+- `"default"` leaves it to ghost-mind when to get away, and `"stop"` ends the order at once, so that the script decides what comes next.
+- `to` is where the escape casts first: `"home"`, the `home_point` under `[fuel]` in `overlay.toml`, or a point `[x, y, z]`, in the system where the ship is and at least 2,500 km away. When that cast is refused or fails, or without `to`, the ship goes [where ghost-mind would take it](safety.md).
+- With `"go_on": True` the order goes on with its work once the ship is safe. Without it, or with `"go_on": False`, the order ends then as `displaced by escape`, and the script decides. Other steps than a `harvest` or an `extract` go on from where the ship is.
+- A `harvest` or an `extract` that goes on first waits until the raiders have left the place where it was interrupted, if `on_escape` has returned `"go_on": True` or a `to` that counts. It waits where the escape has ended, also after a Leap of a few kilometers, or from more than 3,000 km away it first casts to 2,500 km from the place, to see whether they are still there. Then an `extract` always goes back to the place. A `harvest` does when the place is beyond its `search_range_m` or 3,000 km away, and otherwise looks for rocks from where it is. The ship flies back from up to 100 km away, and casts from farther. It waits for up to `"wait_s"` seconds (default 600) until no raider with a gun is within `"clear_m"` meters of the place (default 100000), also when the ship could get away from them again. Raiders farther off keep it waiting only while the chance that they destroy it at its work there is above `max_death_chance`. So a rule that leaves raiders who are more than 100 km away needs a larger `"clear_m"`. A step goes on like this at most `"max_returns"` times (default 3), however far the ship was from the place. After that, or when the raiders stay longer, the order ends with the reason `in_danger`, and the script decides.
+- An escape makes no stop on its way, so `to` is left out when it is a hidden base, or home while a player who is no friend was in view in the last 10 minutes. The ship then goes where ghost-mind would take it. `"may_reveal": True` beside `to` accepts that somebody learns of the place, and the ship casts there all the same.
+
+`to` and `go_on` count only for an escape from raiders, not from players or heat. Players who are in view but no threat do not matter. ghost-mind asks `on_escape` again at every look, and the last `to`, `go_on`, `wait_s`, `clear_m` and `max_returns` that it returned hold until the escape ends, also when its rule no longer matches because the ship has Leapt away. `"stay"` and `"stop"` end that.
+
+For a rule of its own, `on_escape` can return `"escape"` before any raider attacks. An order that leaves that early goes on afterwards, also without `go_on`, unless the ship is attacked before it is gone. With a player in view it ends, unless `on_escape` has returned `to` or `go_on` for this escape. `"go_on": False` ends it in any case. `ctx["raiders"]` tells what ghost-mind reckons:
+
+```python
+def away(ctx):
+    raiders = ctx["raiders"]
+    near = [ship for ship in raiders["ships"] if (ship["distance_m"] or 0) < 60000]
+    if near and raiders["death_chance_if_it_stays"] > 0.05:
+        return {"action": "escape", "to": "home"}
+    return "default"
+```
+
+- `death_chance_if_it_leaves` is the chance, from `0.0` to `1.0`, that the raiders in view destroy the ship if all of them open fire now and it leaves now. `max_death_chance` is compared with it.
+- `death_chance_if_it_stays` is the same chance if the ship first goes on with its work for `raider_outlook_s` (default 180 seconds) and leaves only then. Both are `0.0` without raiders who could hit it.
+- `ships` lists every ship of the game in view with its `type_name` and its `distance_m` in meters, which is `None` when the game does not tell it. `count` is their number.
+
+### Checking a mission
+
 Check, explain, or hash a mission offline before connecting to the game, syntax-check a Python script, list every supported step kind, or export a JSON Schema for editor validation:
 
 ```bash

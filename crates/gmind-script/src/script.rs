@@ -1992,6 +1992,31 @@ for stop in sweep["stops"]:
         ));
     }
 
+    /// The examples in "When raiders come" of `docs/missions.md`, as a mission writer would copy them.
+    #[tokio::test]
+    async fn the_documented_examples_for_raiders_are_accepted() {
+        let docs = include_str!("../../../docs/missions.md");
+        let section = docs.split("\n### ").find(|section| section.starts_with("When raiders come")).unwrap();
+        let examples: Vec<&str> =
+            section.split("```python\n").skip(1).map(|rest| rest.split("```").next().unwrap()).collect();
+        assert_eq!(examples.len(), 2);
+        let mut transport = StubTransport {
+            ship: json!({"solar_system_id": 100}),
+            flown: Vec::new(),
+            fly_opts: Vec::new(),
+            safe_point_replies: Default::default(),
+        };
+        for example in examples {
+            let cfg = ScriptRunConfig { script_id: "documented".into(), ..Default::default() };
+            let rep = run_script(example, &cfg, &mut transport).await.unwrap();
+            assert!(rep.completed, "{example}: {:?}", rep.error);
+        }
+        assert_eq!(transport.flown.len(), 1);
+        assert!(matches!(&transport.flown[0][0].step, Step::Harvest { kind, .. } if kind == "Spar"));
+        assert!(transport.fly_opts[0].on_escape.is_some());
+        assert_eq!(transport.fly_opts[0].max_death_chance, Some(0.02));
+    }
+
     #[test]
     fn lint_script_flags_bare_sleep_and_wait_and_accepts_structured_waits() {
         let bare = r#"

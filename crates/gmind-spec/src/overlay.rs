@@ -336,7 +336,7 @@ pub struct LocalOverlay {
     /// ship as soon as it sees it: 0.1 by default, and at 1 it leaves none for that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leave_on_sight_above: Option<f64>,
-    /// Maximum `group_fire` death chance tolerated before leaving (0.0 to 1.0): 0.1 by default, and at 1.0 it turns
+    /// Maximum death chance tolerated before leaving players or raiders (0.0 to 1.0): 0.1 by default, and at 1.0 it turns
     /// off the `group_fire` leave (and `stronger` on-sight leave) for hunts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_death_chance: Option<f64>,

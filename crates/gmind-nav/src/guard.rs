@@ -6,10 +6,10 @@ pub use gmind_spec::run_options::{EscapeMemory, NoShade, splitmix64, u64_unit_f6
 
 use crate::exec::cast::CAST_WAY_BLOCKED;
 use crate::exec::dock::{FuelWanted, execute_refuel};
-use crate::exec::escape::Interrupted;
+use crate::exec::escape::{Interrupted, stop_asked};
 use crate::exec::nav::NoWay;
 use crate::exec::pace::{Patience, up_to};
-use crate::exec::unseen::seen_lately;
+use crate::exec::unseen::{gives_home_away, seen_lately};
 use crate::group_fire::{Company, all_round};
 use crate::resolve::parse_vec3;
 use crate::runner::RunOptions;
@@ -51,6 +51,8 @@ const COLD_SPACE_RING_DISTANCES_M: [f64; 5] = [
 /// 14.4 s to a place 300 million km away. That is farther than a Leap gets before the ship could be gone again, and than
 /// a step flies back by Leap.
 pub const HOP_M: f64 = 2_500_000.0;
+/// Stands for a distance ring of its own, of the place that [the mission names](RunOptions::escape_to).
+const NAMED_RING: usize = usize::MAX;
 /// Hard ceiling (m) on any single escape Leap target to reject stale cross-system coordinates.
 pub const MAX_ESCAPE_LEAP_M: f64 = 2_000_000.0;
 /// Minimum separation (m) from recent cold-space/atlas escape points so repeated escapes do not
@@ -547,7 +549,9 @@ fn quote_is_clean(quote: &Value, is_point_hop: bool) -> bool {
 
 /// Casts 300 Gm (falling back through 200 / 100 / 50 / 15 Gm rings when a smaller system's edge
 /// or fit accuracy would otherwise risk the Caustics) outward into cold open space away from every
-/// star. From raiders, who do not follow it, the ship casts only [`HOP_M`] away where the sun hardly heats it.
+/// star. From raiders, who do not follow it, the ship casts only [`HOP_M`] away where the sun hardly heats it. The place
+/// that [the mission names](RunOptions::escape_to) comes before all of these, unless it is nearer than that or the cast
+/// [would give it away](gives_home_away), since an escape makes no stop on its way. The mission can accept the latter.
 ///
 /// If a cold open-space quote reports `castable == false` solely because post-cast cooldown or
 /// settle is still running (`cooldown_s > 0` / `settle_left_s > 0`), waits out up to 25 s of
@@ -594,7 +598,15 @@ pub async fn cast_to_cold_space(
         None => cold_space_cast_candidates_varied_ringed(state, &recent, seed),
     };
 
-    for (ring_idx, pt) in close_by.chain(ring_candidates) {
+    let named = options.escape_to.filter(|place| {
+        norm(sub(place.at, state.pos)) >= HOP_M
+            && !point_in_kill_zone(place.at, &state.kill_zones)
+            && !point_in_hazard_zone(place.at, &state.hazard_zones)
+            && (place.may_reveal || !gives_home_away(client, place.at, options))
+    });
+    let named = named.map(|place| (NAMED_RING, place.at));
+
+    for (ring_idx, pt) in named.into_iter().chain(close_by).chain(ring_candidates) {
         let distance = norm(sub(pt, state.pos));
         if skipped_rings.contains(&ring_idx) {
             continue;
@@ -663,6 +675,15 @@ pub async fn cast_to_cold_space(
             let begins = Instant::now();
             match execute_escape_cast(client, req, options).await {
                 Err(err) if err.to_string().contains(CAST_WAY_BLOCKED) => continue,
+                // (one that broke on its way has taken the ship off, and the next look tells where it is)
+                Err(err)
+                    if ring_idx == NAMED_RING
+                        && !err.is::<Interrupted>()
+                        && !err.to_string().contains("cast landing failed")
+                        && stop_asked(options).is_none() =>
+                {
+                    continue;
+                }
                 cast => cast?,
             }
             options.escape_memory.record(pt);
@@ -705,10 +726,9 @@ pub async fn cast_away(
     let options = &RunOptions { is_fleeing: true, casts_anyway, ..options.clone() };
     let cold_space_error = match cast_to_cold_space(client, state, options).await {
         Ok(pt) => {
-            return Ok(format!(
-                "CastToColdSpace [{:.0}, {:.0}, {:.0}]",
-                pt[0], pt[1], pt[2]
-            ));
+            let is_named = options.escape_to.is_some_and(|place| place.at == pt);
+            let what = if is_named { "CastToMissionPlace" } else { "CastToColdSpace" };
+            return Ok(format!("{what} [{:.0}, {:.0}, {:.0}]", pt[0], pt[1], pt[2]));
         }
         Err(err)
             if err.is::<Interrupted>()

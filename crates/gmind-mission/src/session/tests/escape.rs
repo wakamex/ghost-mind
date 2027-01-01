@@ -1,4 +1,5 @@
 use super::*;
+use gmind_testgame::leap_game::LISTS_WITHIN_M;
 
 #[tokio::test(start_paused = true)]
 async fn an_escape_finds_the_shade_of_what_it_first_saw_at_the_speed_of_a_leap() {
@@ -418,6 +419,340 @@ async fn an_unarmed_ship_is_on_its_way_out_before_the_first_hit_of_raiders_who_c
         let gets_away = !(game.casts.is_empty() && game.engaged.is_empty());
         assert_eq!(gets_away, leaves, "{tag}: {:?}", named(&log, "arbiter"));
     }
+}
+
+/// Three raiders shoot at a ship while they come nearer, from where they hit it hardly ever to right beside it.
+#[tokio::test(start_paused = true)]
+async fn a_ship_leaves_the_same_raiders_the_later_the_more_risk_its_mission_accepts() {
+    const HERE: Vec3 = [600_000.0, 0.0, 0.0];
+    // It flies all the while, because a ship at rest with so little hull left leaves whoever attacks it at once.
+    let flight = json!({"do": "flight", "to": "point", "point": add(HERE, [-6_400.0, 0.0, 0.0]), "gap": 100});
+    let mut left_s = Vec::new();
+    for (tag, limit) in [("careful", Some(0.02)), ("usual", None), ("bold", Some(0.5))] {
+        // Here it is not to leave before they open fire.
+        let mut mission = json!({"format": 1, "raider_outlook_s": 0.0, "steps": [flight]});
+        if let Some(limit) = limit {
+            mission["max_death_chance"] = json!(limit);
+        }
+        let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 0.0], 0.0);
+        game.fit_cast_gear();
+        game.rock = Some((add(HERE, [0.0, 0.0, 1.0e9]), 500.0));
+        (game.sun_k, game.sunny_k) = (100.0, 100.0);
+        game.raiders = vec![("Wright", add(HERE, [0.0, 120_000.0, 0.0]), [0.0, -2_000.0, 0.0]); 3];
+        (game.attackers, game.ship.hull_damage) = (vec!["Wright"], 1_600.0);
+        let (_, log) = watch_game(&mut game, tag, 70, Some(&mission.to_string())).await;
+        let first = escapes(&log).first().map(|span| span.start);
+        left_s.push(first.unwrap_or_else(|| panic!("{tag}: {:?}", named(&log, "arbiter"))));
+    }
+    assert!(left_s[0] < left_s[1] && left_s[1] < left_s[2], "{left_s:?}");
+}
+
+/// What `on_escape` names comes first, and gmind's own way out where it names nothing or its cast does not work.
+#[tokio::test(start_paused = true)]
+async fn a_mission_says_where_it_escapes_to_from_raiders_and_whether_it_goes_on_then() {
+    const HERE: Vec3 = [600_000.0, 0.0, 0.0];
+    let home = add(HERE, [0.0, -2.0e9, 0.0]);
+    let works: Change = |_| ();
+    let refused: Change = |game| game.reach_m = 1.0e9;
+    // Only the plotted cast tells of what is in its way.
+    let blocked: Change = |game| game.snag = Some((add(HERE, [0.0, -3_000.0, 0.0]), 1_000.0));
+    for (tag, says, change, gets_home, goes_on) in [
+        // No escape ends a mission that only waits and says nothing of them, because it does not need the ship.
+        ("says_nothing", None, works, false, true),
+        ("default", Some(r#""default""#), works, false, false),
+        ("home", Some(r#"{"action": "default", "to": "home"}"#), works, true, false),
+        ("point", Some(r#"{"action": "default", "to": [600000.0, -2.0e9, 0.0]}"#), works, true, false),
+        ("go_on", Some(r#"{"action": "default", "go_on": True}"#), works, false, true),
+        ("home_and_go_on", Some(r#"{"action": "default", "to": "home", "go_on": True}"#), works, true, true),
+        ("home_refused", Some(r#"{"action": "default", "to": "home"}"#), refused, false, false),
+        ("home_blocked", Some(r#"{"action": "default", "to": "home"}"#), blocked, false, false),
+    ] {
+        let mut mission = json!({"format": 1, "steps": [{"do": "wait", "seconds": 60}]});
+        if let Some(says) = says {
+            mission["on_escape"] = json!(format!("def away(ctx):\n    return {says}\n"));
+        }
+        let mut overlay = LocalOverlay::default();
+        overlay.fuel.home_point = Some(home);
+        let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 0.0], 0.0);
+        game.fit_cast_gear();
+        game.rock = Some((add(HERE, [0.0, 0.0, 1.0e9]), 500.0));
+        (game.sun_k, game.sunny_k) = (100.0, 100.0);
+        game.raiders = vec![("Wright", add(HERE, [0.0, 2_000.0, 0.0]), [0.0; 3]); 2];
+        (game.ship.hull_damage, game.hits) = (1_950.0, vec![(5.0, 41.0)]);
+        change(&mut game);
+        let dir = temp_dir(tag);
+        put_on_stack(&dir, &mission.to_string());
+        let (_, log) = Box::pin(watch_session_from(&mut game, &dir, 200, None, overlay)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(game.casts.len(), 1, "{tag}: {:?}", named(&log, "arbiter"));
+        let (way_m, from_home_m) = (norm(sub(game.casts[0], HERE)), norm(sub(game.casts[0], home)));
+        assert_eq!(from_home_m < 1_000.0, gets_home, "{tag}: {way_m:.0} m away");
+        assert!(gets_home || (way_m - 2_500_000.0).abs() < 1.0, "{tag}: {way_m:.0} m away");
+        let ends = (named(&log, "mission_done").len(), named(&log, "goal_failed").len());
+        assert_eq!(ends, if goes_on { (1, 0) } else { (0, 1) }, "{tag}: {:?}", named(&log, "escape_start"));
+    }
+}
+
+/// Three raiders at rest do not attack, so gmind itself would stay. A rule of the mission's own goes by what it is told of
+/// them, and the ship goes where it says.
+#[tokio::test(start_paused = true)]
+async fn a_mission_leaves_raiders_by_a_rule_of_its_own_before_they_attack() {
+    const HERE: Vec3 = [600_000.0, 0.0, 0.0];
+    const BY_CHANCE: &str = r#"
+def away(ctx):
+    raiders = ctx["raiders"]
+    if raiders["death_chance_if_it_stays"] > 0.5 and raiders["death_chance_if_it_leaves"] < 0.1:
+        return {"action": "escape", "to": "home", "go_on": True}
+    return "default"
+"#;
+    const BY_KIND: &str = r#"
+def away(ctx):
+    for ship in ctx["raiders"]["ships"]:
+        if ship["type_name"] == "Wright" and ship["distance_m"] < 60000:
+            return {"action": "escape", "to": "home", "go_on": True}
+    return "default"
+"#;
+    const ACCEPTS_BEING_SEEN: &str = r#"
+def away(ctx):
+    if ctx["raiders"]["ships"]:
+        return {"action": "escape", "to": "home", "may_reveal": True}
+    return "default"
+"#;
+    let home = add(HERE, [0.0, -2.0e9, 0.0]);
+    // Whether a player who does nothing looks on, how often the ship casts, and whether it does so to its home.
+    for (tag, rule, kind, km, is_seen, casts, gets_home) in [
+        ("chance_deadly", BY_CHANCE, "Wright", 9.6, false, 1, true),
+        ("chance_harmless", BY_CHANCE, "Dowser", 9.6, false, 0, false),
+        ("kind_near", BY_KIND, "Wright", 9.6, false, 1, true),
+        ("kind_far", BY_KIND, "Wright", 90.0, false, 0, false),
+        ("kind_other", BY_KIND, "Dowser", 9.6, false, 0, false),
+        ("seen", BY_KIND, "Wright", 9.6, true, 1, false),
+        ("seen_and_accepted", ACCEPTS_BEING_SEEN, "Wright", 9.6, true, 1, true),
+    ] {
+        let mission = json!({"format": 1, "steps": [{"do": "wait", "seconds": 60}], "on_escape": rule});
+        let mut overlay = LocalOverlay::default();
+        overlay.fuel.home_point = Some(home);
+        let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 0.0], 0.0);
+        game.fit_cast_gear();
+        game.rock = Some((add(HERE, [0.0, 0.0, 1.0e9]), 500.0));
+        (game.sun_k, game.sunny_k) = (100.0, 100.0);
+        game.raiders = vec![(kind, add(HERE, [0.0, km * 1_000.0, 0.0]), [0.0; 3]); 3];
+        if is_seen {
+            game.players = vec![("Stranger", add(HERE, [0.0, 0.0, -200_000.0]), [0.0; 3])];
+        }
+        let dir = temp_dir(tag);
+        put_on_stack(&dir, &mission.to_string());
+        let (_, log) = Box::pin(watch_session_from(&mut game, &dir, 200, None, overlay)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let errors = named(&log, "policy_fn_error");
+        assert!(errors.is_empty(), "{tag}: {errors:?}");
+        assert_eq!(game.casts.len(), casts, "{tag}: {:?}", named(&log, "arbiter"));
+        let is_home = game.casts.iter().any(|to| norm(sub(*to, home)) < 1_000.0);
+        assert_eq!(is_home, gets_home, "{tag}: {:?}", game.casts);
+        assert_eq!(named(&log, "mission_done").len(), 1, "{tag}: {:?}", named(&log, "goal_failed"));
+    }
+}
+
+/// An `on_stranger` that leaves no player.
+const STANDS_STRANGERS: &str = "def stand(ctx):\n    return \"stay\"\n";
+
+/// Whether the player is still in view from where the first cast ends. Only there does `on_stranger` have a say in how the
+/// escape ends.
+fn sees_the_player_after_its_cast(game: &LeapGame) -> bool {
+    game.casts.first().is_some_and(|to| norm(sub(*to, game.players[0].1)) < LISTS_WITHIN_M)
+}
+
+/// A rule that only says `"escape"` ends the order as soon as a player is in view, as it did before a mission could say more.
+#[tokio::test(start_paused = true)]
+async fn an_escape_by_a_rule_of_the_mission_ends_its_order_when_a_player_looks_on_or_the_mission_says_so() {
+    const HERE: Vec3 = [600_000.0, 0.0, 0.0];
+    const STOPS: &str = r#"{"action": "escape", "go_on": False}"#;
+    const STOPS_NEARER: &str = r#"{"action": "escape", "to": [600000.0, -4.0e6, 0.0], "go_on": False}"#;
+    for (tag, says, kind, is_seen, stands_them, goes_on) in [
+        ("plain_alone", r#""escape""#, "Wright", false, false, true),
+        ("plain_seen", r#""escape""#, "Dowser", true, false, false),
+        ("stops_alone", STOPS, "Wright", false, false, false),
+        ("stops_seen", STOPS, "Wright", true, false, false),
+        // Also when the mission does not mind the player, who is still in view after the cast.
+        ("stops_seen_and_stood", STOPS_NEARER, "Wright", true, true, false),
+    ] {
+        let rule = format!(
+            "def away(ctx):\n    for ship in ctx[\"raiders\"][\"ships\"]:\n        if ship[\"distance_m\"] < 60000:\n            return {says}\n    return \"default\"\n"
+        );
+        let mut mission = json!({"format": 1, "steps": [{"do": "wait", "seconds": 60}], "on_escape": rule});
+        if stands_them {
+            mission["on_stranger"] = json!(STANDS_STRANGERS);
+        }
+        let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 0.0], 0.0);
+        game.fit_cast_gear();
+        game.rock = Some((add(HERE, [0.0, 0.0, 1.0e9]), 500.0));
+        (game.sun_k, game.sunny_k) = (100.0, 100.0);
+        game.raiders = vec![(kind, add(HERE, [0.0, 9_600.0, 0.0]), [0.0; 3]); 3];
+        if is_seen {
+            game.players = vec![("Stranger", add(HERE, [0.0, 0.0, -200_000.0]), [0.0; 3])];
+        }
+        let (_, log) = watch_game(&mut game, tag, 200, Some(&mission.to_string())).await;
+        let errors = named(&log, "policy_fn_error");
+        assert!(errors.is_empty(), "{tag}: {errors:?}");
+        let ends = (named(&log, "mission_done").len(), named(&log, "goal_failed").len());
+        assert_eq!(ends, if goes_on { (1, 0) } else { (0, 1) }, "{tag}: {:?}", named(&log, "arbiter"));
+        assert!(!stands_them || sees_the_player_after_its_cast(&game), "{tag}: {:?}", game.casts);
+    }
+}
+
+/// A cast takes the ship far beyond where it looks for rocks. It comes back to them once the raiders are gone, and not
+/// before, also from a home where it cannot see whether they are, and when only a Leap took it away. When they stay too
+/// long, the script decides.
+#[tokio::test(start_paused = true)]
+async fn a_harvest_that_goes_on_after_it_left_raiders_comes_back_to_its_rock() {
+    const GOES_ON: &str = "def away(ctx):\n    return {\"action\": \"default\", \"go_on\": True}\n";
+    const HOME_AND_ON: &str = "def away(ctx):\n    return {\"action\": \"default\", \"to\": \"home\", \"go_on\": True}\n";
+    const WAITS_SHORTLY: &str =
+        "def away(ctx):\n    return {\"action\": \"default\", \"to\": \"home\", \"go_on\": True, \"wait_s\": 60}\n";
+    // As in the docs.
+    const LEAVES_EARLY: &str = r#"
+def away(ctx):
+    raiders = ctx["raiders"]
+    near = [ship for ship in raiders["ships"] if (ship["distance_m"] or 0) < 60000]
+    if near and raiders["death_chance_if_it_stays"] > 0.05:
+        return {"action": "escape", "to": "home"}
+    return "default"
+"#;
+    let come: Change = |game| game.raiders = vec![("Wright", add(game.position, [0.0, 10_000.0, 0.0]), [0.0; 3]); 8];
+    let leave: Change = |game| {
+        let rock = game.rock.unwrap().0;
+        let off_m = |place: Vec3| norm(sub(place, rock));
+        // Out of reach of the rock at the least.
+        let least_m = if game.casts.is_empty() { 5_000.0 } else { 2.0e6 };
+        assert!(off_m(game.position) > least_m, "it is beside them at {:?}", game.position);
+        assert!(game.casts.iter().all(|to| off_m(*to) > 2.0e6), "it has cast to them: {:?}", game.casts);
+        game.raiders.clear();
+    };
+    // To 4,000 km from the rock, from where it casts nearer before it sees whether they are still there.
+    let leaves_and_goes_on =
+        LEAVES_EARLY.replace(r#""to": "home""#, r#""to": [500000.0, -4.0e6, 0.0], "go_on": True"#);
+    // Who is there from the start and does nothing, or nobody until eight attack while it cuts. A ship that leaves at once
+    // gets away from three, but not one that works beside them. Then the casts before the one back, and none at all where
+    // a Leap is enough.
+    for (tag, rule, at_rest, they_leave, casts_out) in [
+        ("goes_on", GOES_ON, None, true, 1),
+        ("home_and_on", HOME_AND_ON, None, true, 2),
+        ("leaves_early", LEAVES_EARLY, Some(("Wright", 9_600.0, 3)), true, 2),
+        ("leaps_away", GOES_ON, Some(("Shambler", 2_000.0, 12)), true, 0),
+        ("waits_shortly", WAITS_SHORTLY, None, false, 2),
+        ("stands_strangers", leaves_and_goes_on.as_str(), Some(("Wright", 9_600.0, 3)), true, 2),
+    ] {
+        let mut mission = json!({"format": 1, "on_escape": rule});
+        mission["steps"] =
+            json!([{"do": "harvest", "kind": "Silicate", "stock": 12, "yields": {"Silicate Ore": 1}, "max_cuts": 9}]);
+        let mut game = game_beside_a_rock();
+        let begins = game.position;
+        let mut overlay = LocalOverlay::default();
+        overlay.fuel.home_point = Some(add(begins, [0.0, -2.0e9, 0.0]));
+        game.fit_cast_gear();
+        (game.sun_k, game.fuel_kg) = (22.7, 5_000.0);
+        if let Some((kind, off_m, count)) = at_rest {
+            game.raiders = vec![(kind, add(begins, [0.0, off_m, 0.0]), [0.0; 3]); count];
+        } else {
+            let has_begun: Change = |game| assert!((5.0..12.0).contains(&game.aboard), "{} aboard", game.aboard);
+            (game.hits, game.later) = (vec![(110.0, 41.0)], vec![(110.0, has_begun), (110.0, come)]);
+        }
+        if they_leave {
+            game.later.push((400.0, leave));
+        }
+        if tag == "stands_strangers" {
+            // A player who does nothing is in view all the while, also from where the cast ends.
+            mission["on_stranger"] = json!(STANDS_STRANGERS);
+            game.players = vec![("Stranger", add(begins, [0.0, 0.0, -5.0e6]), [0.0; 3])];
+        }
+        let dir = temp_dir(tag);
+        put_on_stack(&dir, &mission.to_string());
+        let (state, log) = Box::pin(watch_session_from(&mut game, &dir, 1_000, None, overlay)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let failed = named(&log, "goal_failed");
+        let why = (named(&log, "policy_fn_error"), named(&log, "goal_error"), &failed, escapes(&log));
+        let ends = (named(&log, "mission_done").len(), failed.len(), state.goals.len());
+        assert_eq!(ends, if they_leave { (1, 0, 0) } else { (0, 1, 0) }, "{tag}: {why:?}");
+        let from_rock_m: Vec<f64> = game.casts.iter().map(|to| norm(sub(*to, begins))).collect();
+        assert!(tag != "stands_strangers" || sees_the_player_after_its_cast(&game), "{tag}: {from_rock_m:?}");
+        let (out, back) = from_rock_m.split_at(casts_out.min(from_rock_m.len()));
+        assert!(out.len() == casts_out && out.iter().all(|m| *m > 2.0e6), "{tag}: {from_rock_m:?}: {why:?}");
+        if they_leave {
+            let is_back = back.len() == casts_out.min(1) && back.iter().all(|m| *m < 5_000.0);
+            assert!(is_back, "{tag}: {from_rock_m:?}: {why:?}");
+            assert!((12.0..17.0).contains(&game.aboard), "{tag}: {} aboard after {:?}", game.aboard, game.cuts_s);
+        } else {
+            assert!(back.is_empty() && format!("{failed:?}").contains("in_danger"), "{tag}: {from_rock_m:?}: {why:?}");
+        }
+    }
+}
+
+/// An extractor reaches its rift only from near by, so the ship goes back there, whether it has cast away or only Leapt.
+#[tokio::test(start_paused = true)]
+async fn an_extract_that_goes_on_after_it_left_raiders_comes_back_to_its_rift() {
+    let attack: Change = |game| {
+        assert!((1.0..30.0).contains(&game.crude), "{} extracted", game.crude);
+        game.raiders = vec![("Wright", add(game.position, [0.0, 10_000.0, 0.0]), [0.0; 3]); 8];
+    };
+    let come: Change = |game| {
+        assert!((1.0..30.0).contains(&game.crude), "{} extracted", game.crude);
+        game.raiders = vec![("Shambler", add(game.position, [0.0, 2_000.0, 0.0]), [0.0; 3]); 12];
+    };
+    let leave: Change = |game| {
+        let off_m = norm(sub(game.position, game.rift.unwrap()));
+        assert!(off_m > 15_000.0 && game.crude < 30.0, "{off_m} m away with {} extracted", game.crude);
+        game.raiders.clear();
+    };
+    for (tag, raiders, hits, casts) in
+        [("extract_attacked", attack, vec![(30.0, 41.0)], 2), ("extract_leaps_away", come, vec![], 0)]
+    {
+        let mut mission = json!({"format": 1, "steps": [{"do": "extract", "want": 30, "cast_away": false}]});
+        mission["on_escape"] = json!("def away(ctx):\n    return {\"action\": \"default\", \"go_on\": True}\n");
+        let mut game = game_beside_a_rock();
+        let begins = game.position;
+        game.fit_cast_gear();
+        game.fit_extractor(add(begins, [0.0, 0.0, 14_000.0]));
+        (game.sun_k, game.fuel_kg) = (22.7, 5_000.0);
+        (game.hits, game.later) = (hits, vec![(30.0, raiders), (300.0, leave)]);
+        let (state, log) = watch_game(&mut game, tag, 800, Some(&mission.to_string())).await;
+        let why = (named(&log, "goal_error"), named(&log, "goal_failed"), escapes(&log));
+        assert_eq!((named(&log, "mission_done").len(), state.goals.len()), (1, 0), "{tag}: {why:?}");
+        let from_m: Vec<f64> = game.casts.iter().map(|to| norm(sub(*to, begins))).collect();
+        assert_eq!(from_m.len(), casts, "{tag}: {from_m:?}: {why:?}");
+        assert!(from_m.last().is_none_or(|back| *back < 1_000.0), "{tag}: {from_m:?}");
+        assert!(game.crude >= 30.0, "{tag}: {} extracted", game.crude);
+    }
+}
+
+/// The ship Leaps away from a pack before it casts. By then the mission's rule matches no more, but what it said still holds.
+#[tokio::test(start_paused = true)]
+async fn what_a_mission_says_of_an_escape_holds_until_it_ends() {
+    const HERE: Vec3 = [600_000.0, 0.0, 0.0];
+    const WHILE_NEAR: &str = r#"
+def away(ctx):
+    for ship in ctx["raiders"]["ships"]:
+        if ship["distance_m"] < 20000:
+            return {"action": "default", "to": "home", "go_on": True}
+    return "default"
+"#;
+    let home = add(HERE, [0.0, -2.0e9, 0.0]);
+    let mission = json!({"format": 1, "steps": [{"do": "wait", "seconds": 60}], "on_escape": WHILE_NEAR});
+    let mut overlay = LocalOverlay::default();
+    overlay.fuel.home_point = Some(home);
+    let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 0.0], 0.0);
+    game.fit_cast_gear();
+    game.rock = Some((add(HERE, [0.0, 0.0, 1.0e9]), 500.0));
+    (game.sun_k, game.sunny_k) = (100.0, 100.0);
+    game.raiders = vec![("Shambler", add(HERE, [0.0, 2_000.0, 0.0]), [0.0; 3]); 12];
+    game.hits = vec![(5.0, 41.0)];
+    let dir = temp_dir("says_until_it_ends");
+    put_on_stack(&dir, &mission.to_string());
+    let (_, log) = Box::pin(watch_session_from(&mut game, &dir, 200, None, overlay)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!((game.engaged.len(), game.casts.len()), (1, 1), "{:?}", named(&log, "arbiter"));
+    assert!(norm(sub(game.released[0].1, HERE)) > 20_000.0, "{:?}", game.released);
+    assert!(norm(sub(game.casts[0], home)) < 1_000.0, "{:?}", game.casts);
+    assert_eq!(named(&log, "mission_done").len(), 1, "{:?}", named(&log, "goal_failed"));
 }
 
 /// Until the next look the game's word of its first shot is all that gmind knows of a ship that has just come into view.

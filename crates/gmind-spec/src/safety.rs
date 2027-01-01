@@ -128,9 +128,10 @@ pub struct SafetyLimits {
     /// Maximum `group_fire` death chance tolerated before escaping (default `MAX_DEATH_CHANCE`, 0.10;
     /// raised up to `MAX_ORDER_DEATH_CHANCE`, 1.0, by `overlay.toml` or a `kite_drill` with `max_death_chance`).
     pub max_death_chance: f64,
-    /// The chance of dying above which an unarmed ship leaves raiders who close in before they open fire (default
-    /// `PROBABLE_LOSS`, 0.50). A mission's or the overlay's `max_death_chance` [takes its place](Self::accept_death_chance).
-    pub max_raid_death_chance: f64,
+    /// The `max_death_chance` of a mission or the overlay for raiders, in every judgement about them. Unlike the one for
+    /// players it holds during an escape too. `None` stands for `MAX_DEATH_CHANCE`, 0.10, and for `PROBABLE_LOSS`, 0.50,
+    /// where an unarmed ship asks whether to leave those who close in before they open fire.
+    pub max_raid_death_chance: Option<f64>,
     /// How much longer such a ship would go on with its work before it leaves, in seconds, when it works out that chance.
     /// At 0 it never leaves before they open fire.
     pub raider_outlook_s: f64,
@@ -154,9 +155,9 @@ pub struct SafetyLimits {
 }
 
 impl SafetyLimits {
-    /// Takes up a `max_death_chance` that somebody has set, for players and for raiders who close in.
+    /// Takes up a `max_death_chance` that somebody has set, for players and for raiders.
     pub fn accept_death_chance(&mut self, limit: f64) {
-        (self.max_death_chance, self.max_raid_death_chance) = (limit, limit);
+        (self.max_death_chance, self.max_raid_death_chance) = (limit, Some(limit));
     }
 
     /// Whether `ship` is the one that ours spars with.
@@ -205,7 +206,7 @@ impl Default for SafetyLimits {
             breaks_off_from: None,
             pilot_target: None,
             max_death_chance: crate::group_fire::MAX_DEATH_CHANCE,
-            max_raid_death_chance: crate::group_fire::PROBABLE_LOSS,
+            max_raid_death_chance: None,
             raider_outlook_s: raid::RAIDER_OUTLOOK_S,
             has_cast_gear: false,
             max_gear_loss_chance: raid::MAX_GEAR_LOSS_CHANCE,
@@ -1274,6 +1275,7 @@ impl SafetySnapshot {
             is_immune: self.corruption_immune,
             turn_s: limits.turn_s,
             has_cast_gear: limits.has_cast_gear,
+            max_death_chance: limits.max_raid_death_chance,
         }
     }
 
@@ -1329,8 +1331,8 @@ impl SafetySnapshot {
         }
         // A ship behind its raised shield cannot move.
         if limits.is_unarmed && limits.raider_outlook_s > 0.0 && !limits.indoors && !self.cannot_move() {
-            let (max_death_chance, max_gear_loss_chance) = (limits.max_raid_death_chance, limits.max_gear_loss_chance);
-            raid.weigh_staying(&target, limits.raider_outlook_s, max_death_chance, max_gear_loss_chance);
+            let max_death_chance = limits.max_raid_death_chance.unwrap_or(group_fire::PROBABLE_LOSS);
+            raid.weigh_staying(&target, limits.raider_outlook_s, max_death_chance, limits.max_gear_loss_chance);
         }
         self.raiders_are_dangerous = raid.is_to_be_avoided() || raid.weapon_overheated || raid.must_not_stay();
         let attack = |raider: &&NearbyShipSummary| raider.attacking_me || raider.targeting_me;

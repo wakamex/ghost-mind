@@ -14,7 +14,7 @@
 //! `gmind run` flies in the same loop ([`fly`]), so that an escape, a second try and each step are the same in both. It has
 //! none of the daemon's files and duties, and ends with its missions.
 
-use gmind_spec::run_options::{LossForecastSnapshot, LossForecastTracker};
+use gmind_spec::run_options::{EscapePlace, LossForecastSnapshot, LossForecastTracker};
 use crate::telemetry::{Action, Look, Operations, Wait};
 use crate::arbiter::{
     ActiveGoal, ArbiterState, ArbiterWorld, CommandProposal, ESCAPE_POWER, EscapeMode, EscapeTick,
@@ -24,7 +24,7 @@ use crate::arbiter::{
     current_step, ends_behind_shield, execute_arbiter_command, fight_moves, first_step, flees_locks, flees_raiders, flies_drill, flies_on,
     goal_contains_craft, is_armed_player_fight, is_indoors, is_safe_but_hurt, leave_lookout, leaves_shield, log_order, mark_goal_in_flight,
     mark_mission_completed, mark_one_shot_goal_completed, clear_goal_in_flight,
-    mission_to_active_goal, note_shield_left, parse_industry_slots, partner, pilot_target_for, progress_of, raise_again, raises_again, retire, should_use_leap, spars_with,
+    mission_to_active_goal, note_shield_left, parse_industry_slots, partner, pilot_target_for, progress_of, raise_again, raises_again, retire, send_miner_back, should_use_leap, spars_with,
     stands_raiders, want_ship, wants_power_off,
 };
 use crate::daemon::{
@@ -38,7 +38,7 @@ use crate::daemon::{
 };
 use crate::duel::{DuelAssessment, DuelPolicy, InFightLensTracker, WhenAttacked, evaluate_duel_gate};
 use crate::policy_eval::CompiledPolicyFn;
-use crate::policy_fn::{PolicyDecision, PolicyFn};
+use crate::policy_fn::{EscapeTo, PolicyDecision, PolicyFn};
 use crate::exec::Progress;
 use crate::exec::cast::CAUGHT_BY_OTHERS;
 use crate::exec::combat::helm::{self, Helm};
@@ -5629,10 +5629,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
     }
 
     /// Puts into `limits` what the ship has to stand raiders with, how fast it turns to leave them, and by what the mission
-    /// that flies has it leave those who close in. That holds during the escape too, which would end at once otherwise.
+    /// that flies has it leave them. That holds during the escape too, which would end at once otherwise.
     fn tell_of_the_ship(&self, limits: &mut SafetyLimits, solar_system_id: u64) {
         if let Some(limit) = self.active_max_death_chance_override(solar_system_id) {
-            limits.max_raid_death_chance = limit;
+            limits.max_raid_death_chance = Some(limit);
         }
         let set_by = |goals: &[ActiveGoal]| {
             let goal = want_ship(goals, solar_system_id).next();
@@ -7440,6 +7440,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
             let (override_out, stop_reason) =
                 self.evaluate_mission_policies(&goal, tick, &options);
             if let Some(reason) = stop_reason {
+                // What the mission has said of an escape under way ends with it.
+                (self.escape.mission_names, self.escape.mission_goes_on) = (None, None);
                 self.stop_goal_by_policy(&goal, &tick.world, &reason).await;
                 return;
             }
@@ -7521,6 +7523,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.ship.base_hull = Some((dmg, dmg));
             tick.base_hull = dmg;
         }
+        // A mission that stands the strangers in view ends its escape as soon as no raider attacks. What it has said of an
+        // escape from raiders holds then as well.
+        let ends_as_told = self.escape.from_raiders
+            && self.escape.mission_has_said()
+            && !policy_override.suppress_all_escape
+            && !policy_override.force_fight;
         let world = &mut tick.world;
         match self.escape.tick_with_policy(world, tick.base_hull, &options, &policy_override) {
             EscapeTick::Nominal => {
@@ -7538,6 +7546,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     if world.snap.is_shaded(self.options.limits.sunlit_k) {
                         self.heat_checked.clear();
                     }
+                }
+                if ends_as_told {
+                    let contact = self.escape.last_contact.take().unwrap_or_else(|| "Safety".into());
+                    self.end_escape(world, !self.escape.recoverable, &contact);
+                    self.options.drain_pending_beam_stops(self.client).await;
                 }
             }
             EscapeTick::Active { proposals, blocked_slots, contact_label, reason } => {
@@ -7690,6 +7703,16 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         dec.as_str(),
                         outcome.reason.as_deref(),
                     );
+                    (out.go_on, out.come_back) = (outcome.go_on, outcome.come_back);
+                    let to = outcome.to.and_then(|to| match to {
+                        EscapeTo::Point(point) => Some(point),
+                        // A home in another system is out of reach.
+                        EscapeTo::Home => {
+                            let (fuel, system) = (&self.options.overlay.fuel, tick.world.snap.solar_system_id);
+                            fuel.home_point.filter(|home| fuel.is_at_home_point(system, Some(*home)))
+                        }
+                    });
+                    out.to = to.map(|at| EscapePlace { at, may_reveal: outcome.may_reveal });
                     match dec {
                         PolicyDecision::Stay => {
                             out.suppress_all_escape = true;
@@ -7701,7 +7724,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
                             let why = outcome
                                 .reason
                                 .unwrap_or_else(|| "mission on_escape chose escape".to_owned());
-                            let drops = has_strangers || !tick.world.snap.aggressors.is_empty();
+                            // Strangers who only look on while the ship leaves raiders end the mission, unless it has
+                            // said of this escape where it goes or what comes after it.
+                            let has_said =
+                                out.to.is_some() || out.go_on.is_some() || self.escape.mission_has_said();
+                            let from_strangers = has_strangers
+                                && (out.force_escape.is_some()
+                                    || !has_said
+                                    || !self.escape.leaves_only_raiders(&tick.world));
+                            let drops = from_strangers || !tick.world.snap.aggressors.is_empty();
                             out.suppress_all_escape = false;
                             out.suppress_stranger_escape = false;
                             out.force_fight = false;
@@ -7948,6 +7979,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
             })
         };
 
+        let mut limits = options.limits.clone();
+        self.tell_of_the_ship(&mut limits, snap.solar_system_id);
         json!({
             "event": event,
             "default_decision": default_decision,
@@ -8004,11 +8037,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             },
             "strangers": stranger_rows,
             "duel": top_duel,
-            "raiders": {
-                "count": snap.npcs.len(),
-                "under_fire": world.ws.threats.npc_fire_only && !snap.aggressors.is_empty(),
-                "must_escape": world.feral_must_escape,
-            },
+            "raiders": raiders_told(snap, &limits, world.ws.threats.npc_fire_only, world.feral_must_escape),
         })
     }
 
@@ -8237,11 +8266,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     },
                     "strangers": stranger_rows,
                     "duel": top_duel,
-                    "raiders": {
-                        "count": snap.npcs.len(),
-                        "under_fire": ws.threats.npc_fire_only && !snap.aggressors.is_empty(),
-                        "must_escape": false,
-                    },
+                    "raiders": raiders_told(snap, &limits, ws.threats.npc_fire_only, false),
                 })
             };
             let log_dec = |last: &mut Option<(String, String)>, event: &str, dec: &str, reason: Option<&str>| {
@@ -8615,6 +8640,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 let system = world.snap.solar_system_id;
                 book_round(&mut self.state, &id, Err(&why), failure.started_ms, system, &self.options);
             }
+        } else if self.escape.from_raiders
+            // (an order that has left early goes on without a word on that)
+            && self.escape.mission_goes_on.unwrap_or(self.escape.mission_names.is_some())
+            && let Some(place) = self.escape.began_at
+        {
+            send_miner_back(&mut self.state.goals, place, self.escape.mission_comes_back);
         }
         self.save();
         self.write_status();
@@ -12029,6 +12060,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 options.limits.accept_death_chance(limit);
             }
         }
+        if win.goal_id == "P0:safety" {
+            options.escape_to = self.escape.goes_to;
+        }
         options.limits.flees_locks =
             self.escape.active || win.priority == 0 || goal.is_some_and(|goal| flees_locks(&goal.goal));
         options.limits.stands_raiders =
@@ -13268,6 +13302,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 // (the ship's shield is up)
                 "held_still",
                 "no harvestable",
+                crate::exec::harvest::RAIDERS_STAY,
                 "no hold has room for another unit of ",
                 "go_home requires home_system_id",
                 "go_home could not find a Stargate route",
@@ -14029,6 +14064,22 @@ fn collect_strangers(snap: &SafetySnapshot) -> Vec<&crate::safety::NearbyShipSum
         out.push(ship);
     }
     out
+}
+
+/// What a mission's own functions are told of the raiders in view, as `docs/missions.md` describes it.
+fn raiders_told(snap: &SafetySnapshot, limits: &SafetyLimits, npc_fire_only: bool, must_escape: bool) -> Value {
+    let raid = snap.raid_by(snap.npcs.iter().cloned(), limits);
+    let stays = raid.death_chance_if_it_stays(&snap.as_target(limits), limits.raider_outlook_s);
+    // (a distance that the game does not tell becomes null)
+    let told = |ship: &crate::safety::NearbyShipSummary| json!({"type_name": ship.type_name, "distance_m": ship.distance_m});
+    json!({
+        "count": snap.npcs.len(),
+        "under_fire": npc_fire_only && !snap.aggressors.is_empty(),
+        "must_escape": must_escape,
+        "death_chance_if_it_stays": stays,
+        "death_chance_if_it_leaves": raid.death_chance,
+        "ships": snap.npcs.iter().map(told).collect::<Vec<_>>(),
+    })
 }
 
 /// The new Shell injuries that the safety chain's way out is forecast to cost, if it has one.
