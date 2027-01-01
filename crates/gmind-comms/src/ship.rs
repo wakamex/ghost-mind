@@ -744,14 +744,25 @@ pub(crate) fn addressed(
     Ok(EventBuilder::new(REPORT, content).tags(tags).custom_created_at(Timestamp::from(at_s)).finalize(author)?)
 }
 
+#[cfg(test)]
 pub(crate) fn seal(ours: &Keys, receiver: &PublicKey, topic: &str, text: &str) -> Result<Event> {
+    seal_at(ours, receiver, topic, text, now_unix_secs())
+}
+
+pub(crate) fn seal_at(
+    ours: &Keys,
+    receiver: &PublicKey,
+    topic: &str,
+    text: &str,
+    at_s: u64,
+) -> Result<Event> {
     let kept_s = match topic {
         ORDER => ORDER_HOLDS_S,
         SHIELDS => SHIELDS_HOLDS_S,
         _ => KEPT_S,
     };
     let content = sealed_text(ours, receiver, text)?;
-    addressed(&author(ours, receiver)?, receiver, topic, content, now_unix_secs(), kept_s)
+    addressed(&author(ours, receiver)?, receiver, topic, content, at_s, kept_s)
 }
 
 /// What relays have for us on these topics.
@@ -808,17 +819,54 @@ impl Post {
     }
 
     pub(crate) async fn send(&self, alias: &str, key: &PublicKey, topic: &str, text: &str) -> Result<()> {
+        self.send_bounded(alias, key, topic, text, now_unix_secs(), None).await
+    }
+
+    pub(crate) async fn send_bounded(
+        &self,
+        alias: &str,
+        key: &PublicKey,
+        topic: &str,
+        text: &str,
+        at_s: u64,
+        per_relay_timeout: Option<Duration>,
+    ) -> Result<()> {
         let theirs = &self.relays[key];
         if theirs.is_empty() {
             bail!("your relays have no relay list of {alias}");
         }
         let known = self.client.relays().await;
         let is_up = |url: &&RelayUrl| known.get(url).is_some_and(|relay| relay.status() == RelayStatus::Connected);
-        let up: Vec<&RelayUrl> = theirs.iter().filter(is_up).collect();
+        let up: Vec<RelayUrl> = theirs.iter().filter(is_up).cloned().collect();
         if up.is_empty() {
             bail!("none of the relays of {alias} can be reached");
         }
-        let sealed = seal(&self.keys, key, topic, text)?;
+        let sealed = seal_at(&self.keys, key, topic, text, at_s)?;
+        if let Some(limit) = per_relay_timeout {
+            let sends = up.into_iter().map(|url| {
+                let client = self.client.clone();
+                let sealed = sealed.clone();
+                async move {
+                    match tokio::time::timeout(
+                        limit,
+                        client.send_event(&sealed).to([url.clone()]).save_into_database(false),
+                    )
+                    .await
+                    {
+                        Ok(Ok(sent)) if !sent.success.is_empty() => Ok(()),
+                        Ok(Ok(sent)) => Err((url, with_reasons(&sent.failed.into_iter().collect()))),
+                        Ok(Err(err)) => Err((url, format!("{err:#}"))),
+                        Err(_) => Err((url, format!("timed out after {:.1} s", limit.as_secs_f64()))),
+                    }
+                }
+            });
+            let results = futures_util::future::join_all(sends).await;
+            if results.iter().any(Result::is_ok) {
+                return Ok(());
+            }
+            let failed: BTreeMap<RelayUrl, String> = results.into_iter().filter_map(Result::err).collect();
+            bail!("no relay took it: {}", with_reasons(&failed));
+        }
         let sent = self.client.send_event(&sealed).to(up).save_into_database(false).await?;
         if sent.success.is_empty() {
             bail!("no relay took it: {}", with_reasons(&sent.failed.into_iter().collect()));
@@ -845,6 +893,10 @@ struct Sender {
     post: Option<Post>,
     /// What each of them has got of each topic, if it went well, and when.
     sent: HashMap<(PublicKey, &'static str), (Option<u64>, Instant)>,
+    /// Last `created_at` Unix second stamped per `(viewer, topic)` so rapid updates (such as a
+    /// shutdown flush within the same second as the prior report) strictly advance the NIP-33
+    /// replaceable event timestamp instead of colliding on `created_at` tie-breaking.
+    last_created_at: HashMap<(PublicKey, &'static str), u64>,
     /// The last grant observed for each viewer, and the `(ts_ms, seq)` stamped on its `share` record.
     grants: HashMap<PublicKey, GrantStamp>,
 }
@@ -874,8 +926,8 @@ impl Sender {
         }
     }
 
-    /// Sends each of them what is new for them, and tells how that went. A list waits for `list_waits` after its last
-    /// report.
+    /// Sends each of them what is new for them in parallel, and tells how that went. A list waits
+    /// for `list_waits` after its last report.
     async fn send(
         &mut self,
         cfg: &CommsConfig,
@@ -883,7 +935,34 @@ impl Sender {
         ship: &Ship,
         list_waits: Duration,
     ) -> Vec<(String, Result<()>)> {
+        let topics: Vec<&'static str> = [NOW].into_iter().chain(LISTS).collect();
+        self.send_topics(cfg, viewers, ship, &topics, list_waits, None).await
+    }
+
+    /// Sends final `NOW` reports (including `daemon_stopped`) to all viewers in parallel with a
+    /// bounded per-relay timeout so one silent relay cannot starve other viewers or stall shutdown.
+    async fn send_shutdown(
+        &mut self,
+        cfg: &CommsConfig,
+        viewers: &[Viewer],
+        ship: &Ship,
+        per_relay_timeout: Duration,
+    ) -> Vec<(String, Result<()>)> {
+        self.send_topics(cfg, viewers, ship, &[NOW], Duration::ZERO, Some(per_relay_timeout)).await
+    }
+
+    async fn send_topics(
+        &mut self,
+        cfg: &CommsConfig,
+        viewers: &[Viewer],
+        ship: &Ship,
+        topics: &[&'static str],
+        list_waits: Duration,
+        per_relay_timeout: Option<Duration>,
+    ) -> Vec<(String, Result<()>)> {
         self.sent.retain(|(key, _), _| viewers.iter().any(|viewer| viewer.key == *key));
+        self.last_created_at
+            .retain(|(key, _), _| viewers.iter().any(|viewer| viewer.key == *key));
         self.grants.retain(|key, _| viewers.iter().any(|viewer| viewer.key == *key));
         if viewers.is_empty() || !self.post.as_ref().is_some_and(|post| post.leads_to(viewers)) {
             if let Some(old) = self.post.take() {
@@ -901,10 +980,17 @@ impl Sender {
             Ok(post) => self.post.insert(post),
             Err(why) => return viewers.iter().map(|viewer| (viewer.alias.clone(), Err(anyhow!("{why:#}")))).collect(),
         };
-        let mut went = Vec::new();
+        struct QueuedReport {
+            topic: &'static str,
+            content: u64,
+            at_s: u64,
+            text: String,
+        }
+        let mut plan: Vec<(String, PublicKey, Vec<QueuedReport>)> = Vec::with_capacity(viewers.len());
+        let now_s = now_unix_secs();
         for viewer in viewers {
-            let mut all = Ok(());
-            for topic in [NOW].into_iter().chain(LISTS) {
+            let mut items = Vec::new();
+            for &topic in topics {
                 let Some((base_content, mut text)) = ship.report(topic) else { continue };
                 let content = if topic == NOW {
                     let (ts_ms, seq) = Self::grant_stamp(&mut self.grants, viewer);
@@ -923,11 +1009,35 @@ impl Sender {
                 if last.is_some_and(|(told, when)| *told == Some(content) || when.elapsed() < waits) {
                     continue;
                 }
-                let went = post.send(&viewer.alias, &viewer.key, topic, &text).await;
-                self.sent.insert((viewer.key, topic), (went.is_ok().then_some(content), Instant::now()));
-                all = all.and(went);
+                let prev_s = self.last_created_at.entry((viewer.key, topic)).or_insert(0);
+                let at_s = now_s.max(*prev_s + 1);
+                *prev_s = at_s;
+                items.push(QueuedReport { topic, content, at_s, text });
             }
-            went.push((viewer.alias.clone(), all));
+            plan.push((viewer.alias.clone(), viewer.key, items));
+        }
+        let post_ref: &Post = post;
+        let viewer_futs = plan.into_iter().map(|(alias, key, items)| async move {
+            let mut all = Ok(());
+            let mut outcomes = Vec::with_capacity(items.len());
+            for item in items {
+                let went = post_ref
+                    .send_bounded(&alias, &key, item.topic, &item.text, item.at_s, per_relay_timeout)
+                    .await;
+                let ok = went.is_ok();
+                all = all.and(went);
+                outcomes.push((item.topic, item.content, ok));
+            }
+            (alias, key, all, outcomes)
+        });
+        let results = futures_util::future::join_all(viewer_futs).await;
+        let mut went = Vec::with_capacity(results.len());
+        let now = Instant::now();
+        for (alias, key, all, outcomes) in results {
+            for (topic, content, ok) in outcomes {
+                self.sent.insert((key, topic), (ok.then_some(content), now));
+            }
+            went.push((alias, all));
         }
         went
     }
@@ -1022,7 +1132,8 @@ pub async fn show_ship_read_only_until(
     show_ship_inner(config, roster, log, every, true, shutdown, tell).await;
 }
 
-const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_PER_RELAY_TIMEOUT: Duration = Duration::from_millis(2_500);
+const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
 
 async fn show_ship_inner(
     config: PathBuf,
@@ -1044,13 +1155,17 @@ async fn show_ship_inner(
     let mut last_players: BTreeSet<String> = BTreeSet::new();
     let mut current_players: BTreeSet<String> = BTreeSet::new();
     let mut has_urgent_news = false;
+    let mut pending_shutdown = false;
     tokio::pin!(shutdown);
     loop {
-        let mut shutting_down = false;
-        tokio::select! {
-            _ = ticks.tick() => {}
-            _ = &mut shutdown => {
-                shutting_down = true;
+        let mut shutting_down = std::mem::take(&mut pending_shutdown);
+        if !shutting_down {
+            tokio::select! {
+                biased;
+                _ = &mut shutdown => {
+                    shutting_down = true;
+                }
+                _ = ticks.tick() => {}
             }
         }
         let mut saw_new_records = false;
@@ -1102,7 +1217,7 @@ async fn show_ship_inner(
             Ok((viewers, cfg)) if shutting_down => {
                 match tokio::time::timeout(
                     SHUTDOWN_FLUSH_TIMEOUT,
-                    sender.send(&cfg, &viewers, &ship, every * LIST_WAITS),
+                    sender.send_shutdown(&cfg, &viewers, &ship, SHUTDOWN_PER_RELAY_TIMEOUT),
                 )
                 .await
                 {
@@ -1110,7 +1225,16 @@ async fn show_ship_inner(
                     Err(_) => vec![("everybody".to_owned(), Err(anyhow!("timed out flushing final ship report")))],
                 }
             }
-            Ok((viewers, cfg)) => sender.send(&cfg, &viewers, &ship, every * LIST_WAITS).await,
+            Ok((viewers, cfg)) => {
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown => {
+                        pending_shutdown = true;
+                        continue;
+                    }
+                    went = sender.send(&cfg, &viewers, &ship, every * LIST_WAITS) => went,
+                }
+            }
             // Without settings there is nobody to show it to.
             Err(_) if !config.exists() => {
                 if shutting_down {
@@ -1133,7 +1257,7 @@ async fn show_ship_inner(
         }
     }
     if let Some(old) = sender.post.take() {
-        let _ = tokio::time::timeout(Duration::from_secs(1), old.close()).await;
+        let _ = tokio::time::timeout(Duration::from_millis(200), old.close()).await;
     }
 }
 
@@ -2519,5 +2643,144 @@ mod tests {
         })
         .await;
         bob_watcher.abort();
+    }
+
+    #[tokio::test]
+    async fn show_ship_until_delivers_daemon_stopped_with_silent_relay_idle_and_in_flight() {
+        use gmind_mission::telemetry::LogSink;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Clone, Debug, Default)]
+        struct SilentReports {
+            stall: Arc<AtomicBool>,
+            hit: Arc<tokio::sync::Notify>,
+        }
+
+        impl WritePolicy for SilentReports {
+            fn admit_event<'a>(
+                &'a self,
+                event: &'a Event,
+                _: &'a SocketAddr,
+            ) -> Pin<Box<dyn Future<Output = WritePolicyResult> + Send + 'a>> {
+                let stall = event.kind == REPORT && self.stall.load(Ordering::SeqCst);
+                let hit = Arc::clone(&self.hit);
+                Box::pin(async move {
+                    if stall {
+                        hit.notify_waiters();
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                    }
+                    WritePolicyResult::Accept
+                })
+            }
+        }
+
+        for in_flight in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (_good_relay, url_good) = relay(LocalRelayBuilder::default).await;
+            let silent = SilentReports::default();
+            let silent_policy = silent.clone();
+            let (_silent_relay, url_silent) =
+                relay(move || LocalRelayBuilder::default().write_policy(silent_policy.clone())).await;
+
+            // Alice uses the good relay for relay-list discovery; Bob (alphabetically first)
+            // lists BOTH the silent relay and the good relay; Carol (second) uses the good relay.
+            let alice = Member::new(dir.path(), "alice", &[&url_good]).await;
+            let bob = Member::new(dir.path(), "bob", &[&url_good]).await;
+            let carol = Member::new(dir.path(), "carol", &[&url_good]).await;
+            alice.knows(&[("bob", &bob), ("carol", &carol)]);
+            bob.knows(&[("Alice", &alice)]);
+            carol.knows(&[("Alice", &alice)]);
+            bob.publishes(&[&url_silent, &url_good], &[]).await;
+            carol.publishes(&[&url_good], &[]).await;
+            share_ship(&alice.config, &alice.roster, "bob", 1, None).unwrap();
+            share_ship(&alice.config, &alice.roster, "carol", 1, None).unwrap();
+
+            let log_path = dir.path().join("watch.ndjson");
+            let sink = LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+            sink.flush();
+
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+            let cadence = if in_flight {
+                Duration::from_millis(200)
+            } else {
+                Duration::from_secs(300)
+            };
+            let show_task = tokio::spawn(show_ship_until(
+                alice.config.clone(),
+                alice.roster.clone(),
+                log_path.clone(),
+                cadence,
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+                |_, _| {},
+            ));
+            let bob_watcher = watches(&bob);
+            let carol_watcher = watches(&carol);
+            tokio::task::yield_now().await;
+
+            // Establish the initial report while relays are healthy so Post is open.
+            sink.write("decision", "mode", json!({"from": "Init", "to": "Rest"}));
+            sink.flush();
+
+            let bob_seen = CommsConfig::load(&bob.config)
+                .unwrap()
+                .inbox_path
+                .with_file_name("ships")
+                .join("Alice.ndjson");
+            let carol_seen = CommsConfig::load(&carol.config)
+                .unwrap()
+                .inbox_path
+                .with_file_name("ships")
+                .join("Alice.ndjson");
+            until("bob and carol receive initial report", || {
+                let ok = |p: &Path| {
+                    std::fs::read_to_string(p).is_ok_and(|raw| raw.contains("\"name\":\"mode\""))
+                };
+                ok(&bob_seen) && ok(&carol_seen)
+            })
+            .await;
+
+            // Turn Bob's first relay silent.
+            silent.stall.store(true, Ordering::SeqCst);
+            if in_flight {
+                // Trigger a regular report and wait until the silent relay actually holds it in flight.
+                let notified = silent.hit.notified();
+                sink.write("decision", "mode", json!({"from": "Rest", "to": "Mission"}));
+                sink.flush();
+                tokio::time::timeout(Duration::from_secs(5), notified)
+                    .await
+                    .expect("regular report should enter silent relay before shutdown");
+            }
+
+            // Now log daemon_stopped and signal shutdown.
+            let started = Instant::now();
+            sink.write("decision", "daemon_stopped", json!({"reason": "signal: SIGTERM"}));
+            sink.flush();
+            let _ = shutdown_tx.send(());
+            tokio::time::timeout(Duration::from_secs(4), show_task)
+                .await
+                .unwrap_or_else(|_| panic!("in_flight={in_flight}: show_ship_until must finish within 4 s"))
+                .unwrap();
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(4),
+                "in_flight={in_flight}: shutdown flush took {elapsed:?} (>= 4 s)"
+            );
+
+            until("carol and bob receive daemon_stopped despite silent relay", || {
+                let ok = |p: &Path| {
+                    std::fs::read_to_string(p).is_ok_and(|raw| {
+                        raw.contains("\"name\":\"daemon_stopped\"")
+                            && raw.contains("\"reason\":\"signal: SIGTERM\"")
+                    })
+                };
+                ok(&carol_seen) && ok(&bob_seen)
+            })
+            .await;
+
+            bob_watcher.abort();
+            carol_watcher.abort();
+        }
     }
 }

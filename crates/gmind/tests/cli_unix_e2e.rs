@@ -701,6 +701,8 @@ struct FakeControl {
     /// Whether the game has stopped drawing its world, and how often somebody has switched that.
     render_off: bool,
     switches: u32,
+    /// When true, the fake game stops answering RPC frames (simulating a hung game client).
+    hang: bool,
 }
 
 /// The fake game's answer to one framed message.
@@ -836,6 +838,10 @@ impl FakeGame {
                 let game = Arc::clone(&game);
                 tokio::spawn(async move {
                     while let Some(msg) = read_frame(&mut stream).await {
+                        if game.lock().unwrap().hang {
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                            continue;
+                        }
                         let listens = msg["method"] == "subscribe";
                         let reply = answer(msg, loss, &game);
                         write_frame(&mut stream, &reply).await;
@@ -1545,4 +1551,227 @@ async fn daemon_writes_daemon_stopped_on_sigterm_sigint_and_supervised_swap() {
     run_case("stop_sigterm", "TERM").await;
     run_case("stop_sigint", "INT").await;
     run_case("stop_swap", "SWAP").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn daemon_stops_fast_on_hung_game_error_and_shadow_signal() {
+    let has_stop_reason = |log: &Path, expected_prefix: &str| -> bool {
+        let raw = std::fs::read_to_string(log).unwrap_or_default();
+        raw.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|r| {
+                r["kind"] == "decision"
+                    && r["name"] == "daemon_stopped"
+                    && r["payload"]["reason"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with(expected_prefix))
+            })
+    };
+
+    // 1. Game hangs in flight, then SIGTERM: daemon_stopped appears in watch.ndjson within 1 s
+    //    and the daemon exits cleanly within 3 s without waiting 12-15 s for flown.close().
+    for send_second_sig in [false, true] {
+        let label = if send_second_sig { "hung_flight_two_sig" } else { "hung_flight_sig" };
+        let game = FakeGame::start(ControlLoss::Never, label);
+        let home = &game.home;
+        let log = home.join("watch.ndjson");
+        let status_path = home.join("status");
+        std::fs::write(home.join("stack"), FLIGHT).unwrap();
+
+        let mut cmd = game.gmind();
+        cmd.args(["daemon", "run", "--log"]).arg(&log);
+        for file in ["stack", "control", "status", "atlas", "overlay"] {
+            cmd.arg(format!("--{file}")).arg(home.join(file));
+        }
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id();
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if let Ok(raw) = std::fs::read_to_string(&status_path)
+                && let Ok(v) = serde_json::from_str::<Value>(&raw)
+                && v["ticks"].as_u64().unwrap_or(0) >= 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(status_path.exists(), "{label}: daemon never reached tick 1");
+
+        // Hang the game client while connected/in flight.
+        game.control.lock().unwrap().hang = true;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let t0 = Instant::now();
+        let st = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(st.success(), "{label}: first kill -TERM failed");
+
+        while !has_stop_reason(&log, "signal: SIGTERM") && t0.elapsed() < Duration::from_secs(1) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            has_stop_reason(&log, "signal: SIGTERM"),
+            "{label}: daemon_stopped not written within 1 s (elapsed {:?}, log={})",
+            t0.elapsed(),
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
+
+        let second_at = if send_second_sig {
+            let at = Instant::now();
+            let _ = Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status();
+            Some(at)
+        } else {
+            None
+        };
+
+        let max_wait = Duration::from_secs(3);
+        while child.try_wait().unwrap().is_none() && t0.elapsed() < max_wait {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let exited_in = t0.elapsed();
+        if child.try_wait().unwrap().is_none() {
+            let _ = child.kill();
+            panic!("{label}: daemon still alive after {exited_in:?} on hung game");
+        }
+        let ended = child.wait_with_output().unwrap();
+        assert_eq!(ended.status.code(), Some(0), "{label}: unexpected exit {:?}", ended.status);
+        if let Some(at) = second_at {
+            assert!(
+                at.elapsed() < Duration::from_secs(1),
+                "{label}: second SIGTERM should hurry exit (took {:?})",
+                at.elapsed()
+            );
+        }
+    }
+
+    // 2. Game hangs while connecting, then SIGTERM: daemon_stopped written within 1 s, exit < 3 s.
+    {
+        let label = "hung_connect_sig";
+        let game = FakeGame::start(ControlLoss::Never, label);
+        game.control.lock().unwrap().hang = true;
+        let home = &game.home;
+        let log = home.join("watch.ndjson");
+        std::fs::write(home.join("stack"), "format = 1\n").unwrap();
+
+        let mut cmd = game.gmind();
+        cmd.args(["daemon", "run", "--log"]).arg(&log);
+        for file in ["stack", "control", "status", "atlas", "overlay"] {
+            cmd.arg(format!("--{file}")).arg(home.join(file));
+        }
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id();
+
+        // Give the daemon time to spawn LogSink and enter connect_daemon_authenticated on the hung socket.
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        while !log.exists() && Instant::now() < ready_deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let t0 = Instant::now();
+        let st = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(st.success(), "{label}: kill -TERM failed");
+
+        while !has_stop_reason(&log, "signal: SIGTERM") && t0.elapsed() < Duration::from_secs(1) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            has_stop_reason(&log, "signal: SIGTERM"),
+            "{label}: daemon_stopped not written within 1 s while connecting (log={})",
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
+        while child.try_wait().unwrap().is_none() && t0.elapsed() < Duration::from_secs(3) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        if child.try_wait().unwrap().is_none() {
+            let _ = child.kill();
+            panic!("{label}: daemon did not exit within 3 s while connecting to hung game");
+        }
+        let ended = child.wait_with_output().unwrap();
+        assert_eq!(ended.status.code(), Some(0), "{label}: unexpected exit {:?}", ended.status);
+    }
+
+    // 3. cmd_daemon_run exits via `?` error (corrupt overlay.toml) -> writes daemon_stopped with error reason.
+    {
+        let label = "daemon_run_err";
+        let game = FakeGame::start(ControlLoss::Never, label);
+        let home = &game.home;
+        let log = home.join("watch.ndjson");
+        std::fs::write(home.join("stack"), "format = 1\n").unwrap();
+        std::fs::write(home.join("overlay"), "not = [valid toml").unwrap();
+
+        let mut cmd = game.gmind();
+        cmd.args(["daemon", "run", "--log"]).arg(&log);
+        for file in ["stack", "control", "status", "atlas", "overlay"] {
+            cmd.arg(format!("--{file}")).arg(home.join(file));
+        }
+        let ended = cmd.output().unwrap();
+        assert!(!ended.status.success(), "{label}: expected non-zero exit on corrupt overlay");
+        assert!(
+            has_stop_reason(&log, "error:"),
+            "{label}: expected decision/daemon_stopped with error reason, log={}",
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
+    }
+
+    // 4. gmind daemon shadow receives SIGTERM -> writes decision/daemon_stopped and exits cleanly.
+    {
+        let label = "shadow_sigterm";
+        let game = FakeGame::start(ControlLoss::Never, label);
+        let home = &game.home;
+        let log = home.join("shadow.ndjson");
+
+        let mut cmd = game.gmind();
+        cmd.args(["daemon", "shadow", "--log"]).arg(&log);
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id();
+
+        let ready_deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < ready_deadline {
+            if std::fs::read_to_string(&log).is_ok_and(|raw| raw.contains("\"mode\":\"shadow\"")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            std::fs::read_to_string(&log).is_ok_and(|raw| raw.contains("\"mode\":\"shadow\"")),
+            "{label}: shadow never started"
+        );
+
+        let t0 = Instant::now();
+        let st = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(st.success(), "{label}: kill -TERM failed");
+
+        while child.try_wait().unwrap().is_none() && t0.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        if child.try_wait().unwrap().is_none() {
+            let _ = child.kill();
+            panic!("{label}: shadow did not exit within 5 s after SIGTERM");
+        }
+        let ended = child.wait_with_output().unwrap();
+        assert_eq!(ended.status.code(), Some(0), "{label}: unexpected exit {:?}", ended.status);
+        assert!(
+            has_stop_reason(&log, "signal: SIGTERM"),
+            "{label}: expected decision/daemon_stopped in shadow log, log={}",
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
+    }
 }
