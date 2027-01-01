@@ -29,7 +29,7 @@ use ghost_world::safety_filter::{
 use ghost_world::shadow::ShadowCandidate;
 use ghost_world::shapes::parse_id_string;
 use ghost_world::thermal::is_sunlight;
-use gmind_client::{GameError, GhostClient, HullSince, KeptReply, MAX_BATCH_CALLS, RaiderRange};
+use gmind_client::{GameError, GhostClient, KeptReply, MAX_BATCH_CALLS, RaiderRange};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -2831,13 +2831,13 @@ async fn build_live_world_state_inner(
     let of_this_ship = |told: Option<(String, f64)>| {
         told.filter(|(id, _)| Some(id) == snapshot.ship_ball_id.as_ref()).map(|(_, value)| value)
     };
-    let (last_leap, turn_radius_m, hull, kept_online_leaps, kept_release_s, kept_reply_s) = client
+    let (last_leap, turn_radius_m, hull_changes, kept_online_leaps, kept_release_s, kept_reply_s) = client
         .kept()
         .map(|kept| {
             (
                 kept.leap.clone(),
                 kept.turn_radius_m.clone(),
-                kept.hull,
+                kept.hull_changes,
                 kept.online_leaps.clone(),
                 kept.leap_release_s.clone(),
                 kept.leap_reply_s.clone(),
@@ -2845,11 +2845,10 @@ async fn build_live_world_state_inner(
         })
         .unwrap_or_default();
     count_with(&mut ws.ship_params, stats.as_ref(), of_this_ship(last_leap));
-    // A ship whose radius was not known before its hull changed counts as one that turns slowly.
-    ws.turn_radius_m = of_this_ship(turn_radius_m).unwrap_or_else(|| match hull {
-        HullSince::Listed => ws.turn_radius_m,
-        HullSince::Cut | HullSince::Grown => ghost_world::wire::slowest_turn_radius(),
-    });
+    // Until the Sections of a changed hull or of another ship are listed, the ship counts as one that turns slowly.
+    if hull_changes > 0 || turn_radius_m.is_some() {
+        ws.turn_radius_m = of_this_ship(turn_radius_m).unwrap_or_else(ghost_world::wire::slowest_turn_radius);
+    }
     // Prefer Kept::online_leaps when it matches this ship so trimming spare Leaps from N -> 1
     // updates leap_cap_drain_mw immediately even while cached_modules still holds the 60-tick list.
     let mut online_leaps_count = 1usize;

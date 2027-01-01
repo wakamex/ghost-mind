@@ -366,7 +366,9 @@ mod tests {
         game.share(async |mut link| {
             let (limits, overlay) = (SafetyLimits::default(), LocalOverlay::default());
             let mut cache = StaggeredPollCache::default();
-            for radius_m in [26.65, 11.72, 26.65] {
+            let slowest_m = ghost_world::wire::slowest_turn_radius();
+            // A ship that was changed into counts as the slowest until its Sections are listed.
+            for (at_first_m, radius_m) in [(8.03, 26.65), (slowest_m, 11.72), (slowest_m, 26.65)] {
                 let mut seen = Vec::new();
                 for _ in 0..8 {
                     let (look, extras) = read_live_tick_batch(&mut link, &limits, &mut cache).await.unwrap();
@@ -377,7 +379,7 @@ mod tests {
                     link.wait_event(&[], Duration::from_secs(1)).await.unwrap();
                 }
                 // The looks do not wait for the Sections, which are asked for on a connection of their own.
-                assert_eq!([seen[0], seen[7]], [8.03, radius_m], "{seen:?}");
+                assert_eq!([seen[0], seen[7]], [at_first_m, radius_m], "{seen:?}");
                 link.game().borrow_mut().change_ships();
             }
         })

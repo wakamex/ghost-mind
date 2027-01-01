@@ -1485,7 +1485,7 @@ async fn section_rooms(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>)
     // After a change of the hull the game takes long to list them. Then the last list has to do, in which the limits still
     // hold. The preview of the merge tells whether a joint is overloaded.
     let kept = client.kept().filter(|kept| kept.hull != HullSince::Listed).map(|kept| kept.sections.clone());
-    let listed = match kept {
+    let listed = match kept.filter(|sections| !sections.is_empty()) {
         Some(sections) => sections,
         None => ctx.list_sections(client, "waiting for the list of Sections", |_| true).await?.unwrap_or_default(),
     };
@@ -2424,6 +2424,20 @@ mod tests {
         let pairs = roomiest_pairs(&json!({"lanes": [lane(&[6, 5, 2, 3])]}), true, &rooms);
         let ship: Vec<u64> = pairs.iter().map(|(ship_port, _)| ship_port[0].as_u64().unwrap()).collect();
         assert_eq!(ship[..4], [3, 2, 5, 6]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_merge_has_the_sections_listed_where_none_are_kept() {
+        let mut game = crate::exec::leap_game::LeapGame::new([0.0; 3], [1.0e6, 0.0, 0.0], 0.0);
+        let listed = json!({"sections": [{"section_id": 4, "root": true, "limit_t": 1_000, "load_t": 0, "joints": []}]});
+        game.mock.set_default("list_sections", listed);
+        game.share(async |mut link| {
+            // A raw order leaves none, and its own list may take a while.
+            link.kept().unwrap().note_raw_order("set_root_section", &json!({"section_id": 4}));
+            let rooms = section_rooms(&mut link, &mut ExecContext::new(0.0, &RunOptions::default())).await.unwrap();
+            assert_eq!(rooms.keys().collect::<Vec<_>>(), [&4]);
+        })
+        .await;
     }
 
     #[test]
