@@ -91,6 +91,14 @@ pub struct ObservedShipSample {
     pub at: tokio::time::Instant,
 }
 
+/// Sorted online Leap engine and Leap Booster module IDs observed from `list_modules`, used to
+/// detect when a ship's Leap/Booster fit changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeapFitSig {
+    pub online_leaps: Vec<u64>,
+    pub online_boosters: Vec<u64>,
+}
+
 /// What a client keeps from earlier replies.
 #[derive(Debug, Clone, Default)]
 pub struct Kept {
@@ -117,6 +125,13 @@ pub struct Kept {
     /// so untrimmable multi-Leap ships (no links reported or refused switch) are not re-queried on
     /// every leg until their set of online Leap module ids changes.
     pub leaps_trimmed: Option<(String, Vec<u64>, Option<u64>)>,
+    /// Latest observed `(ship_ball_id, LeapFitSig)` from `list_modules`, used to detect when the
+    /// ship's Leap/Booster fit changes.
+    pub leap_fit_sig: Option<(String, LeapFitSig)>,
+    /// Recorded when `activate_module` on a Leap fails with a lasting refusal (e.g.
+    /// `LeapNeedsBooster`): `(ship_ball_id, fit_sig_at_refusal)`. Suppresses further Leap attempts
+    /// on that ship until the ship changes or its [`LeapFitSig`] changes.
+    pub leap_permanently_refused: Option<(String, Option<LeapFitSig>)>,
     /// The ball id of the ship whose Sections the game last listed, and the reach of its root Section (m), by which it
     /// turns.
     pub turn_radius_m: Option<(String, f64)>,
@@ -141,6 +156,92 @@ pub struct Kept {
     pub solids: HashMap<SolidKey, Arc<Hull>>,
     /// The shapes that are being read, page by page.
     pub solid_parts: HashMap<SolidKey, SolidPart>,
+}
+
+impl Kept {
+    /// Updates the ship's observed `(online_leap_ids, online_booster_ids)` fit signature and
+    /// clears any remembered permanent Leap refusal if the ship or its Leap/Booster fit changed.
+    pub fn note_leap_fit(
+        &mut self,
+        ship_ball_id: Option<&str>,
+        online_leaps: &[u64],
+        online_boosters: &[u64],
+    ) {
+        let Some(id) = ship_ball_id.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let mut online_leaps = online_leaps.to_vec();
+        online_leaps.sort_unstable();
+        let mut online_boosters = online_boosters.to_vec();
+        online_boosters.sort_unstable();
+        let sig = LeapFitSig {
+            online_leaps,
+            online_boosters,
+        };
+        self.leap_fit_sig = Some((id.to_owned(), sig.clone()));
+        if let Some((refused_ship, refused_sig)) = &mut self.leap_permanently_refused {
+            if !refused_ship.is_empty() && refused_ship != id {
+                self.leap_permanently_refused = None;
+            } else if let Some(rsig) = refused_sig {
+                if rsig != &sig {
+                    self.leap_permanently_refused = None;
+                }
+            } else {
+                *refused_sig = Some(sig);
+            }
+        }
+    }
+
+    /// Remembers that Leap activation was permanently refused on `ship_ball_id` under `fresh_fit`
+    /// (read from a fresh `list_modules` right at the refusal when available, otherwise falling
+    /// back to the last observed fit) so flights proceed on engines without retrying until the
+    /// fit changes or fresh `list_abilities` reports the Leap usable again.
+    pub fn note_permanent_leap_refusal(
+        &mut self,
+        ship_ball_id: Option<&str>,
+        fresh_fit: Option<LeapFitSig>,
+    ) {
+        let id = ship_ball_id.unwrap_or("").to_owned();
+        let sig = if let Some(sig) = fresh_fit {
+            if !id.is_empty() {
+                self.leap_fit_sig = Some((id.clone(), sig.clone()));
+            }
+            Some(sig)
+        } else {
+            self.leap_fit_sig
+                .as_ref()
+                .filter(|(s, _)| id.is_empty() || s == &id)
+                .map(|(_, sig)| sig.clone())
+        };
+        self.leap_permanently_refused = Some((id, sig));
+    }
+
+    /// Clears a remembered permanent Leap refusal for `ship_ball_id` when a fresh `list_abilities`
+    /// reports the Leap usable again (covering carrier or HUD-slot recovery under unchanged IDs).
+    pub fn note_leap_usable(&mut self, ship_ball_id: Option<&str>) {
+        let Some((refused_ship, _)) = &self.leap_permanently_refused else {
+            return;
+        };
+        let matches_ship = match ship_ball_id.filter(|s| !s.is_empty()) {
+            Some(id) => refused_ship.is_empty() || refused_ship == id,
+            None => true,
+        };
+        if matches_ship {
+            self.leap_permanently_refused = None;
+        }
+    }
+
+    /// True when Leap activation was permanently refused for `ship_ball_id` and the fit has not
+    /// changed since.
+    pub fn is_leap_permanently_refused(&self, ship_ball_id: Option<&str>) -> bool {
+        let Some((refused_ship, _)) = &self.leap_permanently_refused else {
+            return false;
+        };
+        match ship_ball_id.filter(|s| !s.is_empty()) {
+            Some(id) => refused_ship == id || refused_ship.is_empty(),
+            None => true,
+        }
+    }
 }
 
 /// The pages of a shape read so far, from the place `from`. The next one begins after `skip` triangles.

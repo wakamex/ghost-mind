@@ -479,6 +479,9 @@ const PLACE_HOLDS_MPS: f64 = 100.0;
 pub struct LiveTickExtras {
     pub dock_status: Option<Value>,
     pub abilities: Option<Value>,
+    /// True when `abilities` was freshly read from `list_abilities` on this tick (not reused from
+    /// cache), so a `leap_usable` reading can clear a remembered permanent Leap refusal.
+    pub abilities_fresh: bool,
     /// Whether the pilot sits in another ship than at the last look. Nothing remembered of that one, such
     /// as its hull damage, holds for this one.
     pub new_ship: bool,
@@ -2625,11 +2628,16 @@ async fn build_live_world_state_inner(
         ws.docked = dock["docked"].as_bool().unwrap_or(false);
     }
 
-    let abilities_val = match extras.and_then(|e| e.abilities.clone()) {
-        Some(v) => Some(v),
-        None if extras.is_some() => None,
-        None => client.call("list_abilities", json!({})).await.ok(),
+    let (abilities_val, abilities_fresh) = match extras.and_then(|e| e.abilities.clone()) {
+        Some(v) => (Some(v), extras.is_some_and(|e| e.abilities_fresh)),
+        None if extras.is_some() => (None, false),
+        None => {
+            let v = client.call("list_abilities", json!({})).await.ok();
+            let fresh = v.is_some();
+            (v, fresh)
+        }
     };
+    let mut abilities_no_booster = false;
     if let Some(abilities) = abilities_val {
         let parsed = ghost_world::wire::parse_abilities(&abilities);
         if let Some(powered) = parsed.ship_powered {
@@ -2637,6 +2645,14 @@ async fn build_live_world_state_inner(
         }
         if let Some(has_leap) = parsed.has_online_leap {
             ws.ship_params.has_online_leap = has_leap;
+        }
+        abilities_no_booster = parsed.leap_no_booster;
+        if abilities_fresh
+            && parsed.leap_usable
+            && !parsed.leap_no_booster
+            && let Some(mut kept) = client.kept()
+        {
+            kept.note_leap_usable(snapshot.ship_ball_id.as_deref());
         }
     }
 
@@ -2677,12 +2693,14 @@ async fn build_live_world_state_inner(
             && let Some(id) = snapshot.ship_ball_id.as_ref()
             && let Some(mut kept) = client.kept()
         {
-            kept.online_leaps = Some((id.clone(), parsed.online_leap_ids));
+            kept.online_leaps = Some((id.clone(), parsed.online_leap_ids.clone()));
+            kept.note_leap_fit(Some(id.as_str()), &parsed.online_leap_ids, &parsed.online_booster_ids);
         }
     }
-    if extras
-        .and_then(|e| e.abilities.as_ref())
-        .is_some_and(|ab| ghost_world::wire::parse_abilities(ab).leap_no_booster)
+    if abilities_no_booster
+        || client
+            .kept()
+            .is_some_and(|k| k.is_leap_permanently_refused(snapshot.ship_ball_id.as_deref()))
     {
         ws.ship_params.has_online_leap = false;
     }
@@ -3417,10 +3435,10 @@ pub async fn read_live_tick_batch(
     limits: &SafetyLimits,
     cache: &mut StaggeredPollCache,
 ) -> Result<(SafetySnapshot, LiveTickExtras)> {
-    let mut read = read_batch(client, cache).await?;
+    let (mut read, mut abilities_fresh) = read_batch(client, cache).await?;
     let new_ship = cache.set_ship(&read[0]);
     if new_ship {
-        read = read_batch(client, cache).await?;
+        (read, abilities_fresh) = read_batch(client, cache).await?;
     }
     if let Some(ms) = read[0]["max_speed"].as_f64().filter(|&v| v.is_finite() && v > 5.0 && v < 500.0) {
         cache.last_sublight_max_mps = Some(ms);
@@ -3433,6 +3451,7 @@ pub async fn read_live_tick_batch(
     let extras = LiveTickExtras {
         dock_status: cache.cached_dock_status.clone(),
         abilities: cache.cached_abilities.clone(),
+        abilities_fresh,
         new_ship,
     };
 
@@ -3452,7 +3471,7 @@ pub fn is_system_loading(err: &anyhow::Error) -> bool {
 async fn read_batch(
     client: &mut impl GhostClient,
     cache: &mut StaggeredPollCache,
-) -> Result<[Value; 4]> {
+) -> Result<([Value; 4], bool)> {
     let (poll_dock, poll_flight, poll_abilities, poll_beam) = cache.plan_secondary_batch_polls();
     let mut calls: Vec<(&str, Value)> = Vec::with_capacity(10);
     calls.push(("get_ship_state", json!({})));
@@ -3501,13 +3520,15 @@ async fn read_batch(
     if poll_flight && let Some(v) = iter.next().and_then(Result::ok) {
         cache.cached_flight_input = Some(v);
     }
+    let mut abilities_fresh = false;
     if poll_abilities && let Some(v) = iter.next().and_then(Result::ok) {
         cache.cached_abilities = Some(v);
+        abilities_fresh = true;
     }
     if poll_beam.is_some() && let Some(v) = iter.next().and_then(Result::ok) {
         cache.cached_beam_state = Some(v);
     }
-    Ok([ship, shell, vitals, ships])
+    Ok(([ship, shell, vitals, ships], abilities_fresh))
 }
 
 /// Reads ship state, shell status, vitals, and nearby ships in one batch, the temperature when it can

@@ -2515,9 +2515,9 @@ pub async fn helm_for<G: GhostClient>(
 
 /// A helm that flies `moves` with the ship's Leap, by the ship's rules of flight, where its guns reach `reach_m`.
 pub async fn helm_of(client: &mut impl GhostClient, moves: ghost_world::strategy::Strategy, reach_m: f64) -> Result<Helm> {
-    let leap = resolve_ability(client, "Leap").await.ok().and_then(|leap| leap.module_id);
-    let leap = leap.context("moving by a strategy needs a Leap")?;
     let ship = client.call("get_ship_state", json!({})).await?["ball_id"].as_str().map(str::to_owned);
+    let leap = crate::resolve::resolve_usable_leap_id(client, ship.as_deref()).await;
+    let leap = leap.context("moving by a strategy needs a Leap")?;
     let cached_leap_mps = client
         .kept()
         .and_then(|kept| kept.leap.clone())
@@ -5326,7 +5326,7 @@ impl Drill<'_> {
         self.leaps = false;
         let module = match crate::exec::leap::kept_online_leap_id(client, None, None) {
             Some(id) => Some(id),
-            None => resolve_ability(client, "Leap").await.ok().and_then(|leap| leap.module_id),
+            None => crate::resolve::resolve_usable_leap_id(client, None).await,
         };
         if let Some(module) = module {
             let [x, y, z] = point;
@@ -5361,7 +5361,7 @@ impl Drill<'_> {
         let way = self.crossed.and_then(|(way, _)| square(scale(way, -1.0))).or_else(|| perpendicular(line));
         let module = match crate::exec::leap::kept_online_leap_id(client, None, None) {
             Some(id) => Some(id),
-            None => resolve_ability(client, "Leap").await.ok().and_then(|leap| leap.module_id),
+            None => crate::resolve::resolve_usable_leap_id(client, None).await,
         };
         let (Some(way), Some(module)) = (way, module) else {
             return Err("the ship has no Leap to cross the line with".into());

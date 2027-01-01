@@ -24,7 +24,7 @@ pub use registry::{
 };
 pub use token_store::{TokenRecord, default_token_dir, lease_file, load_token, save_token};
 pub use traits::{
-    GameError, GhostClient, Kept, KeptGuard, KeptReply, MAX_BATCH_CALLS, ObservedShipSample,
-    SolidKey, SolidPart, StoodHullBase, rate_limit_wait,
+    GameError, GhostClient, Kept, KeptGuard, KeptReply, LeapFitSig, MAX_BATCH_CALLS,
+    ObservedShipSample, SolidKey, SolidPart, StoodHullBase, rate_limit_wait,
 };
 pub use transport::{MAX_REPLY_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES};

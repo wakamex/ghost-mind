@@ -391,13 +391,19 @@ pub async fn resolve_ability(
             .or_else(|| abilities["abilities"].as_array());
         let named = items.into_iter().flatten().filter_map(|item| {
             let label = item["name"].as_str().or_else(|| item["type_name"].as_str())?;
+            let no_booster = item["abilities"].as_array().into_iter().flatten().any(|a| {
+                a["ability"] == "activate_effect"
+                    && a["usable"] == false
+                    && a["reason"] == "no_booster"
+            });
+            let online = item["online"]
+                .as_bool()
+                .or_else(|| item["available"].as_bool())
+                .unwrap_or(true);
             label.eq_ignore_ascii_case(name).then(|| ResolvedAbility {
                 name: label.to_owned(),
                 module_id: item.get("module_id").filter(|v| !v.is_null()).cloned(),
-                available: item["online"]
-                    .as_bool()
-                    .or_else(|| item["available"].as_bool())
-                    .unwrap_or(true),
+                available: online && !no_booster,
             })
         });
         // A ship merged from several has more than one, and the first can be offline.
@@ -421,6 +427,110 @@ pub async fn resolve_ability(
     }
 
     bail!("no ship ability or fitted module matching \"{name}\"")
+}
+
+/// Records a lasting Leap activation refusal against a freshly read `list_modules` snapshot so
+/// the stored fit reflects the real post-refusal fit (not a stale pre-flight cache).
+pub async fn record_permanent_leap_refusal(
+    client: &mut impl GhostClient,
+    ship_ball_id: Option<&str>,
+) {
+    let fresh_fit = client
+        .call("list_modules", json!({}))
+        .await
+        .ok()
+        .and_then(|mods| {
+            let root = mods.get("result").unwrap_or(&mods);
+            root.get("modules").and_then(Value::as_array)?;
+            let fitted = ghost_world::wire::parse_fitted_modules(&mods);
+            let mut online_leaps = fitted.online_leap_ids;
+            online_leaps.sort_unstable();
+            let mut online_boosters = fitted.online_booster_ids;
+            online_boosters.sort_unstable();
+            Some(gmind_client::LeapFitSig {
+                online_leaps,
+                online_boosters,
+            })
+        });
+    if let Some(mut kept) = client.kept() {
+        kept.note_permanent_leap_refusal(ship_ball_id, fresh_fit);
+    }
+}
+
+/// Resolves an online, Booster-backed Leap module ID that has not been permanently refused under
+/// the ship's current fit.
+///
+/// Returns `None` when:
+/// - `list_abilities` reports `reason: "no_booster"` or no online Leap,
+/// - `list_modules` shows no online Leap engine or no online Leap Booster, or
+/// - `Kept::is_leap_permanently_refused` is set for this ship and neither its `(online_leap_ids,
+///   online_booster_ids)` fit signature nor a fresh `list_abilities` `usable: true` reading has
+///   cleared the refusal.
+pub async fn resolve_usable_leap_id(
+    client: &mut impl GhostClient,
+    ship_ball_id: Option<&str>,
+) -> Option<Value> {
+    let calls = [("list_abilities", json!({})), ("list_modules", json!({}))];
+    let mut replies = client
+        .call_batch(&calls)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(Result::ok);
+    let abilities_val = replies.next().flatten();
+    let modules_val = replies.next().flatten();
+
+    let ab = abilities_val
+        .as_ref()
+        .map(ghost_world::wire::parse_abilities);
+    if let Some(ref ab) = ab {
+        if ab.leap_no_booster || ab.has_online_leap == Some(false) {
+            return None;
+        }
+        if ab.leap_usable
+            && let Some(mut kept) = client.kept()
+        {
+            kept.note_leap_usable(ship_ball_id);
+        }
+    }
+
+    if let Some(ref mods) = modules_val {
+        let root = mods.get("result").unwrap_or(mods);
+        if root.get("modules").and_then(Value::as_array).is_some() {
+            let fitted = ghost_world::wire::parse_fitted_modules(mods);
+            if let Some(mut kept) = client.kept() {
+                kept.note_leap_fit(
+                    ship_ball_id,
+                    &fitted.online_leap_ids,
+                    &fitted.online_booster_ids,
+                );
+            }
+            if client
+                .kept()
+                .is_some_and(|k| k.is_leap_permanently_refused(ship_ball_id))
+            {
+                return None;
+            }
+            if !fitted.has_online_leap {
+                return None;
+            }
+            return ab
+                .and_then(|a| a.leap_module_id)
+                .filter(|id| {
+                    id.as_u64()
+                        .is_none_or(|n| fitted.online_leap_ids.contains(&n))
+                })
+                .or(fitted.leap_module_id);
+        }
+    }
+
+    if client
+        .kept()
+        .is_some_and(|k| k.is_leap_permanently_refused(ship_ball_id))
+    {
+        return None;
+    }
+    ab.and_then(|a| a.leap_module_id)
 }
 
 /// A resolved Stargate from live `list_landmarks`, `list_overview`, and/or `list_cast_targets`.

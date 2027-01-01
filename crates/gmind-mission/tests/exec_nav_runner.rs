@@ -1791,6 +1791,334 @@ mod flight_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn leap_without_booster_or_permanent_refusal_flies_on_engines_without_retrying() {
+        const HERE: Vec3 = [500_000.0, 0.0, 0.0];
+        const TARGET_DIST_M: f64 = 2_849.0;
+        const NO_BOOSTER_ERR: &str =
+            "The game starts no Leap without an online Booster (LeapNeedsBooster)";
+        const CARRIER_OFFLINE_ERR: &str =
+            "the interior module carrying it is offline";
+        const HUD_SLOT_OFFLINE_ERR: &str =
+            "The module's HUD slot shows it cannot run: offline, though the game reads the module online: the slot is not coming online by itself; switch it off and on with set_module_online";
+
+        let no_booster_mods = json!({"modules": [
+            {"module_id": 102, "type_name": "Leap", "online": true, "slot_online": true},
+            {"module_id": 110, "type_name": "Gravity Sensor", "online": true, "slot_online": true},
+        ]});
+        let no_booster_abilities_explicit = json!({"ship_powered": true, "modules": [
+            {"module_id": 102, "name": "Leap", "online": true, "abilities": [
+                {"ability": "activate_effect", "commands": ["activate_module"], "usable": false, "reason": "no_booster"}
+            ]}
+        ]});
+        let no_booster_abilities_unmarked = json!({"ship_powered": true, "modules": [
+            {"module_id": 102, "name": "Leap", "online": true, "abilities": [
+                {"ability": "activate_effect", "commands": ["activate_module"], "usable": true}
+            ]}
+        ]});
+        let carrier_offline_abilities = json!({"ship_powered": true, "modules": [
+            {"module_id": 102, "name": "Leap", "online": true, "abilities": [
+                {"ability": "activate_effect", "commands": ["activate_module"], "usable": false, "reason": "carrier_offline"}
+            ]}
+        ]});
+
+        // (1) Online Leap without any online Booster (both when list_abilities flags `no_booster`
+        //     and when only list_modules lacks a Booster): arrives on engines with 0 activate_module.
+        for (tag, abilities) in [
+            ("explicit_no_booster", no_booster_abilities_explicit.clone()),
+            ("missing_booster_in_modules", no_booster_abilities_unmarked.clone()),
+        ] {
+            let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 5.0e10], 0.0);
+            let target_pos = add(HERE, scale(game.nose, TARGET_DIST_M));
+            game.players = vec![("Piece", target_pos, [0.0; 3])];
+            game.tribe = Some(vec!["Piece"]);
+            game.mock.set_default("list_modules", no_booster_mods.clone());
+            game.mock.set_default("list_abilities", abilities);
+            game.leap_refusal_message = Some(NO_BOOSTER_ERR.to_owned());
+
+            let id = object_ball_id(&game.call("list_ships", json!({})).await.unwrap()["ships"][0])
+                .unwrap();
+            let opts = RunOptions::default();
+            fly_object_guarded(&mut game, &id, 70.0, 0.0, &opts).await.unwrap();
+            let activates = game.calls.get("activate_module").copied().unwrap_or(0);
+            assert_eq!(activates, 0, "{tag}: must not call activate_module without a Booster");
+            assert!(
+                norm(sub(target_pos, game.position)) <= 120.0,
+                "{tag}: ship must arrive on engines, ended {:.0} m off",
+                norm(sub(target_pos, game.position))
+            );
+        }
+
+        // (2) Refused once with LeapNeedsBooster while list_modules shows Leap + Booster online,
+        //     then cause is gone with the exact same module IDs: Flight 1 finishes on engines with
+        //     1 activate_module, build_live_world_state reports has_online_leap = true again, and
+        //     the next flight Leaps.
+        {
+            let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 5.0e10], 0.0);
+            let target_pos = add(HERE, scale(game.nose, TARGET_DIST_M));
+            game.players = vec![("Piece", target_pos, [0.0; 3])];
+            game.tribe = Some(vec!["Piece"]);
+            game.leap_refusal_message = Some(NO_BOOSTER_ERR.to_owned());
+
+            let id = object_ball_id(&game.call("list_ships", json!({})).await.unwrap()["ships"][0])
+                .unwrap();
+            let opts = RunOptions::default();
+            fly_object_guarded(&mut game, &id, 70.0, 0.0, &opts).await.unwrap();
+            assert_eq!(
+                game.calls.get("activate_module").copied().unwrap_or(0),
+                1,
+                "wrongly-reported Booster + LeapNeedsBooster must try activate_module at most once"
+            );
+            assert!(
+                norm(sub(target_pos, game.position)) <= 120.0,
+                "ship must arrive on engines after permanent Leap refusal"
+            );
+
+            // Cause is gone with the exact same Leap + Booster module IDs.
+            game.position = HERE;
+            game.velocity = [0.0; 3];
+            game.leap_refusal_message = None;
+            let snap = gmind_mission::safety::read_safety_snapshot(&mut game, &opts.limits)
+                .await
+                .unwrap();
+            let ws = gmind_mission::safety::build_live_world_state(&mut game, &snap, &[]).await;
+            assert!(
+                ws.ship_params.has_online_leap,
+                "has_online_leap must recover to true once cause is gone under the same IDs"
+            );
+
+            fly_object_guarded(&mut game, &id, 70.0, 0.0, &opts).await.unwrap();
+            assert!(
+                !game.engaged.is_empty(),
+                "next flight must Leap once cause is gone under the same IDs"
+            );
+        }
+
+        // (3) Carrier module offline ("the interior module carrying it is offline"):
+        //     Flight 1 tries activate_module once and finishes on engines; while carrier stays
+        //     offline (list_abilities usable=false), has_online_leap stays false and Flight 2
+        //     makes 0 tries; once carrier returns online (same Leap + Booster IDs, usable=true),
+        //     has_online_leap is true again and Flight 3 Leaps.
+        {
+            let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 5.0e10], 0.0);
+            let target_pos = add(HERE, scale(game.nose, TARGET_DIST_M));
+            game.players = vec![("Piece", target_pos, [0.0; 3])];
+            game.tribe = Some(vec!["Piece"]);
+            game.leap_refusal_message = Some(CARRIER_OFFLINE_ERR.to_owned());
+
+            let id = object_ball_id(&game.call("list_ships", json!({})).await.unwrap()["ships"][0])
+                .unwrap();
+            let opts = RunOptions::default();
+            fly_object_guarded(&mut game, &id, 70.0, 0.0, &opts).await.unwrap();
+            assert_eq!(
+                game.calls.get("activate_module").copied().unwrap_or(0),
+                1,
+                "carrier-offline refusal must try activate_module at most once in a flight"
+            );
+            assert!(
+                norm(sub(target_pos, game.position)) <= 120.0,
+                "ship must arrive on engines after carrier-offline refusal"
+            );
+
+            // Carrier stays offline (same Leap/Booster IDs in list_modules, usable=false in list_abilities).
+            game.mock
+                .set_default("list_abilities", carrier_offline_abilities);
+            game.position = HERE;
+            game.velocity = [0.0; 3];
+            let snap_off = gmind_mission::safety::read_safety_snapshot(&mut game, &opts.limits)
+                .await
+                .unwrap();
+            let ws_off =
+                gmind_mission::safety::build_live_world_state(&mut game, &snap_off, &[]).await;
+            assert!(
+                !ws_off.ship_params.has_online_leap,
+                "has_online_leap must stay false while carrier stays offline"
+            );
+            fly_object_guarded(&mut game, &id, 70.0, 0.0, &opts).await.unwrap();
+            assert_eq!(
+                game.calls.get("activate_module").copied().unwrap_or(0),
+                1,
+                "second flight while carrier stays offline must make 0 additional activate_module calls"
+            );
+
+            // Carrier returns online (exact same Leap/Booster IDs, list_abilities reports usable=true).
+            game.leap_refusal_message = None;
+            game.mock
+                .set_default("list_abilities", no_booster_abilities_unmarked.clone());
+            game.position = HERE;
+            game.velocity = [0.0; 3];
+            let snap_on = gmind_mission::safety::read_safety_snapshot(&mut game, &opts.limits)
+                .await
+                .unwrap();
+            let ws_on =
+                gmind_mission::safety::build_live_world_state(&mut game, &snap_on, &[]).await;
+            assert!(
+                ws_on.ship_params.has_online_leap,
+                "has_online_leap must recover to true once carrier returns online"
+            );
+            fly_object_guarded(&mut game, &id, 70.0, 0.0, &opts).await.unwrap();
+            assert!(
+                !game.engaged.is_empty(),
+                "next flight must Leap once carrier returns online under the same IDs"
+            );
+        }
+
+        // (4) HUD slot stuck offline refusal: recognised as lasting, tried at most once in a
+        //     flight, and the flight finishes on engines.
+        {
+            let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 5.0e10], 0.0);
+            let target_pos = add(HERE, scale(game.nose, TARGET_DIST_M));
+            game.players = vec![("Piece", target_pos, [0.0; 3])];
+            game.tribe = Some(vec!["Piece"]);
+            game.leap_refusal_message = Some(HUD_SLOT_OFFLINE_ERR.to_owned());
+
+            let id = object_ball_id(&game.call("list_ships", json!({})).await.unwrap()["ships"][0])
+                .unwrap();
+            let opts = RunOptions::default();
+            fly_object_guarded(&mut game, &id, 70.0, 0.0, &opts).await.unwrap();
+            assert_eq!(
+                game.calls.get("activate_module").copied().unwrap_or(0),
+                1,
+                "HUD slot offline refusal must try activate_module at most once in a flight"
+            );
+            assert!(
+                norm(sub(target_pos, game.position)) <= 120.0,
+                "ship must arrive on engines after HUD slot offline refusal"
+            );
+        }
+
+        // (5) Transient client HUD-slot refusals ("cooling down", "clamped to a port",
+        //     "the ship is powered off") are NOT permanent: rendezvous_loop backs off between
+        //     retries without poisoning Kept, and a long 400 km flight whose cooldown clears
+        //     after 4 s still Leaps and arrives.
+        for transient_msg in [
+            "The module's HUD slot shows it cannot run: cooling down",
+            "The module's HUD slot shows it cannot run: modules are blocked while clamped to a port",
+            "The module's HUD slot shows it cannot run: the ship is powered off (set_ship_power)",
+        ] {
+            assert!(
+                !ghost_world::wire::is_permanent_leap_refusal(transient_msg),
+                "transient client slot refusal must not classify as permanent: {transient_msg}"
+            );
+            let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 5.0e10], 0.0);
+            let target_pos = add(HERE, scale(game.nose, TARGET_DIST_M));
+            game.players = vec![("Piece", target_pos, [0.0; 3])];
+            game.tribe = Some(vec!["Piece"]);
+            game.leap_refusal_message = Some(transient_msg.to_owned());
+
+            let id = object_ball_id(&game.call("list_ships", json!({})).await.unwrap()["ships"][0])
+                .unwrap();
+            let opts = RunOptions::default();
+            fly_object_guarded(&mut game, &id, 70.0, 0.0, &opts).await.unwrap();
+            let activates = game.calls.get("activate_module").copied().unwrap_or(0);
+            assert!(
+                (1..=10).contains(&activates),
+                "transient refusal {transient_msg:?} must back off between retries (got {activates})"
+            );
+            assert!(
+                norm(sub(target_pos, game.position)) <= 120.0,
+                "ship must arrive on engines during transient Leap refusal {transient_msg:?}"
+            );
+            assert!(
+                !game
+                    .kept()
+                    .is_some_and(|k| k.is_leap_permanently_refused(Some("self-1"))),
+                "transient refusal {transient_msg:?} must not mark Kept::leap_permanently_refused"
+            );
+        }
+        {
+            let far = [500_000.0, 0.0, 400_000.0];
+            let mut game = LeapGame::new(HERE, far, 0.0);
+            game.leap_refusal_message =
+                Some("The module's HUD slot shows it cannot run: cooling down".to_owned());
+            game.later = vec![(4.0, |g| {
+                g.leap_refusal_message = None;
+            })];
+            let opts = RunOptions::default();
+            let mut ctx = gmind_mission::exec::ExecContext::new(0.0, &opts);
+            gmind_mission::exec::nav::travel_point_multihop(&mut game, far, 50.0, &mut ctx)
+                .await
+                .unwrap();
+            assert!(
+                !game.engaged.is_empty(),
+                "400 km flight after 4 s client HUD cooldown refusal must still Leap"
+            );
+            assert!(
+                norm(sub(far, game.position)) <= 120.0,
+                "400 km flight after 4 s cooldown must arrive, ended {:.0} m off",
+                norm(sub(far, game.position))
+            );
+        }
+
+        // (6) Working Leap + Booster stays as it is (engages Leap on 2.8 km flight).
+        {
+            let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 5.0e10], 0.0);
+            let target_pos = add(HERE, scale(game.nose, TARGET_DIST_M));
+            game.players = vec![("Piece", target_pos, [0.0; 3])];
+            game.tribe = Some(vec!["Piece"]);
+            let id = object_ball_id(&game.call("list_ships", json!({})).await.unwrap()["ships"][0])
+                .unwrap();
+            let opts = RunOptions::default();
+            fly_object_guarded(&mut game, &id, 70.0, 0.0, &opts).await.unwrap();
+            assert!(
+                !game.engaged.is_empty(),
+                "working Leap + Booster must continue to engage Leap"
+            );
+        }
+
+        // (7) Multi-hop point travel (nav.rs + LeapLeg LegState::Refused) when list_modules
+        //     wrongly shows a Booster and the game refuses with LeapNeedsBooster: finishes on
+        //     engines with at most 1 activate_module, suppresses retries while list_abilities
+        //     confirms no_booster, and Leaps again once the Booster returns with the same IDs.
+        {
+            let far = [500_000.0, 0.0, 15_000.0];
+            let mut game = LeapGame::new(HERE, far, 0.0);
+            game.leap_refusal_message = Some(NO_BOOSTER_ERR.to_owned());
+            let opts = RunOptions::default();
+            let mut ctx = gmind_mission::exec::ExecContext::new(0.0, &opts);
+            gmind_mission::exec::nav::travel_point_multihop(&mut game, far, 50.0, &mut ctx)
+                .await
+                .unwrap();
+            assert_eq!(
+                game.calls.get("activate_module").copied().unwrap_or(0),
+                1,
+                "travel_point_multihop must try activate_module at most once on LeapNeedsBooster"
+            );
+            assert!(
+                norm(sub(far, game.position)) <= 120.0,
+                "travel_point_multihop must arrive on engines after LeapNeedsBooster"
+            );
+            // Second multi-hop flight while list_abilities reports no_booster makes 0 additional tries.
+            game.mock
+                .set_default("list_abilities", no_booster_abilities_explicit);
+            game.position = HERE;
+            game.velocity = [0.0; 3];
+            let mut ctx2 = gmind_mission::exec::ExecContext::new(0.0, &opts);
+            gmind_mission::exec::nav::travel_point_multihop(&mut game, far, 50.0, &mut ctx2)
+                .await
+                .unwrap();
+            assert_eq!(
+                game.calls.get("activate_module").copied().unwrap_or(0),
+                1,
+                "second travel_point_multihop while no_booster persists must not retry Leap"
+            );
+            // Booster returns online under the same IDs: next multi-hop flight Leaps again.
+            game.leap_refusal_message = None;
+            game.mock
+                .set_default("list_abilities", no_booster_abilities_unmarked);
+            game.position = HERE;
+            game.velocity = [0.0; 3];
+            let mut ctx3 = gmind_mission::exec::ExecContext::new(0.0, &opts);
+            gmind_mission::exec::nav::travel_point_multihop(&mut game, far, 50.0, &mut ctx3)
+                .await
+                .unwrap();
+            assert!(
+                !game.engaged.is_empty(),
+                "travel_point_multihop must Leap again once cause clears under the same IDs"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn gate_cloak_tracking_and_uncloak_pulse_work_cleanly() {
         use gmind_mission::daemon::EventSignals;
         use std::sync::Arc;

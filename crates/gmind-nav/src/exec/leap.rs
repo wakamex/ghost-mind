@@ -361,6 +361,14 @@ pub async fn trim_extra_online_leaps<C: GhostClient>(
         }
     }
     let effective_ship_id = ship_ball_id.map(str::to_owned).or(cached_ship_id);
+    let online_booster_ids: Vec<u64> = online_boosters.iter().copied().collect();
+    if let Some(mut kept) = client.kept() {
+        kept.note_leap_fit(
+            effective_ship_id.as_deref(),
+            &online_leaps,
+            &online_booster_ids,
+        );
+    }
     let record_trim = |client: &mut C, remaining_ids: Vec<u64>, keep_id: Option<u64>, cleared_release: bool| {
         if let Some(mut kept) = client.kept() {
             if let Some(ref id) = effective_ship_id {

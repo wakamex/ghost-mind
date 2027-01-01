@@ -982,6 +982,9 @@ pub struct LeapGame {
     /// When true, `fly_to`, `activate_module`, `cast_plot`, and `cast_commit` fail with `refused`
     /// while any mining beam is still lit (tests escape refusal fallback).
     pub refuse_leave_with_beams: bool,
+    /// Optional error message returned by `activate_module` on the Leap module (for testing
+    /// lasting refusals such as `LeapNeedsBooster`).
+    pub leap_refusal_message: Option<String>,
     /// When the client loses the server.
     pub lost_s: f64,
     /// The phase shown while no cast is under way.
@@ -1409,6 +1412,7 @@ impl LeapGame {
             hold_free_s: 0.0,
             stop_mining_free_s: 0.0,
             refuse_leave_with_beams: false,
+            leap_refusal_message: None,
             lost_s: f64::INFINITY,
             phase: None,
             dud: false,
@@ -2673,6 +2677,9 @@ impl LeapGame {
             "activate_module" if args["module_id"] == RAILGUN_ID => json!({"active": true, "issued": true}),
             "activate_module" => {
                 assert_eq!(args["module_id"], json!(LEAP_ID));
+                if let Some(ref msg) = self.leap_refusal_message {
+                    return Some(Err(anyhow!(GameError::new(-32000, "game_error", msg))));
+                }
                 if self.engaged.len() >= self.most_leaps {
                     return Some(Err(anyhow!(GameError::new(-32000, "game_error", "The game refused it"))));
                 }

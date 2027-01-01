@@ -13313,14 +13313,7 @@ struct LeapLook {
 }
 
 fn is_permanent_leap_refusal(err: &anyhow::Error) -> bool {
-    let lower = format!("{err:#}").to_ascii_lowercase();
-    lower.contains("leapneedsbooster")
-        || lower.contains("no_booster")
-        || lower.contains("no booster")
-        || lower.contains("moduleoffline")
-        || lower.contains("is offline")
-        || lower.contains("not online")
-        || lower.contains("module not found")
+    ghost_world::wire::is_permanent_leap_refusal(&format!("{err:#}"))
 }
 
 /// A Leap the daemon is flying.

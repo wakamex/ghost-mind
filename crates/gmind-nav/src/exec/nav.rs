@@ -23,7 +23,7 @@ use crate::guard::{cast_to_cold_space, evaluate_guard_chain};
 use crate::raid::{Raid, Target as RaidTarget};
 use crate::resolve::{
     SHADE_GAP_M, ShadeGeometry, compute_anti_sun_shade_point, parse_vec3, place_told,
-    resolve_ability, resolve_target,
+    record_permanent_leap_refusal, resolve_target, resolve_usable_leap_id,
 };
 use crate::runner::{POINT_GAP_M, RunOptions};
 use crate::safety::{
@@ -1741,6 +1741,7 @@ async fn travel_styled_inner(
     let mut met: Option<String> = None;
     let mut aside: Option<(tokio::time::Instant, f64)> = None;
     let mut backed_off_close: Option<Vec3> = None;
+    let mut leap_permanently_refused = false;
 
     loop {
         let mut snap = gmind_spec::run_options::on_heap(|| ctx.read(client)).await?;
@@ -2393,8 +2394,16 @@ async fn travel_styled_inner(
                 }
             }
             let leap_mps = ws.ship_params.leap_speed_mps;
-            let mut why_not = "no Leap online";
-            if ws.ship_params.has_online_leap {
+            let leap_refused = leap_permanently_refused
+                || client
+                    .kept()
+                    .is_some_and(|k| k.is_leap_permanently_refused(snap.ship_ball_id.as_deref()));
+            let mut why_not = if leap_refused {
+                "Leap refused permanently under current fit; flying on engines"
+            } else {
+                "no Leap online"
+            };
+            if ws.ship_params.has_online_leap && !leap_refused {
                 let trimmed = trim_extra_online_leaps(client, snap.ship_ball_id.as_deref(), ctx.options).await;
                 let leap_drain_mw = if trimmed.remaining > 0 {
                     ghost_world::leap::leaps_drain_mw(trimmed.remaining)
@@ -2413,7 +2422,7 @@ async fn travel_styled_inner(
                 } else if capacitor_missing_mj(&snap, leap_m, leap_mps, leap_drain_mw, ctx.options) <= 0.0 {
                     leap_id = match trimmed.leap_id {
                         Some(id) => Some(id),
-                        None => resolve_ability(client, "Leap").await.ok().and_then(|a| a.module_id),
+                        None => resolve_usable_leap_id(client, snap.ship_ball_id.as_deref()).await,
                     };
                     leap_speed_mps = Some(leap_mps);
                     // The ship keeps the charge that an escape needs, even if it gets none on the way.
@@ -2580,6 +2589,7 @@ async fn travel_styled_inner(
             last_shade_pos: initial_shade,
             live_shades: live_shade_points,
             min_left_m: norm(sub(leg_target, here)),
+            permanent_leap_refusal: false,
         };
         // Look-back 699 & 845: pass planned arrival to ExecContext::read both when Leaping to a
         // verified atlas shade AND when Leaping with a known departure/atlas shade in reach
@@ -2625,6 +2635,7 @@ async fn travel_styled_inner(
             ctx.shaded_leap_plan = None;
         }
         let flown = gmind_spec::run_options::on_heap(|| leg.fly(client, snap, ctx)).await;
+        leap_permanently_refused |= leg.permanent_leap_refusal;
         let leap_engaged = if let Some(ref mut leap) = leg.leap {
             leap.release(client).await;
             let eng = leap.engaged();
@@ -2677,6 +2688,8 @@ struct TravelLeg {
     live_shades: Vec<Vec3>,
     /// Closest distance to `target` seen during a sublight leg (detects `go_around` wandering away).
     min_left_m: f64,
+    /// True when `activate_module` on the Leap failed with a lasting refusal (e.g. `LeapNeedsBooster`).
+    permanent_leap_refusal: bool,
 }
 
 fn nearest_known_shade_point(
@@ -2826,17 +2839,34 @@ impl TravelLeg {
                         self.leap = None;
                         ctx.shaded_leap_plan = None;
                         wait = poll;
-                        log_sublight_leg(options, &snap, self.target, &format!("Leap refused: {err:#}"));
+                        let err_text = format!("{err:#}");
+                        let permanent = ghost_world::wire::is_permanent_leap_refusal(&err_text);
+                        if permanent {
+                            self.permanent_leap_refusal = true;
+                            record_permanent_leap_refusal(client, snap.ship_ball_id.as_deref()).await;
+                        }
+                        log_sublight_leg(options, &snap, self.target, &format!("Leap refused: {err_text}"));
                         if self.require_leap {
                             let _ = client.call("stop", json!({})).await;
                             return Err(NoWay(format!(
-                                "leap_required: Leap was refused ({err:#}); refusing to fly on engines"
+                                "leap_required: Leap was refused ({err_text}); refusing to fly on engines"
                             ))
                             .into());
                         }
                         if self.leap_only {
                             let _ = client.call("stop", json!({})).await;
                             return Ok(());
+                        }
+                        if permanent {
+                            let flight = json!({
+                                "ball_id": 0,
+                                "x": self.target[0],
+                                "y": self.target[1],
+                                "z": self.target[2],
+                                "distance": self.gap_m,
+                                "go_around": true,
+                            });
+                            let _ = order_flight(client, flight).await;
                         }
                     }
                     LegState::Flying(next) | LegState::Coasting(next) => wait = next.min(poll),

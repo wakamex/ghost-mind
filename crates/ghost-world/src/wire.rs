@@ -49,6 +49,7 @@ pub struct FittedModulesSummary {
     pub online_leap_engines: usize,
     pub online_leap_ids: Vec<u64>,
     pub online_boosters: usize,
+    pub online_booster_ids: Vec<u64>,
     pub estimated_leap_speed_mps: f64,
     pub has_casting_gear: bool,
     /// Whether nothing fitted, online or not, could get the ship away from others: no Leap, and not both
@@ -64,6 +65,22 @@ pub fn is_leap_engine_name(name: &str) -> bool {
 pub fn is_leap_booster_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.contains("leap") && lower.contains("booster")
+}
+
+/// True when a Leap `activate_module` refusal cannot clear on its own by retrying until the
+/// ship's fit or module state changes (such as `LeapNeedsBooster` / `no_booster`, an offline
+/// module or carrier, or a HUD slot stuck offline).
+pub fn is_permanent_leap_refusal(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("leapneedsbooster")
+        || lower.contains("no_booster")
+        || lower.contains("no booster")
+        || lower.contains("without an online booster")
+        || lower.contains("moduleoffline")
+        || lower.contains("is offline")
+        || lower.contains("not online")
+        || lower.contains("module not found")
+        || lower.contains("not coming online by itself")
 }
 
 fn is_mining_beam_name(name: &str) -> bool {
@@ -160,8 +177,14 @@ pub fn parse_fitted_modules(modules_val: &Value) -> FittedModulesSummary {
         }
         if online && ty.eq_ignore_ascii_case("Leap Twin Booster") {
             twin_boosters += 1;
+            if let Some(mid_u64) = m["module_id"].as_u64() {
+                summary.online_booster_ids.push(mid_u64);
+            }
         } else if online && is_leap_booster_name(ty) {
             plain_boosters += 1;
+            if let Some(mid_u64) = m["module_id"].as_u64() {
+                summary.online_booster_ids.push(mid_u64);
+            }
         }
         if online && ty.eq_ignore_ascii_case("Torchlighter") {
             has_torchlighter = true;

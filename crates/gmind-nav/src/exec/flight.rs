@@ -15,7 +15,10 @@ use crate::exec::nav::{
 use crate::exec::pace::{Patience, SOON, arrival_due, up_to};
 use crate::exec::route::{Flight, Way, fly_round_walls};
 use crate::exec::shell::look_after;
-use crate::resolve::{add, norm, object_ball_id, parse_vec3, resolve_ability, scale, sub};
+use crate::resolve::{
+    add, norm, object_ball_id, parse_vec3, record_permanent_leap_refusal, resolve_usable_leap_id,
+    scale, sub,
+};
 use crate::runner::RunOptions;
 use crate::safety::{SafetySnapshot, read_safety_snapshot, read_safety_snapshot_with};
 use anyhow::{Context, Result, ensure};
@@ -524,7 +527,6 @@ async fn rendezvous_with_ship_inner(
 ) -> Result<RendezvousOutcome> {
     wait_for_flight_unsuppressed(client, options).await;
 
-    let leap_id = resolve_ability(client, "Leap").await.ok().and_then(|a| a.module_id);
     let setup = [
         ("get_ship_state", json!({})),
         ("get_ship_stats", json!({})),
@@ -550,6 +552,7 @@ async fn rendezvous_with_ship_inner(
     }
 
     let ship_ball_id = object_ball_id(&ship_state);
+    let leap_id = resolve_usable_leap_id(client, ship_ball_id.as_deref()).await;
     let (leap_mps, online_leaps) = if leap_id.is_some() {
         let measured = client
             .kept()
@@ -613,7 +616,7 @@ async fn rendezvous_with_ship_inner(
     } else {
         RENDEZVOUS_LEAP_MW
     };
-    let ctrl = Rendezvous {
+    let mut ctrl = Rendezvous {
         ship: flyer,
         gap_m,
         ready_m: ready,
@@ -627,8 +630,9 @@ async fn rendezvous_with_ship_inner(
     let result = rendezvous_loop(
         client,
         ball_id,
-        &ctrl,
-        leap_id.as_ref(),
+        ship_ball_id.as_deref(),
+        &mut ctrl,
+        leap_id.clone(),
         yield_if_partner_closing,
         baseline_hull_damage,
         options,
@@ -648,8 +652,9 @@ async fn rendezvous_with_ship_inner(
 async fn rendezvous_loop(
     client: &mut impl GhostClient,
     ball_id: &str,
-    ctrl: &Rendezvous,
-    leap_id: Option<&Value>,
+    ship_ball_id: Option<&str>,
+    ctrl: &mut Rendezvous,
+    mut leap_id: Option<Value>,
     yield_if_partner_closing: bool,
     baseline_hull_damage: f64,
     options: &RunOptions,
@@ -664,6 +669,8 @@ async fn rendezvous_loop(
     let mut charge_mj = 250.0;
     let mut charge_at = Instant::now();
     let mut partner_closing_ticks: u32 = 0;
+    const LEAP_REFUSAL_BACKOFF: Duration = Duration::from_secs(5);
+    let mut leap_retry_after: Option<Instant> = None;
 
     loop {
         check_signals(client, options, &options.limits, "rendezvous", true).await?;
@@ -795,15 +802,30 @@ async fn rendezvous_loop(
         let to_target_then = sub(target_then, then.at);
         let surface_gap_then = (norm(to_target_then) - radius_sum_m).max(0.0);
 
-        let order = ctrl.order(&RendezvousLook {
-            to_target: to_target_then,
-            surface_gap_m: surface_gap_then,
-            velocity: then.velocity,
-            target_velocity: target_vel,
-            nose: then.nose,
-            charge_mj: est_charge,
-            leaping: state.held.leap,
-        });
+        let leap_cooling_back = leap_retry_after.is_some_and(|until| now < until);
+        let mut order = if leap_cooling_back && !state.held.leap {
+            let mut sublight = *ctrl;
+            sublight.ship.leap_mps = sublight.ship.engine_mps;
+            sublight.order(&RendezvousLook {
+                to_target: to_target_then,
+                surface_gap_m: surface_gap_then,
+                velocity: then.velocity,
+                target_velocity: target_vel,
+                nose: then.nose,
+                charge_mj: est_charge,
+                leaping: false,
+            })
+        } else {
+            ctrl.order(&RendezvousLook {
+                to_target: to_target_then,
+                surface_gap_m: surface_gap_then,
+                velocity: then.velocity,
+                target_velocity: target_vel,
+                nose: then.nose,
+                charge_mj: est_charge,
+                leaping: state.held.leap,
+            })
+        };
 
         if order.arrived && surface_gap_m <= ctrl.ready_m + 5.0 {
             let snap = match last_safety {
@@ -865,7 +887,7 @@ async fn rendezvous_loop(
                 ))
                 .into());
             }
-            release_manual_flight(client, leap_id, state, false).await;
+            release_manual_flight(client, leap_id.as_ref(), state, false).await;
             (state.still_nose, model) = (StillNose::default(), None);
             // The game needs a moment in Assisted Flight before manual flight counts as begun anew.
             wait_for_collision(client, HELM_LOOK).await?;
@@ -875,13 +897,59 @@ async fn rendezvous_loop(
         let want_leap = order.leap && leap_id.is_some();
         if want_leap != state.held.leap {
             if want_leap {
-                if let Some(id) = leap_id {
-                    let engaged = client.call("activate_module", json!({"module_id": id})).await;
-                    state.held.leap = engaged.is_ok_and(|r| r["active"] != false);
-                    state.leap_since = state.held.leap.then(Instant::now);
+                if let Some(ref id) = leap_id {
+                    match client.call("activate_module", json!({"module_id": id})).await {
+                        Ok(r) => {
+                            state.held.leap = r["active"] != false;
+                            state.leap_since = state.held.leap.then(Instant::now);
+                            if state.held.leap {
+                                leap_retry_after = None;
+                            }
+                        }
+                        Err(err) => {
+                            state.held.leap = false;
+                            state.leap_since = None;
+                            let err_text = format!("{err:#}");
+                            if ghost_world::wire::is_permanent_leap_refusal(&err_text) {
+                                record_permanent_leap_refusal(client, ship_ball_id).await;
+                                leap_id = None;
+                                ctrl.ship.leap_mps = ctrl.ship.engine_mps;
+                                options.log_decision(
+                                    "sublight_leg",
+                                    json!({
+                                        "ball_id": ball_id,
+                                        "distance_m": surface_gap_m.round(),
+                                        "reason": format!("Leap refused permanently: {err_text}"),
+                                    }),
+                                );
+                                order = ctrl.order(&RendezvousLook {
+                                    to_target: to_target_then,
+                                    surface_gap_m: surface_gap_then,
+                                    velocity: then.velocity,
+                                    target_velocity: target_vel,
+                                    nose: then.nose,
+                                    charge_mj: est_charge,
+                                    leaping: false,
+                                });
+                            } else {
+                                leap_retry_after = Some(now + LEAP_REFUSAL_BACKOFF);
+                                let mut sublight = *ctrl;
+                                sublight.ship.leap_mps = sublight.ship.engine_mps;
+                                order = sublight.order(&RendezvousLook {
+                                    to_target: to_target_then,
+                                    surface_gap_m: surface_gap_then,
+                                    velocity: then.velocity,
+                                    target_velocity: target_vel,
+                                    nose: then.nose,
+                                    charge_mj: est_charge,
+                                    leaping: false,
+                                });
+                            }
+                        }
+                    }
                 }
             } else {
-                if let Some(id) = leap_id {
+                if let Some(ref id) = leap_id {
                     let _ = client.call("deactivate_module", json!({"module_id": id})).await;
                 }
                 state.held.leap = false;
