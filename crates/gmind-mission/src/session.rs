@@ -9970,6 +9970,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     let mut has_cast_leg = false;
                     let mut cast_legs = 0usize;
                     let mut sunlit_k_for_sublight: Option<f64> = None;
+                    let mut collision_objects: Option<Value> = None;
 
                     for step in goal.steps().iter().skip(cursor) {
                         let GoalKind::DelegatedStep { step, .. } = step else {
@@ -10041,10 +10042,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                         break;
                                     }
                                 }
-                                let use_leap = has_online_leap
-                                    && (!is_first_move || world.ws.cap_mj >= ESCAPE_LEAP_MIN_CAP_MJ)
-                                    && !blocked_indoors
-                                    && leg_m >= crate::exec::nav::DRILL_LEAP_MIN_M;
                                 let env_k = if !is_shaded_here && !has_cast_leg {
                                     Some(world.snap.external_k)
                                 } else {
@@ -10058,6 +10055,45 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                             )
                                         })
                                 };
+                                // `runner.rs` delegates `FlightTo::Point` (unless `leap: true`) to
+                                // `fly_to_point`, which flies the whole leg on sublight engines via
+                                // `fly_route` when `detour_hook` is set, walls stand within the leg
+                                // distance, and the target is nearer than `MULTIHOP_LEAP_MIN_M` (12 km).
+                                // For follow-up legs without a cast, subtracting `norm(pos - here)`
+                                // from the reach guarantees by the triangle inequality that a wall
+                                // measured from `here` is still within `leg_m` of `pos`.
+                                let wall_reach_m = leg_m.max(1_000.0) - norm(sub(pos, here));
+                                let walls_force_sublight = *leap != Some(true)
+                                    && self.options.detour_hook.is_some()
+                                    && !has_cast_leg
+                                    && leg_m < crate::exec::nav::MULTIHOP_LEAP_MIN_M
+                                    && wall_reach_m > 0.0
+                                    && {
+                                        if collision_objects.is_none() {
+                                            collision_objects = Some(
+                                                self.client
+                                                    .call("list_collision_objects", json!({}))
+                                                    .await
+                                                    .unwrap_or_default(),
+                                            );
+                                        }
+                                        collision_objects.as_ref().is_some_and(|listed| {
+                                            crate::exec::route::has_walls_within(
+                                                listed,
+                                                wall_reach_m,
+                                            )
+                                        })
+                                    };
+                                let hot_sun_leap = world.snap.overheat_at_k > 0.0
+                                    && env_k.is_some_and(|k| k >= world.snap.overheat_at_k);
+                                let leap_distance_ok = leg_m >= crate::exec::nav::MULTIHOP_LEAP_MIN_M
+                                    || (leg_m >= crate::exec::nav::DRILL_LEAP_MIN_M
+                                        && (*leap == Some(true) || hot_sun_leap));
+                                let use_leap = has_online_leap
+                                    && (!is_first_move || world.ws.cap_mj >= ESCAPE_LEAP_MIN_CAP_MJ)
+                                    && !blocked_indoors
+                                    && !walls_force_sublight
+                                    && leap_distance_ok;
                                 if let Some(ext_k) = env_k {
                                     sunlit_k_for_sublight.get_or_insert(ext_k);
                                     trip_legs.extend(ghost_world::thermal::point_flight_heat_legs(

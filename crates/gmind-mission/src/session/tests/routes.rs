@@ -914,3 +914,119 @@ async fn cast_shell_injury_budget_goes_without_limit_or_above_forecast_and_refus
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn preflight_heat_check_counts_short_walled_point_flight_as_sublight_and_leaps_without_walls() {
+    use crate::exec::nav::{DetourReply, WaypointDetourHook};
+
+    let start = [STAR_AWAY_M, 0.0, 0.0];
+    let goal = add(start, [0.0, 10_000.0, 0.0]); // 10 km: >= DRILL_LEAP_MIN_M (4 km), < MULTIHOP_LEAP_MIN_M (12 km)
+
+    let run_case = |tag: &'static str, with_walls: bool| async move {
+        let dir = temp_dir(&format!("preflight_walled_leap_{tag}"));
+        let mut sunlight = Sunlight::of(760.0, start, 20.0);
+        sunlight.shades = vec![(start, SHADE_REACHES_M), (goal, SHADE_REACHES_M)];
+        sunlight.goal = Some((goal, SHADE_REACHES_M, dir.join("daemon.control.json")));
+
+        let mut atlas = ghost_world::Atlas::default();
+        let sys = atlas.system_mut(SYS_A);
+        sys.record_stars(&[[0.0; 3]], 1_000);
+        sys.frostline_m = Some(sunlight.frostline_m);
+        sys.shades = vec![AtlasShade {
+            point: goal,
+            occluder_ball_id: "rock-goal".into(),
+            occluder_type_name: "Asteroid".into(),
+            external_k: 2.7,
+            verified_ms: 1_000,
+            notes: String::new(),
+        }];
+        atlas.save(&dir.join("atlas.json")).unwrap();
+
+        let mut game = LeapGame::new(start, goal, 0.0);
+        game.set_leap_speed(2_110.0);
+        (game.ship.internal_k, game.sunlight) = (20.0, Some(sunlight));
+        game.may_wait_s = f64::INFINITY;
+        if with_walls {
+            game.mock.set_default(
+                "list_collision_objects",
+                json!({"objects": [{
+                    "ball_id": "wall-1",
+                    "type_name": "Creche 01",
+                    "pieces": 500,
+                    "boxes": 20,
+                    "radius": 2_000.0,
+                    "gap": 1_500.0
+                }]}),
+            );
+        } else {
+            game.mock.set_default("list_collision_objects", json!({"objects": []}));
+        }
+
+        let detour = WaypointDetourHook::in_process(move |_| {
+            if with_walls {
+                Ok(DetourReply::RockPath {
+                    waypoints: vec![goal],
+                    turn_radii_m: None,
+                })
+            } else {
+                Ok(DetourReply::Clear)
+            }
+        });
+        let mission = json!({
+            "format": 1,
+            "max_shell_injuries": 0.0,
+            "steps": [{"do": "flight", "to": "point", "point": goal}]
+        });
+        put_on_stack(&dir, &mission.to_string());
+        let (_, log) = Box::pin(watch_session_with_detour(
+            &mut game,
+            &dir,
+            200,
+            None,
+            LocalOverlay::default(),
+            Some(detour),
+        ))
+        .await
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let sun = game.sunlight.unwrap();
+        let reached = sun.ended_s.is_some() && !sun.is_deadly();
+        let moved_m = norm(sub(game.position, start));
+        let plan = named(&log, "flight_plan").first().cloned();
+        let failed = named(&log, "goal_failed");
+        (reached, game.flown_from.is_empty(), !game.engaged.is_empty(), moved_m, plan, failed)
+    };
+
+    // 1. With walls within 10 km and detour_hook set: fly_to_point flies sublight (< 12 km), so
+    //    preflight refuses before leaving and logs the sublight forecast in flight_plan.
+    let (reached_w, no_fly_to_w, leaped_w, moved_w, plan_w, failed_w) =
+        run_case("with_walls", true).await;
+    assert!(
+        !reached_w && no_fly_to_w && !leaped_w && moved_w < 1.0,
+        "10 km walled hot-sun flight with max_shell_injuries=0 must refuse before leaving: moved={moved_w:.1} plan={plan_w:?}, failed={failed_w:?}"
+    );
+    let forecast_w = plan_w
+        .as_ref()
+        .and_then(|p| p["expected_shell_injuries"].as_f64())
+        .unwrap_or(0.0);
+    assert!(
+        forecast_w > 0.0 && plan_w.as_ref().and_then(|p| p["reachable"].as_bool()) == Some(false),
+        "flight_plan must log the sublight injury forecast before leaving: {plan_w:?}"
+    );
+    assert!(
+        failed_w.iter().any(|f| {
+            f["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("too_hot") && e.contains("planned"))
+        }),
+        "expected preflight heat refusal, got: {failed_w:?}"
+    );
+
+    // 2. Without walls: the exact same 10 km flight goes by Leap and leaves cleanly.
+    let (reached_open, no_fly_to_open, leaped_open, moved_open, plan_open, failed_open) =
+        run_case("without_walls", false).await;
+    assert!(
+        reached_open && leaped_open && moved_open > 5_000.0,
+        "10 km open hot-sun flight must go by Leap and reach goal (reached={reached_open}, no_fly_to={no_fly_to_open}, leaped={leaped_open}, moved={moved_open:.1}, plan={plan_open:?}, failed={failed_open:?})"
+    );
+}
+

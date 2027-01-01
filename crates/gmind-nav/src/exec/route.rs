@@ -222,6 +222,12 @@ pub async fn fly_round_walls(
 /// Whether a structure with walls to fly round, as a Creche or a shipyard, stands within `reach_m` of the ship.
 pub async fn walls_within(client: &mut impl GhostClient, reach_m: f64) -> bool {
     let listed = client.call("list_collision_objects", json!({})).await.unwrap_or_default();
+    has_walls_within(&listed, reach_m)
+}
+
+/// Pure check on a `list_collision_objects` reply for whether a structure with walls to fly round
+/// stands within `reach_m` of the ship.
+pub fn has_walls_within(listed: &Value, reach_m: f64) -> bool {
     let mut objects = listed["objects"].as_array().into_iter().flatten();
     objects.any(|object| has_inside(object) && object["gap"].as_f64().is_none_or(|gap_m| gap_m < reach_m))
 }
