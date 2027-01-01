@@ -215,7 +215,7 @@ mod tests {
         travel_point_multihop(&mut game, near, 100.0, &mut ExecContext::new(100.0, &options)).await.unwrap();
         assert_eq!(runs(&game).len(), 1);
         let (mut game, options) = worn(100.0);
-        fly_rock_waypoints(&mut game, &[near], 100.0, &mut ExecContext::new(100.0, &options)).await.unwrap();
+        fly_rock_waypoints(&mut game, &[near], None, 100.0, &mut ExecContext::new(100.0, &options)).await.unwrap();
         assert_eq!(runs(&game).len(), 1);
         let (mut game, options) = worn(100.0);
         fly_point_guarded(&mut game, near, 100.0, 100.0, &options).await.unwrap();

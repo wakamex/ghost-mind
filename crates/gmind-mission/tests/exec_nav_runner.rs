@@ -5401,4 +5401,60 @@ mod pickup_tests {
             .collect();
         assert_eq!(ids, vec!["fresh-can", "9001"]);
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn flight_step_travel_honors_rock_path_turn_radii_around_solid_baffle_wall() {
+        use ghost_world::shapes::OrientedBox;
+        use gmind_mission::exec::nav::{DetourReply, WaypointDetourHook};
+        use gmind_testgame::walls::WallWorld;
+
+        let origin = [1.0e9, 0.0, 0.0];
+        let goal = add(origin, [12_500.0, 0.0, 0.0]); // >= MULTIHOP_LEAP_MIN_M so runner enters travel_styled
+        let wp0 = add(origin, [350.0, 340.0, 0.0]);
+        let wp1 = add(origin, [450.0, 340.0, 0.0]);
+        let waypoints = vec![wp0, wp1, goal];
+        let tight_radii = vec![8.0, 8.0, 0.0];
+
+        let wall = WallWorld::new(
+            "baffle-wall",
+            "Structure",
+            vec![OrientedBox {
+                center: add(origin, [400.0, 0.0, 0.0]),
+                axes: [[10.0, 0.0, 0.0], [0.0, 300.0, 0.0], [0.0, 0.0, 120.0]],
+            }],
+        );
+
+        let wps = waypoints.clone();
+        let radii = tight_radii.clone();
+        let hook = WaypointDetourHook::in_process(move |_| {
+            Ok(DetourReply::RockPath {
+                waypoints: wps.clone(),
+                turn_radii_m: Some(radii.clone()),
+            })
+        });
+        let opts = RunOptions {
+            detour_hook: Some(hook),
+            ..RunOptions::default()
+        };
+
+        let mut game = LeapGame::new(origin, goal, 0.0);
+        game.wall_world = Some(wall);
+        game.may_wait_s = f64::INFINITY;
+        let mission = json!([{"do": "flight", "to": "point", "point": goal, "gap": 50.0}]);
+        let steps = gmind_mission::step::parse_mission_str(&mission.to_string()).unwrap();
+        gmind_mission::runner::run_steps(&mut game, &steps, &opts)
+            .await
+            .expect("flight step rounding baffle wall with tight turn_radii_m must succeed");
+        assert_eq!(
+            game.wall_hits, 0,
+            "Step::Flight via travel_styled -> fly_rock_waypoints must have 0 wall hits (locs={:?}, min_clear={:.1} m)",
+            game.wall_hit_locations,
+            game.min_wall_clearance_m
+        );
+        assert!(
+            norm(sub(game.position, goal)) <= 100.0,
+            "ship must reach goal, ended {:.1} m away",
+            norm(sub(game.position, goal))
+        );
+    }
 }

@@ -91,6 +91,60 @@ pub fn rock_waypoint_stop_m(
     }
 }
 
+/// Acceptance and pass-through radii (m) for one waypoint in `fly_rock_waypoints`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RockWaypointRadii {
+    /// Distance (m) passed to `fly_to`.
+    pub fly_to_m: f64,
+    /// Distance (m) at which the waypoint is considered reached while moving.
+    pub arrive_m: f64,
+    /// Maximum closest-approach pass-through radius (m) for intermediate waypoints.
+    pub pass_m: f64,
+    /// Maximum distance (m) accepted when the game ends the guided flight on its own.
+    pub end_ok_m: f64,
+    /// Whether an explicit planner `turn_radius_m` capped this intermediate waypoint.
+    pub capped: bool,
+}
+
+/// Computes `fly_rock_waypoints` acceptance and pass-through radii for one waypoint, capping
+/// intermediate waypoints to an optional planner-verified `turn_radius_m` (matching
+/// `route.rs::turns`).
+pub fn rock_waypoint_radii(
+    start_dist_m: f64,
+    is_last: bool,
+    final_gap: f64,
+    ship_radius_m: f64,
+    turn_radius_m: Option<f64>,
+) -> RockWaypointRadii {
+    let base_stop_m = rock_waypoint_stop_m(start_dist_m, is_last, final_gap, ship_radius_m);
+    let base_pass_m = (base_stop_m * 1.5).min(180.0);
+    if let Some(safe_m) = turn_radius_m.filter(|r| !is_last && r.is_finite() && *r >= 0.0) {
+        // Cap each legacy stop/arrive/pass radius at `safe_m` so tight corners never cut early
+        // while wide planner radii preserve the legacy +15 m lead and non-stopping corner speed.
+        // Keep `fly_to_m >= 1.0` because the game treats `fly_to` distance 0 as 500 m.
+        let arrive_m = (base_stop_m + 15.0).min(safe_m).max(3.5);
+        let pass_m = base_pass_m.min(safe_m).max(3.5);
+        let lead_m = (arrive_m * 0.2).clamp(2.0, 15.0);
+        let fly_to_m = base_stop_m.min((arrive_m - lead_m).max(1.0)).max(1.0);
+        let end_ok_m = pass_m + 10.0;
+        RockWaypointRadii {
+            fly_to_m,
+            arrive_m,
+            pass_m,
+            end_ok_m,
+            capped: true,
+        }
+    } else {
+        RockWaypointRadii {
+            fly_to_m: base_stop_m,
+            arrive_m: base_stop_m + 15.0,
+            pass_m: base_pass_m,
+            end_ok_m: base_pass_m + 50.0,
+            capped: false,
+        }
+    }
+}
+
 /// Outcome of flying a rock-field waypoint path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RockFlyOutcome {
@@ -99,18 +153,20 @@ pub enum RockFlyOutcome {
 }
 
 /// Flies a multi-waypoint rock-field path at sublight (`go_around: false`) with scaled
-/// intermediate acceptance radius (`40..=120 m`), closest-approach pass-through so a turning ship
-/// advances instead of looping 180 degrees, pre-turn braking for `< 1 km` legs, and continuous
-/// guard checks.
+/// intermediate acceptance radius (`40..=120 m`, or capped by optional planner `turn_radii_m`),
+/// closest-approach pass-through so a turning ship advances instead of looping 180 degrees,
+/// pre-turn braking for `< 1 km` legs, and continuous guard checks.
 pub async fn fly_rock_waypoints(
     client: &mut impl GhostClient,
     waypoints: &[Vec3],
+    turn_radii_m: Option<&[f64]>,
     final_gap: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<RockFlyOutcome> {
     if waypoints.is_empty() {
         return Ok(RockFlyOutcome::Done);
     }
+    let valid_radii = turn_radii_m.filter(|radii| radii.len() == waypoints.len());
     let last = waypoints.len() - 1;
     let tau_s = coast_tau_s(client).await;
     for (i, &point) in waypoints.iter().enumerate() {
@@ -126,8 +182,13 @@ pub async fn fly_rock_waypoints(
         if start_dist > 15_000.0 {
             return Ok(RockFlyOutcome::Missed);
         }
-        let stop_m = rock_waypoint_stop_m(start_dist, is_last, final_gap, ship_radius);
-        let pass_m = (stop_m * 1.5).min(180.0);
+        let radii = rock_waypoint_radii(
+            start_dist,
+            is_last,
+            final_gap,
+            ship_radius,
+            valid_radii.map(|r| r[i]),
+        );
 
         // Pre-turn brake before short (< 1 km) rock-field waypoints so inertia does not sling past.
         if start_dist < 1_000.0
@@ -148,7 +209,7 @@ pub async fn fly_rock_waypoints(
             "x": point[0],
             "y": point[1],
             "z": point[2],
-            "distance": stop_m,
+            "distance": radii.fly_to_m,
             "go_around": false,
         });
         order_flight(client, flight).await.context("fly_to rock waypoint failed")?;
@@ -158,6 +219,11 @@ pub async fn fly_rock_waypoints(
         let poll = ctx.options.poll_interval;
         let mut patience = Patience::new(ctx.options.max_flight_polls.clamp(1, 120), poll);
         let mut wait = SOON.min(poll);
+        let due_margin = if radii.capped {
+            (radii.arrive_m * 0.25).clamp(2.0, 15.0)
+        } else {
+            15.0
+        };
         loop {
             check_signals(client, ctx.options, &ctx.limits, "rock waypoint flight", true).await?;
             if !patience.wait(client, &["came_to_rest", "collision"], wait).await {
@@ -182,22 +248,22 @@ pub async fn fly_rock_waypoints(
             if dist < closest_m {
                 closest_m = dist;
             }
-            if dist <= stop_m + 15.0 {
+            if dist <= radii.arrive_m {
                 arrived = true;
                 break;
             }
             // Closest-approach pass-through: if we already passed within pass_m and are pulling
             // away, advance to the next waypoint instead of turning 180 degrees to loop back.
-            if !is_last && closest_m <= pass_m && dist > closest_m + 15.0 {
+            if !is_last && closest_m <= radii.pass_m && dist > closest_m + 15.0 {
                 arrived = true;
                 break;
             }
             let flight = client.call("get_flight_input", json!({})).await?;
             if flight["guided"]["flight"].is_null() {
-                arrived = dist <= pass_m + 50.0;
+                arrived = dist <= radii.end_ok_m;
                 break;
             }
-            wait = arrival_due(dist - stop_m, 15.0, snap.speed, tau_s, poll);
+            wait = arrival_due(dist - radii.fly_to_m, due_margin, snap.speed, tau_s, poll);
         }
         if !arrived {
             return Ok(RockFlyOutcome::Missed);
@@ -1959,9 +2025,9 @@ async fn travel_styled_inner(
                     leg_target = point;
                     aim = Some(point);
                 }
-                DetourReply::RockPath { waypoints, .. } if !waypoints.is_empty() => {
+                DetourReply::RockPath { waypoints, turn_radii_m } if !waypoints.is_empty() => {
                     if gmind_spec::run_options::on_heap(|| {
-                        fly_rock_waypoints(client, &waypoints, gap_m, ctx)
+                        fly_rock_waypoints(client, &waypoints, turn_radii_m.as_deref(), gap_m, ctx)
                     })
                     .await?
                         == RockFlyOutcome::Done
@@ -3588,6 +3654,142 @@ mod tests {
         assert_eq!(rock_waypoint_stop_m(2_000.0, false, 50.0, 28.3), 120.0);
         assert_eq!(rock_waypoint_stop_m(500.0, true, 150.0, 28.3), 150.0);
         assert_eq!(rock_waypoint_stop_m(500.0, true, 10.0, 28.3), 40.0);
+
+        // Without turn_radius_m, legacy stop/arrive/pass radii are preserved.
+        let legacy = rock_waypoint_radii(2_000.0, false, 50.0, 28.3, None);
+        assert_eq!(legacy.fly_to_m, 120.0);
+        assert_eq!(legacy.arrive_m, 135.0);
+        assert_eq!(legacy.pass_m, 180.0);
+        assert!(!legacy.capped);
+
+        // Tight planner turn_radius_m caps intermediate acceptance and pass-through radii.
+        let tight = rock_waypoint_radii(2_000.0, false, 50.0, 28.3, Some(8.0));
+        assert_eq!(tight.fly_to_m, 6.0);
+        assert_eq!(tight.arrive_m, 8.0);
+        assert_eq!(tight.pass_m, 8.0);
+        assert!(tight.capped);
+
+        // Zero turn_radius_m keeps fly_to_m >= 1.0 (game treats distance 0 as 500 m) and clamps
+        // arrive_m / pass_m to the 3.5 m guided-stop floor.
+        let zero = rock_waypoint_radii(2_000.0, false, 50.0, 28.3, Some(0.0));
+        assert!(zero.fly_to_m >= 1.0, "fly_to distance 0 stops 500 m short: {zero:?}");
+        assert_eq!(zero.arrive_m, 3.5);
+        assert_eq!(zero.pass_m, 3.5);
+
+        // Wide planner turn_radius_m preserves legacy non-stopping +15 m lead and caps at safe_m.
+        let wide = rock_waypoint_radii(2_000.0, false, 50.0, 28.3, Some(120.0));
+        assert_eq!(wide.arrive_m, 120.0);
+        assert_eq!(wide.pass_m, 120.0);
+        assert_eq!(wide.fly_to_m, 105.0);
+        let open = rock_waypoint_radii(2_000.0, false, 50.0, 28.3, Some(200.0));
+        assert_eq!(open.fly_to_m, 120.0);
+        assert_eq!(open.arrive_m, 135.0);
+        assert_eq!(open.pass_m, 180.0);
+
+        // Final waypoint ignores turn_radius_m and honors final_gap.
+        let last = rock_waypoint_radii(500.0, true, 60.0, 28.3, Some(0.0));
+        assert_eq!(last.fly_to_m, 60.0);
+        assert_eq!(last.arrive_m, 75.0);
+        assert!(!last.capped);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fly_rock_waypoints_honors_tight_turn_radii_around_solid_baffle_wall() {
+        use ghost_world::shapes::OrientedBox;
+        use gmind_testgame::walls::WallWorld;
+
+        let origin = [1.0e9, 0.0, 0.0];
+        let goal = add(origin, [800.0, 0.0, 0.0]);
+        let wp0 = add(origin, [350.0, 340.0, 0.0]);
+        let wp1 = add(origin, [450.0, 340.0, 0.0]);
+        let waypoints = vec![wp0, wp1, goal];
+
+        // Solid baffle wall across x in [390, 410], y in [-300, 300], z in [-120, 120]:
+        // wp0 and wp1 clear the wall by 40 m (11.7 m outside the 28.3 m hull).
+        let wall = WallWorld::new(
+            "baffle-wall",
+            "Structure",
+            vec![OrientedBox {
+                center: add(origin, [400.0, 0.0, 0.0]),
+                axes: [[10.0, 0.0, 0.0], [0.0, 300.0, 0.0], [0.0, 0.0, 120.0]],
+            }],
+        );
+
+        let opts = RunOptions::default();
+
+        // Counterfactual: without turn_radii_m, the 120..180 m pass-through cuts early and clips the baffle.
+        let mut game_uncapped = LeapGame::new(origin, goal, 0.0);
+        game_uncapped.wall_world = Some(wall.clone());
+        game_uncapped.may_wait_s = f64::INFINITY;
+        let mut ctx_uncapped = ExecContext::new(0.0, &opts);
+        let _ = fly_rock_waypoints(&mut game_uncapped, &waypoints, None, 40.0, &mut ctx_uncapped).await;
+        assert!(
+            game_uncapped.wall_hits > 0,
+            "counterfactual must clip the baffle wall without turn_radii_m (min_clear={:.1} m)",
+            game_uncapped.min_wall_clearance_m
+        );
+
+        // With tight turn_radii_m (including 0.0 and 2.0, which must never emit fly_to distance 0),
+        // fly_rock_waypoints rounds both corners cleanly with 0 wall hits.
+        for tight_r in [0.0_f64, 2.0, 8.0] {
+            let tight_radii = vec![tight_r, tight_r, 0.0];
+            let mut game_capped = LeapGame::new(origin, goal, 0.0);
+            game_capped.wall_world = Some(wall.clone());
+            game_capped.may_wait_s = f64::INFINITY;
+            let mut ctx_capped = ExecContext::new(0.0, &opts);
+            let out = fly_rock_waypoints(
+                &mut game_capped,
+                &waypoints,
+                Some(&tight_radii),
+                40.0,
+                &mut ctx_capped,
+            )
+            .await
+            .unwrap();
+            assert_eq!(out, RockFlyOutcome::Done, "tight_r={tight_r} must finish cleanly");
+            assert_eq!(
+                game_capped.wall_hits, 0,
+                "tight_r={tight_r} must round the 40 m-clearance baffle wall with 0 hits (locs={:?}, min_clear={:.1} m)",
+                game_capped.wall_hit_locations,
+                game_capped.min_wall_clearance_m
+            );
+            assert!(
+                norm(sub(game_capped.position, goal)) <= 60.0,
+                "tight_r={tight_r}: ship must arrive at goal, ended {:.1} m away",
+                norm(sub(game_capped.position, goal))
+            );
+        }
+
+        // Open 900 m right-angle corners with generous radius 120 m stay within ~2 s of legacy speed.
+        let open_wps = vec![
+            add(origin, [900.0, 0.0, 0.0]),
+            add(origin, [900.0, 900.0, 0.0]),
+            add(origin, [1_800.0, 900.0, 0.0]),
+        ];
+        let mut g_none = LeapGame::new(origin, open_wps[2], 0.0);
+        g_none.may_wait_s = f64::INFINITY;
+        let out_none = fly_rock_waypoints(&mut g_none, &open_wps, None, 40.0, &mut ExecContext::new(0.0, &opts))
+            .await
+            .unwrap();
+        assert_eq!(out_none, RockFlyOutcome::Done);
+        let mut g_wide = LeapGame::new(origin, open_wps[2], 0.0);
+        g_wide.may_wait_s = f64::INFINITY;
+        let out_wide = fly_rock_waypoints(
+            &mut g_wide,
+            &open_wps,
+            Some(&[120.0, 120.0, 0.0]),
+            40.0,
+            &mut ExecContext::new(0.0, &opts),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_wide, RockFlyOutcome::Done);
+        assert!(
+            g_wide.time_s <= g_none.time_s + 2.5,
+            "wide radius 120 m slowed open corners too much: {:.1} s vs {:.1} s",
+            g_wide.time_s,
+            g_none.time_s
+        );
     }
 
     #[test]
