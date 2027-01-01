@@ -1034,6 +1034,9 @@ pub struct LeapGame {
     cut_s: BTreeMap<u64, f64>,
     /// Solid block counts returned by `get_rock_analysis` keyed by `ball_id` (empty disables it).
     pub rock_solid: BTreeMap<String, u64>,
+    /// Rock ball IDs for which `get_rock_analysis` returns the live unanalyzed zero-solid payload
+    /// (`analyzed: 0, analyzed_share: 0.0, dwell_s: 0.0, snr: 0.0, solid: 0, materials: []`).
+    pub unanalyzed_rocks: HashSet<String>,
     /// Leftover 0-block zones `(centre_offset, radius_m, leftover_ball_id)` where `get_beam_state`
     /// reports `hitting: true` on `leftover_ball_id` instead of cutting the main rock.
     pub leftover_zones: Vec<(Vec3, f64, String)>,
@@ -1468,6 +1471,7 @@ impl LeapGame {
             beams: BTreeMap::new(),
             cut_s: BTreeMap::new(),
             rock_solid: BTreeMap::new(),
+            unanalyzed_rocks: HashSet::new(),
             leftover_zones: Vec::new(),
             fragment_zones: Vec::new(),
             stall_aims: Vec::new(),
@@ -3457,29 +3461,42 @@ impl LeapGame {
                 let why = "The module is not fitted to your ship";
                 return Some(Err(anyhow!(GameError::new(-32000, "game_error", why))));
             }
-            "get_rock_analysis" if !self.rock_solid.is_empty() => {
+            "get_rock_analysis" if !self.rock_solid.is_empty() || !self.unanalyzed_rocks.is_empty() => {
                 let id = args["ball_id"]
                     .as_str()
                     .map(str::to_owned)
                     .or_else(|| args["ball_id"].as_u64().map(|n| n.to_string()))
                     .unwrap_or_default();
-                let Some(&solid) = self.rock_solid.get(&id) else {
-                    return Some(Err(anyhow!(GameError::new(
-                        -32000,
-                        "not_a_rock",
-                        format!("Object {id} is no composite rock loaded near you"),
-                    ))));
-                };
-                json!({
-                    "ball_id": args["ball_id"],
-                    "lost": false,
-                    "analyzed_share": 1.0,
-                    "analyzed": solid,
-                    "solid": solid,
-                    "dwell_s": 0.0,
-                    "snr": 0.0,
-                    "materials": []
-                })
+                if self.unanalyzed_rocks.contains(&id) {
+                    json!({
+                        "ball_id": args["ball_id"],
+                        "lost": false,
+                        "analyzed_share": 0.0,
+                        "analyzed": 0,
+                        "solid": 0,
+                        "dwell_s": 0.0,
+                        "snr": 0.0,
+                        "materials": []
+                    })
+                } else {
+                    let Some(&solid) = self.rock_solid.get(&id) else {
+                        return Some(Err(anyhow!(GameError::new(
+                            -32000,
+                            "not_a_rock",
+                            format!("Object {id} is no composite rock loaded near you"),
+                        ))));
+                    };
+                    json!({
+                        "ball_id": args["ball_id"],
+                        "lost": false,
+                        "analyzed_share": 1.0,
+                        "analyzed": solid,
+                        "solid": solid,
+                        "dwell_s": 0.0,
+                        "snr": 0.0,
+                        "materials": []
+                    })
+                }
             }
             "get_beam_state" => {
                 let laser_id = args["module_id"].as_u64().unwrap_or(LASER_ID);

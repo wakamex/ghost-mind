@@ -994,6 +994,33 @@ mod beam_tests {
             }
         }
 
+        // 6. Unanalyzed full rock: get_rock_analysis returns {solid: 0, analyzed: 0, dwell_s: 0.0,
+        //    snr: 0.0, analyzed_share: 0.0, materials: []}. Beam must hold on target and cut ore
+        //    normally instead of treating the rock as an empty leftover or reporting already_empty.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let log_path = dir.path().join("unanalyzed_rock.ndjson");
+            let sink = gmind_mission::telemetry::LogSink::spawn(&log_path, "gmind-test").unwrap();
+            let mut game = asteroid(1_505.0);
+            game.unanalyzed_rocks.insert("rock-1".into());
+            let opts = RunOptions { log: Some(sink.clone()), ..RunOptions::default() };
+            let out = harvest(&mut game, &opts, 1, 20).await.unwrap();
+            assert_eq!(out["cuts"], json!(1), "{out}");
+            assert!(
+                out["pieces_taken"].as_u64().unwrap_or(0) >= 1,
+                "unanalyzed full rock must yield ore instead of sweeping aims as already_empty: {out}"
+            );
+
+            sink.flush();
+            let cycles = read_cycles(&log_path);
+            assert_eq!(cycles.len(), 1, "{cycles:?}");
+            assert_eq!(cycles[0]["beam_hit"], json!(true), "{cycles:?}");
+            assert_eq!(cycles[0]["beam_moves"], json!(0), "{cycles:?}");
+            assert_eq!(cycles[0]["rock_state"], json!("active"), "{cycles:?}");
+            assert!(cycles[0]["initial_solid"].is_null(), "{cycles:?}");
+            assert!(cycles[0]["final_solid"].is_null(), "{cycles:?}");
+        }
+
         // 6. Cut blocked before any laser lights (lasers_fired=0, used_up=false): mining_cycle
         //    logs rock_state=null (not "never_hit") and does not count the rock as used_up.
         {

@@ -216,6 +216,8 @@ struct Beam<'a> {
     last_block_at: Option<Instant>,
     /// Ball IDs confirmed via `get_rock_analysis` to have `solid == 0` (empty leftover fragments).
     empty_leftovers: HashSet<String>,
+    /// Ball IDs for which `get_rock_analysis` reported unanalyzed/lost state (do not re-poll each tick).
+    unanalyzed_rocks: HashSet<String>,
     /// Aim offsets already tried during stall relights so each relight moves to a fresh point.
     tried_aims: Vec<Vec3>,
     /// Consecutive stall relights without any solid block breaking.
@@ -344,6 +346,7 @@ pub async fn cut_many_with_pickup(
         blocks_broken: false,
         last_block_at: None,
         empty_leftovers: HashSet::new(),
+        unanalyzed_rocks: HashSet::new(),
         tried_aims: Vec::new(),
         stall_relights: 0,
         snap,
@@ -412,10 +415,39 @@ pub async fn cut_many_with_pickup(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RockSolid {
     Solid(u64),
+    /// `get_rock_analysis` returned an unanalyzed or lost response (`lost == true`, or
+    /// `solid == 0` with no analyzer dwell, samples, share, SNR, or materials). Unknown solid
+    /// count must never be treated as an empty leftover.
+    Unanalyzed,
     NotARock,
     Unsupported,
+}
+
+fn parse_rock_solid(res: &Value) -> RockSolid {
+    if res["lost"] == true {
+        return RockSolid::Unanalyzed;
+    }
+    match res["solid"].as_u64() {
+        Some(0) => {
+            let has_analysis = res["dwell_s"].as_f64().is_some_and(|v| v > 0.0)
+                || res["snr"].as_f64().is_some_and(|v| v > 0.0)
+                || res["analyzed"].as_u64().is_some_and(|v| v > 0)
+                || res["analyzed_share"].as_f64().is_some_and(|v| v > 0.0)
+                || res["materials"]
+                    .as_array()
+                    .is_some_and(|m| !m.is_empty());
+            if has_analysis {
+                RockSolid::Solid(0)
+            } else {
+                RockSolid::Unanalyzed
+            }
+        }
+        Some(solid) => RockSolid::Solid(solid),
+        None => RockSolid::Unsupported,
+    }
 }
 
 async fn read_rock_solid(client: &mut impl GhostClient, ball_id: &str) -> RockSolid {
@@ -424,10 +456,7 @@ async fn read_rock_solid(client: &mut impl GhostClient, ball_id: &str) -> RockSo
         .call("get_rock_analysis", json!({"ball_id": id_val}))
         .await
     {
-        Ok(res) => match res["solid"].as_u64() {
-            Some(solid) => RockSolid::Solid(solid),
-            None => RockSolid::Unsupported,
-        },
+        Ok(res) => parse_rock_solid(&res),
         Err(err) => {
             let why = format!("{err:#}").to_ascii_lowercase();
             if why.contains("not_a_rock") || why.contains("no composite rock") {
@@ -602,6 +631,9 @@ impl Beam<'_> {
         match read_rock_solid(client, ball_id).await {
             RockSolid::Solid(solid) => {
                 self.record_rock_solid(ball_id, solid, Instant::now());
+            }
+            RockSolid::Unanalyzed => {
+                self.unanalyzed_rocks.insert(ball_id.to_owned());
             }
             RockSolid::NotARock => {}
             RockSolid::Unsupported if self.solid_by_ball.is_empty() => {
@@ -1412,13 +1444,17 @@ impl Beam<'_> {
                 }
                 let struck = parse_id_string(&state["hit_ball_id"])
                     .unwrap_or_else(|| self.ball_id.to_owned());
-                if !self.empty_leftovers.contains(&struck) && seen.insert(struck.clone()) {
+                if !self.empty_leftovers.contains(&struck)
+                    && !self.unanalyzed_rocks.contains(&struck)
+                    && seen.insert(struck.clone())
+                {
                     to_check.push(struck);
                 }
             }
             if to_check.is_empty()
                 && self.solid_by_ball.is_empty()
                 && !self.empty_leftovers.contains(self.ball_id)
+                && !self.unanalyzed_rocks.contains(self.ball_id)
             {
                 to_check.push(self.ball_id.to_owned());
             }
@@ -1513,6 +1549,72 @@ mod tests {
             classify_rock_cut_state(Some(500), true, 1, true, false),
             Some(RockCutState::Active)
         );
+    }
+
+    #[test]
+    fn parse_rock_solid_treats_unanalyzed_and_lost_zero_solid_as_unknown() {
+        // Exact live payload for a rock never scanned by a Material Analyzer: solid=0 means
+        // unanalyzed, NOT empty.
+        assert_eq!(
+            parse_rock_solid(&json!({
+                "ball_id": "101",
+                "lost": false,
+                "analyzed": 0,
+                "analyzed_share": 0.0,
+                "solid": 0,
+                "dwell_s": 0.0,
+                "snr": 0.0,
+                "materials": []
+            })),
+            RockSolid::Unanalyzed
+        );
+        // Lost analysis must also be treated as unknown regardless of solid.
+        assert_eq!(
+            parse_rock_solid(&json!({
+                "ball_id": "101",
+                "lost": true,
+                "analyzed": 0,
+                "analyzed_share": 0.0,
+                "solid": 0,
+                "dwell_s": 5.0,
+                "snr": 1.2,
+                "materials": []
+            })),
+            RockSolid::Unanalyzed
+        );
+        // Analyzed empty rock (dwell_s > 0 or analyzed_share > 0 or materials non-empty) stays Solid(0).
+        assert_eq!(
+            parse_rock_solid(&json!({
+                "ball_id": "101",
+                "lost": false,
+                "analyzed": 0,
+                "analyzed_share": 0.0,
+                "solid": 0,
+                "dwell_s": 3.5,
+                "snr": 0.8,
+                "materials": []
+            })),
+            RockSolid::Solid(0)
+        );
+        assert_eq!(
+            parse_rock_solid(&json!({
+                "ball_id": "101",
+                "lost": false,
+                "analyzed": 0,
+                "analyzed_share": 1.0,
+                "solid": 0,
+                "dwell_s": 0.0,
+                "snr": 0.0,
+                "materials": []
+            })),
+            RockSolid::Solid(0)
+        );
+        // Positive solid count and missing solid field.
+        assert_eq!(
+            parse_rock_solid(&json!({"solid": 42, "lost": false})),
+            RockSolid::Solid(42)
+        );
+        assert_eq!(parse_rock_solid(&json!({"lost": false})), RockSolid::Unsupported);
     }
 }
 
