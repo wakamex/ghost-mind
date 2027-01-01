@@ -3952,6 +3952,43 @@ mod fit_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_merge_after_boarding_the_piece_cut_off_tells_only_of_what_it_brought() {
+        use gmind_client::HullSince;
+        use gmind_testgame::creche_game::{Dock, Find};
+        for is_raw in [false, true] {
+            let place = [2.0e12, 0.0, 0.0];
+            let outside = vec![("Thruster", "y-")];
+            let mut outfit = Outfit::new(vec![Find { id: "piece", owner: "Keeper", place, cargo: Vec::new(), outside }]);
+            outfit.pieces.insert("piece", 1);
+            let dock = Dock { id: "piece", place, lane: "connect", ready: [1, 1], closes: |_| true, hold: Vec::new() };
+            let mut game = CrecheGame::new(LeapGame::new(place, [0.0; 3], 0.0), vec![dock]).with_outfit(outfit);
+            game.set_docked(Some(0));
+            game.sections_take_s = 20.0;
+            game.ship.other_ship = LeapGame::with_two_ships().await.other_ship;
+            game.ship.others.push(("2", add(place, [300.0, 0.0, 0.0]), 0.0));
+            {
+                // As after a detach from the ship that the pilot then leaves. No telemetry runs beside these steps.
+                let mut kept = game.kept().unwrap();
+                kept.note_sections(&json!({"sections": [{"section_id": 1, "root": true}, {"section_id": 2}]}), 0);
+                kept.note_cut_ordered();
+                kept.note_cut(&[2]);
+                assert_eq!((kept.hull, kept.sections.len()), (HullSince::Cut, 1));
+            }
+            let options = RunOptions { allow_raw_call: true, ..RunOptions::default() };
+            let step = if is_raw {
+                json!([{"do": "call", "command": "board_ship", "arguments": {"ball_id": 2}}])
+            } else {
+                json!([{"do": "board_ship", "target": "2"}])
+            };
+            run_mission(&mut game, &parse_mission_str(&step.to_string()).unwrap(), &options).await.unwrap();
+            assert_eq!(game.ship.ship.item_id, 2, "raw: {is_raw}");
+            let mut ctx = ExecContext::new(0.0, &options);
+            let out = execute_merge_section(&mut game, None, None, false, &mut ctx).await.unwrap();
+            assert_eq!((&out["new_section_ids"], &out["reason"]), (&json!([101]), &Value::Null), "raw: {is_raw}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_merge_says_so_when_its_sections_do_not_show() {
         let sections = |ids: &[u64]| json!({"sections": ids.iter().map(|id| json!({"section_id": id})).collect::<Vec<_>>()});
         for (after, new) in [(sections(&[100, 200]), json!([200])), (sections(&[100]), json!([]))] {
@@ -4017,6 +4054,7 @@ mod fit_tests {
             ("set_root_section", json!({"section_id": 2}), HullSince::Grown),
             ("detach_section", json!({"section_id": 2, "confirm": true}), HullSince::Cut),
             ("detach_section", json!({"section_id": 2}), HullSince::Listed),
+            ("dock", json!({}), HullSince::Listed),
             ("list_cargo", json!({}), HullSince::Listed),
         ] {
             let mut kept = Kept::default();

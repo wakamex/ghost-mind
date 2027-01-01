@@ -2223,6 +2223,9 @@ pub async fn execute_board_ship(
         .call("board_ship", json!({"ball_id": bid_val}))
         .await
         .context("board_ship failed")?;
+    if let Some(mut kept) = client.kept() {
+        kept.note_other_ship();
+    }
 
     Ok(json!({
         "target_ball_id": resolved.ball_id,

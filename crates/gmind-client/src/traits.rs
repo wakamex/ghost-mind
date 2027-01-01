@@ -313,13 +313,17 @@ impl Kept {
         self.note_change();
     }
 
-    /// Notes an order that a mission gave by itself, by its raw command, if it changes the hull. Nobody waits to see what
-    /// came of it, so none of the Sections kept counts until the game has listed them again.
+    /// Notes an order that a mission gave by itself, by its raw command, if it changes the hull or puts the pilot into
+    /// another ship. Nobody waits to see what came of it, so none of the Sections kept counts until the game has listed
+    /// them again.
     pub fn note_raw_order(&mut self, command: &str, arguments: &Value) {
         match command {
             "merge_section" | "deliver_section" | "set_root_section" => self.note_grown(),
             // Without `confirm` the game only tells what would leave.
             "detach_section" if arguments["confirm"] == true => self.note_cut_ordered(),
+            "board_ship" | "board_berthed_ship" | "launch_berthed_ship" | "activate_shell" | "self_destruct" => {
+                self.note_other_ship();
+            }
             _ => return,
         }
         self.sections.clear();
