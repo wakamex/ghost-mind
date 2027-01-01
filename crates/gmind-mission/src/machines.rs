@@ -1399,7 +1399,7 @@ impl MachineWork<'_> {
             if stocks_fuel && signals.only_waits() && let Some(fuel_kg) = snap.fuel {
                 ensure_mission_recipes(&mut client, state, slots, &hold, recipes).await;
                 let policy = &options.overlay.fuel;
-                let casts = policy.estimate_return_casts(snap.solar_system_id, snap.position, false);
+                let casts = policy.estimate_return_casts(options.atlas.as_ref(), snap.solar_system_id, snap.position);
                 let headroom = compute_fuel_headroom(
                     fuel_kg,
                     Some(&hold),

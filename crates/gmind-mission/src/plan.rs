@@ -2067,7 +2067,6 @@ pub fn check_mission_survivability(
     is_escaping: bool,
 ) -> ghost_world::SurvivabilityReport {
     let order_steps = order_steps_from_steps(steps);
-    let leaving_via_gate = steps.iter().any(Step::leaves_system);
     let way_home = is_way_home
         || (snap.solar_system_id != 0
             && atlas.is_some_and(|a| {
@@ -2078,11 +2077,7 @@ pub fn check_mission_survivability(
             Some(0)
         } else {
             (snap.solar_system_id != 0).then(|| {
-                fuel_policy.estimate_return_casts(
-                    snap.solar_system_id,
-                    snap.position,
-                    leaving_via_gate,
-                )
+                fuel_policy.trip_casts(atlas, steps, 0, Some(snap.solar_system_id), snap.position).way_back
             })
         }
     });

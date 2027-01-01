@@ -23,7 +23,9 @@ use crate::exec::unseen::{
 };
 use crate::exec::own_objects;
 use gmind_spec::run_options::DEFAULT_CAST_OVER_M;
-use crate::fuel::{BINGO_FUEL, check_bingo_fuel_for_cast, compute_fuel_headroom};
+use crate::fuel::{
+    BINGO_FUEL, check_bingo_fuel_for_cast, compute_fuel_headroom, detached_fuel_kg, fuel_by_tank,
+};
 use crate::group_fire::chance_to_die_by;
 use crate::guard::{cast_to_cold_space, evaluate_guard_chain};
 use crate::resolve::{add, count_cargo_qty, norm, normalize_gate_name, parse_vec3, resolve_stargate, scale, sub};
@@ -810,15 +812,15 @@ async fn execute_cast_depth(
             .filter(|&k| k > 10.0)
             .unwrap_or_else(|| options.overlay.fuel.effective_per_cast_kg());
         let this_cast_kg = parsed_fuel_kg.unwrap_or(live_per_cast);
-        let return_casts = options.effective_return_casts(
-            snap.solar_system_id,
-            arrival_pos.or(snap.position),
-            gate_to.is_some(),
+        let landing = (
+            options.system_after_cast(snap.solar_system_id, gate_to, target_id),
+            arrival_pos.or(snap.position).filter(|_| gate_to.is_none()),
         );
+        let return_casts = options.effective_return_casts(landing.0, landing.1);
         if (options.overlay.fuel.bingo_enforced() || options.has_fuel_override()) && !going_home {
             let cur_snap = read_safety_snapshot(client, &options.limits).await.unwrap_or_else(|_| snap.clone());
             let held_kg = cur_snap.fuel.or(quote["fuel_held_kg"].as_f64());
-            ensure_fuel_for_return(client, &label, this_cast_kg, live_per_cast, return_casts, held_kg, options)
+            ensure_fuel_for_return(client, &label, this_cast_kg, live_per_cast, landing, held_kg, options)
                 .await?;
         } else {
             // Prefer quote["fuel_held_kg"] (fetched after pre-cast refuel) over pre-refuel snap.fuel.
@@ -1298,23 +1300,31 @@ pub(crate) fn report_cast_fuel_before_leaving(
     options.say(&line);
 }
 
-/// Refuses a cast that would leave less fuel aboard than the `return_casts` home take and the fuel reserve.
+/// Refuses a cast that would leave less fuel aboard than the casts home and the fuel reserve take. `landing` is the system and
+/// the place where the cast leaves the ship, as far as they are known.
 pub async fn ensure_fuel_for_return(
     client: &mut impl GhostClient,
     label: &str,
     this_cast_kg: f64,
     per_cast_kg: f64,
-    return_casts: u32,
+    landing: (Option<u64>, Option<Vec3>),
     held_kg: Option<f64>,
     options: &RunOptions,
 ) -> Result<()> {
     if !options.overlay.fuel.bingo_enforced() && !options.has_fuel_override() {
         return Ok(());
     }
+    let return_casts = options.effective_return_casts(landing.0, landing.1);
     let cargo = client.call("list_cargo", json!({})).await.ok();
     let reserve_kg = options.effective_fuel_reserve_kg();
-    let headroom =
+    let mut headroom =
         compute_fuel_headroom(held_kg.unwrap_or(0.0), cargo.as_ref(), per_cast_kg, return_casts, reserve_kg);
+    let cut_off = options.trip_after_step(landing.0, landing.1).cut_off;
+    if !cut_off.is_empty() {
+        let vitals = client.call("get_vitals", json!({})).await.unwrap_or_default();
+        let modules = client.call("list_modules", json!({})).await.unwrap_or_default();
+        headroom.detached_kg = detached_fuel_kg(&cut_off, &fuel_by_tank(&vitals), &modules);
+    }
     if let Err(reason) = check_bingo_fuel_for_cast(&headroom, this_cast_kg, label) {
         if let Some(ref sink) = options.log {
             sink.write(
@@ -1923,10 +1933,9 @@ async fn execute_split_point_hop(
     if !going_home {
         ensure_fuel_for_two_legs(label, leg_fuel_kg, held_fuel_kg, options)?;
         if leg_fuel_kg > 0.0 && (options.overlay.fuel.bingo_enforced() || options.has_fuel_override()) {
-            let return_casts = options.effective_return_casts(
-                snap.solar_system_id,
-                Some(to),
-                final_gate_to.is_some(),
+            let landing = (
+                options.system_after_cast(snap.solar_system_id, final_gate_to, final_target_id),
+                final_gate_to.is_none().then_some(to),
             );
             let live_per_cast = if leg_fuel_kg > 10.0 {
                 leg_fuel_kg
@@ -1938,7 +1947,7 @@ async fn execute_split_point_hop(
                 label,
                 leg_fuel_kg * 2.0,
                 live_per_cast,
-                return_casts,
+                landing,
                 held_fuel_kg,
                 options,
             )
@@ -2135,10 +2144,9 @@ async fn execute_split_hot_cap_hop(
     if !going_home {
         ensure_fuel_for_two_legs(label, leg_fuel_kg, held_fuel_kg, options)?;
         if leg_fuel_kg > 0.0 && (options.overlay.fuel.bingo_enforced() || options.has_fuel_override()) {
-            let return_casts = options.effective_return_casts(
-                snap.solar_system_id,
-                Some(to),
-                final_gate_to.is_some(),
+            let landing = (
+                options.system_after_cast(snap.solar_system_id, final_gate_to, final_target_id),
+                final_gate_to.is_none().then_some(to),
             );
             let live_per_cast = if leg_fuel_kg > 10.0 {
                 leg_fuel_kg
@@ -2150,7 +2158,7 @@ async fn execute_split_hot_cap_hop(
                 label,
                 leg_fuel_kg * 2.0,
                 live_per_cast,
-                return_casts,
+                landing,
                 held_fuel_kg,
                 options,
             )

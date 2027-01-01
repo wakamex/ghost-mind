@@ -5,8 +5,11 @@
 //! `overlay.toml` under `[fuel]` so the public crate remains completely generic.
 
 use crate::mission::{Mission, parse_kept_mission_file};
+use crate::run_options::casts_to_gate;
+use crate::step::{FlightTo, Step};
 use anyhow::{Context, Result};
-use ghost_world::shapes::{Vec3, norm, sub};
+use ghost_world::Atlas;
+use ghost_world::shapes::{Vec3, norm, parse_id_string, sub};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -117,7 +120,7 @@ pub struct FuelPolicy {
     /// reserve or a departing mission's trip requirement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub combustible_mission: Option<String>,
-    /// Estimated casts needed to return home from an away solar system (default 4).
+    /// Estimated casts needed to return home from an away solar system from where no way is known (default 4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_casts_from_away: Option<u32>,
     /// Estimated casts needed to return home within `home_system_id` (default 1).
@@ -331,41 +334,221 @@ impl FuelPolicy {
         })
     }
 
-    /// Estimates remaining cast legs needed to reach home from `(solar_system_id, pos)`.
-    /// When `leaving_via_gate` is true from `home_system_id`, uses `return_casts_from_away`
-    /// because the cast is taking the ship out toward another system.
-    pub fn estimate_return_casts(
-        &self,
-        solar_system_id: u64,
-        pos: Option<Vec3>,
-        leaving_via_gate: bool,
-    ) -> u32 {
-        let in_home_casts = self.effective_return_casts_in_home();
-        let away_casts = self
-            .return_casts_from_away
-            .unwrap_or(DEFAULT_HOME_RETURN_CASTS_AWAY);
-        if let Some(hsys) = self.home_system_id {
-            if solar_system_id == hsys {
-                if leaving_via_gate {
-                    return away_casts;
-                }
-                if self.is_at_home_point(solar_system_id, pos) {
-                    return 0;
-                }
-                return in_home_casts;
-            }
+    /// The id of the system called `name`. The atlas may not have the home system yet, which the policy names.
+    pub fn system_id_of(&self, name: &str, atlas: Option<&Atlas>) -> Option<u64> {
+        let is_home = self.home_system_name.as_deref().is_some_and(|home| home.eq_ignore_ascii_case(name.trim()));
+        self.home_system_id.filter(|_| is_home).or_else(|| atlas?.system_id_by_name(name))
+    }
+
+    /// The home system, by its id or else by its name.
+    pub fn home_id(&self, atlas: Option<&Atlas>) -> Option<u64> {
+        self.home_system_id.or_else(|| self.system_id_of(self.home_system_name.as_deref()?, atlas))
+    }
+
+    /// Whether `id`, which a cast is aimed at, is that of a system: the home system or one in the atlas.
+    pub fn is_system(&self, id: u64, atlas: Option<&Atlas>) -> bool {
+        self.home_id(atlas) == Some(id) || atlas.is_some_and(|atlas| atlas.system(id).is_some())
+    }
+
+    /// The casts that `go_home` takes within the home system, where it only flies when no place is named there.
+    fn casts_to_home_point(&self, home: u64, pos: Option<Vec3>) -> u32 {
+        let has_place = self.home_point.is_some() || self.return_casts_in_home.is_some();
+        if !has_place || self.is_at_home_point(home, pos) { 0 } else { self.effective_return_casts_in_home() }
+    }
+
+    /// The casts home where the way is known: one to each Stargate of the route in the atlas, and those within the home
+    /// system.
+    fn known_casts_home(&self, atlas: Option<&Atlas>, solar_system_id: u64, pos: Option<Vec3>) -> Option<u32> {
+        let home = self.home_id(atlas)?;
+        if solar_system_id == home {
+            let is_there = self.is_at_home_point(home, pos);
+            return Some(if is_there { 0 } else { self.effective_return_casts_in_home() });
+        }
+        let jumps = atlas?.shortest_gate_route(solar_system_id, home)?.len() as u32;
+        Some(jumps + self.casts_to_home_point(home, None))
+    }
+
+    fn casts_from_away(&self) -> u32 {
+        self.return_casts_from_away.unwrap_or(DEFAULT_HOME_RETURN_CASTS_AWAY)
+    }
+
+    /// The casts needed to reach home from `(solar_system_id, pos)`: those of the known way, or else
+    /// `return_casts_from_away` from another system.
+    pub fn estimate_return_casts(&self, atlas: Option<&Atlas>, solar_system_id: u64, pos: Option<Vec3>) -> u32 {
+        if let Some(casts) = self.known_casts_home(atlas, solar_system_id, pos) {
+            return casts;
+        }
+        if self.home_id(atlas).is_some() {
             if solar_system_id != 0 {
-                return away_casts;
+                return self.casts_from_away();
             }
         } else if self.is_at_home_point(solar_system_id, pos) {
             return 0;
         }
-        if leaving_via_gate {
-            away_casts
-        } else {
-            in_home_casts.max(2)
+        self.effective_return_casts_in_home().max(2)
+    }
+
+    /// Counts the casts of `steps` from the one at `next` on, and those home from where they end. The ship is at `pos` in
+    /// the system `start` before that step, `None` when nobody knows in which system. The steps before `next` only tell
+    /// whether the ship is at a Stargate. A laid cast takes no fuel and counts for nothing.
+    pub fn trip_casts<'a>(
+        &self,
+        atlas: Option<&Atlas>,
+        steps: &'a [Step],
+        next: usize,
+        start: Option<u64>,
+        pos: Option<Vec3>,
+    ) -> TripCasts<'a> {
+        let home = self.home_id(atlas);
+        // The system that a step takes the ship to, if it takes it to another: `Some(None)` when nobody knows which.
+        let leaves_for = |step: &Step| match step {
+            Step::Jump { gate_to, .. } => Some(gate_to.as_deref().and_then(|name| self.system_id_of(name, atlas))),
+            Step::LaidCast { system: Some(name), .. } => Some(self.system_id_of(name, atlas)),
+            Step::Cast { target_id: Some(id), .. } | Step::DuoCast { target_id: Some(id), .. }
+                if self.is_system(*id, atlas) =>
+            {
+                Some(Some(*id))
+            }
+            // Where a static caster throws the ship is not in the step.
+            Step::StaticCast { .. } => Some(None),
+            _ => None,
+        };
+        let known = |system: Option<u64>, at| self.known_casts_home(atlas, system?, at);
+        // Where the home system is not known, no system that the mission goes to counts as home.
+        let leaves_unknown_home = home.is_none() && steps.iter().any(|step| leaves_for(step).is_some());
+        let casts_home = |system: Option<u64>, at: Option<Vec3>| match system {
+            Some(id) if !leaves_unknown_home || self.is_at_home_point(id, at) => {
+                self.estimate_return_casts(atlas, id, at)
+            }
+            _ => self.casts_from_away(),
+        };
+        let mut trip = TripCasts::default();
+        let (mut system, mut at, mut is_home) = (start, pos, false);
+        // The shortest known way home from the start leaves the mission's own way in one of its systems. On its own way
+        // only the casts to leave each system count.
+        let (mut shortest, mut to_leave, mut was_home) = (known(start, pos), 0, false);
+        let mut cut_off: Vec<&'a Step> = Vec::new();
+        for (idx, step) in steps.iter().enumerate().skip(next) {
+            if let Step::Flight(FlightTo::Home { system_id, system_name, point, .. }) = step {
+                let is_named = system_id.is_some() || system_name.is_some();
+                let to = match is_named {
+                    true => system_id.or_else(|| self.system_id_of(system_name.as_deref()?, atlas)),
+                    false => home,
+                };
+                let goes_to_known = !is_named || to.is_some() && to == home;
+                // A system that the step names is home where the policy tells of none.
+                let goes_home = goes_to_known || home.is_none();
+                let casts = match (system, to) {
+                    (Some(here), Some(to)) if here == to && goes_home => self.casts_to_home_point(to, at),
+                    _ if goes_to_known => casts_home(system, at),
+                    (Some(here), Some(to)) => atlas
+                        .and_then(|atlas| atlas.shortest_gate_route(here, to))
+                        .map_or(self.casts_from_away(), |route| route.len() as u32),
+                    _ => self.casts_from_away(),
+                };
+                if casts > 0 {
+                    trip.cut_off.append(&mut cut_off);
+                }
+                trip.way_back += casts;
+                if goes_home && !was_home && known(system, at).is_some() {
+                    let way = to_leave + casts;
+                    shortest = Some(shortest.map_or(way, |least| least.min(way)));
+                }
+                was_home |= goes_home;
+                is_home = goes_home;
+                system = to;
+                at = point.or(self.home_point.filter(|_| goes_home));
+                continue;
+            }
+            let casts = match step {
+                Step::Cast { .. }
+                | Step::DuoCast { .. }
+                | Step::StaticCast { .. }
+                | Step::Backtrack { .. }
+                | Step::WreckRound { .. } => 1,
+                Step::Jump { gate_to, .. } => {
+                    u32::from(casts_to_gate(gate_to.as_deref(), true, steps[..idx].iter()))
+                }
+                Step::LaidCast { .. } => 0,
+                Step::DetachSection { confirm: true, .. } => {
+                    cut_off.push(step);
+                    continue;
+                }
+                _ => continue,
+            };
+            trip.is_outbound = true;
+            trip.casts += casts;
+            if casts > 0 {
+                trip.cut_off.append(&mut cut_off);
+            }
+            at = match step {
+                Step::Cast { point, .. } | Step::LaidCast { point, .. } | Step::DuoCast { point, .. } => *point,
+                _ => None,
+            };
+            is_home = false;
+            if let Some(to) = leaves_for(step) {
+                let is_laid = matches!(step, Step::LaidCast { .. });
+                // A jump takes no cast of its own after one to its gate, which is part of the way all the same.
+                let takes_cast = casts > 0 || steps[next..idx].iter().any(Step::goes_far);
+                to_leave += u32::from(!is_laid && takes_cast);
+                is_home = to.is_some() && to == home;
+                let onward = if is_home { Some(0) } else { known(to, None) };
+                if let Some(way) = onward.filter(|_| !was_home).map(|casts| to_leave + casts) {
+                    shortest = Some(shortest.map_or(way, |least| least.min(way)));
+                }
+                was_home |= is_home;
+                system = to;
+            }
+        }
+        let from_end = if is_home { 0 } else { casts_home(system, at) };
+        if from_end > 0 {
+            trip.cut_off.append(&mut cut_off);
+        }
+        trip.way_back += from_end;
+        trip.kept = from_end.max(shortest.unwrap_or_else(|| casts_home(start, pos)));
+        trip
+    }
+}
+
+/// What [`FuelPolicy::trip_casts`] counts.
+#[derive(Debug, Default, PartialEq)]
+pub struct TripCasts<'a> {
+    /// The casts of the steps themselves, without those of a `go_home`.
+    pub casts: u32,
+    /// The casts of each `go_home`, and those home from where the steps end.
+    pub way_back: u32,
+    /// The casts to keep fuel for where the steps begin: those home from there, by the atlas or as the steps go, and no
+    /// fewer than those home from where they end.
+    pub kept: u32,
+    /// Whether a step casts or jumps.
+    pub is_outbound: bool,
+    /// The `detach_section` steps after which the ship still has to cast.
+    pub cut_off: Vec<&'a Step>,
+}
+
+/// The fuel (kg) in each online tank, by its module id, as `get_vitals` lists them.
+pub fn fuel_by_tank(vitals: &Value) -> Vec<(String, f64)> {
+    let tanks = vitals["fuel_tanks"].as_array().into_iter().flatten().filter(|tank| tank["online"] != false);
+    tanks.filter_map(|tank| parse_id_string(&tank["module_id"]).zip(tank["fuel"].as_f64())).collect()
+}
+
+/// The fuel (kg) in those `tanks` that `list_modules` shows on the Sections which the `detach_section` steps in `cut_off`
+/// name. A tank whose Section is not told counts as staying.
+pub fn detached_fuel_kg(cut_off: &[&Step], tanks: &[(String, f64)], modules: &Value) -> f64 {
+    let section_with = |module_id: &str| {
+        let mut fitted = modules["modules"].as_array().into_iter().flatten();
+        let module = fitted.find(|module| parse_id_string(&module["module_id"]).as_deref() == Some(module_id))?;
+        parse_id_string(&module["placement"]["section_id"]).or_else(|| parse_id_string(&module["section_id"]))
+    };
+    let mut gone: Vec<String> = Vec::new();
+    for step in cut_off {
+        if let Step::DetachSection { section_id, module_id, expected_section_ids, .. } = step {
+            gone.extend(expected_section_ids.iter().chain(section_id).map(|id| id.to_string()));
+            gone.extend(module_id.and_then(|id| section_with(&id.to_string())));
         }
     }
+    let leaves = |module_id: &str| section_with(module_id).is_some_and(|section| gone.contains(&section));
+    tanks.iter().filter(|(module_id, _)| leaves(module_id)).map(|(_, kg)| kg.max(0.0)).sum()
 }
 
 /// Recommended background Emergency Printer job when ready fuel is below the pre-emptive trigger.
@@ -458,6 +641,9 @@ pub struct FuelHeadroom {
     pub below_bingo: bool,
     pub below_preemptive_threshold: bool,
     pub recommended_print: Option<PreemptivePrintAction>,
+    /// So much of the fuel in the bays leaves with a Section that the mission cuts off before the way home.
+    #[serde(default)]
+    pub detached_kg: f64,
 }
 
 impl FuelHeadroom {
@@ -856,6 +1042,7 @@ pub fn compute_fuel_headroom_for_family(
         below_bingo,
         below_preemptive_threshold,
         recommended_print: None,
+        detached_kg: 0.0,
     };
     headroom.recommended_print = headroom.print_up_to(preemptive_trigger_kg);
     headroom
@@ -888,10 +1075,14 @@ pub fn check_bingo_fuel_for_cast(
             headroom.bay_fuel_kg,
         ));
     }
-    let post_cast_total = headroom.total_fuel_kg - cast_kg;
+    let post_cast_total = headroom.total_fuel_kg - cast_kg - headroom.detached_kg;
     if post_cast_total < headroom.bingo_floor_kg {
+        let detached = match headroom.detached_kg {
+            kg if kg > 0.0 => format!(" without the {kg:.0} kg in the tanks of the Section to be detached"),
+            _ => String::new(),
+        };
         return Err(format!(
-            "{BINGO_FUEL} cast to {destination_label} needs {cast_kg:.0} kg, leaving {:.0} kg total (bays {:.0} + cargo {:.0} + producible {:.0} kg) below bingo floor {:.0} kg ({} return cast(s) = {:.0} kg + {:.0} kg escape reserve)",
+            "{BINGO_FUEL} cast to {destination_label} needs {cast_kg:.0} kg, leaving {:.0} kg total (bays {:.0} + cargo {:.0} + producible {:.0} kg){detached} below bingo floor {:.0} kg ({} return cast(s) = {:.0} kg + {:.0} kg escape reserve)",
             post_cast_total.max(0.0),
             headroom.bay_fuel_kg,
             headroom.cargo_dfuel_kg,
@@ -1116,10 +1307,14 @@ mod tests {
             ..FuelPolicy::default()
         };
         assert!(pol.bingo_enforced());
-        assert_eq!(pol.estimate_return_casts(30_000_001, Some([12_000.0, 0.0, 0.0]), false), 0);
-        assert_eq!(pol.estimate_return_casts(30_000_001, Some([500_000.0, 0.0, 0.0]), false), 1);
-        assert_eq!(pol.estimate_return_casts(30_000_001, Some([500_000.0, 0.0, 0.0]), true), 4);
-        assert_eq!(pol.estimate_return_casts(30_000_002, Some([0.0, 0.0, 0.0]), false), 4);
+        assert_eq!(pol.estimate_return_casts(None, 30_000_001, Some([12_000.0, 0.0, 0.0])), 0);
+        assert_eq!(pol.estimate_return_casts(None, 30_000_001, Some([500_000.0, 0.0, 0.0])), 1);
+        assert_eq!(pol.estimate_return_casts(None, 30_000_002, Some([0.0, 0.0, 0.0])), 4);
+        // Two jumps and the cast to the home point, once the atlas knows the way.
+        let mut atlas = Atlas::default();
+        atlas.record_gate_link(30_000_002, None, 30_000_003, None, 1_000);
+        atlas.record_gate_link(30_000_003, None, 30_000_001, None, 1_000);
+        assert_eq!(pol.estimate_return_casts(Some(&atlas), 30_000_002, None), 3);
     }
 
     #[test]

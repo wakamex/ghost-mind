@@ -1173,9 +1173,7 @@ pub fn evaluate_order_survivability(input: &SurvivabilityInput<'_>) -> Survivabi
                 if let Some(ds) = dest_sys {
                     visited_systems.insert(ds);
                 }
-                if dest_sys.is_some() && dest_sys != cursor_sys {
-                    outbound_fuel_kg += per_cast_kg;
-                }
+                // `return_casts` has the casts of the way home.
                 fuel_unknown_reason.get_or_insert_with(|| {
                     format!("{label}: go_home multi-hop fuel burn requires live route")
                 });

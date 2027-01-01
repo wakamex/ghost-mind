@@ -3334,6 +3334,28 @@ async fn session_fuel_gating_and_advisory_honor_mission_fuel_overrides() {
         "custom mission with 350 kg ready (< 640 kg trip) must be held for pre-departure print"
     );
 
+    // 5. A tank Section detached on the way takes its fuel along: 1,200 kg ready would do for the 1,050 kg trip, but
+    //    not with 400 kg of them left behind.
+    session.state.script_claim = None;
+    session.state.goals = vec![crate::arbiter::tests::goal_of(
+        r#"[{"do": "cast", "point": [1000000.0, 0.0, 0.0]},
+            {"do": "detach_section", "section_id": 20, "confirm": true, "expected_sections_leaving": 1},
+            {"do": "flight", "to": "home"}]"#,
+    )];
+    let mut tick_detach = session.observe().await.unwrap().expect("tick_detach");
+    session.polls.store_modules(json!({"modules": [{"module_id": 2, "placement": {"section_id": 20}}]}), 0);
+    tick_detach.world.snap.fuel_by_tank = vec![("2".to_owned(), 400.0)];
+    let headroom = tick_detach.headroom.as_mut().expect("headroom");
+    (headroom.total_fuel_kg, headroom.ready_fuel_kg) = (2_000.0, 1_200.0);
+    session.watch_fuel(&mut tick_detach, false);
+    assert!(
+        tick_detach.fuel_hold_goal.as_ref().is_some_and(|(_, why)| {
+            why.contains("trip 1450 kg, of which 400 kg leave in the tanks of the Section to be detached")
+        }),
+        "{:?}",
+        tick_detach.fuel_hold_goal
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

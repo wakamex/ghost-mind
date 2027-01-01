@@ -950,6 +950,9 @@ pub struct SafetySnapshot {
     pub fuel_missing_tank: bool,
     pub c_fuel_bay_kg: f64,
     pub d_fuel_bay_kg: f64,
+    /// The fuel (kg) in each online tank, by its module id.
+    #[serde(skip)]
+    pub fuel_by_tank: Vec<(String, f64)>,
     /// How fast a Leap started now would carry the ship away from others, in m/s on average. `None` while none can start,
     /// and where nobody around made it matter.
     pub leap_out_mps: Option<f64>,
@@ -4110,6 +4113,7 @@ pub fn snapshot_from_values(
         fuel_missing_tank: missing_whole_tank(vitals),
         c_fuel_bay_kg: crate::fuel::bay_fuel_by_family(vitals).0,
         d_fuel_bay_kg: crate::fuel::bay_fuel_by_family(vitals).1,
+        fuel_by_tank: crate::fuel::fuel_by_tank(vitals),
         leap_out_mps: None,
         since_landing_s: None,
         danger: None,

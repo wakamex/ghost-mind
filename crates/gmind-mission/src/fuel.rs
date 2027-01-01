@@ -5,90 +5,37 @@ use crate::arbiter::{ActiveGoal, GoalKind};
 use crate::step::{FlightTo, Step};
 use ghost_world::Atlas;
 
-/// Estimates the total D-Fuel (kg) required for `goal` to complete its remaining outbound casts,
-/// return home, and keep `headroom.escape_reserve_kg` (or mission-level overrides when set).
-/// Returns `0.0` for non-outbound goals (such as `bingo-home`, fuel resupply missions, or
-/// craft/wait/go_home-only goals).
-pub fn estimate_goal_trip_fuel_kg(
-    goal: &ActiveGoal,
-    policy: &FuelPolicy,
-    headroom: &FuelHeadroom,
-) -> f64 {
-    estimate_goal_trip_fuel_kg_with_way_home(goal, policy, headroom, false)
+/// The steps that `goal` has left and that fly the ship, the one under way first.
+pub fn steps_left(goal: &ActiveGoal) -> Vec<Step> {
+    let left = goal.steps().iter().skip(goal.steps_done());
+    left.filter_map(|step| match step {
+        GoalKind::DelegatedStep { step, .. } => Some((**step).clone()),
+        _ => None,
+    })
+    .collect()
 }
 
-/// Like [`estimate_goal_trip_fuel_kg`], honoring `way_home` (0 return casts unless the mission
-/// explicitly sets `goal.return_casts`).
-pub fn estimate_goal_trip_fuel_kg_with_way_home(
-    goal: &ActiveGoal,
-    policy: &FuelPolicy,
-    headroom: &FuelHeadroom,
-    way_home: bool,
-) -> f64 {
-    if is_fuel_management_goal(&goal.id) {
+/// Estimates the total D-Fuel (kg) required for `goal`, whose steps left take the casts in `trip`, to
+/// complete them, return home, and keep `headroom.escape_reserve_kg` (or mission-level overrides when set).
+/// Returns `0.0` for non-outbound goals (such as `bingo-home`, fuel resupply missions, or
+/// craft/wait/go_home-only goals).
+pub fn estimate_goal_trip_fuel_kg(goal: &ActiveGoal, trip: &TripCasts<'_>, headroom: &FuelHeadroom) -> f64 {
+    if is_fuel_management_goal(&goal.id) || !trip.is_outbound {
         return 0.0;
     }
-    let mut outbound_casts = 0u32;
-    let mut leaves_system = false;
-    for step in goal.steps().iter().skip(goal.steps_done()) {
-        let GoalKind::DelegatedStep { step, .. } = step else { continue };
-        match step.as_ref() {
-            Step::Cast { .. }
-            | Step::LaidCast { .. }
-            | Step::DuoCast { .. }
-            | Step::StaticCast { .. }
-            | Step::Backtrack { .. }
-            | Step::WreckRound { .. } => {
-                outbound_casts = outbound_casts.saturating_add(1);
-            }
-            Step::Jump { .. } => {
-                outbound_casts = outbound_casts.saturating_add(1);
-                leaves_system = true;
-            }
-            Step::ScoutSystem { .. } => {
-                outbound_casts = outbound_casts.saturating_add(2);
-                leaves_system = true;
-            }
-            _ => {}
-        }
-    }
-    if outbound_casts == 0 {
-        return 0.0;
-    }
-    let in_home = policy.effective_return_casts_in_home();
-    let away = policy.return_casts_from_away.unwrap_or(DEFAULT_HOME_RETURN_CASTS_AWAY);
-    let return_casts = goal.return_casts.unwrap_or_else(|| {
-        if way_home {
-            0
-        } else if leaves_system {
-            away.max(headroom.return_casts)
-        } else {
-            headroom.return_casts.max(in_home)
-        }
-    });
+    let casts = trip.casts.saturating_add(goal.return_casts.unwrap_or(trip.way_back));
     let reserve_kg = goal
         .fuel_reserve_kg
         .filter(|v| v.is_finite() && *v >= 0.0)
         .unwrap_or(headroom.escape_reserve_kg);
-    f64::from(outbound_casts.saturating_add(return_casts)) * headroom.per_cast_kg + reserve_kg
+    f64::from(casts) * headroom.per_cast_kg + reserve_kg
 }
 
 /// Whether `steps` bring the ship home from `system_id` so that no fuel has to be kept for another
 /// way back (matching [`is_way_home`]).
 pub fn steps_are_way_home(steps: &[Step], system_id: u64, policy: &FuelPolicy, atlas: &Atlas) -> bool {
-    let id_of = |name: &str| {
-        let is_home = policy
-            .home_system_name
-            .as_deref()
-            .is_some_and(|home| home.eq_ignore_ascii_case(name.trim()));
-        policy
-            .home_system_id
-            .filter(|_| is_home)
-            .or_else(|| atlas.system_id_by_name(name))
-    };
-    let home_id = policy
-        .home_system_id
-        .or_else(|| id_of(policy.home_system_name.as_deref()?));
+    let id_of = |name: &str| policy.system_id_of(name, Some(atlas));
+    let home_id = policy.home_id(Some(atlas));
     if home_id.is_none() || home_id == Some(system_id) {
         return false;
     }
@@ -122,14 +69,5 @@ pub fn is_way_home(goal: &ActiveGoal, system_id: u64, policy: &FuelPolicy, atlas
     if goal.was_home {
         return false;
     }
-    let remaining: Vec<Step> = goal
-        .steps()
-        .iter()
-        .skip(goal.steps_done())
-        .filter_map(|s| match s {
-            GoalKind::DelegatedStep { step, .. } => Some((**step).clone()),
-            _ => None,
-        })
-        .collect();
-    steps_are_way_home(&remaining, system_id, policy, atlas)
+    steps_are_way_home(&steps_left(goal), system_id, policy, atlas)
 }

@@ -1766,7 +1766,7 @@ async fn hunt_stop_condition(
             let sys = ship_state.as_ref().and_then(|s| s["solar_system_id"].as_u64()).unwrap_or(0);
             let pos = ship_state.as_ref().and_then(|s| parse_vec3(&s["position"]));
             let cargo = client.call("list_cargo", json!({})).await.ok();
-            let casts = ctx.options.effective_return_casts(sys, pos, false);
+            let casts = ctx.options.effective_return_casts(Some(sys), pos);
             let hr = crate::fuel::compute_fuel_headroom(
                 fuel_kg,
                 cargo.as_ref(),

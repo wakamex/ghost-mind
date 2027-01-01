@@ -1058,10 +1058,10 @@ async fn check_way_back(
              another laid cast leads back. That takes {TORCHES} Torches, and {torches_left:.0} would be left"
         );
     }
-    let casts = options.effective_return_casts(system_id.unwrap_or(0), None, system_id.is_none());
+    let casts = options.effective_return_casts(system_id, None);
     let per_cast_kg = policy.effective_per_cast_kg();
     if options.overlay.fuel.bingo_enforced() || options.has_fuel_override() {
-        ensure_fuel_for_return(client, label, 0.0, per_cast_kg, casts, from.fuel, options).await
+        ensure_fuel_for_return(client, label, 0.0, per_cast_kg, (system_id, None), from.fuel, options).await
     } else {
         if let Some(bay_kg) = from.fuel {
             report_cast_fuel_before_leaving(

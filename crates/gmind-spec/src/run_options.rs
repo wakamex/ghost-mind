@@ -807,6 +807,8 @@ pub struct RunOptions {
     pub exempt_from_bingo: bool,
     /// The mission itself brings the ship home, so its casts keep only the escape reserve and no fuel for a way back.
     pub is_way_home: bool,
+    /// The step under way and those of its mission after it, which tell how far from home it ends. Empty when unknown.
+    pub steps_left: Vec<Step>,
     /// Lets casts go although they take somebody along, because the ship is in danger where it is.
     pub is_fleeing: bool,
     /// Keeps the ship from breaking its cast off for a Leap, because it casts for want of the charge for one.
@@ -903,6 +905,7 @@ impl Default for RunOptions {
             max_shell_injuries: None,
             exempt_from_bingo: false,
             is_way_home: false,
+            steps_left: Vec::new(),
             is_fleeing: false,
             casts_anyway: false,
             goes_straight: false,
@@ -1028,22 +1031,38 @@ impl RunOptions {
     }
 
     /// Effective return casts: mission override when set, else 0 on a mission that brings the ship
-    /// home (`is_way_home`), else `overlay.fuel.estimate_return_casts(...)`.
-    pub fn effective_return_casts(
-        &self,
-        solar_system_id: u64,
-        pos: Option<ghost_world::shapes::Vec3>,
-        leaving_via_gate: bool,
-    ) -> u32 {
+    /// home (`is_way_home`), else those that [`FuelPolicy::trip_casts`](crate::fuel::FuelPolicy::trip_casts) keeps for the
+    /// steps after the one under way. That one leaves the ship at `pos` in the system `landing`, `None` when unknown.
+    pub fn effective_return_casts(&self, landing: Option<u64>, pos: Option<Vec3>) -> u32 {
         if let Some(casts) = self.return_casts {
             return casts;
         }
         if self.is_way_home {
             return 0;
         }
-        self.overlay
-            .fuel
-            .estimate_return_casts(solar_system_id, pos, leaving_via_gate)
+        self.trip_after_step(landing, pos).kept
+    }
+
+    /// What the steps after the one under way take, when that one leaves the ship at `pos` in the system `landing`.
+    pub fn trip_after_step(&self, landing: Option<u64>, pos: Option<Vec3>) -> crate::fuel::TripCasts<'_> {
+        let next = self.steps_left.len().min(1);
+        self.overlay.fuel.trip_casts(self.atlas.as_ref(), &self.steps_left, next, landing, pos)
+    }
+
+    /// The system that the ship is in after a cast from the system `here`. One to a Stargate counts as the jump through
+    /// it, unless the step under way is only that cast. `None` for another system that nobody knows, or from which nobody
+    /// knows the way home, as the home system is not known.
+    pub fn system_after_cast(&self, here: u64, gate_to: Option<&str>, target_id: Option<u64>) -> Option<u64> {
+        let (fuel, atlas) = (&self.overlay.fuel, self.atlas.as_ref());
+        let only_casts = matches!(self.steps_left.first(), Some(Step::Cast { .. } | Step::DuoCast { .. }));
+        let to = match gate_to.filter(|_| !only_casts) {
+            Some(name) => fuel.system_id_of(name, atlas),
+            None => match target_id.filter(|id| *id != here && fuel.is_system(*id, atlas)) {
+                Some(id) => Some(id),
+                None => return Some(here),
+            },
+        };
+        to.filter(|_| fuel.home_id(atlas).is_some())
     }
 
     /// Records the latest observed sunlit external temperature at `position` in `solar_system_id`.

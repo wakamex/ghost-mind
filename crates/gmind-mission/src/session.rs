@@ -63,8 +63,8 @@ use crate::exec::wreck_fields::wreck_table_beside;
 use crate::friends::Partner;
 use crate::fuel::{
     BINGO_FUEL, FUEL_HEADROOM_LOG_INTERVAL, FuelHeadroom, FuelMaterialKind, MIN_LOADABLE_FUEL_STACK_KG, ReactorFlip,
-    TANK_FULL_FRAC, compute_fuel_headroom_for_family, dual_reactor_step, emergency_generator_c_fuel_conflict,
-    estimate_goal_trip_fuel_kg_with_way_home, has_d_reactor, is_way_home,
+    TANK_FULL_FRAC, compute_fuel_headroom_for_family, detached_fuel_kg, dual_reactor_step,
+    emergency_generator_c_fuel_conflict, estimate_goal_trip_fuel_kg, has_d_reactor, is_way_home, steps_left,
 };
 use crate::fuel_print::{FUEL_PRINT, RecipeCache, ensure_mission_recipes, fuel_printing, is_own_print};
 use crate::slug_print::{
@@ -6782,7 +6782,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let policy = &self.options.overlay.fuel;
         let (fuel_kg, cargo) = snap.fuel.zip(self.polls.cached_cargo())?;
         let casts = return_casts
-            .unwrap_or_else(|| policy.estimate_return_casts(snap.solar_system_id, snap.position, false));
+            .unwrap_or_else(|| policy.estimate_return_casts(Some(&self.atlas), snap.solar_system_id, snap.position));
         let per_cast_kg = policy.effective_per_cast_kg();
         let reserve_kg = fuel_reserve_kg
             .filter(|v| v.is_finite() && *v >= 0.0)
@@ -8889,9 +8889,22 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     && (policy.bingo_enforced() || g.has_fuel_override())
                     && (!self.is_way_home(g, snap.solar_system_id) || g.has_fuel_override())
             })?;
-        let way_home = self.is_way_home(first, snap.solar_system_id);
-        let trip_kg = estimate_goal_trip_fuel_kg_with_way_home(first, policy, headroom, way_home);
+        let (trip_kg, _) = self.trip_fuel_kg(first, snap, headroom);
         (trip_kg > 0.0).then_some(trip_kg)
+    }
+
+    /// The fuel that `goal` has to have aboard for its whole trip, and how much of that is in the tanks of a Section that
+    /// it cuts off before the way home.
+    fn trip_fuel_kg(&self, goal: &ActiveGoal, snap: &SafetySnapshot, headroom: &FuelHeadroom) -> (f64, f64) {
+        let (policy, steps) = (&self.options.overlay.fuel, steps_left(goal));
+        let trip = policy.trip_casts(Some(&self.atlas), &steps, 0, Some(snap.solar_system_id), snap.position);
+        let trip_kg = estimate_goal_trip_fuel_kg(goal, &trip, headroom);
+        if trip_kg <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let modules = self.polls.cached_modules();
+        let detached_kg = modules.map_or(0.0, |modules| detached_fuel_kg(&trip.cut_off, &snap.fuel_by_tank, modules));
+        (trip_kg + detached_kg, detached_kg)
     }
 
     fn is_way_home(&self, goal: &ActiveGoal, system_id: u64) -> bool {
@@ -9040,17 +9053,16 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                 && (!self.is_way_home(g, system) || g.has_fuel_override())
                         })
                         .map(|g| {
-                            let way_home = self.is_way_home(g, system);
-                            (
-                                g.id.clone(),
-                                g.priority,
-                                estimate_goal_trip_fuel_kg_with_way_home(g, &policy, &headroom, way_home),
-                            )
+                            (g.id.clone(), g.priority, self.trip_fuel_kg(g, &tick.world.snap, &headroom))
                         })
-                        .filter(|(_, _, kg)| *kg > 0.0)
+                        .filter(|(_, _, (kg, _))| *kg > 0.0)
                 })
                 .flatten();
-            if let Some((goal_id, goal_prio, trip_kg)) = first_outbound {
+            if let Some((goal_id, goal_prio, (trip_kg, detached_kg))) = first_outbound {
+                let detached = match detached_kg {
+                    kg if kg > 0.0 => format!(", of which {kg:.0} kg leave in the tanks of the Section to be detached"),
+                    _ => String::new(),
+                };
                 let tank_cap = tick.world.snap.fuel_capacity.filter(|c| c.is_finite() && *c > 0.0);
                 let tank_need = tank_cap.map_or(trip_kg, |cap| trip_kg.min(cap * TANK_FULL_FRAC));
                 if headroom.total_fuel_kg < trip_kg {
@@ -9067,14 +9079,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     // configured resupply path, let normal bingo-fuel handling proceed.
                     if queued {
                         let why = format!(
-                            "waiting for pre-departure fuel resupply (total {:.0} kg < trip {:.0} kg)",
+                            "waiting for pre-departure fuel resupply (total {:.0} kg < trip {:.0} kg{detached})",
                             headroom.total_fuel_kg, trip_kg
                         );
                         tick.fuel_hold_goal = Some((goal_id, why));
                     }
                 } else if headroom.ready_fuel_kg < trip_kg {
                     let why = format!(
-                        "waiting for pre-departure fuel print (ready {:.0} kg < trip {:.0} kg)",
+                        "waiting for pre-departure fuel print (ready {:.0} kg < trip {:.0} kg{detached})",
                         headroom.ready_fuel_kg, trip_kg
                     );
                     tick.fuel_hold_goal = Some((goal_id, why));
@@ -11651,6 +11663,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             goal.is_some_and(|g| g.on_stranger.is_some() || g.on_escape.is_some());
         options.fuel_reserve_kg = goal.and_then(|g| g.fuel_reserve_kg);
         options.return_casts = goal.and_then(|g| g.return_casts);
+        options.steps_left = goal.map(steps_left).unwrap_or_default();
         options.max_shell_injuries = goal.and_then(|g| g.max_shell_injuries);
         if !options.exempt_from_bingo && !is_own(&win.goal_id) {
             options.active_goal_id = Some(win.goal_id.clone());

@@ -3657,13 +3657,17 @@ async fn a_mission_that_brings_the_ship_home_keeps_only_the_escape_reserve() {
     let out = json!({"do": "laid_cast", "system": "SYS-B", "size_ls": 9_000, "min_chance": 0.1});
     let to_gate = json!({"do": "cast", "gate_to": "SYS-B"});
     let [home, there, back] = ["SYS-HOME", "SYS-B", "SYS-A"].map(|name| json!({"do": "jump", "gate_to": name}));
-    // A cast takes 170 kg and four of them are kept for the way back, with 200 kg for an escape.
+    // A cast takes 170 kg and an escape 200 kg. The atlas knows no Stargate to the home system, so a round trip keeps the
+    // two casts that its own steps take on the way back, and not the four of the policy.
     for (tag, steps, fuel_kg, goes) in [
         ("way home by Torches", vec![&out, &home], 800.0, true),
         ("no fuel for an escape", vec![&out, &home], 150.0, false),
-        ("round trip by Torches", vec![&out, &back, &home], 800.0, false),
+        ("round trip by Torches", vec![&out, &back, &home], 800.0, true),
+        ("no fuel for the way back by Torches", vec![&out, &back, &home], 500.0, false),
         ("way home by a Stargate", vec![&to_gate, &there, &home], 800.0, true),
-        ("round trip by a Stargate", vec![&to_gate, &there, &back, &home], 800.0, false),
+        ("round trip by a Stargate", vec![&to_gate, &there, &back, &home], 800.0, true),
+        ("no fuel for the way back by a Stargate", vec![&to_gate, &there, &back, &home], 600.0, false),
+        ("an end from where no way is known", vec![&to_gate, &there], 800.0, false),
     ] {
         let (dir, (mut game, _)) = (temp_dir("way_home"), game_at_rest());
         let overlay = dir.join("overlay.toml");
