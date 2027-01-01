@@ -10157,10 +10157,20 @@ impl<'a, G: GhostClient> Session<'a, G> {
                             break;
                         };
                         match step.as_ref() {
-                            Step::Flight(FlightTo::Point { point: dest, gap, leap, .. }) => {
+                            Step::Flight(FlightTo::Point { point: dest, gap, leap, system: in_system }) => {
                                 let leg_m = norm(sub(*dest, pos));
                                 let gap_m = gap.unwrap_or(50.0);
                                 let is_first_move = first_dest.is_none();
+                                // Such a way needs a cast, whatever the heat on it. (the step itself refuses a
+                                // point in another system)
+                                if is_first_move
+                                    && !has_cast_leg
+                                    && in_system.is_none()
+                                    && let Err(too_far) = crate::exec::nav::ensure_within_travel(leg_m)
+                                {
+                                    failed = Some((goal.id.clone(), format!("{too_far:#}")));
+                                    break;
+                                }
                                 has_travel_leg = true;
                                 let lane_check = if is_first_move
                                     && world.ws.indoors

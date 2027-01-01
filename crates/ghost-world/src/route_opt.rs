@@ -175,7 +175,7 @@ impl RoutePhysics {
     /// one constant-equilibrium thermal segment of `duration_s`, consuming `salve_rem_s` first
     /// whenever `temp_k >= overheat_at_k`. Uses O(1) closed-form integration whenever temperature
     /// stays in the constant-grace plateau (`<= 660 K`) and untriggered, and exact 1 s stepping
-    /// above `660 K` or when injuries can accrue.
+    /// above `660 K` or when injuries can accrue, until nothing but the injuries changes any more.
     #[allow(clippy::too_many_arguments)]
     fn advance_segment(
         &self,
@@ -266,7 +266,9 @@ impl RoutePhysics {
         let decay_heat = (-dt / self.tau_heat_s).exp();
         let decay_cool = (-dt / self.tau_cool_s).exp();
         let inv_drain = dt / HEAT_GRACE_DRAIN_S;
-        for _ in 0..steps {
+        for step in 0..steps {
+            let before = (temp_k, grace, triggered, *salve_rem_s);
+            let injuries_before = injuries;
             let decay = if eq_k >= temp_k { decay_heat } else { decay_cool };
             temp_k = eq_k + (temp_k - eq_k) * decay;
             peak_temp_k = peak_temp_k.max(temp_k);
@@ -300,6 +302,11 @@ impl RoutePhysics {
                 }
             }
             peak_grace = peak_grace.max(grace);
+            // In the steady state every step left adds the same injuries as this one, however many there are.
+            if before == (temp_k, grace, triggered, *salve_rem_s) {
+                injuries += (injuries - injuries_before) * (steps - 1 - step) as f64;
+                break;
+            }
         }
         Some((temp_k, grace, triggered, injuries, peak_temp_k, peak_grace))
     }
@@ -2562,6 +2569,53 @@ mod tests {
                     && plan.peak_grace <= SAFE_PEAK_GRACE + 1e-4,
                 "{label}: expected direct 0-injury plan, got {plan:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_flight_across_a_whole_system_is_planned_within_a_second() {
+        const WAY_M: f64 = 1.4e12;
+        for has_leap in [true, false] {
+            // In a thread of its own, so that a plan that does not end fails the test instead of holding it up.
+            let (done, plans) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let thermal = ThermalModel { sunlit_external_k: 666.0, ..ThermalModel::default() };
+                let ship = LeapShipParams { has_online_leap: has_leap, ..starter_ship() };
+                let plan = plan_flight(&FlightPlanRequest {
+                    start: [0.0; 3],
+                    goal: [WAY_M, 0.0, 0.0],
+                    goal_label: "far away",
+                    goal_in_shade: false,
+                    start_in_shade: false,
+                    candidate_shades: &[],
+                    shadows: None,
+                    ship: &ship,
+                    thermal: &thermal,
+                    initial_internal_k: 300.0,
+                    initial_grace: 0.0,
+                    initial_heat_triggered: false,
+                    initial_shell_points: 0.0,
+                    shell_points_cap: 100.0,
+                    overheat_at_k: 500.0,
+                    max_total_salves: 2,
+                    max_peak_grace: SAFE_PEAK_GRACE,
+                    max_shell_injuries: f64::INFINITY,
+                    desired_gap_m: 100.0,
+                    allow_leap: true,
+                    min_leap_m: BACKUP_LEAP_MIN_DISTANCE_M,
+                    escape_cap_reserve_mj: None,
+                });
+                let _ = done.send(plan);
+            });
+            let plan = plans
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .unwrap_or_else(|_| panic!("no plan within a second, with a Leap: {has_leap}"));
+            assert!(!plan.reachable, "{plan:?}");
+            // Nearly all of the way goes on the engines, at the heat that the ship settles at.
+            let hot_k = 666.0 + ThermalModel::default().flight_offset_k;
+            let rate = SafetyCalibration::default().injury_rate_pts_per_s(hot_k, 500.0);
+            let expected = WAY_M / starter_ship().cruise_speed_mps * rate;
+            assert!((plan.direct_expected_injuries / expected - 1.0).abs() < 1e-3, "{expected}: {plan:?}");
         }
     }
 

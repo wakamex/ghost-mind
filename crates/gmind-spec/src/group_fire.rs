@@ -709,7 +709,12 @@ impl Company {
     pub fn danger_up_to(&self, place: Vec3) -> Exposure {
         let way = sub(place, self.here);
         let steps = (norm(way) / WAY_STEP_M).ceil();
-        let mut on_it = (1..steps as u32).map(|n| add(self.here, scale(way, f64::from(n) / steps)));
+        // Once the ship has flown as far as the farthest player is from it now, it only gets farther from them all. One
+        // without a position counts as right there from then on.
+        let far_m = |player: &NearbyShipSummary| player.position.map_or(player.distance_m, |at| norm(sub(at, self.here)));
+        let farthest_m = self.players.iter().map(far_m).fold(0.0, f64::max);
+        let last = (farthest_m / norm(way) * steps).ceil();
+        let mut on_it = (1..steps.min(last + 1.0) as u32).map(|n| add(self.here, scale(way, f64::from(n) / steps)));
         let first = on_it.find_map(|there| Some(self.danger_at(there)).filter(Exposure::must_leave));
         first.unwrap_or_else(|| self.danger_at(place))
     }
@@ -1030,6 +1035,16 @@ mod tests {
         // Far enough from them, but the way there leads past them.
         let danger = beside([20.0, 10.0, 0.0], &rock([40.0, 0.0, 0.0]), [42.5, 0.0, 0.0]).unwrap_err();
         assert!(danger.must_leave() && danger.attackers[0].distance_m < 17_000.0, "{danger:?}");
+    }
+
+    #[test]
+    fn the_danger_on_a_way_across_a_whole_system_is_known_at_once() {
+        let began = std::time::Instant::now();
+        let far = [1.4e12, 0.0, 0.0];
+        assert!(!company(&[("Quad", [20.0, 30.0, 0.0])]).danger_up_to(far).must_leave());
+        // The way leads right past this one.
+        assert!(company(&[("Quad", [40.0, 5.0, 0.0])]).danger_up_to(far).must_leave());
+        assert!(began.elapsed().as_secs_f64() < 1.0, "{:?}", began.elapsed());
     }
 
     #[test]
