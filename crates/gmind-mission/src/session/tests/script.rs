@@ -1727,6 +1727,13 @@ async fn owner_takeover_sets_owner_held_visible_in_see_ship_until_explicit_hand_
             matches!(refused, ScriptResponse::Outcome { ref outcome, .. } if outcome.reason == "owner_stopped"),
             "must refuse foreground script order with owner_stopped while owner_held: {refused:?}"
         );
+        if let ScriptResponse::Outcome { ref outcome, .. } = refused {
+            assert!(
+                outcome.text.contains("click Hand Back to Fleet in ghub, or run gmind daemon hand-back"),
+                "session refusal must name ghub button and command: {}",
+                outcome.text
+            );
+        }
 
         // Repeating wreck_round is also a ship-moving order and must be refused while owner_held.
         let refused_round = ipc
@@ -1832,6 +1839,112 @@ async fn owner_takeover_sets_owner_held_visible_in_see_ship_until_explicit_hand_
         "active script order must end with owner_stopped on daemon stop: {:?}",
         state.order_outcomes
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn owner_held_refusal_messages_name_ghub_button_and_command() {
+    const EXPECTED: &str = "click Hand Back to Fleet in ghub, or run gmind daemon hand-back";
+    let (dir, config) = in_folder("owner_held_refusal_text");
+    let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+    let steps = crate::step::parse_mission_str(
+        r#"[{"do": "flight", "to": "point", "point": [200.0, 0.0, 0.0]}]"#,
+    )
+    .unwrap();
+    let mk_fly = |order_id: &str| ScriptRequest::Fly {
+        script_id: "coord".into(),
+        claim_seq: None,
+        order_id: order_id.into(),
+        steps: steps.clone(),
+        requires: Default::default(),
+        when_attacked: None,
+        max_death_chance: None,
+        avoid_zones: Vec::new(),
+        override_escape: false,
+        shield_on_failure: false,
+        fuel_reserve_kg: None,
+        return_casts: None,
+        max_shell_injuries: None,
+        on_stranger: None,
+        on_escape: None,
+        check_in_every_s: None,
+        stuck_after_check_ins: None,
+        switch_wait_s: None,
+        allow_rights: routine_rights(),
+        mode: ClaimMode::Normal,
+    };
+
+    // 1. Session path (`session.rs` `service_script_ipc`).
+    let mut game = LeapGame::new([0.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 0.0);
+    let overlay = LocalOverlay::default();
+    let mut session = begin(&mut game, &config, &overlay).await;
+    session.state.set_owner_held("flown_by_hand");
+    let tick = session.observe().await.unwrap().expect("tick");
+    let req_path_session = ipc.request_path("req-session");
+    let resp_path_session = ipc.response_path("req-session");
+    std::fs::create_dir_all(req_path_session.parent().unwrap()).unwrap();
+    std::fs::write(
+        &req_path_session,
+        serde_json::to_vec(&crate::script_ipc::IpcEnvelope {
+            req_id: "req-session".into(),
+            sent_ms: 100,
+            request: mk_fly("ord-session-held"),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    session.service_script_ipc(&tick.world).await;
+    let session_resp: ScriptResponse =
+        serde_json::from_slice(&std::fs::read(&resp_path_session).unwrap()).unwrap();
+    let ScriptResponse::Outcome { outcome: session_out, .. } = session_resp else {
+        panic!("expected Outcome from session path, got {session_resp:?}");
+    };
+    assert_eq!(session_out.reason, "owner_stopped");
+    assert!(
+        session_out.text.contains(EXPECTED),
+        "session refusal text must include `{EXPECTED}`, got: {}",
+        session_out.text
+    );
+
+    // 2. Beside/machines path (`machines.rs` `service_beside_script_ipc`).
+    let mut state = ArbiterState::default();
+    state.set_owner_held("flown_by_hand");
+    let mut failures = HashMap::new();
+    let req_path_machines = ipc.request_path("req-machines");
+    let resp_path_machines = ipc.response_path("req-machines");
+    std::fs::write(
+        &req_path_machines,
+        serde_json::to_vec(&crate::script_ipc::IpcEnvelope {
+            req_id: "req-machines".into(),
+            sent_ms: 100,
+            request: mk_fly("ord-machines-held"),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let changed = crate::machines::service_beside_script_ipc(
+        &ipc,
+        &mut state,
+        &mut failures,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert!(changed, "machines refusal must record outcome and mark state dirty");
+    let machines_resp: ScriptResponse =
+        serde_json::from_slice(&std::fs::read(&resp_path_machines).unwrap()).unwrap();
+    let ScriptResponse::Outcome { outcome: machines_out, .. } = machines_resp else {
+        panic!("expected Outcome from machines path, got {machines_resp:?}");
+    };
+    assert_eq!(machines_out.reason, "owner_stopped");
+    assert!(
+        machines_out.text.contains(EXPECTED),
+        "machines refusal text must include `{EXPECTED}`, got: {}",
+        machines_out.text
+    );
+    assert_eq!(session_out.text, machines_out.text);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test(start_paused = true)]

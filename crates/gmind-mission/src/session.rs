@@ -4115,16 +4115,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
                 let mut granted_seq = claim_seq;
                 if !background && self.state.owner_held {
-                    let why = self
-                        .state
-                        .owner_held_reason
-                        .as_deref()
-                        .unwrap_or("owner holds the ship");
                     let outcome = OrderOutcome::refused(
                         &order_id,
                         "owner_stopped",
-                        format!(
-                            "owner holds the ship ({why}); owner must run `gmind daemon hand-back` to return control"
+                        crate::machines::owner_held_refusal_message(
+                            self.state.owner_held_reason.as_deref(),
                         ),
                         -1,
                     );

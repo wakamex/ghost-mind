@@ -89,6 +89,14 @@ pub(crate) struct MachineWork<'a> {
     pub check_in: &'a mut crate::check_in::CheckInRuntime,
 }
 
+/// Refusal message returned to callers when the owner holds control of the ship.
+pub(crate) fn owner_held_refusal_message(reason: Option<&str>) -> String {
+    let why = reason.unwrap_or("owner holds the ship");
+    format!(
+        "owner holds the ship ({why}); click Hand Back to Fleet in ghub, or run gmind daemon hand-back"
+    )
+}
+
 /// Validates and enqueues a `ScriptRequest::Fly` order (whose `requires` are already satisfied or
 /// empty) into `state`, returning `(ScriptResponse, state_changed)`. Shared between the main
 /// arbiter tick (`Session::service_script_ipc`) and the beside loop (`service_beside_script_ipc`)
@@ -285,16 +293,10 @@ pub(crate) fn accept_script_fly_state(
 
     let mut granted_seq = claim_seq;
     if !background && state.owner_held {
-        let why = state
-            .owner_held_reason
-            .as_deref()
-            .unwrap_or("owner holds the ship");
         let outcome = OrderOutcome::refused(
             &order_id,
             "owner_stopped",
-            format!(
-                "owner holds the ship ({why}); owner must run `gmind daemon hand-back` to return control"
-            ),
+            owner_held_refusal_message(state.owner_held_reason.as_deref()),
             -1,
         );
         record_outcome_tracked(&mut state.order_outcomes, &mut state.pruned_order_ids, outcome.clone());
