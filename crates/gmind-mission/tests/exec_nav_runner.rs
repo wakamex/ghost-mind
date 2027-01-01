@@ -684,7 +684,14 @@ mod dock_tests {
                 hold: vec!["Thermal Salve", "Gravity Sensor"],
             });
             let mut ctx = ExecContext::new(0.0, &opts);
-            let out = execute_dock(&mut game, &target, true, stay, false, &mut ctx).await.unwrap();
+            let out = execute_dock(
+                &mut game,
+                &target,
+                DockOptions { take: true, stay, ..DockOptions::default() },
+                &mut ctx,
+            )
+            .await
+            .unwrap();
             assert_eq!(game.taken, ["Thermal Salve", "Gravity Sensor"]);
             assert_eq!(out["taken"]["left"], json!([]));
             assert_eq!((game.asked.len(), game.is_docked()), (1, stay));
@@ -705,7 +712,14 @@ mod dock_tests {
         for docked in [false, true] {
             if docked {
                 let mut ctx = ExecContext::new(0.0, &opts);
-                execute_dock(&mut game, &Target::ByBallId("dock-1".into()), false, true, false, &mut ctx).await.unwrap();
+                execute_dock(
+                    &mut game,
+                    &Target::ByBallId("dock-1".into()),
+                    DockOptions { stay: true, ..DockOptions::default() },
+                    &mut ctx,
+                )
+                .await
+                .unwrap();
             }
             assert_eq!(game.is_docked(), docked);
             let undock = gmind_mission::step::Step::Undock {};
@@ -721,7 +735,14 @@ mod dock_tests {
             let mut game = ship_at_a_dock(distance_m, quay(|_| true));
             game.stops_in_reach = true;
             let mut ctx = ExecContext::new(0.0, &opts);
-            execute_dock(&mut game, &Target::ByBallId("dock-1".into()), false, true, false, &mut ctx).await.unwrap();
+            execute_dock(
+                &mut game,
+                &Target::ByBallId("dock-1".into()),
+                DockOptions { stay: true, ..DockOptions::default() },
+                &mut ctx,
+            )
+            .await
+            .unwrap();
             assert_eq!((game.is_docked(), game.asked.len()), (true, 1), "from {distance_m} m");
         }
     }
@@ -734,8 +755,153 @@ mod dock_tests {
         tokio::time::sleep(Duration::from_secs(30)).await;
         assert_eq!(game.call("get_dock_status", json!({})).await.unwrap()["docking_mode"], true);
         let mut ctx = ExecContext::new(0.0, &opts);
-        execute_dock(&mut game, &Target::ByBallId("dock-1".into()), false, true, false, &mut ctx).await.unwrap();
+        execute_dock(
+            &mut game,
+            &Target::ByBallId("dock-1".into()),
+            DockOptions { stay: true, ..DockOptions::default() },
+            &mut ctx,
+        )
+        .await
+        .unwrap();
         assert!(game.is_docked());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dock_step_with_named_ports_docks_only_that_pair_and_refuses_unready_with_ready_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("pinned_dock.ndjson");
+        let sink = gmind_mission::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+        let opts = RunOptions { log: Some(sink.clone()), ..RunOptions::default() };
+        let dock_step = |ship_port: [u64; 2], target_port: [u64; 2]| {
+            Step::Flight(gmind_mission::step::FlightTo::Dock {
+                target: Target::ByBallId("assembly-1".into()),
+                take: false,
+                stay: true,
+                connect: true,
+                ship_port: Some(ship_port),
+                target_port: Some(target_port),
+            })
+        };
+
+        // 1. Named ready pair in the connect lane docks only with that exact pair.
+        let mut game_ok = ship_at_a_dock(100.0, Dock {
+            id: "assembly-1",
+            place: PLACE,
+            lane: "connect",
+            ready: [3, 2],
+            closes: |pair| pair == Some([2, 1]),
+            hold: vec![],
+        });
+        game_ok.extra_dock_lane = true;
+        game_ok.target_section_id = Some(2001);
+        let step_ok = dock_step([7, 2], [2001, 1]);
+        let out = Box::pin(gmind_mission::runner::execute_step(&mut game_ok, &step_ok, 0.0, &opts))
+            .await
+            .unwrap();
+        assert!(game_ok.is_docked());
+        let asked_ok: Vec<_> = game_ok.asked.iter().map(|(_, p)| *p).collect();
+        assert_eq!(asked_ok, vec![Some([2, 1])], "must pin only the named port pair");
+        assert_eq!(out["ship_port"], json!([7, 2]));
+        assert_eq!(out["target_port"], json!([2001, 1]));
+
+        // 2. Named offline port refuses before calling dock and lists ready ports + logs lanes.
+        let mut game_offline = ship_at_a_dock(100.0, Dock {
+            id: "assembly-1",
+            place: PLACE,
+            lane: "connect",
+            ready: [3, 2],
+            closes: |_| true,
+            hold: vec![],
+        });
+        game_offline.extra_dock_lane = true;
+        game_offline.target_section_id = Some(2001);
+        let step_offline = dock_step([7, 9], [2001, 0]);
+        let err_offline = Box::pin(gmind_mission::runner::execute_step(
+            &mut game_offline,
+            &step_offline,
+            0.0,
+            &opts,
+        ))
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(!game_offline.is_docked() && game_offline.asked.is_empty(), "must not call dock");
+        assert!(
+            err_offline.contains("ship_port [7, 9] is offline")
+                && err_offline.contains("[7, 2] (up)")
+                && err_offline.contains("[2001, 1] (up)"),
+            "{err_offline}"
+        );
+
+        // 3. Ready pair in a non-connect lane is refused when connect=true without calling dock.
+        let mut game_lane = ship_at_a_dock(100.0, Dock {
+            id: "assembly-1",
+            place: PLACE,
+            lane: "connect",
+            ready: [2, 2],
+            closes: |_| true,
+            hold: vec![],
+        });
+        game_lane.extra_dock_lane = true;
+        game_lane.target_section_id = Some(2001);
+        let step_lane = dock_step([7, 99], [2001, 99]);
+        let err_lane = Box::pin(gmind_mission::runner::execute_step(
+            &mut game_lane,
+            &step_lane,
+            0.0,
+            &opts,
+        ))
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(!game_lane.is_docked() && game_lane.asked.is_empty(), "must not call dock");
+        assert!(
+            err_lane.contains("not in a connect lane")
+                && err_lane.contains("[7, 0] (up)")
+                && err_lane.contains("[2001, 0] (up)"),
+            "{err_lane}"
+        );
+
+        // 4. Game PortPairBlocked on the named pair refuses immediately with ready ports and never
+        // falls back to another ready pair or unnamed dock.
+        let mut game_blocked = ship_at_a_dock(100.0, Dock {
+            id: "assembly-1",
+            place: PLACE,
+            lane: "connect",
+            ready: [3, 2],
+            closes: |_| true,
+            hold: vec![],
+        });
+        game_blocked.extra_dock_lane = true;
+        game_blocked.target_section_id = Some(2001);
+        game_blocked.dock_refusal = Some(|pair| {
+            (pair == Some([2, 1])).then_some("PortPairBlocked: geometry overlaps")
+        });
+        let err_blocked = Box::pin(gmind_mission::runner::execute_step(
+            &mut game_blocked,
+            &step_ok,
+            0.0,
+            &opts,
+        ))
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(!game_blocked.is_docked());
+        let asked_blocked: Vec<_> = game_blocked.asked.iter().map(|(_, p)| *p).collect();
+        assert_eq!(asked_blocked, vec![Some([2, 1])], "must not fall back to other pairs");
+        assert!(
+            err_blocked.contains("PortPairBlocked: geometry overlaps")
+                && err_blocked.contains("ready ports:")
+                && err_blocked.contains("[7, 0] (up)"),
+            "{err_blocked}"
+        );
+
+        sink.flush();
+        let log_text = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            log_text.contains("\"name\":\"dock_pair_refused\"") && log_text.contains("\"lanes\""),
+            "must log structured dock_pair_refused with lanes: {log_text}"
+        );
     }
 
     #[tokio::test(start_paused = true)]

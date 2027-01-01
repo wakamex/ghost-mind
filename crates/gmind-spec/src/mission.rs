@@ -664,13 +664,28 @@ pub fn describe_step(step: &Step) -> String {
             Some(a) => format!("Refuel {a} units from cargo"),
             None => "Refuel to full from cargo".into(),
         },
-        Step::Flight(FlightTo::Dock { target, take, stay, connect }) => format!(
-            "Dock at {}{} (take={}, stay={})",
-            if *connect { "a connector of " } else { "" },
-            target.describe(),
+        Step::Flight(FlightTo::Dock {
+            target,
             take,
-            stay
-        ),
+            stay,
+            connect,
+            ship_port,
+            target_port,
+        }) => {
+            let ports = match (ship_port, target_port) {
+                (Some(s), Some(t)) => format!(", ship_port={s:?}, target_port={t:?}"),
+                (Some(s), None) => format!(", ship_port={s:?}"),
+                (None, Some(t)) => format!(", target_port={t:?}"),
+                (None, None) => String::new(),
+            };
+            format!(
+                "Dock at {}{} (take={}, stay={}{ports})",
+                if *connect { "a connector of " } else { "" },
+                target.describe(),
+                take,
+                stay
+            )
+        }
         Step::Undock {} => "Undock from current structure".into(),
         Step::BoardShip { target } => format!("Board empty Assembly {}", target.describe()),
         Step::SetAssemblyPower { target, on } => format!(

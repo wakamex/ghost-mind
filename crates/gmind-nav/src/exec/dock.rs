@@ -1497,6 +1497,139 @@ fn parse_u64_id(value: &Value) -> Option<u64> {
     value.as_u64().or_else(|| value.as_str().and_then(|s| s.parse().ok()))
 }
 
+fn parse_port_pair(value: &Value) -> Option<[u64; 2]> {
+    let arr = value.as_array()?;
+    if arr.len() != 2 {
+        return None;
+    }
+    Some([parse_u64_id(&arr[0])?, parse_u64_id(&arr[1])?])
+}
+
+fn format_port_entry(port: &Value) -> String {
+    let key = &port["port"];
+    let label = match parse_port_pair(key) {
+        Some([sec, conn]) => format!("[{sec}, {conn}]"),
+        None => key.to_string(),
+    };
+    match port["facing"].as_str().filter(|f| !f.is_empty()) {
+        Some(facing) => format!("{label} ({facing})"),
+        None => label,
+    }
+}
+
+/// Formats ready ship and target ports per lane from a `list_dock_ports` reply so a refused
+/// pinned dock names every ready port available.
+pub fn format_ready_ports(ports: &Value, connect: bool) -> String {
+    let mut lanes: Vec<&Value> = ports["lanes"].as_array().into_iter().flatten().collect();
+    if connect {
+        lanes.sort_by_key(|lane| usize::from(!joins_connectors(lane)));
+    }
+    if lanes.is_empty() {
+        return "none".into();
+    }
+    let parts: Vec<String> = lanes
+        .into_iter()
+        .map(|lane| {
+            let kind = lane["kind"].as_str().unwrap_or("unknown");
+            let ready_side = |side: &str| -> String {
+                let items: Vec<String> = lane[side]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|p| p["mark"] == "ready")
+                    .map(format_port_entry)
+                    .collect();
+                if items.is_empty() {
+                    "none".into()
+                } else {
+                    items.join(", ")
+                }
+            };
+            format!(
+                "{kind}: ship=[{}], target=[{}]",
+                ready_side("ship_ports"),
+                ready_side("target_ports"),
+            )
+        })
+        .collect();
+    parts.join("; ")
+}
+
+/// Verifies that `(want_ship, want_target)` appears in one eligible lane of `list_dock_ports`
+/// with both sides marked `"ready"`. On failure returns the reason and the formatted list of
+/// ready ports.
+pub fn check_pinned_port_pair(
+    ports: &Value,
+    connect: bool,
+    want_ship: [u64; 2],
+    want_target: [u64; 2],
+) -> std::result::Result<(), String> {
+    let lanes: Vec<&Value> = ports["lanes"].as_array().into_iter().flatten().collect();
+    let eligible: Vec<&Value> = lanes
+        .iter()
+        .copied()
+        .filter(|lane| !connect || joins_connectors(lane))
+        .collect();
+    fn find_port<'a>(lane: &'a Value, side: &str, want: [u64; 2]) -> Option<&'a Value> {
+        lane[side]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|p| parse_port_pair(&p["port"]) == Some(want))
+    }
+
+    let mut unready_match: Option<(&str, &str)> = None;
+    for lane in &eligible {
+        if let (Some(ship_row), Some(target_row)) = (
+            find_port(lane, "ship_ports", want_ship),
+            find_port(lane, "target_ports", want_target),
+        ) {
+            let ship_mark = ship_row["mark"].as_str().unwrap_or("unknown");
+            let target_mark = target_row["mark"].as_str().unwrap_or("unknown");
+            if ship_mark == "ready" && target_mark == "ready" {
+                return Ok(());
+            }
+            if unready_match.is_none() {
+                unready_match = Some((ship_mark, target_mark));
+            }
+        }
+    }
+
+    if let Some((ship_mark, target_mark)) = unready_match {
+        let mut bad = Vec::new();
+        if ship_mark != "ready" {
+            bad.push(format!("ship_port {want_ship:?} is {ship_mark}"));
+        }
+        if target_mark != "ready" {
+            bad.push(format!("target_port {want_target:?} is {target_mark}"));
+        }
+        return Err(format!(
+            "requested port pair ship_port={want_ship:?} target_port={want_target:?} is not ready ({}); ready ports: {}",
+            bad.join(", "),
+            format_ready_ports(ports, connect),
+        ));
+    }
+
+    if connect
+        && lanes.iter().any(|lane| {
+            !joins_connectors(lane)
+                && find_port(lane, "ship_ports", want_ship).is_some()
+                && find_port(lane, "target_ports", want_target).is_some()
+        })
+    {
+        return Err(format!(
+            "requested port pair ship_port={want_ship:?} target_port={want_target:?} is not in a connect lane; ready ports: {}",
+            format_ready_ports(ports, connect),
+        ));
+    }
+
+    let scope = if connect { " in any connect lane" } else { " in one lane" };
+    Err(format!(
+        "requested port pair ship_port={want_ship:?} target_port={want_target:?} was not found{scope}; ready ports: {}",
+        format_ready_ports(ports, connect),
+    ))
+}
+
 /// The pairs of ports that are ready, those of a quay or a Docking Module first, or only connectors, the
 /// ship's most outward ones first.
 pub fn ready_pairs(ports: &Value, connect: bool) -> Vec<(Value, Value)> {
@@ -1591,6 +1724,19 @@ pub async fn dock_at(
     connect: bool,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Docking> {
+    dock_at_ports(client, ball_id, connect, None, ctx).await
+}
+
+/// Like [`dock_at`], optionally pinning one named `(ship_port, target_port)` pair
+/// (`[section_id, connector_id]` from `list_dock_ports`). When `pinned` is `Some`, docks only
+/// with that pair and refuses with the list of ready ports if it is not ready or rejected.
+pub async fn dock_at_ports(
+    client: &mut impl GhostClient,
+    ball_id: &str,
+    connect: bool,
+    pinned: Option<([u64; 2], [u64; 2])>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Docking> {
     let again = |refusal: &str| DOCK_AGAIN.iter().any(|reason| refusal.contains(reason));
     let distance_retry = |refusal: &str| refusal.contains("too_far") || refusal.contains("Get within");
     let ball = ball_id_json_value(ball_id);
@@ -1599,7 +1745,7 @@ pub async fn dock_at(
     let mut tried_pairs: Vec<(Value, Value)> = Vec::new();
     let mut pair_refusals: Vec<String> = Vec::new();
     let mut docking = Err(String::new());
-    let rooms = if connect { section_rooms(client).await } else { HashMap::new() };
+    let rooms = if connect && pinned.is_none() { section_rooms(client).await } else { HashMap::new() };
     for _ in 0..DOCK_TRIES {
         // `dock` flies straight at the port.
         wait_for_flight_unsuppressed(client, options).await;
@@ -1613,8 +1759,84 @@ pub async fn dock_at(
                 docking = Err(err.to_string());
                 continue;
             }
+            Err(err) if pinned.is_some() => {
+                return Ok(Err(format!("could not list dock ports: {err}")));
+            }
             ports => ports.unwrap_or_default(),
         };
+        if let Some((want_ship, want_target)) = pinned {
+            if let Err(why) = check_pinned_port_pair(&ports, connect, want_ship, want_target) {
+                ctx.options.log_decision(
+                    "dock_pair_refused",
+                    json!({
+                        "ball_id": ball_id,
+                        "ship_port": want_ship,
+                        "target_port": want_target,
+                        "reason": why,
+                        "lanes": ports["lanes"],
+                    }),
+                );
+                return Ok(Err(why));
+            }
+            let pair_order = json!({
+                "ball_id": ball,
+                "ship_port": want_ship,
+                "target_port": want_target,
+            });
+            match client.call("dock", pair_order.clone()).await {
+                Ok(chosen) => {
+                    let ended = if connect && is_docking_module(&ports, &chosen) {
+                        Ok(Err(format!(
+                            "the game chose a Docking Module for pinned pair ship_port={want_ship:?} target_port={want_target:?}; ready ports: {}",
+                            format_ready_ports(&ports, connect),
+                        )))
+                    } else {
+                        docking_ended(client, pair_order, ctx).await
+                    };
+                    if let Ok(Ok(())) = ended {
+                        return ended;
+                    }
+                    let _ = client.call("cancel_docking", json!({})).await;
+                    let why = ended?.unwrap_err();
+                    ctx.options.log_decision(
+                        "dock_pair_refused",
+                        json!({
+                            "ball_id": ball_id,
+                            "ship_port": want_ship,
+                            "target_port": want_target,
+                            "reason": why,
+                            "lanes": ports["lanes"],
+                        }),
+                    );
+                    docking = Err(format!(
+                        "{why}; ready ports: {}",
+                        format_ready_ports(&ports, connect),
+                    ));
+                    continue;
+                }
+                Err(err) => {
+                    let why = err.to_string();
+                    ctx.options.log_decision(
+                        "dock_pair_refused",
+                        json!({
+                            "ball_id": ball_id,
+                            "ship_port": want_ship,
+                            "target_port": want_target,
+                            "reason": why,
+                            "lanes": ports["lanes"],
+                        }),
+                    );
+                    if distance_retry(&why) {
+                        docking = Err(why);
+                        continue;
+                    }
+                    return Ok(Err(format!(
+                        "pinned port pair ship_port={want_ship:?} target_port={want_target:?} refused: {why}; ready ports: {}",
+                        format_ready_ports(&ports, connect),
+                    )));
+                }
+            }
+        }
         let pairs = roomiest_pairs(&ports, connect, &rooms);
         let mut order = json!({"ball_id": ball});
         if connect && ports["lanes"].is_array() {
@@ -1791,16 +2013,31 @@ async fn take_dock_hold(client: &mut impl GhostClient) -> Result<Value> {
     Ok(json!({"items": hold["items"], "left": left["items"]}))
 }
 
+/// Options for [`execute_dock`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DockOptions {
+    pub take: bool,
+    pub stay: bool,
+    pub connect: bool,
+    pub ship_port: Option<[u64; 2]>,
+    pub target_port: Option<[u64; 2]>,
+}
+
 /// Executes a flight `to` a `dock`: flies there, docks, takes what is in the port's hold with `take`, and
 /// undocks again unless `stay` is set.
 pub async fn execute_dock(
     client: &mut impl GhostClient,
     target: &Target,
-    take: bool,
-    stay: bool,
-    connect: bool,
+    opts: DockOptions,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
+    let pinned = match (opts.ship_port, opts.target_port) {
+        (Some(sp), Some(tp)) => Some((sp, tp)),
+        (None, None) => None,
+        _ => bail!(
+            "flight to dock requires both ship_port and target_port ([section_id, connector_id]), or neither"
+        ),
+    };
     let resolved = resolve_target_settling(client, target, ctx).await?;
     let id = &resolved.ball_id;
     // A `dock` call of a script or a pilot that failed leaves the ship in docking mode, in which it cannot fly.
@@ -1813,20 +2050,25 @@ pub async fn execute_dock(
             .await
             .context("approaching dock target")?;
     }
-    if let Err(why) = dock_at(client, id, connect, ctx).await? {
+    if let Err(why) = dock_at_ports(client, id, opts.connect, pinned, ctx).await? {
         bail!("could not dock with {}: {why}", resolved.type_name);
     }
-    let taken = if take { take_dock_hold(client).await } else { Ok(Value::Null) };
+    let taken = if opts.take { take_dock_hold(client).await } else { Ok(Value::Null) };
     // The guard cannot move a docked ship, so it goes free also when nothing could be taken.
-    if !stay {
+    if !opts.stay {
         undock(client, ctx.options).await?;
     }
-    Ok(json!({
+    let mut out = json!({
         "target_ball_id": id,
         "taken": taken.context("taking from the dock's hold failed")?,
-        "stay": stay,
-        "undocked": !stay,
-    }))
+        "stay": opts.stay,
+        "undocked": !opts.stay,
+    });
+    if let Some((sp, tp)) = pinned {
+        out["ship_port"] = json!(sp);
+        out["target_port"] = json!(tp);
+    }
+    Ok(out)
 }
 
 /// Beyond this distance (m) from an empty Assembly the ship first flies closer: the game boards
@@ -2089,6 +2331,98 @@ mod tests {
         let pairs = roomiest_pairs(&json!({"lanes": [lane(&[6, 5, 2, 3])]}), true, &rooms);
         let ship: Vec<u64> = pairs.iter().map(|(ship_port, _)| ship_port[0].as_u64().unwrap()).collect();
         assert_eq!(ship[..4], [3, 2, 5, 6]);
+    }
+
+    #[test]
+    fn check_pinned_port_pair_validates_readiness_lane_and_lists_ready_ports() {
+        let ports = json!({
+            "lanes": [
+                {
+                    "kind": "connect",
+                    "ship_ports": [
+                        {"port": [1001, 2], "mark": "ready", "facing": "x+"},
+                        {"port": [1001, 3], "mark": "blocked", "facing": "x-"}
+                    ],
+                    "target_ports": [
+                        {"port": [2001, 0], "mark": "ready", "facing": "up"},
+                        {"port": [2001, 1], "mark": "offline", "facing": "down"}
+                    ]
+                },
+                {
+                    "kind": "dock",
+                    "ship_ports": [
+                        {"port": [1001, 0], "mark": "ready", "facing": "down"}
+                    ],
+                    "target_ports": [
+                        {"port": [2001, 9], "mark": "ready", "facing": "up"}
+                    ]
+                }
+            ]
+        });
+
+        assert!(check_pinned_port_pair(&ports, true, [1001, 2], [2001, 0]).is_ok());
+
+        let blocked = check_pinned_port_pair(&ports, true, [1001, 3], [2001, 0]).unwrap_err();
+        assert!(
+            blocked.contains("ship_port [1001, 3] is blocked")
+                && blocked.contains("[1001, 2] (x+)")
+                && blocked.contains("[2001, 0] (up)"),
+            "{blocked}"
+        );
+
+        let offline = check_pinned_port_pair(&ports, true, [1001, 2], [2001, 1]).unwrap_err();
+        assert!(
+            offline.contains("target_port [2001, 1] is offline")
+                && offline.contains("[2001, 0] (up)"),
+            "{offline}"
+        );
+
+        // Ready in the dock lane, but connect=true requires the connect lane.
+        let wrong_lane = check_pinned_port_pair(&ports, true, [1001, 0], [2001, 9]).unwrap_err();
+        assert!(
+            wrong_lane.contains("not in a connect lane")
+                && wrong_lane.contains("[1001, 2] (x+)")
+                && wrong_lane.contains("[2001, 0] (up)"),
+            "{wrong_lane}"
+        );
+        // Without connect=true, the dock lane pair is allowed.
+        assert!(check_pinned_port_pair(&ports, false, [1001, 0], [2001, 9]).is_ok());
+
+        // Sentinel/missing pair lists all ready ports cleanly.
+        let missing = check_pinned_port_pair(&ports, true, [0, 0], [0, 0]).unwrap_err();
+        assert!(
+            missing.contains("was not found in any connect lane")
+                && missing.contains("connect: ship=[[1001, 2] (x+)], target=[[2001, 0] (up)]"),
+            "{missing}"
+        );
+
+        assert_eq!(format_ready_ports(&json!({"lanes": []}), true), "none");
+    }
+
+    #[tokio::test]
+    async fn execute_dock_rejects_half_specified_port_pair_without_rpc() {
+        let mut client = MockClient::new();
+        let opts = RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        for (ship_port, target_port) in [(Some([1001, 2]), None), (None, Some([2001, 0]))] {
+            let err = execute_dock(
+                &mut client,
+                &Target::ByBallId("2001".into()),
+                DockOptions {
+                    connect: true,
+                    stay: true,
+                    ship_port,
+                    target_port,
+                    ..DockOptions::default()
+                },
+                &mut ctx,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("both ship_port and target_port"), "{err}");
+        }
+        assert!(client.history().is_empty(), "must fail before issuing any RPC");
     }
 }
 

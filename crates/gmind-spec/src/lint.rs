@@ -514,8 +514,33 @@ fn lint_steps_with_system(
                     });
                 }
             }
-            Step::Flight(FlightTo::Dock { target, .. })
-            | Step::BoardShip { target }
+            Step::Flight(FlightTo::Dock {
+                target,
+                ship_port,
+                target_port,
+                ..
+            }) => {
+                if target.is_hardcoded_id() {
+                    diagnostics.push(Diagnostic {
+                        severity: strict_sev,
+                        step: Some(idx),
+                        code: "non_portable_id".into(),
+                        message: format!(
+                            "{} target uses a hardcoded ball_id (space ball_ids rotate on server restart); prefer {{\"assembly\": \"...\"}} or {{\"ship_item_id\": ...}}",
+                            ms.step.kind()
+                        ),
+                    });
+                }
+                if ship_port.is_some() != target_port.is_some() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "dock_incomplete_port_pair".into(),
+                        message: "flight to dock must specify both ship_port and target_port ([section_id, connector_id]), or neither".into(),
+                    });
+                }
+            }
+            Step::BoardShip { target }
             | Step::SetAssemblyPower { target, .. }
             | Step::StaticCast { target } => {
                 if target.is_hardcoded_id() {
@@ -2507,6 +2532,40 @@ mod tests {
             2,
             "{:?}",
             empty_rep.diagnostics
+        );
+    }
+
+    #[test]
+    fn lint_validates_dock_named_port_pair() {
+        let valid = lint_str(
+            r#"[{"do": "flight", "to": "dock", "target": {"assembly": "Depot Hull"}, "connect": true, "stay": true, "ship_port": [1001, 2], "target_port": [2001, 0]}]"#,
+            LintOptions { strict: true },
+        );
+        assert_eq!(valid.error_count(), 0, "{:?}", valid.diagnostics);
+
+        let half = vec![crate::step::MissionStep {
+            step: Step::Flight(FlightTo::Dock {
+                target: crate::step::Target::ByAssembly(crate::step::AssemblyTarget {
+                    assembly: "Depot Hull".into(),
+                    ship_item_id: None,
+                    max_distance: None,
+                }),
+                take: false,
+                stay: true,
+                connect: true,
+                ship_port: Some([1001, 2]),
+                target_port: None,
+            }),
+            note: None,
+            risk: Default::default(),
+        }];
+        let rep = lint_steps(half, LintOptions::default());
+        assert!(
+            rep.diagnostics
+                .iter()
+                .any(|d| d.code == "dock_incomplete_port_pair" && d.severity == Severity::Error),
+            "{:?}",
+            rep.diagnostics
         );
     }
 }

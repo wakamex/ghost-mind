@@ -221,16 +221,30 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
                 "only_empty": only_empty,
             })
         }
-        Step::Flight(FlightTo::Dock { target, take, stay, connect }) => {
+        Step::Flight(FlightTo::Dock {
+            target,
+            take,
+            stay,
+            connect,
+            ship_port,
+            target_port,
+        }) => {
             let resolved = resolve_target(client, target).await?;
-            json!({
+            let mut out = json!({
                 "action": "dock",
                 "target_ball_id": resolved.ball_id,
                 "target_type": resolved.type_name,
                 "take": take,
                 "stay": stay,
                 "connect": connect,
-            })
+            });
+            if let Some(sp) = ship_port {
+                out["ship_port"] = json!(sp);
+            }
+            if let Some(tp) = target_port {
+                out["target_port"] = json!(tp);
+            }
+            out
         }
         Step::Undock {} => json!({"action": "undock"}),
         Step::BoardShip { target } => {

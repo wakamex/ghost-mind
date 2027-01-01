@@ -809,9 +809,23 @@ async fn run_step(
             }
             on_heap(|| execute_shield(client, *up, &mut ctx)).await?
         }
-        Step::Flight(FlightTo::Dock { target, take, stay, connect }) => {
+        Step::Flight(FlightTo::Dock {
+            target,
+            take,
+            stay,
+            connect,
+            ship_port,
+            target_port,
+        }) => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
-            on_heap(|| crate::exec::dock::execute_dock(client, target, *take, *stay, *connect, &mut ctx)).await?
+            let dock_opts = crate::exec::dock::DockOptions {
+                take: *take,
+                stay: *stay,
+                connect: *connect,
+                ship_port: *ship_port,
+                target_port: *target_port,
+            };
+            on_heap(|| crate::exec::dock::execute_dock(client, target, dock_opts, &mut ctx)).await?
         }
         Step::Undock {} if !docked(client).await => json!({"docked": false}),
         Step::Undock {} => json!({"result": undock(client, options).await?}),

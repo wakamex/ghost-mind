@@ -471,6 +471,8 @@ pub struct CrecheGame {
     pub extra_dock_lane: bool,
     /// Optional per-pair refusal returned by `dock` before starting the approach.
     pub dock_refusal: Option<DockRefusalFn>,
+    /// Optional numeric section_id used for `target_ports` in `list_dock_ports` (defaults to `dock.id`).
+    pub target_section_id: Option<u64>,
     /// Whether the large structure stands around the ship, and its type.
     pub inside: bool,
     pub hull_type: &'static str,
@@ -514,6 +516,7 @@ impl CrecheGame {
             stops_in_reach: false,
             extra_dock_lane: false,
             dock_refusal: None,
+            target_section_id: None,
             inside: true,
             hull_type: "Old Hull",
             outfit: None,
@@ -644,16 +647,19 @@ impl CrecheGame {
                     let offline = json!({"port": [section, 9], "mark": "offline", "facing": "down"});
                     ports.chain([offline]).collect()
                 };
+                let target_sec = self
+                    .target_section_id
+                    .map_or_else(|| json!(dock.id), |sec| json!(sec));
                 let mut lanes = vec![json!({
                     "kind": dock.lane,
                     "ship_ports": side(json!(7), dock.ready[0]),
-                    "target_ports": side(json!(dock.id), dock.ready[1])
+                    "target_ports": side(target_sec.clone(), dock.ready[1])
                 })];
                 if self.extra_dock_lane {
                     lanes.push(json!({
                         "kind": "dock",
                         "ship_ports": [{"port": [7, 99], "mark": "ready", "facing": "up"}],
-                        "target_ports": [{"port": [dock.id, 99], "mark": "ready", "facing": "up"}]
+                        "target_ports": [{"port": [target_sec, 99], "mark": "ready", "facing": "up"}]
                     }));
                 }
                 json!({"ball_id": dock.id, "lanes": lanes})
@@ -665,11 +671,14 @@ impl CrecheGame {
                     return Err(refused(msg));
                 }
                 if pair.is_none() && self.extra_dock_lane {
+                    let target_sec = self
+                        .target_section_id
+                        .map_or_else(|| json!(self.docks[dock].id), |sec| json!(sec));
                     return Ok(json!({
                         "ball_id": args["ball_id"],
                         "issued": true,
                         "pending": true,
-                        "target_port": [self.docks[dock].id, 99]
+                        "target_port": [target_sec, 99]
                     }));
                 }
                 let away_m = norm(sub(self.docks[dock].place, self.ship.position));

@@ -407,6 +407,14 @@ pub enum FlightTo {
         /// Dock only at a connector, where sections can be merged, and never at a Docking Module.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         connect: bool,
+        /// Optional ship port `[section_id, connector_id]` from `list_dock_ports` to pin; must be
+        /// given together with `target_port`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ship_port: Option<[u64; 2]>,
+        /// Optional target port `[section_id, connector_id]` from `list_dock_ports` to pin; must be
+        /// given together with `ship_port`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_port: Option<[u64; 2]>,
     },
     /// Home, gate by gate from any system.
     Home {
@@ -1724,6 +1732,22 @@ impl Step {
         }
     }
 
+    /// Refuses a `flight` to `dock` that names only one of `ship_port` and `target_port`.
+    pub fn validate_dock_ports(&self) -> Result<()> {
+        if let Step::Flight(FlightTo::Dock {
+            ship_port,
+            target_port,
+            ..
+        }) = self
+            && ship_port.is_some() != target_port.is_some()
+        {
+            bail!(
+                "flight to dock must specify both ship_port and target_port ([section_id, connector_id]), or neither"
+            );
+        }
+        Ok(())
+    }
+
     pub fn kind(&self) -> &'static str {
         self.spec().kind
     }
@@ -1885,6 +1909,7 @@ impl<'de> Deserialize<'de> for MissionStep {
                     serde_json::from_value(Value::Object(step_map)).map_err(de::Error::custom)?;
                 step.validate_kite_drill_ship().map_err(de::Error::custom)?;
                 step.validate_can().map_err(de::Error::custom)?;
+                step.validate_dock_ports().map_err(de::Error::custom)?;
                 Ok(MissionStep { step, note, risk })
             }
         }
@@ -1935,13 +1960,15 @@ pub const STEP_DOCS: &[StepDoc] = &[
         kind: "flight",
         executable: true,
         fields: "to, and by it: point: point [x,y,z], system?, gap?, leap? | object: target ({type|category|ball_id}), system?, gap?, shade?, leap? | \
-            shade: radius?, clearance? | outside: system?, gap? | dock: target, take?, stay?, connect? | \
+            shade: radius?, clearance? | outside: system?, gap? | dock: target, take?, stay?, connect?, ship_port?, target_port? | \
             home: system_id? | system_name?, point?, refuel?, shade?",
         summary: "Fly the ship to a place, with the way, the Leaps and the stops in shade planned. `point`: a coordinate, round walls near \
             it. `object`: a target, or the shade behind it (shade: true). `shade`: if sunlit, the nearest shade within `radius` (2,000 km), \
             `clearance` (60 m) behind a body or where the atlas knows one, and on to the next when there is no way or no shade. \
             `outside`: out of an enclosing structure on the engines. `dock`: dock at a station or assembly; take: true empties its hold \
-            into the cargo; undocks afterward unless stay: true; connect: true docks only at a connector, which merge_section needs. \
+            into the cargo; undocks afterward unless stay: true; connect: true docks only at a connector, which merge_section needs; \
+            ship_port and target_port ([section_id, connector_id] from list_dock_ports, both or neither) pin that exact pair and refuse \
+            with the ready ports if it is not ready. \
             `home`: cast and jump gate by gate to the home of the overlay's [fuel] table or the one named here, then come to rest in \
             shade; ends as done at once when already at home. leap: true requires a Leap and refuses in shade if none is ready",
     },
@@ -2656,6 +2683,55 @@ mod tests {
         let ok = json!({"do": "kite_drill", "ship": "Bench", "unarmed": true, "moves": ["otherwise: keep 4 km, circle"]});
         assert!(parse_mission_values(&[ok]).is_ok());
         assert!(crate::mission::parse_mission_doc_str(r#"{"name": "Ok", "steps": [{"do": "kite_drill", "unarmed": true, "ship": "Bench"}]}"#).is_ok());
+    }
+
+    #[test]
+    fn a_dock_step_accepts_named_port_pair_and_rejects_half_specified_pair() {
+        let both = json!({
+            "do": "flight",
+            "to": "dock",
+            "target": {"assembly": "Depot Hull"},
+            "connect": true,
+            "stay": true,
+            "ship_port": [1001, 2],
+            "target_port": [2001, 0]
+        });
+        let parsed = parse_mission_values(std::slice::from_ref(&both)).unwrap();
+        match &parsed[0].step {
+            Step::Flight(FlightTo::Dock {
+                connect,
+                stay,
+                ship_port,
+                target_port,
+                ..
+            }) => {
+                assert!(*connect && *stay);
+                assert_eq!(*ship_port, Some([1001, 2]));
+                assert_eq!(*target_port, Some([2001, 0]));
+            }
+            other => panic!("expected FlightTo::Dock, got {other:?}"),
+        }
+        let encoded = serde_json::to_string(&parsed).unwrap();
+        assert_eq!(parse_mission_str(&encoded).unwrap(), parsed);
+
+        let neither = json!({
+            "do": "flight",
+            "to": "dock",
+            "target": {"assembly": "Depot Hull"},
+            "connect": true
+        });
+        let parsed_none = parse_mission_values(&[neither]).unwrap();
+        let encoded_none = serde_json::to_string(&parsed_none).unwrap();
+        assert!(!encoded_none.contains("ship_port") && !encoded_none.contains("target_port"));
+
+        for bad in [
+            json!({"do": "flight", "to": "dock", "target": {"assembly": "Depot Hull"}, "ship_port": [1001, 2]}),
+            json!({"do": "flight", "to": "dock", "target": {"assembly": "Depot Hull"}, "target_port": [2001, 0]}),
+            json!({"do": "flight", "to": "dock", "target": {"assembly": "Depot Hull"}, "ship_port": [1001], "target_port": [2001, 0]}),
+        ] {
+            assert!(parse_mission_values(std::slice::from_ref(&bad)).is_err(), "{bad}");
+            assert!(serde_json::from_value::<MissionStep>(bad.clone()).is_err(), "{bad}");
+        }
     }
 
     #[test]
