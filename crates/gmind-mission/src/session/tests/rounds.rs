@@ -833,6 +833,55 @@ async fn a_shield_step_already_in_requested_state_completes_without_blocking_on_
         assert!(done_s < 5.0, "expected immediate completion, took {done_s} s");
         assert_eq!(game.calls.get("activate_module").copied().unwrap_or(0), 0);
     }
+
+    // 4. Genuine safety_intervention hold with shield up and nearby armed threat across more than
+    //    3 Timer 1 check-ins must report wait_reason="safety_intervention" without tripping stuck,
+    //    and complete cleanly once the threat leaves (whereas an unblocked stalled step still trips stuck).
+    {
+        let (mut game, _) = game_at_rest();
+        (game.shield, game.called) = (Some(Shield::up()), vec![("Raider", "Feather")]);
+        game.later = vec![(0.0, close), (55.0, gone)];
+        let lowers = json!({
+            "format": 1,
+            "name": "Leave Home Held",
+            "check_in_every_s": 10.0,
+            "stuck_after_check_ins": 3,
+            "steps": [{"do": "shield", "up": false}]
+        })
+        .to_string();
+        let log = watch_by_policy(
+            &mut game,
+            "shield_safety_hold_not_stuck",
+            "defend",
+            &odds.to_string(),
+            90,
+            Some(&lowers),
+        )
+        .await;
+        let check_ins = named(&log, "mission_check_in");
+        let safety_check_ins: Vec<&Value> = check_ins
+            .iter()
+            .filter(|c| c["wait_reason"] == "safety_intervention")
+            .collect();
+        assert!(
+            safety_check_ins.len() >= 4,
+            "expected >=4 safety_intervention check-ins across 55 s hold, got {check_ins:?}"
+        );
+        assert!(
+            safety_check_ins.iter().all(|c| c["flat_check_ins"] == 0 && c.get("stuck").is_none()),
+            "safety_intervention check-ins must not increment flat_check_ins or trip stuck: {safety_check_ins:?}"
+        );
+        assert!(
+            named(&log, "goal_failed").is_empty(),
+            "genuine safety_intervention hold must not fail as stuck: {:?}",
+            named(&log, "goal_failed")
+        );
+        let done = told(&log, "mission_done");
+        let [(_, done_s)] = done[..] else {
+            panic!("mission should finish cleanly once threat leaves at 55 s: {check_ins:?}");
+        };
+        assert!((66.0..74.0).contains(&done_s), "expected finish after 55 s hold + 11.1 s drop, got {done_s} s");
+    }
 }
 
 #[tokio::test(start_paused = true)]

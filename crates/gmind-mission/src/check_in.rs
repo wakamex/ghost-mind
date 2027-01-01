@@ -56,6 +56,7 @@ pub struct CheckInContext<'a> {
     pub flight_watch: Option<&'a FlightWatch>,
     pub script_progress_left: &'a HashMap<String, f64>,
     pub active_script_sleep: Option<&'a ActiveScriptSleep>,
+    pub safety_held_goals: &'a HashSet<String>,
     pub has_responder: bool,
 }
 
@@ -72,6 +73,7 @@ pub struct CheckInEvent {
 pub(crate) struct CheckInRuntime {
     pub active_script_sleep: Option<ActiveScriptSleep>,
     pub script_progress_left: HashMap<String, f64>,
+    pub safety_held_goals: HashSet<String>,
     pub tracker: CheckInTracker,
     clock_origin: (u64, Instant),
     pub in_flight: Option<(
@@ -86,6 +88,7 @@ impl CheckInRuntime {
         Self {
             active_script_sleep: None,
             script_progress_left: HashMap::new(),
+            safety_held_goals: HashSet::new(),
             tracker: CheckInTracker::new(),
             clock_origin: (now_ms(), Instant::now()),
             in_flight: None,
@@ -272,6 +275,7 @@ impl CheckInRuntime {
             flight_watch,
             script_progress_left: &self.script_progress_left,
             active_script_sleep: self.active_script_sleep.as_ref(),
+            safety_held_goals: &self.safety_held_goals,
             has_responder: options.check_in.is_some(),
         };
         let events = self.tracker.tick(goals, &ctx);
@@ -493,6 +497,36 @@ impl CheckInTracker {
                 }
             } else {
                 state.anchored_wait = None;
+            }
+
+            if ctx.safety_held_goals.contains(&goal.id) {
+                state.flat_check_ins = 0;
+                state.best_by_unit.clear();
+                let report = CheckInReport {
+                    goal_id: goal.id.clone(),
+                    order_id: goal.order_id.clone(),
+                    script_id: goal.script_id.clone(),
+                    step,
+                    total_steps,
+                    remaining: None,
+                    remaining_unit: None,
+                    wait_until_ms: None,
+                    wait_reason: Some("safety_intervention".to_owned()),
+                    flat_check_ins: 0,
+                    stuck_after_check_ins: state.stuck_after_check_ins,
+                    check_in_every_s: state.check_in_every_s,
+                    at_ms: ctx.now_ms,
+                };
+                events.push(CheckInEvent {
+                    detail: format!(
+                        "step {}/{}: safety_intervention hold",
+                        (step + 1).min(total_steps),
+                        total_steps
+                    ),
+                    report,
+                    stuck_reason: None,
+                });
+                continue;
             }
 
             let (remaining, unit, detail) =
@@ -1165,6 +1199,8 @@ mod tests {
         is_parking: bool,
         script_progress_left: &'a HashMap<String, f64>,
     ) -> CheckInContext<'a> {
+        static EMPTY_HELD: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+        let safety_held_goals = EMPTY_HELD.get_or_init(HashSet::new);
         CheckInContext {
             now_ms,
             world,
@@ -1175,6 +1211,7 @@ mod tests {
             flight_watch: None,
             script_progress_left,
             active_script_sleep: None,
+            safety_held_goals,
             has_responder: false,
         }
     }
@@ -1479,5 +1516,69 @@ mod tests {
         local_goal.script_id = Some("my-local-script".into());
         assert!(!is_coordinator_goal(&local_goal, false));
         assert!(is_coordinator_goal(&local_goal, true));
+    }
+
+    #[test]
+    fn safety_intervention_hold_reports_wait_reason_without_tripping_stuck_and_resumes_when_cleared() {
+        let mut tracker = CheckInTracker::new();
+        let goal = coordinator_goal(r#"[{"do": "shield", "up": false}]"#);
+        let limits = SafetyLimits::default();
+        let empty_prog = HashMap::new();
+        let mut held = HashSet::new();
+        held.insert(goal.id.clone());
+
+        fn mk<'a>(
+            now_ms: u64,
+            world: &'a ArbiterWorld,
+            limits: &'a SafetyLimits,
+            script_progress_left: &'a HashMap<String, f64>,
+            safety_held_goals: &'a HashSet<String>,
+        ) -> CheckInContext<'a> {
+            CheckInContext {
+                now_ms,
+                world,
+                limits,
+                is_parking: false,
+                cached_cargo: None,
+                cached_industry: None,
+                flight_watch: None,
+                script_progress_left,
+                active_script_sleep: None,
+                safety_held_goals,
+                has_responder: false,
+            }
+        }
+
+        let w0 = sample_world(0, [0.0, 0.0, 0.0], 2.7, 50.0);
+        assert!(tracker.tick(std::slice::from_ref(&goal), &mk(0, &w0, &limits, &empty_prog, &held)).is_empty());
+
+        // 5 consecutive check-ins (10 minutes) under safety_intervention hold must never trip stuck.
+        for i in 1..=5u64 {
+            let t = i * 120_000;
+            let w = sample_world(t, [0.0, 0.0, 0.0], 2.7, 50.0);
+            let evs = tracker.tick(std::slice::from_ref(&goal), &mk(t, &w, &limits, &empty_prog, &held));
+            assert_eq!(evs.len(), 1);
+            assert_eq!(evs[0].report.wait_reason.as_deref(), Some("safety_intervention"));
+            assert_eq!(evs[0].report.wait_until_ms, None);
+            assert_eq!(evs[0].report.flat_check_ins, 0);
+            assert!(evs[0].stuck_reason.is_none(), "check-in {i} must not trip stuck while safety-held");
+        }
+
+        // Once the safety hold clears, an unblocked step that stays stalled still trips stuck after 3 flat check-ins.
+        held.clear();
+        // Check-in 6 establishes baseline after hold clears (flat=0).
+        let w6 = sample_world(6 * 120_000, [0.0, 0.0, 0.0], 2.7, 50.0);
+        let ev6 = tracker.tick(std::slice::from_ref(&goal), &mk(6 * 120_000, &w6, &limits, &empty_prog, &held));
+        assert_eq!(ev6[0].report.wait_reason, None);
+        assert_eq!(ev6[0].report.flat_check_ins, 0);
+        assert!(ev6[0].stuck_reason.is_none());
+
+        for (step_idx, flat) in [(7u64, 1u32), (8, 2), (9, 3)] {
+            let t = step_idx * 120_000;
+            let w = sample_world(t, [0.0, 0.0, 0.0], 2.7, 50.0);
+            let evs = tracker.tick(std::slice::from_ref(&goal), &mk(t, &w, &limits, &empty_prog, &held));
+            assert_eq!(evs[0].report.flat_check_ins, flat);
+            assert_eq!(evs[0].stuck_reason.is_some(), flat >= 3);
+        }
     }
 }

@@ -1787,6 +1787,9 @@ struct Tick {
     orders: Vec<CommandProposal>,
     /// The goals that have to wait until they may go on, each with the reason.
     held: Vec<String>,
+    /// Goal IDs intentionally held by a `safety_intervention` condition on this tick
+    /// (escape/combat preemption, `why_to_wait`, or `GoalTick::Held`).
+    safety_held_goals: HashSet<String>,
     blocked_slots: HashSet<ResourceSlot>,
     /// Whether `hold_if_stuck` dropped a non-escape moving or casting order (such as `P1:park` or
     /// `bingo-home`), so `shield_at_rest` lowers the shield before it.
@@ -2378,6 +2381,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.hold_if_stuck(&mut tick);
         let feral_fighting = tick.orders.iter().any(|o| o.goal_id == "P0:feral_fight")
             || tick.world.active_feral_fight.as_ref().is_some_and(|f| f.fight);
+        if feral_fighting || (self.escape.active && !self.escape.salves_only) {
+            for goal in &self.state.goals {
+                tick.safety_held_goals.insert(goal.id.clone());
+                self.check_in.safety_held_goals.insert(goal.id.clone());
+            }
+        }
         if self.options.log.is_some() {
             self.operations.sync(&mut self.state.goals, self.options.log.as_ref(), false);
             if feral_fighting || (self.escape.active && !self.escape.salves_only) {
@@ -6272,6 +6281,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             fuel_hold_goal: None,
             orders: Vec::new(),
             held: Vec::new(),
+            safety_held_goals: HashSet::new(),
             blocked_slots: HashSet::new(),
             held_own_move: false,
             held_escape_move: false,
@@ -10471,6 +10481,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 || self.state.breaks_off_from.is_some())
                 && goal.needs_ship()
             {
+                tick.safety_held_goals.insert(goal.id.clone());
                 is_first = false;
                 continue;
             }
@@ -10497,7 +10508,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 GoalTick::Done => done.push(idx),
                 GoalTick::Blocked(_) => {}
                 // The daemon has the time until it is allowed.
-                GoalTick::Held(why) if self.daemon.is_some() => tick.held.push(format!("{}: {why}", goal.id)),
+                GoalTick::Held(why) if self.daemon.is_some() => {
+                    tick.safety_held_goals.insert(goal.id.clone());
+                    tick.held.push(format!("{}: {why}", goal.id));
+                }
                 GoalTick::Held(why) | GoalTick::Failed(why) if is_first => {
                     let refused = self.ship.machines_refused.clone().filter(|_| needs_only_a_machine(goal));
                     failed = Some((goal.id.clone(), refused.unwrap_or(why)));
@@ -11007,16 +11021,29 @@ impl<'a, G: GhostClient> Session<'a, G> {
         // Orders need the lease, and the lease task to keep it. Without one the daemon starts a new session.
         let is_lost = self.heartbeat.is_lost() || (self.daemon.is_none() && !self.client.holds_lease());
         anyhow::ensure!(!is_lost, "the writer lease is no longer held");
-        let claims = self.options.log.as_ref().map(|_| tick.orders.iter()
-            .map(|order| (order.goal_id.clone(), order.resource.clone())).collect::<Vec<_>>());
+        let pre_orders: Vec<(String, ResourceSlot)> = tick
+            .orders
+            .iter()
+            .map(|order| (order.goal_id.clone(), order.resource.clone()))
+            .collect();
         let mut winners = arbitrate(std::mem::take(&mut tick.orders), &tick.blocked_slots);
-        if let Some(claims) = claims {
-            for (id, slot) in claims {
-                if !winners.iter().any(|w| w.goal_id == id && w.resource == slot) {
-                    let owner = winners.iter().find(|w| w.resource == slot || slot.moves_ship() && w.resource.moves_ship());
-                    let safety = tick.blocked_slots.contains(&slot) || owner.is_some_and(|w| w.priority == 0);
-                    self.operations.block(&id, if safety {Wait::SafetyIntervention} else {Wait::SchedulerDelay},
-                        json!({"resource_slot":slot,"held_by":owner.map(|w|&w.goal_id)}));
+        let mut safety_held = std::mem::take(&mut tick.safety_held_goals);
+        for (id, slot) in pre_orders {
+            if !winners.iter().any(|w| w.goal_id == id && w.resource == slot) {
+                let owner = winners
+                    .iter()
+                    .find(|w| w.resource == slot || slot.moves_ship() && w.resource.moves_ship());
+                let safety =
+                    tick.blocked_slots.contains(&slot) || owner.is_some_and(|w| w.priority == 0);
+                if safety {
+                    safety_held.insert(id.clone());
+                }
+                if self.options.log.is_some() {
+                    self.operations.block(
+                        &id,
+                        if safety { Wait::SafetyIntervention } else { Wait::SchedulerDelay },
+                        json!({"resource_slot": slot, "held_by": owner.map(|w| &w.goal_id)}),
+                    );
                 }
             }
         }
@@ -11028,6 +11055,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             let held_detail = self.why_to_wait(win, &tick.world);
             if let Some((reason, blockers)) = &held_detail {
                 held_goal_ids.insert(win.goal_id.clone());
+                safety_held.insert(win.goal_id.clone());
                 self.operations.block(&win.goal_id, Wait::SafetyIntervention, json!({"detail":reason}));
                 held.push(format!("{}: {reason}", win.goal_id));
                 if !blockers.is_empty() {
@@ -11036,6 +11064,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             }
             held_detail.is_none()
         });
+        self.check_in.safety_held_goals = safety_held;
         self.hold_stuck.retain_goals(&held_goal_ids);
         for notice in stuck_notices {
             self.options.log_decision("hold_stuck", notice.to_json());
