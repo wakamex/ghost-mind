@@ -546,6 +546,15 @@ fn find_container_stack(
     ContainerStackState::Unknown
 }
 
+/// Whether a stack is of raw or refined matter, which the game measures in kg, and not of made things.
+fn is_bulk(item: &Value) -> bool {
+    let name = item["type_name"].as_str().unwrap_or_default();
+    item["unit"] == "kg"
+        || item["quantity"].as_f64().is_some_and(|quantity| quantity.fract().abs() > 1e-6)
+        || crate::exec::can::is_ore_hold_item(name)
+        || goods().any(|(good, _)| good == name)
+}
+
 fn any_container_item_fits(
     container: &Value,
     holds: &[ShipHold],
@@ -686,7 +695,9 @@ pub async fn take_what_fits_from_container(
         let mut pass_any_feedback = false;
         let mut last_order_at = tokio::time::Instant::now();
 
-        let pass_items = cur_container["items"].as_array().cloned().unwrap_or_default();
+        // Modules, packed parts and other made things first, since a cut brings bulk goods any time.
+        let mut pass_items = cur_container["items"].as_array().cloned().unwrap_or_default();
+        pass_items.sort_by_key(is_bulk);
         for item in &pass_items {
             let Some(item_id) = item["item_id"]
                 .as_u64()
@@ -1470,19 +1481,13 @@ fn outwardness(port: &Value, middle: Vec3) -> f64 {
 /// can still take, each up to twice its limit.
 ///
 /// After a merge the last list lacks the Sections that came, which are then tried last, and the load that they added.
-async fn section_rooms(client: &mut impl GhostClient) -> HashMap<u64, f64> {
-    // After a change of the hull the game takes long to list them, and answers nothing else meanwhile. Then the last list
-    // has to do, in which the limits still hold. The preview of the merge tells whether a joint is overloaded.
+async fn section_rooms(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<HashMap<u64, f64>> {
+    // After a change of the hull the game takes long to list them. Then the last list has to do, in which the limits still
+    // hold. The preview of the merge tells whether a joint is overloaded.
     let kept = client.kept().filter(|kept| kept.hull != HullSince::Listed).map(|kept| kept.sections.clone());
     let listed = match kept {
         Some(sections) => sections,
-        None => {
-            let listed = client.call("list_sections", json!({})).await.unwrap_or_default();
-            if let Some(mut kept) = client.kept() {
-                kept.note_sections(&listed);
-            }
-            listed["sections"].as_array().cloned().unwrap_or_default()
-        }
+        None => ctx.list_sections(client, "waiting for the list of Sections", |_| true).await?.unwrap_or_default(),
     };
     let sections: HashMap<u64, &Value> =
         listed.iter().filter_map(|section| Some((parse_u64_id(&section["section_id"])?, section))).collect();
@@ -1509,7 +1514,7 @@ async fn section_rooms(client: &mut impl GhostClient) -> HashMap<u64, f64> {
         let path = std::iter::successors(Some(id), |at| parents.get(at).copied());
         Some((id, path.filter_map(spare).fold(child_cap, f64::min)))
     };
-    sections.iter().filter_map(room).collect()
+    Ok(sections.iter().filter_map(room).collect())
 }
 
 fn parse_u64_id(value: &Value) -> Option<u64> {
@@ -1810,7 +1815,7 @@ pub async fn dock_at_ports(
     let mut tried_pairs: Vec<(Value, Value)> = Vec::new();
     let mut pair_refusals: Vec<String> = Vec::new();
     let mut docking = Err(String::new());
-    let rooms = if connect && pinned.is_none() { section_rooms(client).await } else { HashMap::new() };
+    let rooms = if connect && pinned.is_none() { section_rooms(client, ctx).await? } else { HashMap::new() };
     for _ in 0..DOCK_TRIES {
         wait_for_flight_unsuppressed(client, options).await;
         if let Some((_, want_target)) = pinned {
@@ -2385,7 +2390,7 @@ mod tests {
             section(4, 20_000, 0, &[1, 2, 3]),
         ]);
         for (mut client, first) in [(answers, [2, 3, 1]), (MockClient::new(), [1, 2, 3])] {
-            let rooms = section_rooms(&mut client).await;
+            let rooms = section_rooms(&mut client, &mut ExecContext::new(0.0, &RunOptions::default())).await.unwrap();
             // In one lane, and spread over two.
             for lanes in [vec![lane(&[1, 2, 3])], vec![lane(&[1, 2]), lane(&[3])]] {
                 let is_one_lane = lanes.len() == 1;
@@ -2411,7 +2416,7 @@ mod tests {
             section(3, 3_624, 0, &[4]),
             section(5, 1_000, 3_000, &[]),
         ]);
-        let rooms = section_rooms(&mut client).await;
+        let rooms = section_rooms(&mut client, &mut ExecContext::new(0.0, &RunOptions::default())).await.unwrap();
         assert_eq!((rooms[&2], rooms[&5]), (1_973.0, -1_000.0));
         let pairs = roomiest_pairs(&json!({"lanes": [lane(&[6, 5, 2, 3])]}), true, &rooms);
         let ship: Vec<u64> = pairs.iter().map(|(ship_port, _)| ship_port[0].as_u64().unwrap()).collect();

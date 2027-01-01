@@ -35,15 +35,19 @@ pub fn time_limit(asked: &str) -> Duration {
         // (worked out anew for the whole hull after each change of it, which stops the game for over 15 s when
         // the ship has many Sections; asked again after giving up, it has to finish that first)
         "list_exterior_spots" => 55,
-        // (likewise worked out anew after a change of the hull: 5 to 15 s and more. The game answers nothing else
-        // meanwhile, on no connection, so giving up sooner would only cost this one)
-        "list_sections" => 55,
         "buy_lenses" | "exchange_currency" | "pair" | "set_structure_extension" | "sign_dapp_transaction" => 60,
         "publish_move_package" | "self_destruct" => 90,
         "ask_player" | "create_ghost" => 120,
         _ => 10,
     };
     Duration::from_secs(seconds + 5)
+}
+
+/// The same on a connection [beside](crate::GhostClient::beside) the one that flies the ship, where nothing else waits
+/// for the answer. After a change of the hull the game works its Sections out anew, for 5 to 15 s and more, and until
+/// then is silent on the connection that asked for them.
+pub fn time_limit_beside(command: &str) -> Duration {
+    if command == "list_sections" { Duration::from_secs(60) } else { time_limit(command) }
 }
 
 /// Commands that need the player's wallet and nothing of the ship, so they may go out beside a flight. They sign or pay
@@ -439,6 +443,8 @@ mod tests {
     fn what_the_server_takes_long_for_may_take_longer_than_a_read() {
         let asked = ["get_vitals", "jump", "collect_output", "refuel", "start_job", "list_exterior_spots"];
         assert_eq!(asked.map(|asked| time_limit(asked).as_secs()), [15, 45, 60, 60, 60, 60]);
+        // Only where nothing of the ship waits for it.
+        assert_eq!([time_limit, time_limit_beside].map(|limit| limit("list_sections").as_secs()), [15, 60]);
     }
 
     #[test]

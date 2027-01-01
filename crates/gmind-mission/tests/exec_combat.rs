@@ -2564,6 +2564,36 @@ async fn a_pilot_drill_refuses_on_tribe_list_error_and_protects_live_tribe_membe
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_hunt_loots_its_kill_as_the_setting_says_unless_its_step_says_otherwise() {
+    use gmind_spec::kills::LootKills;
+    let on = LootKills::default();
+    for (case, set, asks, looted, why) in [
+        ("by default", on, None, true, ""),
+        ("setting off", LootKills { on: false, ..on }, None, false, ""),
+        ("too far", LootKills { within_m: 5_000.0, ..on }, None, false, "beyond the 5 km of `loot_kills`"),
+        ("the step asks", LootKills { on: false, ..on }, Some(true), true, ""),
+    ] {
+        let mut step = json!({
+            "do": "kite_drill", "hunt_players": true, "watch_s": 5.0, "max_shots": 6, "max_kills": 1, "hunt": {"pilot_hours": {"42001": 35.0}}
+        });
+        if let Some(asks) = asks {
+            step["loot_kills"] = json!(asks);
+        }
+        let step: gmind_mission::step::Step = serde_json::from_value(step).unwrap();
+        let mut game = range(&[]);
+        let mut target = Npc::player("p-1", "TargetPilot", 42001, add(SHIP, [0.0, 14_000.0, 0.0]));
+        (target.velocity, target.hull) = ([40.0, 0.0, 0.0], 250.0);
+        game.npcs = vec![target];
+        let options = RunOptions::by(LocalOverlay { loot_kills: set, never_attack: Some(vec![]), ..LocalOverlay::default() });
+        let out = game.share(async |mut link| execute_step(&mut link, &step, 0.0, &options).await).await.unwrap();
+        assert_eq!(out["kills"], 1, "{case}: {out}");
+        assert_eq!(game.looted, if looted { vec!["wreck-of-p-1"] } else { vec![] }, "{case}: {out}");
+        let left = out["left"][0]["why"].as_str().unwrap_or_default();
+        assert!(left.contains(why), "{case}: {out}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn hunt_players_enforces_standing_rule_and_engages_flying_solo_target_with_or_without_duel_table() {
     use gmind_mission::lint::{LintOptions, Severity, lint_mission};
     use gmind_mission::mission::parse_mission_doc_str;
@@ -3421,6 +3451,8 @@ fn test_drill_params(kills_wanted: &BTreeMap<String, u32>) -> KiteDrillParams<'_
         max_kills: None,
         kills_wanted,
         loot_kills: false,
+        loot_limits: None,
+        leaves_kills: false,
         room_m3: 0.0,
         min_range_m: None,
         max_range_m: 35_000.0,

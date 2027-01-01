@@ -2945,7 +2945,7 @@ async fn orphaned_cast_on_reconnect_is_aborted_and_holds_steps_until_gone() {
         allowed_scopes: Vec::new(),
         when_attacked: None,
         max_death_chance: None,
-        raider_outlook_s: None, max_gear_loss_chance: None,
+        raider_outlook_s: None, loot_kills: None, max_gear_loss_chance: None,
         avoid_zones: Vec::new(),
         override_escape: false,
         shield_on_failure: false,

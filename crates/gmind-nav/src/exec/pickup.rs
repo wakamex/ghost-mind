@@ -11,8 +11,9 @@ use crate::exec::nav::{NoWay, check_here};
 use crate::exec::pace::{Patience, up_to};
 use crate::resolve::{ball_id_json_value, cargo_qty, count_cargo_qty};
 use anyhow::Result;
-use ghost_world::shapes::parse_id_string;
+use ghost_world::shapes::{Vec3, norm, parse_id_string, sub};
 use gmind_client::{GhostClient, MAX_BATCH_CALLS};
+use gmind_spec::track::place_in_view;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -429,6 +430,37 @@ pub async fn lootable_within(
     Ok(objects)
 }
 
+/// How the error begins of a loot that found nothing to open.
+pub const NOTHING_THERE: &str = "nothing to loot";
+
+/// What a ship destroyed at `at` left: the wreck or spawn container within `radius_m` that is nearest to it, as seen from
+/// `here`, with its id and place. With `object_type`, the nearest thing of that type that a loot opens.
+pub async fn left_at(
+    client: &mut impl GhostClient,
+    at: Vec3,
+    radius_m: f64,
+    here: Vec3,
+    object_type: Option<&str>,
+) -> Result<Option<(String, Value, Vec3)>> {
+    let to_m = norm(sub(at, here));
+    let lootable = lootable_within(client, to_m + radius_m, wants_cargo_container(object_type)).await?;
+    let is_left = |object: &Value| matches!(object["group_name"].as_str(), Some("Wreck" | "Spawn Container"));
+    let mut nearest: Option<(f64, (String, Value, Vec3))> = None;
+    for (id, object) in matching_loot_targets(&lootable, object_type) {
+        // The game tells how far away the surface of each is, so one much nearer than the place is not there.
+        let is_near = object["distance"].as_f64().is_some_and(|m| m >= to_m - 2.0 * radius_m);
+        if !is_near || (object_type.is_none() && !is_left(object)) {
+            continue;
+        }
+        let Some(place) = place_in_view(client, object, here).await else { continue };
+        let off_m = norm(sub(place, at));
+        if off_m <= radius_m && nearest.as_ref().is_none_or(|(least_m, _)| off_m < *least_m) {
+            nearest = Some((off_m, (id, object.clone(), place)));
+        }
+    }
+    Ok(nearest.map(|(_, found)| found))
+}
+
 /// Whether `object_type` explicitly asks for a jettisoned cargo container ("can").
 pub fn wants_cargo_container(object_type: Option<&str>) -> bool {
     object_type.is_some_and(|want| want.eq_ignore_ascii_case("Cargo Container"))
@@ -476,7 +508,7 @@ use crate::resolve::{add, scale};
 use crate::runner::on_heap;
 use crate::safety::{SafetySnapshot, read_safety_snapshot, verify_unknown_player_speeds};
 use anyhow::{Context, bail};
-use ghost_world::shapes::{Sphere, Vec3};
+use ghost_world::shapes::Sphere;
 
 /// Tells parked players from moving ones, which takes two looks at ships whose speed the game does not
 /// give. That matters only where their distance and speed decide.

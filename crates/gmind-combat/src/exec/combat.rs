@@ -18,7 +18,7 @@ use crate::exec::gate::{check_stop_only, verify_snapshot};
 use crate::exec::leap::{LeapLeg, coast_tau_s};
 use crate::exec::nav::{fly_point, order_flight};
 use crate::exec::pace::{Patience, SOON, wait_for, wait_out};
-use crate::exec::pickup::{come_into_reach, lootable_within, matching_loot_targets};
+use crate::exec::pickup::{come_into_reach, left_at};
 use crate::exec::weave::perpendicular;
 use crate::friends::{Friends, cached_tribe_members, is_tribe_member, know_tribe_now, refresh_tribe_now};
 use crate::resolve::{ResolvedModule, parse_vec3, resolve_modules};

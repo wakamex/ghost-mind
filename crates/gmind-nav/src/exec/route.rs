@@ -8,7 +8,7 @@ use crate::exec::flight::{fly_point_guarded, steer_to_object, wait_for_flight_un
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{
     DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M, NoWay, ObstacleBall, Surroundings, WaypointDetourHook,
-    check_far_point, fly_point, keep_off_star, order_flight,
+    check_far_point, ensure_within_travel, fly_point, keep_off_star, order_flight,
 };
 use crate::exec::pace::{Patience, SOON, arrival_due, coast_due, up_to};
 use crate::resolve::{centre_told, parse_vec3, place_told};
@@ -132,6 +132,8 @@ pub async fn fly_to_point(
     if ctx.options.detour_hook.is_some() {
         let ship = client.call("get_ship_state", json!({})).await?;
         let far_m = parse_vec3(&ship["position"]).map_or(0.0, |here| norm(sub(point, here)));
+        // (before it flies round the walls)
+        ensure_within_travel(far_m)?;
         if walls_within(client, far_m.max(1_000.0)).await {
             if far_m < MULTIHOP_LEAP_MIN_M {
                 return fly_route(client, point, gap_m, ctx).await;

@@ -14,13 +14,17 @@
 //! what is farther away than 3 km, and a marker goes out 7 s after the ship has come to it. Nothing may draw
 //! more than the generator gives, and a capacitor that charges takes all that the modules leave.
 
-use crate::leap_game::{GameLink, LeapGame};
-use anyhow::{Result, anyhow};
+use crate::leap_game::LeapGame;
+use anyhow::{Result, anyhow, bail, ensure};
 use ghost_world::shapes::{Vec3, norm, sub};
-use gmind_client::{GameError, GhostClient, KeptGuard};
+use gmind_client::{GameError, GhostClient, Kept, KeptGuard};
 use serde_json::{Value, json};
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::time::Instant;
 
 const DOCK_REACH_M: f64 = 250.0;
 /// A docking that begins farther away breaks off.
@@ -85,10 +89,24 @@ struct Module {
 
 /// A Section of the ship. A child comes after its parent, and has the connector 1 towards it, while the parent has
 /// the child's id as its connector.
+#[derive(Clone)]
 struct Section {
     id: u64,
     parent: Option<u64>,
     shows_s: f64,
+}
+
+/// The Sections as `list_sections` tells of them at `now_s`.
+fn list(sections: &[Section], now_s: f64) -> Value {
+    let shown: Vec<&Section> = sections.iter().filter(|section| section.shows_s <= now_s).collect();
+    let sections = shown.iter().map(|section| {
+        let up = section.parent.map(|parent| json!({"connector": 1, "section_id": parent}));
+        let children = shown.iter().filter(|child| child.parent == Some(section.id));
+        let down = children.map(|child| json!({"connector": child.id, "section_id": child.id}));
+        let joints: Vec<Value> = up.into_iter().chain(down).collect();
+        json!({"section_id": section.id, "root": section.parent.is_none(), "joints": joints})
+    });
+    json!({"sections": sections.collect::<Vec<_>>()})
 }
 
 /// What there is to fit the ship with, and how far that has come.
@@ -210,15 +228,7 @@ impl Outfit {
     }
 
     fn listed_sections(&self, now_s: f64) -> Value {
-        let shown: Vec<&Section> = self.sections.iter().filter(|section| section.shows_s <= now_s).collect();
-        let sections = shown.iter().map(|section| {
-            let up = section.parent.map(|parent| json!({"connector": 1, "section_id": parent}));
-            let children = shown.iter().filter(|child| child.parent == Some(section.id));
-            let down = children.map(|child| json!({"connector": child.id, "section_id": child.id}));
-            let joints: Vec<Value> = up.into_iter().chain(down).collect();
-            json!({"section_id": section.id, "root": section.parent.is_none(), "joints": joints})
-        });
-        json!({"sections": sections.collect::<Vec<_>>()})
+        list(&self.sections, now_s)
     }
 
     /// Cuts the joint at this connector, which takes the side away from the root off the ship.
@@ -579,10 +589,15 @@ pub struct CrecheGame {
     pub inside: bool,
     pub hull_type: &'static str,
     pub outfit: Option<Outfit>,
-    /// How long the game takes to list the ship's Sections, in seconds.
+    /// How long the game takes to list the ship's Sections, in seconds. When it takes any time, the game also takes
+    /// further connections, on which it lists them and does nothing else.
     pub sections_take_s: f64,
     /// The same for its modules.
     pub modules_take_s: f64,
+    /// How often the Sections were asked for on a further connection.
+    pub sections_asked: Rc<Cell<usize>>,
+    /// The Sections, for those connections.
+    sections: Rc<RefCell<Vec<Section>>>,
     /// When the game last gave geometry.
     geometry_s: f64,
     /// The dock the ship flies in to, since when, and whether it will get there.
@@ -629,6 +644,8 @@ impl CrecheGame {
             hull_type: "Old Hull",
             outfit: None,
             sections_take_s: 0.0,
+            sections_asked: Rc::default(),
+            sections: Rc::default(),
             modules_take_s: 0.0,
             geometry_s: f64::NEG_INFINITY,
             way_in: None,
@@ -687,6 +704,7 @@ impl CrecheGame {
     /// Lets a docking that is due happen, and looks whether the main breaker holds.
     fn settle(&mut self) {
         if let Some(outfit) = &self.outfit {
+            self.sections.borrow_mut().clone_from(&outfit.sections);
             let (now_s, works) = (self.ship.time_s, outfit.working(self.ship.time_s));
             let (draws, gives) = (works.iter().map(|m| draw_mw(m.0)).sum::<f64>(), (outfit.generator)(now_s));
             assert!(gives <= 0.0 || draws <= gives, "the main breaker tripped: {draws} of {gives} MW at {now_s} s");
@@ -882,11 +900,79 @@ impl CrecheGame {
     }
 }
 
-impl GhostClient for CrecheGame {
-    type Beside = GameLink;
+/// A further connection to the game, on which it lists the Sections while the ship goes on.
+pub struct SectionsLink {
+    sections: Rc<RefCell<Vec<Section>>>,
+    asked: Rc<Cell<usize>>,
+    known: Arc<Mutex<Kept>>,
+    take_s: f64,
+    /// The time of the game when it was opened, and since when that is.
+    opened: (f64, Instant),
+}
 
-    async fn beside(&self) -> Result<GameLink> {
-        self.ship.beside().await
+impl GhostClient for SectionsLink {
+    type Beside = Self;
+
+    async fn call(&mut self, command: &str, _arguments: Value) -> Result<Value> {
+        ensure!(command == "list_sections", "{command} on a connection that only lists the Sections");
+        self.asked.set(self.asked.get() + 1);
+        tokio::time::sleep(Duration::from_secs_f64(self.take_s)).await;
+        let now_s = self.opened.0 + self.opened.1.elapsed().as_secs_f64();
+        Ok(list(&self.sections.borrow(), now_s))
+    }
+
+    async fn beside(&self) -> Result<Self> {
+        bail!("it lists the Sections only")
+    }
+
+    fn kept(&mut self) -> Option<KeptGuard<'_>> {
+        Some(KeptGuard::Locked(self.known.lock().unwrap()))
+    }
+
+    fn since_landing(&self) -> Option<Duration> {
+        None
+    }
+
+    fn recent_events(&self, _name: &str, _within: Duration) -> Option<Vec<Value>> {
+        None
+    }
+
+    fn set_harmless(&self, _ships: HashSet<String>) {}
+
+    fn is_in_front(&self) -> Option<bool> {
+        None
+    }
+
+    fn holds_lease(&self) -> bool {
+        false
+    }
+
+    async fn try_claim(&mut self, _controller_id: &str, _ttl_seconds: u32) -> Result<Value> {
+        bail!("it lists the Sections only")
+    }
+
+    async fn release(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn wait_event(&mut self, _names: &[&str], timeout: Duration) -> Result<Option<Value>> {
+        tokio::time::sleep(timeout).await;
+        Ok(None)
+    }
+}
+
+impl GhostClient for CrecheGame {
+    type Beside = SectionsLink;
+
+    async fn beside(&self) -> Result<SectionsLink> {
+        ensure!(self.sections_take_s > 0.0, "the test has the game to itself");
+        Ok(SectionsLink {
+            sections: Rc::clone(&self.sections),
+            asked: Rc::clone(&self.sections_asked),
+            known: self.ship.known(),
+            take_s: self.sections_take_s,
+            opened: (self.ship.time_s, Instant::now()),
+        })
     }
 
     async fn call(&mut self, command: &str, mut arguments: Value) -> Result<Value> {

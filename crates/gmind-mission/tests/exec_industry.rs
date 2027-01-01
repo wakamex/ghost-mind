@@ -17,7 +17,9 @@ mod beam_tests {
     use gmind_mission::runner::RunOptions;
     use gmind_mission::safety::{SafetyLimits, read_safety_snapshot};
     use ghost_world::safety_filter::{NearbyPlayer, check_beam_corridor};
+    use std::cell::RefCell;
     use std::collections::BTreeMap;
+    use std::rc::Rc;
     use std::sync::Arc;
 
     const CENTRE: Vec3 = [500_000.0, 0.0, 0.0];
@@ -54,6 +56,7 @@ mod beam_tests {
             cut_s: Some(cut_s),
             max_rock_s: None,
             min_pieces_per_min: None,
+            min_fuel_kg: None,
             search_range_m: None,
             require_clear_exit: None,
             light_early: true,
@@ -824,6 +827,162 @@ mod beam_tests {
         );
     }
 
+    /// Mines with a log, `meanwhile` something else happens in the game, and tells what came of it, the rocks in the
+    /// order of their cuts, and the log.
+    async fn harvest_while(
+        game: &mut LeapGame,
+        min_rate: Option<f64>,
+        min_fuel_kg: Option<f64>,
+        max_cuts: usize,
+        meanwhile: impl AsyncFnOnce(Rc<RefCell<LeapGame>>),
+    ) -> (Result<Value>, Vec<String>, Vec<Value>) {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("harvest.ndjson");
+        let sink = gmind_mission::telemetry::LogSink::spawn(&log_path, "gmind-test").unwrap();
+        let opts = RunOptions { log: Some(sink.clone()), ..RunOptions::default() };
+        let yields = BTreeMap::from([("Silicate Ore".to_owned(), 1.0)]);
+        let params = HarvestParams {
+            target: None,
+            kind: "Silicate",
+            stock: Some(1_000.0),
+            yields: &yields,
+            max_cuts: Some(max_cuts),
+            cut_s: Some(35),
+            max_rock_s: None,
+            min_pieces_per_min: min_rate,
+            min_fuel_kg,
+            search_range_m: None,
+            require_clear_exit: None,
+            light_early: true,
+        };
+        let out = game
+            .share(async |mut link| {
+                let shared = link.game();
+                let happens = async {
+                    meanwhile(shared).await;
+                    std::future::pending::<()>().await;
+                };
+                let mut ctx = ExecContext::new(0.0, &opts);
+                tokio::select! {
+                    out = Box::pin(execute_harvest(&mut link, &params, &mut ctx)) => out,
+                    () = happens => unreachable!(),
+                }
+            })
+            .await;
+        sink.flush();
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        let log = log.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+        (out, game.cut_at.iter().map(|(id, _)| id.clone()).collect(), log)
+    }
+
+    /// Waits until the lasers have burnt for 15 s in the cut with this number.
+    async fn during_cut(game: &Rc<RefCell<LeapGame>>, number: usize) {
+        while game.borrow().cut_at.len() < number {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(15)).await;
+    }
+
+    fn told<'a>(log: &'a [Value], name: &str) -> Vec<&'a Value> {
+        log.iter().filter(|line| line["name"] == name).map(|line| &line["payload"]).collect()
+    }
+
+    /// A rock beside the ship, and a second one beside it that is 2 km farther off.
+    fn two_rocks() -> LeapGame {
+        let mut game = asteroid(1_505.0);
+        game.parts = vec![];
+        game.others = vec![("rock-2", [501_505.0, 2_300.0, 0.0], 300.0)];
+        game
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rock_that_was_rich_and_became_poor_is_left_although_its_average_is_still_good() {
+        let mut game = two_rocks();
+        game.piece_s = Some(5.0);
+        let runs_dry = async |game: Rc<RefCell<LeapGame>>| {
+            during_cut(&game, 5).await;
+            game.borrow_mut().piece_s = Some(30.0);
+        };
+        let (out, cut, log) = harvest_while(&mut game, Some(4.0), None, 9, runs_dry).await;
+        out.unwrap();
+        let on_first = cut.iter().take_while(|id| *id == "rock-1").count();
+        assert!((6..=8).contains(&on_first) && cut[on_first] == "rock-2", "{cut:?}");
+        let cycles = told(&log, "mining_cycle");
+        let sum = |key: &str| cycles[..on_first].iter().map(|cycle| cycle[key].as_f64().unwrap()).sum::<f64>();
+        let average = sum("pieces_taken") * 60.0 / sum("beam_seconds");
+        assert!(average > 4.0, "{average}");
+        let left = told(&log, "rock_left_slow");
+        assert!(left[0]["pieces_per_min"].as_f64().unwrap() < 4.0, "{left:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_harvest_ends_as_done_when_only_slow_rocks_are_left() {
+        let mut game = two_rocks();
+        game.piece_s = Some(25.0);
+        let (out, cut, _) = harvest_while(&mut game, Some(4.0), None, 20, async |_| ()).await;
+        let out = out.unwrap();
+        assert_eq!(cut, ["rock-1", "rock-1", "rock-2", "rock-2"]);
+        assert_eq!(out["reason"], "only_slow_rocks_left", "{out}");
+        assert!(out["gained_stock"].as_f64().unwrap() > 0.0, "{out}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_next_rock_is_chosen_during_the_cut_and_anew_when_it_has_gone() {
+        for goes in [false, true] {
+            let mut game = two_rocks();
+            game.others.push(("rock-3", [501_505.0, 0.0, 2_400.0], 300.0));
+            game.piece_s = Some(25.0);
+            let meanwhile = async |game: Rc<RefCell<LeapGame>>| {
+                during_cut(&game, 2).await;
+                if goes {
+                    game.borrow_mut().others.retain(|other| other.0 != "rock-2");
+                }
+            };
+            let (out, cut, log) = harvest_while(&mut game, Some(4.0), None, 3, meanwhile).await;
+            out.unwrap();
+            let next = if goes { "rock-3" } else { "rock-2" };
+            assert_eq!(cut, ["rock-1", "rock-1", next]);
+            let at = |name: &str| log.iter().position(|line| line["name"] == name).unwrap();
+            assert!(at("next_rock") < at("mining_cycle"), "it was chosen only after the cut");
+            let chosen = told(&log, "next_rock");
+            assert_eq!(chosen[0]["ball_id"], "rock-2", "{chosen:?}");
+            assert!(chosen[0]["distance_m"].as_f64().is_some_and(|away_m| away_m < 2_500.0), "{chosen:?}");
+            let anew = chosen.iter().find(|choice| choice["instead_of"] == "rock-2");
+            assert_eq!(anew.map(|choice| &choice["ball_id"]), goes.then(|| &chosen[1]["ball_id"]), "{chosen:?}");
+            assert!(!goes || chosen[1]["ball_id"] == "rock-3", "{chosen:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_little_fuel_a_harvest_flies_to_no_other_rock_and_ends_as_done() {
+        for (min_fuel_kg, flies) in [(5_000.0, false), (1.0, true)] {
+            let mut game = two_rocks();
+            (game.sunny_k, game.sun_k) = (200.0, 22.7);
+            game.others = vec![("rock-2", [500_000.0, 0.0, -25_000.0], 500.0)];
+            game.piece_s = Some(25.0);
+            let (out, cut, log) = harvest_while(&mut game, Some(4.0), Some(min_fuel_kg), 3, async |_| ()).await;
+            let out = out.unwrap();
+            let on_first = ["rock-1", "rock-1"];
+            assert_eq!(cut[..2], on_first);
+            assert_eq!(cut.get(2).map(String::as_str), flies.then_some("rock-2"));
+            assert_eq!(out["reason"], if flies { Value::Null } else { json!("low_fuel") }, "{out}");
+            assert!(out["gained_stock"].as_f64().unwrap() > 0.0, "{out}");
+            assert_eq!(told(&log, "harvest_low_fuel").len(), usize::from(!flies));
+        }
+        // Nor does it set out to the first one.
+        let mut game = far_asteroid();
+        let (out, cut, _) = harvest_while(&mut game, None, Some(5_000.0), 3, async |_| ()).await;
+        assert_eq!(out.unwrap()["reason"], "low_fuel");
+        assert!(cut.is_empty() && game.flown_from.is_empty(), "{cut:?}");
+
+        let bad = gmind_mission::mission::parse_mission_doc_str(
+            r#"{"format": 1, "name": "bad-fuel", "steps": [{"do": "harvest", "kind": "Spar", "min_fuel_kg": -1.0}]}"#,
+        )
+        .unwrap();
+        let report = gmind_mission::lint::lint_mission(&bad, gmind_mission::lint::LintOptions { strict: false });
+        assert!(report.diagnostics.iter().any(|d| d.message.contains("min_fuel_kg")), "{:?}", report.diagnostics);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn harvest_leaves_slow_rock_only_when_mission_sets_min_pieces_per_min() {
         let yields = BTreeMap::from([("Silicate Ore".to_owned(), 1.0)]);
@@ -844,6 +1003,7 @@ mod beam_tests {
                     cut_s: Some(35),
                     max_rock_s: None,
                     min_pieces_per_min: min_rate,
+                    min_fuel_kg: None,
                     search_range_m: None,
                     require_clear_exit: None,
                     light_early: true,
@@ -3668,32 +3828,44 @@ mod fit_tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_detach_and_the_looks_after_it_do_not_wait_for_the_section_list() {
-        assert!(gmind_client::time_limit("list_sections").as_secs_f64() > 20.0, "the connection drops");
+    async fn the_ship_is_looked_after_while_the_game_lists_its_sections_after_a_detach() {
+        use gmind_client::HullSince;
         let (limits, overlay) = (gmind_mission::SafetyLimits::default(), gmind_mission::LocalOverlay::default());
         // A look of the telemetry reads the ship, then builds the world state from that. Returns the turn radius in it.
         let look = async |game: &mut CrecheGame, cache: &mut gmind_mission::StaggeredPollCache| {
+            let from_s = game.ship.time_s;
             let (snap, extras) = gmind_mission::read_live_tick_batch(game, &limits, cache).await.unwrap();
-            gmind_mission::build_live_world_state_from_tick(game, &snap, &extras, &overlay, cache).await.turn_radius_m
+            let world = gmind_mission::build_live_world_state_from_tick(game, &snap, &extras, &overlay, cache).await;
+            let took_s = game.ship.time_s - from_s;
+            assert!(took_s < 2.0 + game.modules_take_s, "a look took {took_s} s");
+            game.ship.pass(1.0).await;
+            world.turn_radius_m
         };
-        // How long the game takes over the Sections and over the modules, and whether the server refuses the detach late.
-        for (sections_take_s, modules_take_s, fails) in
-            [(20.0, 0.0, false), (60.0, 0.0, false), (20.0, 10.0, false), (20.0, 0.0, true)]
-        {
-            let case = format!("Sections {sections_take_s} s, modules {modules_take_s} s, fails: {fails}");
+        // How long the game takes over the Sections and over the modules, whether it has listed the hull since an earlier
+        // detach, and whether the server refuses this one late.
+        for (sections_take_s, modules_take_s, hull, fails) in [
+            (20.0, 0.0, HullSince::Cut, false),
+            (60.0, 0.0, HullSince::Cut, false),
+            (60.0, 0.0, HullSince::Listed, false),
+            (20.0, 10.0, HullSince::Cut, false),
+            (20.0, 0.0, HullSince::Cut, true),
+        ] {
+            let case = format!("Sections {sections_take_s} s, modules {modules_take_s} s, {hull:?}, fails: {fails}");
             let mut game = ship(false, |_| 16.6);
             let outfit = game.outfit.as_mut().unwrap();
             outfit.fit_into(8, "Cargo Hold");
             outfit.detach_fails = fails;
             game.sections_take_s = sections_take_s;
             let mut cache = gmind_mission::StaggeredPollCache::default();
-            // The first look at a ship asks for its Sections.
-            look(&mut game, &mut cache).await;
-            assert_eq!(game.ship.calls.get("list_sections"), Some(&1));
-            // (the test game does not tell of which type the root is)
+            let looks = sections_take_s as usize + 10;
+            for _ in 0..looks {
+                look(&mut game, &mut cache).await;
+            }
+            assert_eq!((game.sections_asked.get(), game.kept().unwrap().sections.len()), (1, 2), "{case}");
+            // (the test game does not tell of which type the root is, so it counts as the slowest)
+            assert_eq!(game.kept().unwrap().turn_radius_m.as_ref().unwrap().1, 26.65, "{case}");
             game.kept().unwrap().turn_radius_m.as_mut().unwrap().1 = 8.62;
 
-            // As after an earlier detach, so the connector is found in the last list.
             let params = DetachSectionParams {
                 section_id: Some(8),
                 module_id: None,
@@ -3704,71 +3876,89 @@ mod fit_tests {
                 allow_groups_lost: false,
                 allow_links_cut: false,
             };
-            game.kept().unwrap().hull = gmind_client::HullSince::Cut;
+            game.kept().unwrap().hull = hull;
             game.modules_take_s = modules_take_s;
             let options = RunOptions::default();
             let mut ctx = ExecContext::new(0.0, &options);
-            let from_s = game.ship.time_s;
+            let (from_s, looked) = (game.ship.time_s, game.ship.calls["get_ship_state"]);
             let out = execute_detach_section(&mut game, &params, &mut ctx).await.unwrap();
             let took_s = game.ship.time_s - from_s;
-            assert!(modules_take_s > 0.0 || took_s < 20.0, "{case}: the detach took {took_s} s");
+            if hull == HullSince::Listed {
+                // The connector comes from a new list, and the ship is looked after until it is there.
+                let looks = game.ship.calls["get_ship_state"] - looked;
+                assert!(took_s >= sections_take_s && looks as f64 > took_s / 3.0, "{case}: {looks} looks in {took_s} s");
+                game.kept().unwrap().turn_radius_m.as_mut().unwrap().1 = 8.62;
+            } else {
+                assert!(modules_take_s > 0.0 || took_s < 20.0, "{case}: the detach took {took_s} s");
+            }
             assert_eq!((&out["confirmed"], out["reason"].is_null()), (&json!(!fails), !fails), "{case}: {out}");
             let left: &[u64] = if fails { &[7, 8] } else { &[7] };
             assert_eq!(game.outfit.as_ref().unwrap().section_ids(), left, "{case}");
             assert_eq!(game.kept().unwrap().sections.len(), left.len(), "{case}: a detach that failed can be tried again");
 
             // As after `dock_changed` or a step that changes the fit.
-            for _ in 0..3 {
-                cache.invalidate_modules();
-                let from_s = game.ship.time_s;
-                assert_eq!(look(&mut game, &mut cache).await, 8.62, "{case}: the root is still there");
-                let took_s = game.ship.time_s - from_s;
-                assert!(took_s < 2.0 + modules_take_s, "{case}: a look took {took_s} s");
-                game.ship.pass(1.0).await;
-            }
-            // Sections that came may have changed the root, so the ship counts as slow.
-            game.kept().unwrap().note_grown();
             cache.invalidate_modules();
+            for _ in 0..looks {
+                let radius_m = look(&mut game, &mut cache).await;
+                let is_listed = game.kept().unwrap().hull == HullSince::Listed;
+                assert!(radius_m == if is_listed { 26.65 } else { 8.62 }, "{case}: {radius_m} m, listed: {is_listed}");
+            }
+            assert_eq!(game.kept().unwrap().hull, HullSince::Listed, "{case}");
+            assert_eq!(game.kept().unwrap().sections.len(), left.len(), "{case}");
+            // Sections that came may have changed the root, so the ship counts as slow until the list is there.
+            game.kept().unwrap().turn_radius_m.as_mut().unwrap().1 = 8.62;
+            game.kept().unwrap().note_grown();
             assert_eq!(look(&mut game, &mut cache).await, 26.65, "{case}");
-            assert_eq!(game.ship.calls.get("list_sections"), Some(&1), "{case}");
+            assert_eq!(game.ship.calls.get("list_sections"), None, "{case}: asked where the ship is flown");
         }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_merge_tells_which_sections_it_brought_without_the_section_list() {
+    async fn a_merge_tells_which_sections_it_brought_and_the_ship_is_looked_after_meanwhile() {
         use gmind_testgame::creche_game::{Dock, Find};
-        let place = [2.0e12, 0.0, 0.0];
-        let outside = vec![("Thruster", "y-"); 3];
-        let mut outfit = Outfit::new(vec![Find { id: "piece", owner: "Keeper", place, cargo: Vec::new(), outside }]);
-        outfit.pieces.insert("piece", 3);
-        let dock = Dock { id: "piece", place, lane: "connect", ready: [1, 1], closes: |_| true, hold: Vec::new() };
-        let mut game = CrecheGame::new(LeapGame::new(place, [0.0; 3], 0.0), vec![dock]).with_outfit(outfit);
-        game.set_docked(Some(0));
-        game.sections_take_s = 20.0;
+        for (sections_take_s, modules_take_s) in [(20.0, 0.0), (55.0, 0.0), (20.0, 10.0)] {
+            let case = format!("Sections {sections_take_s} s, modules {modules_take_s} s");
+            let place = [2.0e12, 0.0, 0.0];
+            // Only the first of the three Sections carries a module.
+            let outside = vec![("Thruster", "y-")];
+            let mut outfit = Outfit::new(vec![Find { id: "piece", owner: "Keeper", place, cargo: Vec::new(), outside }]);
+            outfit.pieces.insert("piece", 3);
+            let dock = Dock { id: "piece", place, lane: "connect", ready: [1, 1], closes: |_| true, hold: Vec::new() };
+            let mut game = CrecheGame::new(LeapGame::new(place, [0.0; 3], 0.0), vec![dock]).with_outfit(outfit);
+            game.set_docked(Some(0));
+            (game.sections_take_s, game.modules_take_s) = (sections_take_s, modules_take_s);
 
-        let options = RunOptions::default();
-        let mut ctx = ExecContext::new(0.0, &options);
-        let from_s = game.ship.time_s;
-        let out = execute_merge_section(&mut game, None, None, false, &mut ctx).await.unwrap();
-        // The game shows what was merged after 33 s.
-        let took_s = game.ship.time_s - from_s;
-        assert!(took_s < 40.0, "the merge took {took_s} s");
-        assert_eq!(out["new_section_ids"], json!([101, 102, 103]));
-        assert_eq!(game.ship.calls.get("list_sections"), None);
-        assert_eq!(game.kept().unwrap().hull, gmind_client::HullSince::Grown);
+            let options = RunOptions::default();
+            let mut ctx = ExecContext::new(0.0, &options);
+            let from_s = game.ship.time_s;
+            let out = execute_merge_section(&mut game, None, None, false, &mut ctx).await.unwrap();
+            let took_s = game.ship.time_s - from_s;
+            assert_eq!((&out["new_section_ids"], &out["reason"]), (&json!([101, 102, 103]), &Value::Null), "{case}");
+            // One list from before the merge. The game shows what was merged after 33 s.
+            assert!(took_s < 3.0 * sections_take_s + 15.0, "{case}: the merge took {took_s} s");
+            let looks = game.ship.calls["get_ship_state"];
+            assert!(looks as f64 > took_s / 3.0, "{case}: {looks} looks in {took_s} s");
+            assert_eq!(game.kept().unwrap().hull, gmind_client::HullSince::Listed, "{case}");
+            let joint = merged_joint(&mut game, &[101, 102, 103], &mut ctx).await.unwrap();
+            assert_eq!(joint, (101, 1), "{case}");
+            assert_eq!(game.ship.calls.get("list_sections"), None, "{case}: asked where the ship is flown");
+        }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_merge_that_brings_no_modules_is_not_waited_for() {
-        let mut client = MockClient::new();
-        client.set_default("list_modules", json!({"modules": [{"module_id": 1, "placement": {"section_id": 100}}]}));
-        client.set_default("get_merge_preview", json!({"mergeable": true, "module_count": 1}));
-        client.set_default("merge_section", json!({"merged": "asm-1", "modules": 1}));
-        let options = RunOptions::default();
-        let from = tokio::time::Instant::now();
-        let out = execute_merge_section(&mut client, None, None, false, &mut ExecContext::new(0.0, &options)).await.unwrap();
-        assert!(from.elapsed() < Duration::from_secs(1), "{:?}", from.elapsed());
-        assert_eq!(out["new_section_ids"], json!([]));
+    async fn a_merge_says_so_when_its_sections_do_not_show() {
+        let sections = |ids: &[u64]| json!({"sections": ids.iter().map(|id| json!({"section_id": id})).collect::<Vec<_>>()});
+        for (after, new) in [(sections(&[100, 200]), json!([200])), (sections(&[100]), json!([]))] {
+            let mut client = MockClient::new();
+            client.push_reply("list_sections", sections(&[100]));
+            client.set_default("list_sections", after);
+            client.set_default("get_merge_preview", json!({"mergeable": true, "module_count": 1}));
+            client.set_default("merge_section", json!({"merged": "asm-1", "modules": 1}));
+            let options = RunOptions::default();
+            let mut ctx = ExecContext::new(0.0, &options);
+            let out = execute_merge_section(&mut client, None, None, false, &mut ctx).await.unwrap();
+            assert_eq!((&out["new_section_ids"], out["reason"].is_null()), (&new, new != json!([])), "{out}");
+        }
     }
 
     #[test]
@@ -3779,7 +3969,7 @@ mod fit_tests {
             {"section_id": 1, "root": true, "joints": [{"connector": 1, "section_id": 2}, {"connector": 2, "section_id": "3"}]},
             {"section_id": 2, "joints": [{"connector": 1, "section_id": 1}]},
             {"section_id": "3", "joints": [{"connector": 1, "section_id": 1}]}
-        ]}));
+        ]}), 0);
         kept.note_cut(&[3]);
         let rest = json!([
             {"section_id": 1, "root": true, "joints": [{"connector": 1, "section_id": 2}]},
@@ -3789,6 +3979,12 @@ mod fit_tests {
         kept.note_grown();
         kept.note_cut(&[2]);
         assert_eq!(kept.hull, HullSince::Grown, "the list still lacks those that came");
+        let listed = |ids: &[u64]| json!({"sections": ids.iter().map(|id| json!({"section_id": id})).collect::<Vec<_>>()});
+        assert!(!kept.note_sections(&listed(&[1]), 1), "it lacks those that came");
+        assert!(!kept.note_sections(&listed(&[1, 4, 5]), 0), "it was asked for before they came");
+        kept.note_cut(&[4, 5]);
+        assert!(kept.note_sections(&listed(&[1]), 1), "those that came have left again");
+        assert_eq!(kept.hull, HullSince::Listed);
     }
 
     #[tokio::test]
@@ -4636,9 +4832,9 @@ mod fit_tests {
 
         // 3. Clean preview proceeds to merge_section.
         let mut client = MockClient::new();
-        let on = |section_id: u64| json!({"module_id": section_id + 1, "placement": {"section_id": section_id}});
-        client.push_reply("list_modules", json!({"modules": [on(100)]}));
-        client.set_default("list_modules", json!({"modules": [on(100), on(200), on(200)]}));
+        let on = |section_id: u64| json!({"section_id": section_id});
+        client.push_reply("list_sections", json!({"sections": [on(100)]}));
+        client.set_default("list_sections", json!({"sections": [on(100), on(200)]}));
         client.set_default(
             "get_merge_preview",
             json!({"mergeable": true, "exterior_modules": {"now": 8, "after": 10, "limit": 15}, "sections": [{"section_id": 100, "load_mark": ""}]}),
@@ -4650,25 +4846,22 @@ mod fit_tests {
         assert_eq!(out["result"]["merged"], true);
         assert!(client.history().iter().any(|c| c.command == "merge_section"));
         assert_eq!(out["new_section_ids"], json!([200]));
-        assert!(!client.history().iter().any(|c| c.command == "list_sections"));
     }
 
     #[tokio::test]
-    async fn a_section_without_modules_next_to_the_merged_ones_is_not_left_behind() {
-        // 300 came with the merge, and hangs on 200. It is cut off there only when 200 is surely the ship's own.
-        for (root, with_modules, is_cut) in [(200, vec![300], true), (100, vec![200, 300], true), (100, vec![300], false)] {
+    async fn what_was_merged_hangs_on_the_ship_by_one_joint() {
+        let options = RunOptions::default();
+        for (merged, joint) in [(&[300][..], Some((300, 4))), (&[200, 300][..], Some((200, 2))), (&[200][..], None), (&[][..], None)] {
             let mut client = MockClient::new();
             client.set_default("list_sections", json!({"sections": [
-                {"section_id": 100, "root": root == 100, "joints": [{"connector": 1, "section_id": 200}]},
-                {"section_id": 200, "root": root == 200, "joints": [
+                {"section_id": 100, "root": true, "joints": [{"connector": 1, "section_id": 200}]},
+                {"section_id": 200, "root": false, "joints": [
                     {"connector": 2, "section_id": 100}, {"connector": 3, "section_id": 300}
                 ]},
                 {"section_id": 300, "root": false, "joints": [{"connector": 4, "section_id": 200}]}
             ]}));
-            let modules: Vec<_> = with_modules.iter().map(|id| json!({"placement": {"section_id": id}})).collect();
-            client.set_default("list_modules", json!({"modules": modules}));
-            let joint = merged_joint(&mut client, &[300]).await;
-            assert_eq!(joint.ok(), is_cut.then_some((300, 4)), "root {root}, modules on {with_modules:?}");
+            let found = merged_joint(&mut client, merged, &mut ExecContext::new(0.0, &options)).await;
+            assert_eq!(found.ok(), joint, "{merged:?}");
         }
     }
 
@@ -5587,6 +5780,7 @@ mod harvest_tests {
                 cut_s: Some(2),
                 max_rock_s: Some(20),
                 min_pieces_per_min: None,
+                min_fuel_kg: None,
                 search_range_m: None,
                 require_clear_exit: None,
                 light_early: true,
@@ -5637,6 +5831,7 @@ mod harvest_tests {
                 cut_s: Some(2),
                 max_rock_s: Some(20),
                 min_pieces_per_min: None,
+                min_fuel_kg: None,
                 search_range_m: None,
                 require_clear_exit: None,
                 light_early: true,
@@ -5681,6 +5876,7 @@ mod harvest_tests {
             cut_s: Some(37),
             max_rock_s: None,
             min_pieces_per_min: None,
+            min_fuel_kg: None,
             search_range_m: None,
             require_clear_exit: None,
             light_early: true,
@@ -5734,6 +5930,7 @@ mod harvest_tests {
             cut_s: Some(20),
             max_rock_s: None,
             min_pieces_per_min: None,
+            min_fuel_kg: None,
             search_range_m: None,
             require_clear_exit: None,
             light_early: true,
@@ -5802,6 +5999,7 @@ mod harvest_tests {
                 cut_s: Some(1),
                 max_rock_s: None,
                 min_pieces_per_min: None,
+                min_fuel_kg: None,
                 search_range_m: Some(500.0),
                 require_clear_exit: None,
                 light_early: true,
@@ -5829,6 +6027,7 @@ mod harvest_tests {
             seconds,
             cut_seconds: seconds,
             spent: spent.iter().map(|&id| id.to_owned()).collect(),
+            slow_rocks: 0,
         };
         let yields = BTreeMap::from([("Silicate Ore".to_owned(), 1.0)]);
         for (so_far, stock, cut_at) in [
@@ -5850,6 +6049,7 @@ mod harvest_tests {
                 cut_s: Some(20),
                 max_rock_s: Some(90),
                 min_pieces_per_min: None,
+                min_fuel_kg: None,
                 search_range_m: None,
                 require_clear_exit: None,
                 light_early: true,
@@ -5915,6 +6115,7 @@ mod harvest_tests {
             cut_s: Some(10),
             max_rock_s: None,
             min_pieces_per_min: None,
+            min_fuel_kg: None,
             search_range_m: None,
             require_clear_exit: None,
             light_early: true,
@@ -6236,6 +6437,7 @@ mod harvest_tests {
                 cut_s: Some(2),
                 max_rock_s: Some(20),
                 min_pieces_per_min: None,
+                min_fuel_kg: None,
                 search_range_m: None,
                 require_clear_exit: None,
                 light_early: true,
@@ -6334,6 +6536,7 @@ mod harvest_tests {
                 cut_s: Some(2),
                 max_rock_s: Some(20),
                 min_pieces_per_min: None,
+                min_fuel_kg: None,
                 search_range_m: None,
                 require_clear_exit: None,
                 light_early: true,
@@ -6422,6 +6625,7 @@ mod harvest_tests {
                 cut_s: Some(2),
                 max_rock_s: Some(20),
                 min_pieces_per_min: None,
+                min_fuel_kg: None,
                 search_range_m: Some(150_000.0),
                 require_clear_exit: None,
                 light_early: true,
@@ -6489,6 +6693,7 @@ mod harvest_tests {
                 cut_s: Some(2),
                 max_rock_s: Some(20),
                 min_pieces_per_min: None,
+                min_fuel_kg: None,
                 search_range_m: Some(150_000.0),
                 require_clear_exit: None,
                 light_early: true,
@@ -6559,6 +6764,7 @@ mod harvest_tests {
                 cut_s: Some(1),
                 max_rock_s: Some(10),
                 min_pieces_per_min: None,
+                min_fuel_kg: None,
                 search_range_m: None,
                 require_clear_exit: None,
                 light_early: true,
@@ -6617,6 +6823,7 @@ mod harvest_tests {
                 cut_s: Some(1),
                 max_rock_s: Some(10),
                 min_pieces_per_min: None,
+                min_fuel_kg: None,
                 search_range_m: None,
                 require_clear_exit: None,
                 light_early: true,
@@ -6943,6 +7150,7 @@ mod harvest_tests {
                 require_clear_exit: None,
                 light_early: true,
                 min_pieces_per_min: None,
+                min_fuel_kg: None,
             },
             &mut ctx_worn,
         )
@@ -7059,6 +7267,7 @@ mod harvest_tests {
                 require_clear_exit: None,
                 light_early: true,
                 min_pieces_per_min: None,
+                min_fuel_kg: None,
             },
             &mut ctx_null,
         )
@@ -7156,6 +7365,7 @@ mod harvest_tests {
                 require_clear_exit: None,
                 light_early: true,
                 min_pieces_per_min: None,
+                min_fuel_kg: None,
             },
             &mut ctx2,
         )
@@ -7331,6 +7541,7 @@ mod harvest_tests {
                 require_clear_exit: None,
                 light_early: true,
                 min_pieces_per_min: None,
+                min_fuel_kg: None,
             },
             &mut ctx,
         )

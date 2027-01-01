@@ -62,7 +62,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -3638,12 +3638,13 @@ struct Wire {
     waited_s: f64,
     /// Whether an answer was lost here. It is of no more use then.
     is_cut: bool,
-    kept: Kept,
+    /// What all connections know, as in the client.
+    kept: Arc<Mutex<Kept>>,
 }
 
 impl Default for Wire {
     fn default() -> Self {
-        Self { room: REQUESTS_AT_ONCE, at_s: 0.0, waited_s: 0.0, is_cut: false, kept: Kept::default() }
+        Self { room: REQUESTS_AT_ONCE, at_s: 0.0, waited_s: 0.0, is_cut: false, kept: Arc::default() }
     }
 }
 
@@ -3701,7 +3702,7 @@ impl Reach for GameLink {
     fn open(&self) -> Result<GameLink> {
         ensure!(!self.see(|game| game.printer.borrow().has_no_link), "no connection");
         let mut link = Self::to(&self.game);
-        link.wire.kept = self.wire.kept.clone();
+        link.wire.kept = Arc::clone(&self.wire.kept);
         Ok(link)
     }
 }
@@ -3867,7 +3868,7 @@ macro_rules! serve {
             }
 
             fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
-                Some(gmind_client::KeptGuard::Borrowed(&mut self.wire.kept))
+                Some(gmind_client::KeptGuard::Locked(self.wire.kept.lock().unwrap()))
             }
 
             fn since_landing(&self) -> Option<Duration> {
@@ -3892,6 +3893,11 @@ macro_rules! serve {
 serve!(LeapGame, GameLink);
 
 impl LeapGame {
+    /// What its connections know, for another one that a test double opens.
+    pub(crate) fn known(&self) -> Arc<Mutex<Kept>> {
+        Arc::clone(&self.wire.kept)
+    }
+
     pub async fn pass(&mut self, seconds: f64) {
         pass_on(self, seconds).await;
     }

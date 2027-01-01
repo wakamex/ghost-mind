@@ -1791,6 +1791,33 @@ mod dock_tests {
         assert_eq!(takes[0].arguments["quantity"], 26.0);
     }
 
+    /// Half the hold's room would go to the ore, which the wreck lists first.
+    #[tokio::test]
+    async fn a_tight_hold_takes_modules_and_packed_parts_before_ore() {
+        let mut client = MockClient::new();
+        client.set_default("list_abilities", json!({"modules": []}));
+        let hold = json!({"container_id": 1, "capacity": 712.0, "free": 26.0, "dedicated": false});
+        client.set_default("list_cargo", json!({"containers": [hold], "items": []}));
+        client.set_default("list_container", json!({"items": [
+            {"item_id": 501, "type_name": "Silicate Ore", "quantity": 100.0, "volume": 100.0, "unit": "kg"},
+            {"item_id": 502, "type_name": "Silica", "quantity": 50.0, "volume": 50.0},
+            {"item_id": 503, "type_name": "Railgun", "quantity": 1, "volume": 15.0},
+            {"item_id": 504, "type_name": "Packaged Section", "quantity": 1, "volume": 10.0}
+        ]}));
+        client.set_default("take_from_container", json!({"ok": true}));
+        let opts = fast_opts();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        loot_with_room(&mut client, "9001", 0.0, &mut ctx).await.unwrap().unwrap();
+        let history = client.history();
+        let takes: Vec<(u64, f64)> = history
+            .iter()
+            .filter(|call| call.command == "take_from_container")
+            .map(|call| (call.arguments["item_id"].as_u64().unwrap(), call.arguments["quantity"].as_f64().unwrap()))
+            .collect();
+        let [(503, 1.0), (504, 1.0), (501, ore)] = takes[..] else { panic!("{takes:?}") };
+        assert!((0.9..=1.0).contains(&ore), "what is left of the hold takes 1 m3: {ore}");
+    }
+
     #[tokio::test]
     async fn make_loot_room_logs_dropped_goods_with_reason_and_quantities() {
         let dir = tempfile::tempdir().unwrap();

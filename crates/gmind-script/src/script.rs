@@ -55,6 +55,7 @@ pub struct FlyOptions {
     pub when_attacked: Option<WhenAttacked>,
     pub max_death_chance: Option<f64>,
     pub raider_outlook_s: Option<f64>,
+    pub loot_kills: Option<gmind_spec::kills::LootKills>,
     pub max_gear_loss_chance: Option<f64>,
     pub avoid_zones: Vec<AvoidZone>,
     pub override_escape: bool,
@@ -188,6 +189,7 @@ impl ScriptTransport for LocalDaemonTransport {
                 when_attacked: opts.when_attacked,
                 max_death_chance: opts.max_death_chance,
                 raider_outlook_s: opts.raider_outlook_s,
+                loot_kills: opts.loot_kills.map(Box::new),
                 max_gear_loss_chance: opts.max_gear_loss_chance,
                 avoid_zones: opts.avoid_zones.clone(),
                 override_escape: opts.override_escape,
@@ -1420,6 +1422,10 @@ fn parse_fly_payload(
                 }
                 opts.raider_outlook_s = secs;
             }
+            "loot_kills" => {
+                opts.loot_kills = serde_json::from_value(value.clone())
+                    .map_err(|e| ("invalid_step", format!("invalid loot_kills: {e}")))?;
+            }
             "max_gear_loss_chance" => {
                 let chance: Option<f64> = serde_json::from_value(value.clone())
                     .map_err(|e| ("invalid_step", format!("invalid max_gear_loss_chance: {e}")))?;
@@ -1506,7 +1512,7 @@ fn parse_fly_payload(
                 return Err((
                     "invalid_step",
                     format!(
-                        "unknown fly() option `{other}`; valid options: requires, when_attacked, max_death_chance, raider_outlook_s, max_gear_loss_chance, avoid_zones, override_escape, shield_on_failure, fuel_reserve_kg, return_casts, max_shell_injuries, on_stranger, on_escape, check_in_every_s, stuck_after_check_ins, switch_wait_s"
+                        "unknown fly() option `{other}`; valid options: requires, when_attacked, max_death_chance, raider_outlook_s, loot_kills, max_gear_loss_chance, avoid_zones, override_escape, shield_on_failure, fuel_reserve_kg, return_casts, max_shell_injuries, on_stranger, on_escape, check_in_every_s, stuck_after_check_ins, switch_wait_s"
                     ),
                 ));
             }
@@ -1585,6 +1591,7 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
             when_attacked,
             max_death_chance,
             raider_outlook_s,
+            loot_kills,
             max_gear_loss_chance,
             avoid_zones,
             override_escape,
@@ -1600,6 +1607,7 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
         ) = match val {
             Value::Array(steps) => (
                 Value::Array(steps),
+                Value::Null,
                 Value::Null,
                 Value::Null,
                 Value::Null,
@@ -1637,6 +1645,7 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
                 let when_attacked = map.remove("when_attacked").unwrap_or(Value::Null);
                 let max_death_chance = map.remove("max_death_chance").unwrap_or(Value::Null);
                 let raider_outlook_s = map.remove("raider_outlook_s").unwrap_or(Value::Null);
+                let loot_kills = map.remove("loot_kills").unwrap_or(Value::Null);
                 let max_gear_loss_chance = map.remove("max_gear_loss_chance").unwrap_or(Value::Null);
                 let avoid_zones = map.remove("avoid_zones").unwrap_or(Value::Null);
                 let override_escape = map.remove("override_escape").unwrap_or(Value::Null);
@@ -1655,6 +1664,7 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
                     when_attacked,
                     max_death_chance,
                     raider_outlook_s,
+                    loot_kills,
                     max_gear_loss_chance,
                     avoid_zones,
                     override_escape,
@@ -1679,6 +1689,7 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
             ("when_attacked", when_attacked),
             ("max_death_chance", max_death_chance),
             ("raider_outlook_s", raider_outlook_s),
+            ("loot_kills", loot_kills),
             ("max_gear_loss_chance", max_gear_loss_chance),
             ("avoid_zones", avoid_zones),
             ("override_escape", override_escape),

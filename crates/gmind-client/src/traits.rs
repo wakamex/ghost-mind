@@ -2,6 +2,7 @@
 
 use anyhow::{Result, anyhow};
 use ghost_world::shapes::Hull;
+use ghost_world::wire::{parse_root_turn_radius, slowest_turn_radius};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
@@ -110,7 +111,7 @@ pub struct LeapFitSig {
 }
 
 /// What our orders have done to the ship's Sections since the game last listed them. After such an order the game
-/// takes long over the next list, and answers nothing else meanwhile.
+/// takes long over the next list, and is silent on the connection that asked for it until then.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum HullSince {
     /// Nothing.
@@ -122,18 +123,61 @@ pub enum HullSince {
     Grown,
 }
 
+/// A ship that ours has just hit, where it was at the last look, and how fast it may fly in m/s.
+#[derive(Debug, Clone)]
+pub struct Struck {
+    pub type_name: String,
+    pub at: [f64; 3],
+    pub mps: f64,
+    pub solar_system_id: u64,
+    pub seen: tokio::time::Instant,
+}
+
+/// A ship that the game listed at the last look, and by what name its messages call it.
+#[derive(Debug, Clone)]
+pub struct Listed {
+    pub name: String,
+    pub type_name: String,
+    pub solar_system_id: u64,
+}
+
+/// A ship that ours destroyed, and how far at most from `at` lies what it left.
+#[derive(Debug, Clone)]
+pub struct KillLeft {
+    pub ball_id: String,
+    pub type_name: String,
+    pub at: [f64; 3],
+    pub within_m: f64,
+    pub solar_system_id: u64,
+    pub since: tokio::time::Instant,
+}
+
+fn section_id(named: &Value) -> Option<u64> {
+    let id = &named["section_id"];
+    id.as_u64().or_else(|| id.as_str()?.parse().ok())
+}
+
 /// What a client keeps from earlier replies.
 #[derive(Debug, Clone, Default)]
 pub struct Kept {
     /// The ship's Sections as the game last listed them, less those cut off since.
     pub sections: Vec<Value>,
     pub hull: HullSince,
+    /// How many orders of ours have changed the hull. Tells an answer about the hull as it is from one about an older.
+    pub hull_changes: u64,
+    /// When the game was last asked for the Sections of the hull as it is.
+    pub sections_asked: Option<Instant>,
     /// The last temperature reading, for callers that can do without a new one while it holds.
     pub temperature: Option<KeptReply>,
     /// The last entry of `list_ships` that told what a ship is, by ball id.
     pub ships: HashMap<String, Value>,
     /// Recent position/distance observations by ship ball id for speed and closing verification.
     pub ship_samples: HashMap<String, ObservedShipSample>,
+    /// The ships of the last look that ours may fire at, those it has just hit, by ball id, and its kills that nobody has
+    /// seen to yet.
+    pub listed: HashMap<String, Listed>,
+    pub struck: HashMap<String, Struck>,
+    pub kills: Vec<KillLeft>,
     /// The ranges of the raiders in view, by ball id.
     pub raider_ranges: HashMap<String, RaiderRange>,
     /// The ball id of the ship that last leapt, and how fast its Leap was in m/s.
@@ -187,33 +231,76 @@ pub struct Kept {
 }
 
 impl Kept {
-    /// Keeps the Sections of a `list_sections` reply.
-    pub fn note_sections(&mut self, listed: &Value) {
-        if let Some(sections) = listed["sections"].as_array() {
-            (self.sections, self.hull) = (sections.clone(), HullSince::Listed);
+    /// Keeps the Sections of a `list_sections` reply, and the reach of the root among them as the turn radius of the ship
+    /// whose radius is kept. The question was asked after `changes` changes of the hull. Returns false for a reply that
+    /// tells of an older hull: one that was changed since, or to which Sections came that the reply still lacks.
+    pub fn note_sections(&mut self, listed: &Value, changes: u64) -> bool {
+        let Some(sections) = listed["sections"].as_array() else { return false };
+        let is_kept = |section: &Value| self.sections.iter().any(|kept| section_id(kept) == section_id(section));
+        let lacks_some = self.hull == HullSince::Grown && !self.sections.is_empty() && sections.iter().all(is_kept);
+        if changes != self.hull_changes || lacks_some {
+            return false;
         }
+        (self.sections, self.hull) = (sections.clone(), HullSince::Listed);
+        if let Some((_, radius_m)) = &mut self.turn_radius_m
+            && let Some(reach_m) = parse_root_turn_radius(listed)
+        {
+            *radius_m = reach_m;
+        }
+        true
     }
 
-    /// Notes that the Sections `leaving` were cut off. The root, by which the ship turns, is never among them.
+    /// Notes that the pilot sits in another ship. Sections that came to the last one may be this one's now.
+    pub fn note_other_ship(&mut self) {
+        if self.hull == HullSince::Cut {
+            self.hull = HullSince::Listed;
+        }
+        self.sections.clear();
+        self.note_change();
+    }
+
+    fn note_change(&mut self) {
+        self.hull_changes += 1;
+        self.sections_asked = None;
+    }
+
+    /// Notes that an order to cut Sections off was given. Which of them are gone is [noted](Self::note_cut) once that is
+    /// seen.
+    pub fn note_cut_ordered(&mut self) {
+        if self.hull == HullSince::Listed {
+            self.hull = HullSince::Cut;
+        }
+        self.note_change();
+    }
+
+    /// Notes that the Sections `leaving` were cut off.
     pub fn note_cut(&mut self, leaving: &[u64]) {
-        let leaves = |named: &Value| {
-            let id = &named["section_id"];
-            id.as_u64().or_else(|| id.as_str()?.parse().ok()).is_some_and(|id| leaving.contains(&id))
-        };
+        let leaves = |named: &Value| section_id(named).is_some_and(|id| leaving.contains(&id));
+        let known = self.sections.len();
         self.sections.retain(|section| !leaves(section));
+        let gone = known - self.sections.len();
+        if self.hull == HullSince::Grown && gone < leaving.len() {
+            // Some of those that came have left again, so the next list need not have any that is new.
+            self.sections.clear();
+        }
         for section in &mut self.sections {
             if let Some(joints) = section.get_mut("joints").and_then(Value::as_array_mut) {
                 joints.retain(|joint| !leaves(joint));
             }
         }
-        if self.hull == HullSince::Listed {
+        if self.hull == HullSince::Listed && gone > 0 {
             self.hull = HullSince::Cut;
         }
     }
 
-    /// Notes that Sections were added to the ship. It may be steered from another one now.
+    /// Notes that Sections were added to the ship. It may be steered from another one now, so it counts as one that
+    /// turns slowly until the game has listed them.
     pub fn note_grown(&mut self) {
-        (self.hull, self.turn_radius_m) = (HullSince::Grown, None);
+        self.hull = HullSince::Grown;
+        if let Some((_, radius_m)) = &mut self.turn_radius_m {
+            *radius_m = slowest_turn_radius();
+        }
+        self.note_change();
     }
 
     /// Updates the ship's observed `(online_leap_ids, online_booster_ids)` fit signature and

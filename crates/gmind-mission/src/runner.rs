@@ -21,7 +21,7 @@ use crate::exec::home::execute_go_home;
 use crate::exec::jump::execute_jump;
 use crate::exec::laid_cast::execute_laid_cast;
 use crate::exec::nav::{check_place, fly_into_shade};
-use crate::exec::pickup::{come_into_reach, lootable_within, matching_loot_targets, reel_in, wants_cargo_container};
+use crate::exec::pickup::{NOTHING_THERE, come_into_reach, left_at, lootable_within, matching_loot_targets, reel_in, wants_cargo_container};
 use crate::exec::route::{fly_to_point, place_of};
 use crate::exec::shade::seek_shade;
 use crate::exec::shell::{execute_create_crown, execute_crown_shell, use_item};
@@ -42,7 +42,7 @@ use crate::safety::{
 use crate::session::fly;
 use crate::stack::{HotReloadEvent, MergedStep, StackedMission, StackedMissionSummary, merge_mission_stack, vet};
 use crate::step::{FlightTo, MissionStep, ModuleTarget, Step, refuse_repeating};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use ghost_world::safety_filter::is_weak_raider;
 use gmind_client::GhostClient;
 use serde::Serialize;
@@ -203,6 +203,7 @@ fn goal_of(mission: &StackedMissionSummary, steps: &[MergedStep]) -> Option<Acti
         when_attacked: mission.when_attacked,
         max_death_chance: mission.max_death_chance,
         raider_outlook_s: mission.raider_outlook_s,
+        loot_kills: mission.loot_kills,
         max_gear_loss_chance: mission.max_gear_loss_chance,
         avoid_zones: mission.avoid_zones.clone(),
         fuel_reserve_kg: mission.fuel_reserve_kg,
@@ -246,6 +247,17 @@ pub async fn run_steps(
     Ok(RunReport { dry_run: false, preflight, missions, steps: done, failed, escapes: 0, hot_reloads })
 }
 
+
+/// Whether a drill loots its kills itself, and within which limits. What its step asks for goes before the setting, and only a
+/// drill that hunts players, and may touch cargo, does it unasked.
+fn drill_loots(asked: Option<bool>, hunts: bool, options: &RunOptions) -> (bool, Option<gmind_spec::kills::LootKills>) {
+    let set = options.loot_kills();
+    let may_take = options.allowed_scopes.is_empty() || options.allowed_scopes.iter().any(|scope| scope == "cargo");
+    match asked {
+        Some(loots) => (loots, None),
+        None => (hunts && may_take && set.on, Some(set)),
+    }
+}
 
 /// Does a step once through the single-authority `GuardedClient` boundary, and returns what it
 /// has found.
@@ -631,18 +643,23 @@ async fn run_step(
         Step::LootNearby {
             object_type,
             radius,
+            at,
             room,
             keep,
             drop,
         } => {
             let min_room_m3 = room.unwrap_or(0.0);
-            let search_radius = radius.unwrap_or(30_000.0);
-            let lootable = lootable_within(
-                client,
-                search_radius,
-                wants_cargo_container(object_type.as_deref()),
-            )
-            .await?;
+            let search_radius = radius.unwrap_or(if at.is_some() { gmind_spec::kills::LEFT_WITHIN_M } else { 30_000.0 });
+            let lootable = if let Some(at) = at {
+                let ship = client.call("get_ship_state", json!({})).await?;
+                let here = crate::resolve::parse_vec3(&ship["position"]).context("ship position unavailable")?;
+                let Some((_, object, _)) = left_at(client, *at, search_radius, here, object_type.as_deref()).await? else {
+                    bail!("{NOTHING_THERE} within {search_radius:.0} m of the place");
+                };
+                vec![object]
+            } else {
+                lootable_within(client, search_radius, wants_cargo_container(object_type.as_deref())).await?
+            };
             let targets = matching_loot_targets(&lootable, object_type.as_deref());
             if targets.is_empty() {
                 let mut seen_kinds: Vec<String> = Vec::new();
@@ -717,6 +734,10 @@ async fn run_step(
                 }
                 let loot_started = tokio::time::Instant::now();
                 match on_heap(|| crate::exec::dock::loot_with_room(client, &ball_id, min_room_m3, &mut ctx)).await? {
+                    Ok(took) if at.is_some() && took["taken"].as_array().is_some_and(Vec::is_empty) => {
+                        loot_refusals += 1;
+                        left = Some("nothing of it fits into the hold".to_owned());
+                    }
                     Ok(_) => {
                         looted += 1;
                         // Where it lay tells what left it, such as a raider that a drill destroyed there.
@@ -738,7 +759,7 @@ async fn run_step(
             }
             on_heap(|| see_emptied(client, None, &mut ctx)).await?;
             let dropped = on_heap(|| crate::exec::dock::drop_unwanted(client, false, &mut ctx)).await?;
-            if total_targets > 0 && looted == 0 && loot_refusals > 0 {
+            if total_targets > 0 && looted == 0 && (loot_refusals > 0 || at.is_some()) {
                 let why = left.as_deref().unwrap_or("loot refused");
                 bail!("looted nothing from {total_targets} container(s): {why}");
             }
@@ -951,7 +972,7 @@ async fn run_step(
                     bail!("detach_section with merged: true takes no section_id, module_id, connector_id or expected_*");
                 }
                 let ids = &options.merged_section_ids;
-                let (section, connector) = on_heap(|| merged_joint(client, ids)).await?;
+                let (section, connector) = on_heap(|| merged_joint(client, ids, &mut ctx)).await?;
                 params.section_id = Some(section);
                 params.connector_id = Some(connector);
                 // The dry run's guard: these leave, and nothing else.
@@ -1130,6 +1151,7 @@ async fn run_step(
             cut_s,
             max_rock_s,
             min_pieces_per_min,
+            min_fuel_kg,
             search_range_m,
             require_clear_exit,
             light_early,
@@ -1145,6 +1167,7 @@ async fn run_step(
                 cut_s: *cut_s,
                 max_rock_s: *max_rock_s,
                 min_pieces_per_min: *min_pieces_per_min,
+                min_fuel_kg: *min_fuel_kg,
                 search_range_m: *search_range_m,
                 require_clear_exit: require_clear_exit.as_deref(),
                 light_early: light_early.unwrap_or(true),
@@ -1437,6 +1460,7 @@ async fn run_step(
             // A drill that counts the kills wanted of each kind shoots at those kinds when no others are named.
             let types = if types.is_empty() { kills_wanted.keys().cloned().collect() } else { types.clone() };
             let types = types.iter().filter(|kind| !frail_only || is_weak_raider(kind));
+            let (loots, loot_limits) = drill_loots(*loot_kills, *hunt_players == Some(true), options);
             let params = combat::KiteDrillParams {
                 weapon: weapon.as_deref().cloned().unwrap_or_else(|| ModuleTarget::ByName("Railgun".into())),
                 allowed_types: &types.cloned().collect::<Vec<_>>(),
@@ -1445,11 +1469,9 @@ async fn run_step(
                 max_shots: max_shots.unwrap_or(if is_beam_target { combat::DEFAULT_BEAM_MAX_SHOTS as u32 } else { 5 }) as usize,
                 max_kills: *max_kills,
                 kills_wanted,
-                loot_kills: loot_kills.unwrap_or(
-                    *hunt_players == Some(true)
-                        && (options.allowed_scopes.is_empty()
-                            || options.allowed_scopes.iter().any(|s| s == "cargo")),
-                ),
+                loot_kills: loots,
+                loot_limits,
+                leaves_kills: *loot_kills != Some(false) && spar.is_none(),
                 room_m3: room.unwrap_or(0.0),
                 min_range_m: hop_trigger_m.or(*min_range_m).filter(|_| *leap_backoff != Some(false)),
                 max_range_m,
@@ -1537,7 +1559,14 @@ async fn run_step(
             if crate::lint::is_forbidden_raw_command(command) {
                 bail!("raw command `{command}` is unconditionally refused by gmind");
             }
-            match client.call(command, arguments.clone()).await {
+            let answer = if command == "list_sections" {
+                // After a change of the hull the game takes long over it, and is silent meanwhile where it was asked.
+                let mut ctx = ExecContext::new(baseline_hull_damage, options);
+                ctx.order(client, command, arguments.clone(), "waiting for the list of Sections").await?
+            } else {
+                client.call(command, arguments.clone()).await
+            };
+            match answer {
                 Ok(result) => json!({"command": command, "result": result}),
                 Err(err)
                     if command == "collect_output"

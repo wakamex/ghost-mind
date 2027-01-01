@@ -1,5 +1,6 @@
 use super::*;
 use crate::exec::pace::up_to;
+use gmind_client::KillLeft;
 
 pub fn is_blank_field(obj: &Value, key: &str) -> bool {
     obj.get(key)
@@ -1125,6 +1126,10 @@ pub struct KiteDrillParams<'a> {
     pub kills_wanted: &'a BTreeMap<String, u32>,
     /// Whether the drill loots what its kills left.
     pub loot_kills: bool,
+    /// How far away and how long after a kill, where the step does not ask for it by itself.
+    pub loot_limits: Option<LootKills>,
+    /// Whether the kills that it has not looted are left to the daemon, which then loots them.
+    pub leaves_kills: bool,
     /// Room in the hold, in m3, that has to be free for a loot.
     pub room_m3: f64,
     /// The ship leaps away from a target closer than this. Without it, the ship stays where it is.
@@ -1194,7 +1199,7 @@ pub struct SparParams<'a> {
 }
 
 /// How far from where the slug met a target that it destroyed the drill looks for what the target left.
-pub const LEFT_WITHIN_M: f64 = 1_000.0;
+pub use gmind_spec::kills::{LEFT_WITHIN_M, LootKills};
 
 /// How far a Leap away from close raiders may take the ship, as shares of the drill's reach.
 pub const LEAP_OUT_SHARES: [f64; 4] = [0.25, 0.5, 0.75, 1.0];
@@ -1236,9 +1241,19 @@ pub struct Kill {
     pub type_name: Value,
     /// Where the slug met it, which is where it left what it had.
     pub at: Vec3,
+    pub since: Instant,
 }
 
 impl Kill {
+    /// Why it is no longer, or not yet, to be looted from so far away.
+    fn out_of_limits(&self, off_m: f64, limits: &LootKills) -> Option<String> {
+        if off_m > limits.within_m {
+            return Some(format!("it lies {:.0} km away, beyond the {:.0} km of `loot_kills`", off_m / 1e3, limits.within_m / 1e3));
+        }
+        let is_late = self.since.elapsed().as_secs_f64() > limits.within_s;
+        is_late.then(|| format!("it is longer ago than the {:.0} s of `loot_kills`", limits.within_s))
+    }
+
     /// What `drill_summary` tells of a kill that the drill left, and why.
     pub fn left(&self, why: &str) -> Value {
         json!({"ball_id": self.ball_id, "type_name": self.type_name, "at": self.at, "why": why})
@@ -2485,6 +2500,7 @@ async fn run_drill_engagement(
         let left = drill.left.iter().map(|(kill, why)| kill.left(why));
         summary["left"] = json!(left.chain(guarded).chain(untried).collect::<Vec<_>>());
     }
+    drill.hand_over_kills(client).await;
     if let Some(ref sink) = ctx.options.log {
         sink.write("decision", "drill_summary", summary.clone());
         *logged_summary = true;
@@ -4929,6 +4945,9 @@ impl Drill<'_> {
     /// reach or `abort_other_m`, of those that the game listed at the last look. A kill that a target keeps it from
     /// it tries again once that target is gone. Whether there was such a kill.
     pub async fn loot_next(&mut self, client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<bool> {
+        if !self.params.loot_kills {
+            return Ok(false);
+        }
         let guards = &self.guards;
         let free = self.guarded.extract_if(.., |(_, guard, _)| !guards.contains(guard)).map(|(kill, ..)| kill);
         self.unlooted.extend(free);
@@ -4942,9 +4961,13 @@ impl Drill<'_> {
         let off_m = |kill: &Kill| norm(sub(kill.at, here));
         let nearest = (0..self.unlooted.len()).min_by(|&a, &b| off_m(&self.unlooted[a]).total_cmp(&off_m(&self.unlooted[b])));
         let kill = self.unlooted.swap_remove(nearest.unwrap_or(0));
-        let tried = match self.crowd_near(client, here, kill.at).await {
-            Some(crowd) => Err(crowd),
-            None => self.loot_kill(client, &kill, here, ctx).await?.map_err(|why| (why, None)),
+        let limit = self.params.loot_limits.as_ref().and_then(|limits| kill.out_of_limits(off_m(&kill), limits));
+        let tried = if let Some(why) = limit {
+            Err((why, None))
+        } else if let Some(crowd) = self.crowd_near(client, here, kill.at).await {
+            Err(crowd)
+        } else {
+            self.loot_kill(client, &kill, here, ctx).await?.map_err(|why| (why, None))
         };
         match tried {
             Ok(()) => {
@@ -4969,6 +4992,33 @@ impl Drill<'_> {
         Ok(true)
     }
 
+    /// Leaves the kills that the drill has not looted to the daemon, for what kept it from them may pass, and takes its others
+    /// out of what the looks at the ships around have booked.
+    async fn hand_over_kills(&mut self, client: &mut impl GhostClient) {
+        if self.killed.is_empty() {
+            return;
+        }
+        let ship = client.call("get_ship_state", json!({})).await.unwrap_or_default();
+        let guarded = std::mem::take(&mut self.guarded).into_iter().map(|(kill, ..)| kill);
+        let refused = std::mem::take(&mut self.left).into_iter().map(|(kill, _)| kill);
+        let left: Vec<Kill> = std::mem::take(&mut self.unlooted).into_iter().chain(guarded).chain(refused).collect();
+        let Some(mut kept) = client.kept() else { return };
+        let is_ours = |id: &str| self.killed.iter().any(|killed| ball_id_text(killed).as_deref() == Some(id));
+        kept.struck.retain(|id, _| !is_ours(id));
+        kept.kills.retain(|kill| !is_ours(&kill.ball_id));
+        let Some(system) = ship["solar_system_id"].as_u64().filter(|_| self.params.leaves_kills) else { return };
+        kept.kills.extend(left.into_iter().filter_map(|kill| {
+            Some(KillLeft {
+                ball_id: ball_id_text(&kill.ball_id)?,
+                type_name: kill.type_name.as_str().unwrap_or_default().to_owned(),
+                at: kill.at,
+                within_m: LEFT_WITHIN_M,
+                solar_system_id: system,
+                since: Instant::now(),
+            })
+        }));
+    }
+
     /// Flies to what `kill` left, loots it and stays until the game has emptied it. Why it does not.
     pub async fn loot_kill(
         &self,
@@ -4977,26 +5027,7 @@ impl Drill<'_> {
         here: Vec3,
         ctx: &mut ExecContext<'_>,
     ) -> Result<Result<(), String>> {
-        let to_m = norm(sub(kill.at, here));
-        let lootable = lootable_within(client, to_m + LEFT_WITHIN_M, false).await?;
-        let mut left: Option<(String, &Value, Vec3)> = None;
-        for (id, object) in matching_loot_targets(&lootable, None) {
-            if object["group_name"] == "Cargo Container" {
-                continue;
-            }
-            // The game tells how far away the surface of each is.
-            if object["distance"].as_f64().is_none_or(|m| m < to_m - 2.0 * LEFT_WITHIN_M) {
-                continue;
-            }
-            let Some(at) = place_in_view(client, object, here).await else {
-                continue;
-            };
-            let is_nearest = left.as_ref().is_none_or(|(_, _, best)| norm(sub(at, kill.at)) < norm(sub(*best, kill.at)));
-            if norm(sub(at, kill.at)) <= LEFT_WITHIN_M && is_nearest {
-                left = Some((id, object, at));
-            }
-        }
-        let Some((id, object, at)) = left else {
+        let Some((id, object, at)) = left_at(client, kill.at, LEFT_WITHIN_M, here, None).await? else {
             return Ok(Err("nothing lies where it was destroyed".into()));
         };
         let way = client.call("get_direction", json!({"ball_id": object["ball_id"]})).await.ok();
@@ -5721,9 +5752,9 @@ impl Drill<'_> {
         self.raiders.retain(|ship| ship["ball_id"] != *ball_id);
         self.kills += 1;
         self.killed.push(ball_id.clone());
-        if self.params.loot_kills {
+        if self.params.loot_kills || self.params.leaves_kills {
             let (ball_id, type_name) = (ball_id.clone(), target["type_name"].clone());
-            self.unlooted.push(Kill { ball_id, type_name, at });
+            self.unlooted.push(Kill { ball_id, type_name, at, since: Instant::now() });
         }
     }
 

@@ -363,18 +363,25 @@ mod tests {
             game.ship.says.push(("list_sections", json!({"sections": [{"root": true, "type_id": type_id}]})));
             game.change_ships();
         }
-        let (limits, overlay) = (SafetyLimits::default(), LocalOverlay::default());
-        let mut cache = StaggeredPollCache::default();
-        for radius_m in [26.65, 11.72, 26.65] {
-            let (look, extras) = read_live_tick_batch(&mut game, &limits, &mut cache).await.unwrap();
-            let in_a_step = build_live_world_state(&mut game, &look, &[]).await;
-            assert_eq!(in_a_step.turn_radius_m, 8.03, "before the game has listed its Sections");
-            let told = build_live_world_state_from_tick(&mut game, &look, &extras, &overlay, &mut cache).await;
-            let in_a_step = build_live_world_state(&mut game, &look, &[]).await;
-            assert_eq!([told.turn_radius_m, in_a_step.turn_radius_m], [radius_m; 2]);
-            game.change_ships();
-            game.pass(3.0).await;
-        }
+        game.share(async |mut link| {
+            let (limits, overlay) = (SafetyLimits::default(), LocalOverlay::default());
+            let mut cache = StaggeredPollCache::default();
+            for radius_m in [26.65, 11.72, 26.65] {
+                let mut seen = Vec::new();
+                for _ in 0..8 {
+                    let (look, extras) = read_live_tick_batch(&mut link, &limits, &mut cache).await.unwrap();
+                    let told = build_live_world_state_from_tick(&mut link, &look, &extras, &overlay, &mut cache).await;
+                    let in_a_step = build_live_world_state(&mut link, &look, &[]).await;
+                    assert_eq!(told.turn_radius_m, in_a_step.turn_radius_m);
+                    seen.push(told.turn_radius_m);
+                    link.wait_event(&[], Duration::from_secs(1)).await.unwrap();
+                }
+                // The looks do not wait for the Sections, which are asked for on a connection of their own.
+                assert_eq!([seen[0], seen[7]], [8.03, radius_m], "{seen:?}");
+                link.game().borrow_mut().change_ships();
+            }
+        })
+        .await;
     }
 
     #[tokio::test]

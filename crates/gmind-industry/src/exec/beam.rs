@@ -8,10 +8,11 @@ use crate::exec::ExecContext;
 use crate::exec::dock::is_full_hold_error;
 use crate::exec::escape::{Interrupted, break_off};
 use crate::exec::gate::{check_signals, check_step_snapshot};
-use crate::exec::harvest::{is_cannot_activate, tell_parked_from_moving};
+use crate::exec::harvest::{NextRock, is_cannot_activate, tell_parked_from_moving};
 use crate::exec::pace::{Patience, SOON, up_to, wait_for};
 use crate::exec::pickup::{FullHoldPrompt, check_reel_full_hold_prompt};
 use crate::resolve::count_cargo_qty;
+use crate::runner::RunOptions;
 use crate::safety::{
     SafetySnapshot, certify_aim_mining_live, certify_start_mining_live,
     ensure_certified, near_the_beam,
@@ -103,6 +104,7 @@ pub fn beam_needs_heat_rest(state: &Value) -> Option<(f64, bool, f64, bool)> {
 pub struct LivePickup<'a> {
     pub yields: &'a BTreeMap<String, f64>,
     pub missed: &'a mut BTreeMap<String, String>,
+    pub next_rock: NextRock<'a>,
 }
 
 /// One in-flight `take` reel running while the beams stay lit (only one at a time so a second
@@ -912,7 +914,7 @@ impl Beam<'_> {
             // Between two looks at the ship only the piece on its way is looked at.
             if event.is_none() && active_reel.is_some() && !ctx.look_due().is_zero() {
                 if let Some(pick) = pickup.as_deref_mut()
-                    && !self.step_live_pickup(client, pick, active_reel, &mut cut).await?
+                    && !self.step_live_pickup(client, pick, active_reel, &mut cut, options).await?
                 {
                     break;
                 }
@@ -988,7 +990,7 @@ impl Beam<'_> {
                         .await?;
                 }
                 if let Some(pick) = pickup.as_deref_mut()
-                    && !self.step_live_pickup(client, pick, active_reel, &mut cut).await?
+                    && !self.step_live_pickup(client, pick, active_reel, &mut cut, options).await?
                 {
                     break;
                 }
@@ -1023,7 +1025,7 @@ impl Beam<'_> {
                     continue;
                 }
                 if let Some(pick) = pickup.as_deref_mut()
-                    && !self.step_live_pickup(client, pick, active_reel, &mut cut).await?
+                    && !self.step_live_pickup(client, pick, active_reel, &mut cut, options).await?
                 {
                     break;
                 }
@@ -1037,7 +1039,7 @@ impl Beam<'_> {
                 && self.aim_since.elapsed() < MIN_AIM_HOLD
             {
                 if let Some(pick) = pickup.as_deref_mut()
-                    && !self.step_live_pickup(client, pick, active_reel, &mut cut).await?
+                    && !self.step_live_pickup(client, pick, active_reel, &mut cut, options).await?
                 {
                     break;
                 }
@@ -1069,7 +1071,9 @@ impl Beam<'_> {
         pickup: &mut LivePickup<'_>,
         active_reel: &mut Option<ActiveReel>,
         cut: &mut Cut,
+        options: &RunOptions,
     ) -> Result<bool> {
+        pickup.next_rock.choose(client, options).await;
         let Ok(nearby) = client
             .call("list_nearby", json!({"distance": LIVE_TAKE_REACH_M + 50.0, "skip_category_ids": [2]}))
             .await

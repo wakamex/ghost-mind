@@ -33,7 +33,10 @@ use gmind_client::{GameError, GhostClient, HullSince, KeptReply, MAX_BATCH_CALLS
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -515,6 +518,56 @@ pub struct LiveTickExtras {
     pub new_ship: bool,
 }
 
+/// When to ask again for Sections that the game has not told, or not as they are now.
+const SECTIONS_AGAIN: Duration = Duration::from_secs(60);
+
+type SectionsAnswer = Pin<Box<dyn Future<Output = Result<Value>>>>;
+
+/// The question for the ship's Sections, by whose root it turns. It goes on beside the looks and never in them: after a
+/// change of the hull the game is silent for 5 to 15 s and more on the connection that asks it, and answers on others.
+#[derive(Default)]
+struct SectionsAsked(Option<(u64, SectionsAnswer)>);
+
+impl std::fmt::Debug for SectionsAsked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SectionsAsked").field(&self.0.as_ref().map(|(changes, _)| changes)).finish()
+    }
+}
+
+impl SectionsAsked {
+    /// Asks when the turn radius of this ship is not known or orders of ours have changed its hull, and keeps the answer
+    /// once it is there. Does not wait for it. A step that waits for the Sections itself has asked already.
+    async fn go_on(&mut self, client: &mut impl GhostClient, ship: &str) {
+        let Some((changes, is_due)) = client.kept().map(|kept| {
+            let is_radius_known = kept.turn_radius_m.as_ref().is_some_and(|told| told.0 == ship);
+            let is_wanted = kept.hull != HullSince::Listed || !is_radius_known;
+            let is_due = kept.sections_asked.is_none_or(|at| at.elapsed() >= SECTIONS_AGAIN);
+            (kept.hull_changes, is_wanted && is_due)
+        }) else {
+            return;
+        };
+        self.0.take_if(|(asked, _)| *asked != changes);
+        if is_due && self.0.is_none() {
+            if let Some(mut kept) = client.kept() {
+                kept.sections_asked = Some(Instant::now());
+            }
+            if let Ok(mut other) = client.beside().await {
+                self.0 = Some((changes, Box::pin(async move { other.call("list_sections", json!({})).await })));
+            }
+        }
+        let Some((_, answer)) = &mut self.0 else { return };
+        let Poll::Ready(listed) = poll_fn(|cx| Poll::Ready(answer.as_mut().poll(cx))).await else { return };
+        self.0 = None;
+        if let Ok(listed) = listed
+            && let Some(mut kept) = client.kept()
+            && kept.note_sections(&listed, changes)
+            && let Some(radius_m) = ghost_world::wire::parse_root_turn_radius(&listed)
+        {
+            kept.turn_radius_m = Some((ship.to_owned(), radius_m));
+        }
+    }
+}
+
 /// Staggered cache for heavy and static client-side lookups (`list_nearby`, `list_cargo`,
 /// `list_landmarks`, `list_modules`, and static occluder `get_direction` / `get_collision_shapes`).
 ///
@@ -524,8 +577,9 @@ pub struct LiveTickExtras {
 /// (`list_landmarks`, `list_modules`, and asteroid/structure geometry) is cached per solar system
 /// so steady-state shadow/guard ticks run at ~1 Hz (~150 ms/tick) instead of stalling on repeated
 /// `get_collision_shapes` RPCs. `list_ships` is never cached and stays on every 1 Hz tick.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default)]
 pub struct StaggeredPollCache {
+    sections: SectionsAsked,
     tick: u64,
     batch_tick: u64,
     subsecond_tick: bool,
@@ -2718,39 +2772,21 @@ async fn build_live_world_state_inner(
         }
     }
 
+    if extras.is_some_and(|e| e.new_ship)
+        && let Some(mut kept) = client.kept()
+    {
+        kept.note_other_ship();
+    }
+    if let Some((cache, ship)) = cache.as_deref_mut().zip(snapshot.ship_ball_id.as_deref()) {
+        cache.sections.go_on(client, ship).await;
+    }
+
     // 6. Fitted modules and the ship's mass (cached per system / refreshed every 60 ticks or on dock_changed).
     let (mut mods, mut stats) = (None, None);
     if cache.as_deref().is_none_or(StaggeredPollCache::need_modules) {
-        let mut calls = vec![("list_modules", json!({})), ("get_ship_stats", json!({}))];
-        if extras.is_some_and(|e| e.new_ship)
-            && let Some(mut kept) = client.kept()
-        {
-            // What our orders did was to the ship before.
-            (kept.sections, kept.hull) = (Vec::new(), HullSince::Listed);
-        }
-        // Only for a ship whose turn radius is not kept yet, and never after an order of ours has changed its hull:
-        // then the game takes long over the Sections, and answers nothing else meanwhile, on no connection. Also for the
-        // log, and for those to whom its owner shows the ship. The steps go by what is kept of it.
-        let radius_unknown = cache.is_some()
-            && snapshot.ship_ball_id.as_ref().is_some_and(|id| {
-                client.kept().is_none_or(|kept| {
-                    kept.hull == HullSince::Listed && kept.turn_radius_m.as_ref().is_none_or(|told| told.0 != *id)
-                })
-            });
-        if radius_unknown {
-            calls.push(("list_sections", json!({})));
-        }
+        let calls = [("list_modules", json!({})), ("get_ship_stats", json!({}))];
         let mut replies = client.call_batch(&calls).await.unwrap_or_default().into_iter().map(Result::ok);
         (mods, stats) = (replies.next().flatten(), replies.next().flatten());
-        if let Some(listed) = replies.next().flatten()
-            && let Some(mut kept) = client.kept()
-        {
-            kept.note_sections(&listed);
-            let radius_m = ghost_world::wire::parse_root_turn_radius(&listed);
-            if let Some(told) = snapshot.ship_ball_id.clone().zip(radius_m) {
-                kept.turn_radius_m = Some(told);
-            }
-        }
     }
     let fresh_mods = mods.is_some();
     if let Some(c) = cache.as_deref_mut() {
@@ -2800,7 +2836,7 @@ async fn build_live_world_state_inner(
         })
         .unwrap_or_default();
     count_with(&mut ws.ship_params, stats.as_ref(), of_this_ship(last_leap));
-    // After Sections came to the ship, it counts as one that turns slowly until the game lists them again.
+    // A ship whose radius was not known before its hull changed counts as one that turns slowly.
     ws.turn_radius_m = of_this_ship(turn_radius_m).unwrap_or_else(|| match hull {
         HullSince::Listed => ws.turn_radius_m,
         HullSince::Cut | HullSince::Grown => ghost_world::wire::slowest_turn_radius(),
@@ -3487,6 +3523,7 @@ async fn see_surroundings_inner(
     client.set_harmless(snap.harmless(limits));
     know_tribe(client, &snap, limits).await;
     set_friends_apart(client, &mut snap, limits);
+    crate::kills::note_kills(client, &snap, limits).await;
     populate_target_shields(&mut snap, limits);
     if snap.all_players.iter().any(|ship| !ship.friend)
         && let Some(mut kept) = client.kept()

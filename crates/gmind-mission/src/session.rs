@@ -51,6 +51,7 @@ use crate::exec::laid_cast::LEFT_BEHIND;
 use crate::exec::leap::{LEAPING_MPS, LeapLeg, LegState};
 use crate::exec::nav::{DetourQuery, DetourReply, flight_end};
 use crate::exec::pace::{Refusals, SOON};
+use crate::exec::pickup::NOTHING_THERE;
 use crate::exec::repair::{
     has_repair_unit, idle_repair_unit, is_damaged, running_repair_unit, wants_repair,
 };
@@ -94,14 +95,16 @@ use crate::under_way::{
     FailedOrders, HoldBlocker, HoldStuckTracker, Order, UnderWay, danger_meanwhile_detail, drive, is_cast,
     is_for_machine, refuels, takes_long, usual_s,
 };
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use ghost_world::atlas::{Atlas, AtlasShade, WreckVisit};
 use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
 use ghost_world::safety_filter::{
     BackupPrimitive, ChainState, RECENT_ESCAPE_MEMORY_S, RiskEnvelope, SafetyCalibration, WorldState, chain,
 };
 use ghost_world::shapes::{Vec3, norm, sub};
-use gmind_client::GhostClient;
+use gmind_client::{GhostClient, HullSince, KillLeft};
+use gmind_spec::dock_types::{DropGoods, Keep};
+use gmind_spec::kills::LootKills;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -793,6 +796,11 @@ const PARKING: &str = "P1:park";
 const HOLDING: &str = "P1:hold";
 const SHIELDING: &str = "P1:shield";
 const DROPPING: &str = "P1:drop";
+/// What the ids of the orders that loot a kill begin with. The ball id of the kill follows, so that each is held back by
+/// itself after a refusal.
+const LOOTING: &str = "P1:loot:";
+/// What a kill leaves may take so long to show. Where nothing lies later than that, there is nothing.
+const SHOWS_WITHIN: Duration = Duration::from_secs(60);
 const CHISTA_OFFLINE: &str = "P1:chista";
 /// How long after it was switched on the loop looks for the gun at every tick until it is online. The game takes one to
 /// two seconds.
@@ -943,6 +951,8 @@ struct Session<'a, G: GhostClient> {
     overview_tick: u64,
     grid_look: GridLookTracker,
     opportunities: OpportunityTracker,
+    /// The kills that are still to be looted.
+    kills: Vec<KillToLoot>,
     /// Whether the client is still to be told not to draw the game world.
     stops_drawing: bool,
 
@@ -2058,6 +2068,15 @@ fn goal_remaining_wants_shield_down(kind: &GoalKind) -> bool {
     }
 }
 
+/// A kill of ours that the daemon is to loot, what the mission that flew then or the overlay says of that, since when it
+/// has tried, and what stands in the way.
+struct KillToLoot {
+    kill: KillLeft,
+    set: LootKills,
+    since: Instant,
+    why: String,
+}
+
 /// An order of the daemon itself that comes after an escape and before every goal.
 fn own_order(goal_id: &str, resource: ResourceSlot, command: ShipCommand, reason: String) -> CommandProposal {
     CommandProposal { priority: 1, goal_id: goal_id.into(), resource, command, reason }
@@ -2151,6 +2170,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             overview_tick: 0,
             grid_look: GridLookTracker::default(),
             opportunities: OpportunityTracker::default(),
+            kills: Vec::new(),
             stops_drawing: daemon.is_some_and(|daemon| daemon.render_off) && !has_stopped_drawing,
             ship: Aboard::default(),
             fight_link: None,
@@ -2401,6 +2421,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         gmind_spec::run_options::on_heap(|| self.watch_gun(&mut tick)).await;
         self.watch_feral_fight(&mut tick, is_parking);
         self.watch_opportunistic_attack(&mut tick, is_parking);
+        self.watch_kills(&mut tick, is_parking);
         self.hold_if_stuck(&mut tick);
         let feral_fighting = tick.orders.iter().any(|o| o.goal_id == "P0:feral_fight")
             || tick.world.active_feral_fight.as_ref().is_some_and(|f| f.fight);
@@ -2502,7 +2523,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let refines = !self.ship.refusals.has(REFINING) && is_refining(&self.state, &self.ship.machines);
         let shielded = self.polls.cached_abilities().is_some_and(shield::is_up);
         let drops = !docked && !shielded && self.drop_ready_now();
-        self.state.goals.is_empty() && self.state.breaks_off_from.is_none() && is_safe && !refines && !drops
+        // What keeps the ship from its last kills may pass, but not while it is docked or has only the fuel for the way home.
+        let loots = !self.kills.is_empty() && !docked && self.ship.fuel.was_below_bingo != Some(true);
+        self.state.goals.is_empty() && self.state.breaks_off_from.is_none() && is_safe && !refines && !drops && !loots
     }
 
     /// Ends the missions that are left.
@@ -3896,6 +3919,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 when_attacked,
                 max_death_chance,
                 raider_outlook_s,
+                loot_kills,
                 max_gear_loss_chance,
                 avoid_zones,
                 override_escape,
@@ -4328,6 +4352,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 goal.when_attacked = when_attacked;
                 goal.max_death_chance = max_death_chance;
                 goal.raider_outlook_s = raider_outlook_s;
+                goal.loot_kills = loot_kills.map(|set| *set);
                 goal.max_gear_loss_chance = max_gear_loss_chance;
                 goal.avoid_zones = avoid_zones;
                 goal.override_escape = override_escape;
@@ -4569,13 +4594,22 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     }),
                 }
             }
-            "sections" => match self.client.call("list_sections", json!({})).await {
-                Ok(data) => ScriptResponse::Seen { data },
-                Err(err) => ScriptResponse::Error {
-                    reason: "execution_error".to_owned(),
-                    text: format!("see(sections) failed: {err:#}"),
-                },
-            },
+            "sections" => {
+                let kept = self.client.kept().map(|kept| (kept.hull, kept.sections.clone())).unwrap_or_default();
+                let listed = match kept {
+                    (HullSince::Listed, _) => self.client.call("list_sections", json!({})).await,
+                    (HullSince::Cut, sections) if !sections.is_empty() => Ok(json!({"sections": sections})),
+                    // The game would be silent here until it has them, and the ship would not be looked after.
+                    _ => Err(anyhow!("the game still lists the Sections after the hull has changed, ask again in a minute")),
+                };
+                match listed {
+                    Ok(data) => ScriptResponse::Seen { data },
+                    Err(err) => ScriptResponse::Error {
+                        reason: "execution_error".to_owned(),
+                        text: format!("see(sections) failed: {err:#}"),
+                    },
+                }
+            }
             "recipes" => self.collect_ship_recipes().await,
             other => ScriptResponse::Error {
                 reason: "invalid_step".to_owned(),
@@ -5209,6 +5243,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     /// Leaves the goals to the next session, and `state` in the status file.
     fn end(&mut self, state: &str, stop_reason: Option<String>) -> DaemonReport {
+        (0..self.kills.len()).rev().for_each(|at| self.leave_kill(at));
         self.save();
         self.status.state = state.into();
         self.status.at_rest = false;
@@ -9712,7 +9747,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// Overlay-driven target-of-opportunity engagement (`P0:opportunistic_attack`): when
     /// `overlay.opportunistic_attack` is `true`, engages a qualifying solo on-grid player who
     /// passes ROE (never_attack, friends/tribe, min_hours, unshielded) and `duel_policy` good
-    /// odds, loots the kill (`loot_kills: true`), and resumes the interrupted mission afterwards.
+    /// odds, leaves the kill to be looted as `loot_kills` says, and resumes the interrupted mission afterwards.
     fn watch_opportunistic_attack(&mut self, tick: &mut Tick, is_parking: bool) {
         if self.daemon.is_none()
             || !self.options.overlay.opportunistic_attack
@@ -9772,7 +9807,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             max_shots: Some(200),
             max_kills: Some(1),
             kills_wanted: std::collections::BTreeMap::new(),
-            loot_kills: Some(true),
+            loot_kills: None,
             room: None,
             min_range_m: None,
             max_range_m: None,
@@ -9818,6 +9853,110 @@ impl<'a, G: GhostClient> Session<'a, G> {
             },
             reason: why,
         });
+    }
+
+    /// What the mission that flies the ship says of looting its kills, if it says anything.
+    fn loot_kills_asked(&self, solar_system_id: u64) -> Option<LootKills> {
+        want_ship(&self.state.goals, solar_system_id).next().and_then(|goal| goal.loot_kills)
+    }
+
+    fn kill_of(&self, goal_id: &str) -> Option<usize> {
+        let ball_id = goal_id.strip_prefix(LOOTING)?;
+        self.kills.iter().position(|left| left.kill.ball_id == ball_id)
+    }
+
+    /// Takes over the kills that the looks at the ships around and the drills have booked, to loot them as `set` says.
+    fn take_kills(&mut self, set: LootKills) {
+        let Some(kills) = self.client.kept().map(|mut kept| std::mem::take(&mut kept.kills)) else { return };
+        for kill in kills {
+            if self.kills.iter().any(|left| left.kill.ball_id == kill.ball_id) {
+                continue;
+            }
+            self.kills.push(KillToLoot { kill, set, since: Instant::now(), why: "there was no time for it".into() });
+            if !set.on {
+                let last = self.kills.len() - 1;
+                self.kills[last].why = "`loot_kills` is off".into();
+                self.leave_kill(last);
+            }
+        }
+    }
+
+    /// Gives up one of the kills, and tells the log why.
+    fn leave_kill(&mut self, at: usize) {
+        let KillToLoot { kill, why, .. } = self.kills.swap_remove(at);
+        let what = json!({"ball_id": kill.ball_id, "type_name": kill.type_name, "at": kill.at});
+        self.options.log_decision("kill_not_looted", json!({"kill": what, "why": why}));
+    }
+
+    /// Loots what the ship's kills left, whoever ordered the fire, before the goals go on. What stands in the way may
+    /// pass, so the ship tries for as long as the setting allows.
+    fn watch_kills(&mut self, tick: &mut Tick, is_parking: bool) {
+        let system_id = tick.world.snap.solar_system_id;
+        let set = self.loot_kills_asked(system_id).unwrap_or(self.options.overlay.loot_kills);
+        self.take_kills(set);
+        if self.kills.is_empty() {
+            return;
+        }
+        let held = if self.escape.active {
+            Some("the ship escapes")
+        } else if is_parking {
+            Some("the ship has to get into shade")
+        } else if tick.orders.iter().any(|order| order.priority == 0) {
+            Some("the ship fights")
+        } else if self.manual_owner_hold() {
+            Some("the pilot flies by hand")
+        } else if tick.world.ws.docked {
+            Some("the ship is docked")
+        } else if tick.headroom.as_ref().is_some_and(|headroom| headroom.below_bingo) {
+            Some("the fuel is needed for the way home")
+        } else {
+            None
+        };
+        let here = tick.world.snap.position;
+        let far_m = |left: &KillToLoot| here.map_or(f64::INFINITY, |here| norm(sub(left.kill.at, here)));
+        for at in (0..self.kills.len()).rev() {
+            let to_m = far_m(&self.kills[at]);
+            let left = &mut self.kills[at];
+            let has_left = left.kill.solar_system_id != system_id;
+            if has_left {
+                left.why = "the ship has left the system".into();
+            } else if let Some(why) = held {
+                left.why = why.into();
+            } else if to_m > left.set.within_m {
+                left.why = format!("it lies {:.0} km away, beyond the {:.0} km of `loot_kills`", to_m / 1e3, left.set.within_m / 1e3);
+            }
+            if has_left || left.since.elapsed().as_secs_f64() > left.set.within_s {
+                self.leave_kill(at);
+            }
+        }
+        let waits = self.kills.first().and(held).unwrap_or_default();
+        self.client.log_change("kills_wait", waits, json!({"kills": self.kills.len(), "reason": waits}));
+        if held.is_some() {
+            return;
+        }
+        let mut near: Vec<(f64, &KillToLoot)> = self.kills.iter().map(|left| (far_m(left), left)).collect();
+        near.retain(|(to_m, left)| *to_m <= left.set.within_m);
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (to_m, KillToLoot { kill, .. }) in near {
+            let step = Step::LootNearby {
+                object_type: None,
+                radius: Some(kill.within_m),
+                at: Some(kill.at),
+                room: None,
+                keep: Keep::default(),
+                drop: DropGoods::default(),
+            };
+            let command = ShipCommand::ExecuteStep {
+                step: Box::new(step),
+                known_wrecks: Vec::new(),
+                drill_reach_m: None,
+                drill_standoff_m: None,
+                has_following_drill: false,
+                next_drill_pilot: None,
+            };
+            let why = format!("loot what our kill {} left, {:.1} km away", kill.type_name, to_m / 1_000.0);
+            tick.orders.push(own_order(&format!("{LOOTING}{}", kill.ball_id), ResourceSlot::HullMotion, command, why));
+        }
     }
 
     /// Logs the fuel every few minutes and when it falls below what the way home takes. Of that, or of less than the next
@@ -10157,10 +10296,31 @@ impl<'a, G: GhostClient> Session<'a, G> {
                             break;
                         };
                         match step.as_ref() {
-                            Step::Flight(FlightTo::Point { point: dest, gap, leap, .. }) => {
+                            Step::Flight(FlightTo::Point { point: dest, gap, leap, system: in_system }) => {
                                 let leg_m = norm(sub(*dest, pos));
                                 let gap_m = gap.unwrap_or(50.0);
                                 let is_first_move = first_dest.is_none();
+                                // Such a way needs a cast, whatever the heat on it. (the step itself refuses a
+                                // point in another system)
+                                if is_first_move
+                                    && !has_cast_leg
+                                    && let Err(too_far) = crate::exec::nav::ensure_within_travel(leg_m)
+                                    && match in_system {
+                                        None => true,
+                                        Some(system) => {
+                                            crate::resolve::is_current_solar_system(
+                                                self.client,
+                                                system,
+                                                Some(world.snap.solar_system_id),
+                                                Some(&self.atlas),
+                                            )
+                                            .await
+                                        }
+                                    }
+                                {
+                                    failed = Some((goal.id.clone(), format!("{too_far:#}")));
+                                    break;
+                                }
                                 has_travel_leg = true;
                                 let lane_check = if is_first_move
                                     && world.ws.indoors
@@ -11852,6 +12012,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if let Some(zones) = goal.map(|goal| &goal.avoid_zones).filter(|z| !z.is_empty()) {
             Arc::make_mut(&mut options.overlay).avoid_zones.extend(zones.iter().cloned());
         }
+        options.loot_kills_override = match goal {
+            Some(goal) => goal.loot_kills,
+            None => self.loot_kills_asked(tick.world.snap.solar_system_id),
+        };
         if win.priority == 0 {
             options.when_attacked_override = self.active_when_attacked_override(tick.world.snap.solar_system_id);
             if (!self.escape.active || options.when_attacked() != WhenAttacked::Leave)
@@ -11902,6 +12066,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
             return true;
         }
         let ended = self.carry_out(&order, tick).await;
+        // By what the mission of this step says, which may be over now.
+        self.take_kills(order.options.loot_kills());
         let ok = ended.is_ok();
         tick.is_out_of_date |= takes_long || is_step;
         self.book(&order, &tick.world, ended).await;
@@ -12552,6 +12718,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.polls.forget_hold();
         }
         self.ship.refusals.forget(&win.goal_id);
+        if let Some(at) = self.kill_of(&win.goal_id) {
+            let KillToLoot { kill, .. } = self.kills.swap_remove(at);
+            options.log_decision("kill_looted", json!({"kill": {"ball_id": kill.ball_id, "type_name": kill.type_name}, "at": kill.at}));
+        }
         if let Some(outcome) = &mut self.outcome {
             outcome.found(&win.goal_id, found);
         }
@@ -12940,6 +13110,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 self.polls.forget_hold();
             } else {
                 self.ship.refusals.note(&win.goal_id);
+            }
+            if let Some(at) = self.kill_of(&win.goal_id) {
+                self.kills[at].why = error.to_owned();
+                if error.contains(NOTHING_THERE) && self.kills[at].kill.since.elapsed() > SHOWS_WITHIN {
+                    self.leave_kill(at);
+                }
             }
         } else {
             self.fail_goal_with_detail(&win.goal_id, error, detail, started_ms, world);

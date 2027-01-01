@@ -57,7 +57,7 @@ use crate::safety::{
 };
 use anyhow::Result;
 use ghost_world::shapes::{Vec3, norm, sub};
-use gmind_client::GhostClient;
+use gmind_client::{GhostClient, HullSince};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::pin::pin;
@@ -480,15 +480,55 @@ impl<'a> ExecContext<'a> {
         let Ok(mut other) = client.beside().await else {
             return Ok(client.call(command, arguments).await);
         };
-        let mut answer = pin!(other.call(command, arguments));
+        self.look_during(client, other.call(command, arguments), doing).await
+    }
+
+    /// Sees `work` through, which has a connection of its own, and [looks](Self::look) at the ship and its company
+    /// meanwhile as often as in flight.
+    async fn look_during<T>(
+        &mut self,
+        client: &mut impl GhostClient,
+        work: impl Future<Output = T>,
+        doing: &str,
+    ) -> Result<T> {
+        let mut work = pin!(work);
         loop {
             tokio::select! {
                 biased;
-                answer = &mut answer => return Ok(answer),
+                done = &mut work => return Ok(done),
                 event = client.wait_event(&[], self.look_due()) => drop(event?),
             }
             self.look(client, doing).await?;
         }
+    }
+
+    /// The ship's Sections as soon as `shows` holds for them, for which they have a minute. After a change of the hull the
+    /// game takes long over the list and is silent on the connection that asked for it, so it is asked on one of its own,
+    /// and the ship is [looked](Self::look) after meanwhile. The outer error ends the step, as in [`order`](Self::order).
+    pub async fn list_sections(
+        &mut self,
+        client: &mut impl GhostClient,
+        doing: &str,
+        shows: impl Fn(&[Value]) -> bool,
+    ) -> Result<Result<Vec<Value>>> {
+        let asked = client.kept().map(|mut kept| {
+            kept.sections_asked = Some(Instant::now());
+            (kept.hull, kept.hull_changes)
+        });
+        let (hull, changes) = asked.unwrap_or_default();
+        let poll = self.options.poll_interval;
+        let listed = match client.beside().await {
+            Ok(mut other) => self.look_during(client, sections_that(&mut other, poll, shows), doing).await?,
+            // The game has the list of a hull that has not changed at hand.
+            Err(_) if hull == HullSince::Listed => sections_that(client, poll, shows).await,
+            Err(err) => Err(err.context("after a change of the hull the Sections need a connection of their own")),
+        };
+        if let Ok(listed) = &listed
+            && let Some(mut kept) = client.kept()
+        {
+            kept.note_sections(listed, changes);
+        }
+        Ok(listed.map(|listed| listed["sections"].as_array().cloned().unwrap_or_default()))
     }
 
     /// Appends a ship position sample when the ship moved at least 25 m from the previous breadcrumb
@@ -509,6 +549,25 @@ impl<'a> ExecContext<'a> {
             }
         }
     }
+}
+
+/// How long a change of the hull may take to show in the list of Sections, the time for the list included.
+const SECTIONS_SHOW_WITHIN: Duration = Duration::from_secs(60);
+
+/// The first reply of `list_sections` that `shows` what is waited for.
+async fn sections_that(client: &mut impl GhostClient, poll: Duration, shows: impl Fn(&[Value]) -> bool) -> Result<Value> {
+    let ends = Instant::now() + SECTIONS_SHOW_WITHIN;
+    for _ in 0..SECTIONS_SHOW_WITHIN.as_secs() {
+        let listed = client.call("list_sections", json!({})).await?;
+        if shows(listed["sections"].as_array().map_or(&[], Vec::as_slice)) {
+            return Ok(listed);
+        }
+        if Instant::now() >= ends {
+            break;
+        }
+        pace::wait_out(client, pace::up_to(Duration::from_secs(1), poll)).await;
+    }
+    anyhow::bail!("list_sections does not show the change of the hull")
 }
 
 use gmind_spec::mission::Requirements;

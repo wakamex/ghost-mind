@@ -1,6 +1,6 @@
 //! High-level Ghost Protocol JSON-RPC 2.0 client.
 
-use crate::catalog::time_limit;
+use crate::catalog::{time_limit, time_limit_beside};
 use crate::events::EventFeed;
 use crate::registry::{Endpoint, Instance, process_in_front};
 use crate::secret_file::{read_sealed_secret, write_sealed_secret};
@@ -57,6 +57,8 @@ pub struct Client {
     kept: Arc<Mutex<Kept>>,
     /// The process of the game, where it is known.
     game_pid: Option<u64>,
+    /// Whether it was opened [beside](Self::beside) another one, so that nothing else waits for its answers.
+    is_beside: bool,
 }
 
 impl Client {
@@ -84,6 +86,7 @@ impl Client {
             events_seen: 0,
             kept: Arc::default(),
             game_pid: None,
+            is_beside: false,
         };
         let reply = client
             .request("handshake", json!({"ctl_version": CTL_VERSION}))
@@ -106,6 +109,7 @@ impl Client {
             events_seen: self.events_seen,
             kept: Arc::clone(&self.kept),
             game_pid: self.game_pid,
+            is_beside: true,
             ..Self::open(self.endpoint.clone()).await?
         })
     }
@@ -183,6 +187,10 @@ impl Client {
         self.login(&record.character, &record.token);
     }
 
+    fn limit_of(&self, command: &str) -> Duration {
+        if self.is_beside { time_limit_beside(command) } else { time_limit(command) }
+    }
+
     /// Sends one JSON-RPC 2.0 request and returns its `result`, skipping interleaved event
     /// notifications.
     pub async fn request(&mut self, method: &str, mut params: Value) -> Result<Value> {
@@ -201,7 +209,7 @@ impl Client {
         });
         let asked = message["params"]["command"].as_str().unwrap_or(method);
         let its_own = |reply: Value| (reply["id"] == id).then_some(reply);
-        let reply = self.exchange(&message, asked, time_limit(asked), its_own).await?;
+        let reply = self.exchange(&message, asked, self.limit_of(asked), its_own).await?;
         match reply.get("error") {
             Some(error) => Err(anyhow!(GameError::from_rpc_error(error))),
             None => Ok(reply["result"].clone()),
@@ -331,7 +339,7 @@ impl Client {
             self.next_id += 1;
         }
         let names: Vec<_> = calls.iter().map(|(command, _)| *command).collect();
-        let limit = names.iter().map(|command| time_limit(command)).max().unwrap_or_default();
+        let limit = names.iter().map(|command| self.limit_of(command)).max().unwrap_or_default();
         // Without room for even one more request on the connection, the game refuses the batch as a whole.
         let its_own = |reply: Value| match reply {
             Value::Array(replies) => Some(Ok(replies)),
