@@ -26,7 +26,7 @@ pub fn format_blind_arrival_cap_remediation(reason: &str, can_shrink_by_split: b
         )
     } else {
         format!(
-            "{reason}; remediation: even minimal spread exceeds capacitor budget for 200 km blind arrival; record a closer shade in atlas, fit a faster Leap booster or larger capacitor, or cast to a cooler destination"
+            "{reason}; remediation: even minimal spread exceeds capacitor budget for the Leap to shade after a blind arrival; record a closer shade in atlas, fit a faster Leap booster or larger capacitor, or cast to a cooler destination"
         )
     }
 }

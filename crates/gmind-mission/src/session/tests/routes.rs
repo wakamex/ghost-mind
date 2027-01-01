@@ -989,6 +989,81 @@ async fn cast_shell_injury_budget_goes_without_limit_or_above_forecast_and_refus
 }
 
 #[tokio::test(start_paused = true)]
+async fn hot_cast_with_known_shade_at_420km_forecasts_real_distance_within_20pct_of_test_game() {
+    let start = [STAR_AWAY_M, 0.0, 0.0];
+    let hot_dest = [STAR_AWAY_M * (470.0_f64 / 585.0).powi(2), 0.0, 0.0];
+    let shade_pt = add(hot_dest, [0.0, 420_000.0, 0.0]);
+
+    let run_one = |tag: &'static str, record_shade: bool| async move {
+        let dir = temp_dir(&format!("cast_shade_420km_{tag}"));
+        let mut sunlight = Sunlight::of(470.0, start, 450.0);
+        sunlight.shades = vec![(shade_pt, SHADE_REACHES_M)];
+        let mut atlas = ghost_world::Atlas::default();
+        let sys = atlas.system_mut(SYS_A);
+        sys.record_stars(&[[0.0; 3]], 1_000);
+        sys.frostline_m = Some(sunlight.frostline_m);
+        if record_shade {
+            sys.shades.push(AtlasShade {
+                point: shade_pt,
+                occluder_ball_id: "rock-420km".into(),
+                occluder_type_name: "Asteroid".into(),
+                external_k: 2.7,
+                verified_ms: 1_000,
+                notes: String::new(),
+            });
+        }
+        atlas.save(&dir.join("atlas.json")).unwrap();
+
+        let mut game = LeapGame::new(start, hot_dest, 0.0);
+        game.fit_cast_gear();
+        game.set_leap_speed(2_110.0);
+        game.capacitor_capacity_mj = 8_000.0;
+        game.capacitor_mj = 8_000.0;
+        game.fuel_kg = 900.0;
+        (game.ship.internal_k, game.sunlight) = (450.0, Some(sunlight));
+        game.may_wait_s = f64::INFINITY;
+
+        let mission = json!({
+            "format": 1,
+            "return_casts": 0,
+            "fuel_reserve_kg": 0,
+            "steps": [{"do": "cast", "point": hot_dest, "refuel": false}]
+        });
+        put_on_stack(&dir, &mission.to_string());
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 600, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let forecast = named(&log, "flight_plan")
+            .into_iter()
+            .filter_map(|p| p["expected_shell_injuries"].as_f64())
+            .fold(0.0_f64, f64::max);
+        let sun = game.sunlight.unwrap();
+        (forecast, sun.injuries, sun.shaded(game.position), log)
+    };
+
+    // 1. With known shade at 420 km, forecast budgets 420 km + spread and matches the test game's
+    //    real escape injuries within 20%.
+    let (forecast_420, real_420, shaded_420, log_420) = run_one("known_420km", true).await;
+    assert!(shaded_420, "ship must reach 420 km shade: {:?}", named(&log_420, "goal_error"));
+    assert!(
+        real_420 >= 12.0 && forecast_420 >= 12.0,
+        "420 km cast must forecast and take substantial injuries (forecast={forecast_420:.1}, real={real_420:.1})"
+    );
+    let rel_err = (forecast_420 - real_420).abs() / real_420.max(1.0);
+    assert!(
+        rel_err <= 0.20,
+        "420 km forecast ({forecast_420:.1}) must match test game injuries ({real_420:.1}) within 20% (err={:.1}%)",
+        rel_err * 100.0
+    );
+
+    // 2. With no known shade in atlas, the 200 km blind assumption stays (much smaller forecast).
+    let (forecast_blind, _, _, _) = run_one("no_shade", false).await;
+    assert!(
+        forecast_blind < forecast_420 - 8.0,
+        "without known shade, 200 km blind forecast ({forecast_blind:.1}) should stay well below 420 km forecast ({forecast_420:.1})"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn preflight_heat_check_counts_short_walled_point_flight_as_sublight_and_leaps_without_walls() {
     use crate::exec::nav::{DetourReply, WaypointDetourHook};
 
