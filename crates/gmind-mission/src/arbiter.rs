@@ -4869,6 +4869,80 @@ pub(crate) fn shield_pending_raise(goal: &ActiveGoal) -> bool {
     )
 }
 
+/// Whether a step may lower the Displacement Shield, or takes the pilot elsewhere.
+pub(crate) fn leaves_shield(step: &Step) -> bool {
+    match step {
+        Step::Shield { up, .. } => !*up,
+        Step::BoardShip { .. }
+        | Step::Flight(_)
+        | Step::Cast { .. }
+        | Step::LaidCast { .. }
+        | Step::DuoCast { .. }
+        | Step::StaticCast { .. }
+        | Step::Jump { .. } => true,
+        Step::Call { command, .. } => command == "deactivate_module",
+        _ => false,
+    }
+}
+
+/// Whether the mission has to leave the ship behind its raised Displacement Shield: its last `shield` step raises it, and
+/// neither a later step nor another order has [left it](leaves_shield) since. A raise that was handed off to the daemon
+/// does not count.
+pub(crate) fn ends_behind_shield(goal: &ActiveGoal) -> bool {
+    for kind in goal.steps().iter().rev() {
+        let GoalKind::DelegatedStep { step, progress, .. } = kind else { continue };
+        if leaves_shield(step) {
+            return false;
+        }
+        if matches!(**step, Step::Shield { .. }) {
+            return progress["left_since"] != true && !shield_pending_raise(goal);
+        }
+    }
+    false
+}
+
+/// Books an order that has [left the shield](leaves_shield): the missions that have raised it by now no longer have to end
+/// behind it.
+pub(crate) fn note_shield_left(goals: &mut [ActiveGoal]) {
+    for goal in goals {
+        let steps = match &mut goal.goal {
+            GoalKind::Sequence { steps, .. } => steps.as_mut_slice(),
+            only => std::slice::from_mut(only),
+        };
+        let raised = steps.iter_mut().rev().find_map(|kind| match kind {
+            GoalKind::DelegatedStep { step, completed: true, progress, .. }
+                if matches!(**step, Step::Shield { up: true, .. }) =>
+            {
+                Some(progress)
+            }
+            _ => None,
+        });
+        if let Some(progress) = raised {
+            progress["left_since"] = json!(true);
+        }
+    }
+}
+
+/// Whether the last step of the mission is one that [`raise_again`] has added.
+pub(crate) fn raises_again(goal: &ActiveGoal) -> bool {
+    matches!(
+        goal.steps().last(),
+        Some(GoalKind::DelegatedStep { progress, .. }) if progress["raises_again"] == true
+    )
+}
+
+/// Adds a step to the mission that raises the shield again, which has gone down without an order.
+pub(crate) fn raise_again(goal: &mut ActiveGoal) {
+    let mut again = lift(&Step::Shield { up: true, beside_parked: None });
+    if let GoalKind::DelegatedStep { progress, .. } = &mut again {
+        *progress = json!({"raises_again": true});
+    }
+    match &mut goal.goal {
+        GoalKind::Sequence { steps, .. } => steps.push(again),
+        only => *only = GoalKind::Sequence { steps: vec![only.clone(), again], cursor: 0 },
+    }
+}
+
 /// Takes a finished goal off the list and remembers its mission, so that the stack file does not bring it back.
 /// Returns what the hooks are told.
 pub(crate) fn retire(state: &mut ArbiterState, idx: usize, status: &mut DaemonStatus, options: &RunOptions) -> Value {

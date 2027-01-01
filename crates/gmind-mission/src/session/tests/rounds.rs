@@ -1008,6 +1008,67 @@ async fn trailing_shield_up_on_cooldown_hands_off_to_daemon_and_middle_shield_up
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_mission_is_not_done_while_the_shield_that_it_raised_was_stopped_by_the_game() {
+    let stops: Change = |game| game.stop_shield();
+    let stops_for_good: Change = |game| {
+        game.stop_shield();
+        game.refuses = &["activate_module"];
+    };
+    let shield = json!({"do": "shield", "up": true});
+    let switch = json!({"do": "set_module_online", "module": "Leap", "online": true});
+    let wait = json!({"do": "wait", "seconds": 10});
+    // The module is switched within the first 2 s or so, and the game stops the shield some 5 s after that.
+    for (tag, steps, change, comes_up) in [
+        ("shield_stopped_before_its_step", json!([switch, wait, shield]), stops, true),
+        ("shield_stopped_after_its_step", json!([switch, shield]), stops, true),
+        ("shield_stopped_after_a_switch", json!([shield, switch]), stops, true),
+        ("shield_stopped_for_good", json!([switch, shield]), stops_for_good, false),
+    ] {
+        let (mut game, _) = game_at_rest();
+        game.shield = Some(Shield::up());
+        game.mock.set_default("set_module_online", json!({"ok": true}));
+        game.later = vec![(7.0, change)];
+        let (_, log) = watch_game(&mut game, tag, 120, Some(&steps.to_string())).await;
+        let dropped = named(&log, "shield_dropped");
+        assert_eq!(dropped.len(), 1, "{tag}: {dropped:?}");
+        assert_eq!(
+            dropped[0]["text"], "Activation stopped - Insufficient PowerGrid: Displacement Shield",
+            "{tag}"
+        );
+        assert_eq!(game.is_shielded(), comes_up, "{tag}");
+        let (done, failed) = (told(&log, "mission_done"), named(&log, "goal_failed"));
+        if comes_up {
+            // It can go up again 66 s after it was stopped.
+            let [(_, done_s)] = done[..] else { panic!("{tag}: {done:?}, {failed:?}") };
+            assert!(done_s > 73.0 && failed.is_empty(), "{tag}: done at {done_s} s, {failed:?}");
+            assert_eq!(game.calls["activate_module"], 1, "{tag}");
+        } else {
+            assert!(done.is_empty() && failed.len() == 1, "{tag}: {done:?}, {failed:?}");
+            assert!(failed[0]["error"].as_str().unwrap().contains("No generator"), "{tag}: {failed:?}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mission_does_not_raise_the_shield_again_that_another_one_has_lowered() {
+    let (mut game, _) = game_at_rest();
+    game.shield = Some(Shield::up());
+    game.printer.borrow_mut().job_s = Some(40.0);
+    // The first mission leaves the ship to the second while it prints, which ends in the middle of the flight.
+    let mut stays: Vec<Value> = serde_json::from_str(&prints(1)).unwrap();
+    stays.insert(0, json!({"do": "shield", "up": true}));
+    let leaves = json!([{"do": "shield", "up": false}, flight_for(60.0)]).to_string();
+    let dir = temp_dir("shield_lowered_by_another");
+    put_all_on_stack(&dir, &[("stays", json!(stays).to_string()), ("leaves", leaves)]);
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 140, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(game.printer.borrow().collected.len(), 1);
+    assert!(named(&log, "goal_error").is_empty(), "{:?}", named(&log, "goal_error"));
+    assert_eq!(named(&log, "mission_done").len(), 2);
+    assert!(!game.is_shielded(), "the shield was raised again");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_round_repairs_the_hull_under_fire_on_its_way() {
     let here = [500_000.0, 0.0, 0.0];
     let at = |km: f64| add(here, [0.0, 0.0, 1_000.0 * km]);

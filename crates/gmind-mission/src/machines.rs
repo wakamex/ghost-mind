@@ -7,7 +7,7 @@
 use crate::arbiter::{
     ActiveGoal, ArbiterState, ArbiterWorld, CollectMode, GoalFailure, GoalKind, GoalTick,
     IndustryJobState, IndustrySlot, Outcome, ShipCommand, StackWatch, arbitrate, book_craft,
-    book_jobs_gone, clear_goal_in_flight, current_step, log_order, mark_goal_in_flight,
+    book_jobs_gone, clear_goal_in_flight, current_step, ends_behind_shield, log_order, mark_goal_in_flight,
     parse_industry_slots, retire, skip_oversized_finish_orders,
 };
 use crate::daemon::{DaemonStatus, EventSignals, now_ms};
@@ -1417,6 +1417,10 @@ impl MachineWork<'_> {
                 }
             }
             for (idx, goal) in state.goals.iter_mut().enumerate() {
+                // The loop looks at the shield before such a mission is done.
+                if ends_behind_shield(goal) && matches!(goal.clone().tick(&world), GoalTick::Done) {
+                    continue;
+                }
                 let previous = goal.steps_done();
                 let told = match &mut outcome {
                     Some(outcome) => outcome.tick(goal, &world),

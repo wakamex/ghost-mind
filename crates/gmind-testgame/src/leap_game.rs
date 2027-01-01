@@ -1622,6 +1622,13 @@ impl LeapGame {
         self.shield = Some(Shield { is_up: false, since_s: self.time_s });
     }
 
+    /// Stops the shield for lack of power, as the game does by itself, and tells so.
+    pub fn stop_shield(&mut self) {
+        self.lower_shield();
+        let text = "Activation stopped - Insufficient PowerGrid: Displacement Shield";
+        self.signal("game_message", json!({"kind": "notify", "text": text}));
+    }
+
     fn shield_reply(&mut self, command: &str, args: &Value) -> Option<Result<Value>> {
         let is_up = command == "activate_module";
         if !(is_up || command == "deactivate_module") || args["module_id"] != SHIELD_ID {

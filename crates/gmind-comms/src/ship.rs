@@ -105,7 +105,7 @@ const OPERATIONS: [&str; 12] = [
 /// viewers always have the current thermal model without displacing event/decision `NEWS`.
 const LATEST_DECISIONS: [&str; 1] = ["trip_heat_ship"];
 /// What happens to the ship, and what gmind decides. Messages of the game's chat are not among it.
-const NEWS: [&str; 144] = [
+const NEWS: [&str; 145] = [
     "arbiter",
     "cast_quote",
     "client_recovery",
@@ -236,6 +236,7 @@ const NEWS: [&str; 144] = [
     "server_shutdown",
     "shell_injured",
     "shield_after_failure",
+    "shield_dropped",
     "ship_immobile",
     "ship_lost",
     "skills_event",

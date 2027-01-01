@@ -21,10 +21,10 @@ use crate::arbiter::{
     GoalFailure, GoalKind, GoalTick, IndustrySlot, Outcome, PolicyTickOverride, ResourceSlot,
     ShipCommand, StackWatch,
     active_step_beside_parked, active_step_parked_ok, arbitrate, assess_live_duel, book_craft, book_jobs_gone, book_round, breaks_off_from,
-    current_step, execute_arbiter_command, fight_moves, first_step, flees_locks, flees_raiders, flies_drill, flies_on,
-    goal_contains_craft, is_armed_player_fight, is_indoors, is_safe_but_hurt, leave_lookout, log_order, mark_goal_in_flight,
+    current_step, ends_behind_shield, execute_arbiter_command, fight_moves, first_step, flees_locks, flees_raiders, flies_drill, flies_on,
+    goal_contains_craft, is_armed_player_fight, is_indoors, is_safe_but_hurt, leave_lookout, leaves_shield, log_order, mark_goal_in_flight,
     mark_mission_completed, mark_one_shot_goal_completed, clear_goal_in_flight,
-    mission_to_active_goal, parse_industry_slots, partner, pilot_target_for, progress_of, retire, should_use_leap, spars_with,
+    mission_to_active_goal, note_shield_left, parse_industry_slots, partner, pilot_target_for, progress_of, raise_again, raises_again, retire, should_use_leap, spars_with,
     stands_raiders, want_ship,
 };
 use crate::daemon::{
@@ -797,6 +797,18 @@ const CHISTA_OFFLINE: &str = "P1:chista";
 /// How long after it was switched on the loop looks for the gun at every tick until it is online. The game takes one to
 /// two seconds.
 const GUN_SHOWS: Duration = Duration::from_secs(10);
+/// How long after a change to the fit a mission that ends behind the shield waits to see that the shield stays up. The game
+/// stops one that lacks power 5 s after the change, and the loop looks at the modules every 5 s.
+const SHIELD_SETTLES: Duration = Duration::from_secs(12);
+/// How far back the loop looks for the game's message that the shield was stopped. A step can keep it for minutes.
+const SHIELD_STOP_TOLD: Duration = Duration::from_secs(600);
+
+/// Whether the shield is up at the end of a mission. `None` until that is known.
+fn shield_holds(polls: &StaggeredPollCache, fit_changed: Option<Instant>) -> Option<bool> {
+    let is_up = polls.cached_abilities().map(shield::is_up)?;
+    let settles = fit_changed.is_some_and(|at| at.elapsed() < SHIELD_SETTLES);
+    (!is_up || !settles).then_some(is_up)
+}
 /// Consecutive looks that omit a ship a drill broke off from after which it counts as gone.
 const LEFT_MISSING_LOOKS: u8 = 3;
 
@@ -1018,6 +1030,10 @@ struct Session<'a, G: GhostClient> {
     policy_suppress_stranger_escape: bool,
     /// Last logged `(goal_id, event, decision)` tuple to keep policy decision logs deduplicated.
     last_policy_log: Option<(String, String, String)>,
+    /// When a step last changed the fit or switched a module, after which the game may stop the shield for lack of power.
+    fit_changed: Option<Instant>,
+    /// What the game said when it stopped the Displacement Shield by itself, until a step has raised or lowered it since.
+    shield_stopped: Option<String>,
 }
 
 /// Non-blocking waypoint route followed across daemon ticks during a sublight shade escape inside
@@ -2174,6 +2190,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
             policy_override_escape: false,
             policy_suppress_stranger_escape: false,
             last_policy_log: None,
+            fit_changed: None,
+            shield_stopped: None,
         };
         if session.limits.self_character_id.is_none()
             && let Some(sheet) = session.read_character_sheet().await
@@ -2350,6 +2368,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.flush_orphaned_script_failures();
             return Ok(None);
         };
+        self.watch_shield_stop();
         self.last_see_ship = Some(self.build_script_see_ship(&tick.world));
         let had_craft_before_ipc = self.state.goals.iter().any(|g| goal_contains_craft(&g.goal));
         gmind_spec::run_options::on_heap(|| self.service_script_ipc(&tick.world)).await;
@@ -9762,6 +9781,22 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.client.log_change("held_still", stays, json!({"reason": stays}));
     }
 
+    /// Records that the game has stopped the Displacement Shield by itself, in the game's words, and has the next look read
+    /// again what the modules do.
+    fn watch_shield_stop(&mut self) {
+        let told = self.signals.feed.recent("game_message", SHIELD_STOP_TOLD);
+        let Some(text) = told.iter().rev().find_map(shield::stop_text) else { return };
+        self.signals.feed.forget("game_message", |event| shield::stop_text(event).is_some());
+        let goals: Vec<&str> = self.state.goals.iter().map(|goal| goal.id.as_str()).collect();
+        let payload = json!({"text": text, "goals": goals});
+        self.options.log_decision("shield_dropped", payload.clone());
+        self.tell_hooks("shield_dropped", &payload);
+        self.options.say(&format!("the shield went down without an order: {text}"));
+        self.status.last_event = Some(format!("shield_dropped: {text}"));
+        self.shield_stopped = Some(text.to_owned());
+        self.polls.forget_abilities();
+    }
+
     /// Raises a fitted Displacement Shield only when `self.state.raise_shield` was explicitly
     /// latched (by a mission's trailing `shield` step waiting on cooldown, a failed mission that
     /// opted into `shield_on_failure: true`, or disconnect/rejoin recovery) and the ship is at rest
@@ -10550,6 +10585,28 @@ impl<'a, G: GhostClient> Session<'a, G> {
             // The first mission has the ship also while it waits in the middle of its way, for a print or for charge,
             // because another one would leave the ship in another place.
             tick.world.ship_is_busy = goal.needs_ship() && first.as_ref() != Some(&goal.id);
+            // A mission that is to end behind the shield is not done while the shield is down.
+            if ends_behind_shield(goal) && matches!(goal.clone().tick(&tick.world), GoalTick::Done) {
+                match shield_holds(&self.polls, self.fit_changed) {
+                    Some(true) => {}
+                    Some(false) if !raises_again(goal) => raise_again(goal),
+                    Some(false) => {
+                        if is_first {
+                            let why = self.shield_stopped.as_deref().unwrap_or("the game gave no reason");
+                            let why = format!("the shield was raised again and did not stay up: {why}");
+                            failed = Some((goal.id.clone(), why));
+                        }
+                        is_first = false;
+                        continue;
+                    }
+                    None => {
+                        self.operations.block(&goal.id, Wait::SchedulerDelay, json!({"requires":"shield_stays_up"}));
+                        tick.held.push(format!("{}: waiting to see that the shield stays up", goal.id));
+                        is_first = false;
+                        continue;
+                    }
+                }
+            }
             let previous = goal.steps_done();
             let told = match &mut self.outcome {
                 Some(outcome) => {
@@ -11758,6 +11815,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         | Step::DetachSection { .. }
                 )
         );
+        let switches_by_call = matches!(
+            &win.command,
+            ShipCommand::ExecuteStep { step, .. }
+                if matches!(step.as_ref(), Step::Call { command, .. } if command == "set_module_online")
+        );
+        if is_in_ship_fitting || switches_by_call {
+            self.fit_changed = Some(Instant::now());
+        }
         if is_read_only_call {
             self.script_wake_budget.charge(ScriptWakeBudget::BASE_ORDER_COST);
         } else if is_in_ship_fitting {
@@ -12110,7 +12175,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 .goals
                 .iter()
                 .find(|g| g.id == win.goal_id)
-                .is_some_and(ActiveGoal::is_on_last_step)
+                .is_some_and(|g| g.is_on_last_step() && !raises_again(g))
             && let Ok(abilities) = self.client.call("list_abilities", json!({})).await
             && shield::has_shield(&abilities)
             && !shield::is_up(&abilities)
@@ -12118,9 +12183,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
         {
             // Hand off a trailing `shield up` on cooldown to daemon pending `raise_shield` so the
             // mission completes immediately instead of sitting out the ~66 s cooldown; the daemon
-            // raises the shield as soon as cooldown ends unless a new mission starts first.
+            // raises the shield as soon as cooldown ends unless a new mission starts first. After the
+            // game has stopped the shield by itself, the step waits and raises it, or fails.
+            self.watch_shield_stop();
             let cur = crate::safety::read_safety_snapshot(self.client, &options.limits).await?;
-            if !shield::in_overheating_sunlight(&cur, &options.limits, options.atlas.as_ref())
+            if self.shield_stopped.is_none()
+                && !shield::in_overheating_sunlight(&cur, &options.limits, options.atlas.as_ref())
                 && !crate::safety::cast_activity(self.client).await.1
             {
                 return Ok(json!({
@@ -12346,6 +12414,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.ship.refusals.forget(&win.goal_id);
         if let Some(outcome) = &mut self.outcome {
             outcome.found(&win.goal_id, found);
+        }
+        if let ShipCommand::ExecuteStep { step, .. } = &win.command {
+            if leaves_shield(step) {
+                note_shield_left(&mut self.state.goals);
+            }
+            // (a step that finds the shield down already has not lowered it)
+            if matches!(**step, Step::Shield { up, .. } if up || found["ordered"] == true) {
+                self.shield_stopped = None;
+            }
         }
         match &win.command {
             ShipCommand::CollectCraft { fit, .. } => {
@@ -12581,6 +12658,17 @@ impl<'a, G: GhostClient> Session<'a, G> {
         // ordering stay intact.
         if self.state.goals[idx].script_id.is_none() || self.state.breaks_off_from.is_some() {
             return;
+        }
+        // Where the shield may have gone down since its step, or still may, `ask_goals` looks at it first.
+        let goal = &self.state.goals[idx];
+        if goal.is_finished() && ends_behind_shield(goal) {
+            let has_just_shown = matches!(
+                goal.steps().last(),
+                Some(GoalKind::DelegatedStep { step, .. }) if matches!(**step, Step::Shield { .. })
+            );
+            if !has_just_shown || self.fit_changed.is_some_and(|at| at.elapsed() < SHIELD_SETTLES) {
+                return;
+            }
         }
         let (before, after, done) = {
             let goal = &mut self.state.goals[idx];
