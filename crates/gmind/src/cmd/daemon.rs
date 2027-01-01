@@ -616,6 +616,8 @@ struct ShutdownSignals {
     sigterm: Option<tokio::signal::unix::Signal>,
     #[cfg(unix)]
     sigint: Option<tokio::signal::unix::Signal>,
+    #[cfg(windows)]
+    ctrl_c: Option<tokio::signal::windows::CtrlC>,
 }
 
 impl ShutdownSignals {
@@ -628,7 +630,13 @@ impl ShutdownSignals {
                 sigint: signal(SignalKind::interrupt()).ok(),
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            Self {
+                ctrl_c: tokio::signal::windows::ctrl_c().ok(),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             Self {}
         }
@@ -654,7 +662,16 @@ impl ShutdownSignals {
                 } => "signal: SIGTERM",
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            if let Some(ref mut c) = self.ctrl_c {
+                c.recv().await;
+            } else {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+            "signal: SIGINT"
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = tokio::signal::ctrl_c().await;
             "signal: SIGINT"
@@ -904,6 +921,7 @@ pub(crate) async fn cmd_daemon_run(
     let sink = log_path
         .and_then(|p| LogSink::spawn(p, "gmind-daemon").ok());
     let mut share_guard = ShareGuard::default();
+    let mut shutdown_sig = ShutdownSignals::new();
 
     let run_result: Result<Option<i32>> = async {
         for spec in hook_specs {
@@ -975,7 +993,6 @@ pub(crate) async fn cmd_daemon_run(
         }
         let mut reconnect = ReconnectState::default();
         let mut session_state = gmind_mission::SessionStateTracker::default();
-        let mut shutdown_sig = ShutdownSignals::new();
         loop {
             if let Some(reason) = stop_requested(&cfg.control_file) {
                 clear_control_file(&cfg.control_file);
@@ -1104,9 +1121,9 @@ pub(crate) async fn cmd_daemon_run(
                         // bounded timeouts (interrupted immediately by a second signal).
                         write_and_flush_stop(sink.as_ref(), Some(sig_reason));
                         let cleanup = async {
-                            let close_fut = tokio::time::timeout(CLOSE_CONN_TIMEOUT, flown.close());
+                            let close_fut = flown.close_within(CLOSE_CONN_TIMEOUT);
                             let share_fut = share_guard.flush_and_stop();
-                            let _ = tokio::join!(close_fut, share_fut);
+                            tokio::join!(close_fut, share_fut);
                         };
                         tokio::select! {
                             biased;
@@ -1118,7 +1135,7 @@ pub(crate) async fn cmd_daemon_run(
                     }
                     let ended = ended.expect("session branch completed");
                     if ended.is_err() && let Some(sink) = &sink { sink.disconnected(); }
-                    let _ = tokio::time::timeout(CLOSE_CONN_TIMEOUT, flown.close()).await;
+                    flown.close_within(CLOSE_CONN_TIMEOUT).await;
                     if ended.is_ok() && let Some(sink) = &sink { sink.flush(); }
                     ended
                 }
