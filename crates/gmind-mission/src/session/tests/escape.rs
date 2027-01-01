@@ -389,6 +389,37 @@ async fn raiders_who_shoot_end_a_mission_only_when_they_could_kill_the_ship_or_c
     }
 }
 
+/// Three raiders come from 9.6 km away, whose first hit would fall after 74 s, to a ship with 2,100 hull points and no gun.
+#[tokio::test(start_paused = true)]
+async fn an_unarmed_ship_is_on_its_way_out_before_the_first_hit_of_raiders_who_close_in() {
+    const HERE: Vec3 = [600_000.0, 0.0, 0.0];
+    type Settings = &'static [(&'static str, f64)];
+    let cases: [(&str, f64, Settings, bool); 6] = [
+        ("close_in", -55.0, &[], true),
+        ("move_away", 55.0, &[], false),
+        // The mission decides otherwise.
+        ("outlook_off", -55.0, &[("raider_outlook_s", 0.0)], false),
+        ("risks_taken", -55.0, &[("max_death_chance", 1.0), ("max_gear_loss_chance", 1.0)], false),
+        // Each of the two risks is a reason of its own.
+        ("gear_at_risk", -55.0, &[("max_death_chance", 1.0)], true),
+        ("ship_at_risk", -55.0, &[("max_gear_loss_chance", 1.0)], true),
+    ];
+    for (tag, mps, settings, leaves) in cases {
+        let mut mission = json!({"format": 1, "steps": [{"do": "wait", "seconds": 90}]});
+        for (name, value) in settings {
+            mission[*name] = json!(value);
+        }
+        let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 0.0], 0.0);
+        game.fit_cast_gear();
+        game.raiders = vec![("Grave Caird", add(HERE, [0.0, 9_600.0, 0.0]), [0.0, mps, 0.0]); 3];
+        let (_, log) = watch_game(&mut game, tag, 60, Some(&mission.to_string())).await;
+        let left_s: Vec<f64> = escapes(&log).iter().map(|span| span.start).collect();
+        assert_eq!(left_s.first().is_some_and(|at_s| *at_s < 15.0), leaves, "{tag}: left at {left_s:?}");
+        let gets_away = !(game.casts.is_empty() && game.engaged.is_empty());
+        assert_eq!(gets_away, leaves, "{tag}: {:?}", named(&log, "arbiter"));
+    }
+}
+
 /// Until the next look the game's word of its first shot is all that gmind knows of a ship that has just come into view.
 #[tokio::test(start_paused = true)]
 async fn a_shot_by_a_ship_that_no_look_has_shown_yet_counts_by_what_the_next_one_tells_of_it() {
@@ -2914,6 +2945,7 @@ async fn orphaned_cast_on_reconnect_is_aborted_and_holds_steps_until_gone() {
         allowed_scopes: Vec::new(),
         when_attacked: None,
         max_death_chance: None,
+        raider_outlook_s: None, max_gear_loss_chance: None,
         avoid_zones: Vec::new(),
         override_escape: false,
         shield_on_failure: false,

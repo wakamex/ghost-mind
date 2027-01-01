@@ -5966,10 +5966,9 @@ mod harvest_tests {
         // They could kill a ship with 2,100 hull points from some 32 km, and it gets away best by a cast at once.
         let pack = ["Wright"; 8];
         // The second time they come that near while the ship is in the Leap to the rock.
-        for (place, velocity, flights) in [
-            ([440_000.0, 10_000.0, 0.0], [0.0; 3], 0),
-            ([465_000.0, 50_000.0, 0.0], [0.0, -3_000.0, 0.0], 1),
-        ] {
+        for (place, velocity, flights) in
+            [([440_000.0, 10_000.0, 0.0], [0.0; 3], 0), ([465_000.0, 50_000.0, 0.0], [0.0, -3_000.0, 0.0], 1)]
+        {
             let err = cut_one(&mut beside(&pack, place, velocity)).await.unwrap_err().to_string();
             assert!(err.contains("estimate only (no hit): if every raider attacked now (\""), "{err}");
             assert!(err.ends_with("% estimated chance of dying)"), "{err}");

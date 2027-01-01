@@ -3895,6 +3895,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 requires,
                 when_attacked,
                 max_death_chance,
+                raider_outlook_s,
+                max_gear_loss_chance,
                 avoid_zones,
                 override_escape,
                 shield_on_failure,
@@ -4013,6 +4015,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     stuck_after_check_ins,
                 )
                 .and_then(|()| crate::script_ipc::validate_switch_wait_s(switch_wait_s))
+                .and_then(|()| crate::script_ipc::validate_raider_outlook_s(raider_outlook_s))
+                .and_then(|()| crate::script_ipc::validate_max_gear_loss_chance(max_gear_loss_chance))
                 {
                     let outcome = OrderOutcome::refused(&order_id, "invalid_step", format!("{err:#}"), 0);
                     record_outcome_tracked(
@@ -4142,6 +4146,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 let background = steps.iter().all(|ms| ms.step.is_background())
                     && when_attacked.is_none()
                     && max_death_chance.is_none()
+                    && raider_outlook_s.is_none()
+                    && max_gear_loss_chance.is_none()
                     && !override_escape
                     && on_stranger.is_none()
                     && on_escape.is_none();
@@ -4318,9 +4324,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 goal.order_id = Some(order_id.clone());
                 goal.script_id = (!is_repeating_wreck_round).then(|| script_id.clone());
                 goal.background = background;
-                goal.requires = requires;
+                goal.requires = *requires;
                 goal.when_attacked = when_attacked;
                 goal.max_death_chance = max_death_chance;
+                goal.raider_outlook_s = raider_outlook_s;
+                goal.max_gear_loss_chance = max_gear_loss_chance;
                 goal.avoid_zones = avoid_zones;
                 goal.override_escape = override_escape;
                 goal.shield_on_failure = shield_on_failure;
@@ -5585,6 +5593,29 @@ impl<'a, G: GhostClient> Session<'a, G> {
         options.limits = options.overlay.tighten_limits(base);
     }
 
+    /// Puts into `limits` what the ship has to stand raiders with, how fast it turns to leave them, and by what the mission
+    /// that flies has it leave those who close in. That holds during the escape too, which would end at once otherwise.
+    fn tell_of_the_ship(&self, limits: &mut SafetyLimits, solar_system_id: u64) {
+        if let Some(limit) = self.active_max_death_chance_override(solar_system_id) {
+            limits.max_raid_death_chance = limit;
+        }
+        let set_by = |goals: &[ActiveGoal]| {
+            let goal = want_ship(goals, solar_system_id).next();
+            goal.map_or((None, None), |goal| (goal.raider_outlook_s, goal.max_gear_loss_chance))
+        };
+        let (outlook_s, gear_loss_chance) = match self.stack.peek_goals(&self.state, &self.options) {
+            Some(goals) => set_by(&goals),
+            None => set_by(&self.state.goals),
+        };
+        limits.raider_outlook_s = outlook_s.unwrap_or(limits.raider_outlook_s);
+        limits.max_gear_loss_chance = gear_loss_chance.unwrap_or(limits.max_gear_loss_chance);
+        limits.has_cast_gear = self.polls.has_casting_gear();
+        let modules = self.polls.cached_modules();
+        limits.has_repair_unit = modules.is_some_and(has_repair_unit);
+        limits.is_unarmed = modules.is_some_and(|modules| ghost_world::wire::weapons(modules).is_empty());
+        limits.turn_s = self.polls.cached_tau_s().map_or(0.0, ghost_world::safety_filter::half_turn_seconds);
+    }
+
     // ---- The look at the game ----
 
     /// Looks at the game. Nothing comes of it while the ship is between two systems, or when the lease has been claimed
@@ -5653,7 +5684,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let mut limits = self.options.limits.clone();
         let system = self.ship.system.unwrap_or(0);
         limits.indoors = is_indoors(&self.state.goals, system);
-        limits.has_repair_unit = self.polls.cached_modules().is_some_and(has_repair_unit);
+        self.tell_of_the_ship(&mut limits, system);
         // An escape goes on until the raiders in view could not kill the ship any more, and leads away from them.
         limits.flee_raiders |= self.escape.active || flees_raiders(&self.state.goals, system);
         // Once the ship gets away from raiders, each who attacks it counts. So does each when a flight without the daemon
@@ -5678,7 +5709,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             if (!self.escape.active || eff_when_attacked != WhenAttacked::Leave)
                 && let Some(limit) = self.active_max_death_chance_override(system)
             {
-                limits.max_death_chance = limit;
+                limits.accept_death_chance(limit);
             }
             let peeked_armed_order = match self.stack.peek_goals(&self.state, &self.options) {
                 Some(goals) => want_ship(&goals, system).next().is_some_and(|g| is_armed_player_fight(&g.goal)),
@@ -6949,7 +6980,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let mut options = self.options.clone();
         options.when_attacked_override = self.active_when_attacked_override(solar_system_id);
         if let Some(limit) = self.active_max_death_chance_override(solar_system_id) {
-            options.limits.max_death_chance = limit;
+            options.limits.accept_death_chance(limit);
         }
         if self.state.breaks_off_from.is_none() && self.is_asked(park_requested).is_none() {
             let in_fight = match self.stack.peek_goals(&self.state, &self.options) {
@@ -11793,7 +11824,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let mut options = self.options.clone();
         options.atlas = Some(self.atlas.clone());
         options.wreck_clock = self.state.wreck_clock.clone();
-        options.limits.has_repair_unit = self.polls.cached_modules().is_some_and(has_repair_unit);
+        self.tell_of_the_ship(&mut options.limits, system_id);
         // The stack file does not list the daemon's own orders, its way home, or script orders.
         // Script orders still carry `active_goal_id` so `MachineWork::beside` runs alongside them,
         // while `is_script_order = true` keeps `stop_asked` from treating them as removed from `stack.toml`.
@@ -11826,12 +11857,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
             if (!self.escape.active || options.when_attacked() != WhenAttacked::Leave)
                 && let Some(limit) = self.active_max_death_chance_override(tick.world.snap.solar_system_id)
             {
-                options.limits.max_death_chance = limit;
+                options.limits.accept_death_chance(limit);
             }
         } else if self.state.breaks_off_from.is_none() && self.is_asked(park_requested).is_none() {
             options.when_attacked_override = goal.and_then(|goal| goal.when_attacked);
             if let Some(limit) = goal.and_then(|goal| goal.max_death_chance) {
-                options.limits.max_death_chance = limit;
+                options.limits.accept_death_chance(limit);
             }
         }
         options.limits.flees_locks =

@@ -118,6 +118,8 @@ pub(crate) fn accept_script_fly_state(
     requires: crate::mission::Requirements,
     when_attacked: Option<crate::duel::WhenAttacked>,
     max_death_chance: Option<f64>,
+    raider_outlook_s: Option<f64>,
+    max_gear_loss_chance: Option<f64>,
     avoid_zones: Vec<crate::overlay::AvoidZone>,
     override_escape: bool,
     shield_on_failure: bool,
@@ -219,6 +221,8 @@ pub(crate) fn accept_script_fly_state(
     if let Err(err) =
         crate::script_ipc::validate_check_in_settings(check_in_every_s, stuck_after_check_ins)
             .and_then(|()| crate::script_ipc::validate_switch_wait_s(switch_wait_s))
+            .and_then(|()| crate::script_ipc::validate_raider_outlook_s(raider_outlook_s))
+            .and_then(|()| crate::script_ipc::validate_max_gear_loss_chance(max_gear_loss_chance))
     {
         let outcome = OrderOutcome::refused(&order_id, "invalid_step", format!("{err:#}"), 0);
         record_outcome_tracked(&mut state.order_outcomes, &mut state.pruned_order_ids, outcome.clone());
@@ -289,6 +293,8 @@ pub(crate) fn accept_script_fly_state(
     let background = steps.iter().all(|ms| ms.step.is_background())
         && when_attacked.is_none()
         && max_death_chance.is_none()
+        && raider_outlook_s.is_none()
+        && max_gear_loss_chance.is_none()
         && !override_escape
         && on_stranger.is_none()
         && on_escape.is_none();
@@ -423,6 +429,8 @@ pub(crate) fn accept_script_fly_state(
     goal.requires = requires;
     goal.when_attacked = when_attacked;
     goal.max_death_chance = max_death_chance;
+    goal.raider_outlook_s = raider_outlook_s;
+    goal.max_gear_loss_chance = max_gear_loss_chance;
     goal.avoid_zones = avoid_zones;
     goal.override_escape = override_escape;
     goal.shield_on_failure = shield_on_failure;
@@ -592,6 +600,8 @@ pub(crate) fn service_beside_script_ipc(
                 requires,
                 when_attacked,
                 max_death_chance,
+                raider_outlook_s,
+                max_gear_loss_chance,
                 avoid_zones,
                 override_escape,
                 shield_on_failure,
@@ -619,9 +629,11 @@ pub(crate) fn service_beside_script_ipc(
                     claim_seq,
                     order_id,
                     steps,
-                    requires,
+                    *requires,
                     when_attacked,
                     max_death_chance,
+                    raider_outlook_s,
+                    max_gear_loss_chance,
                     avoid_zones,
                     override_escape,
                     shield_on_failure,

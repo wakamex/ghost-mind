@@ -27,7 +27,7 @@ use ghost_world::safety_filter::{
 use ghost_world::shadow::ShadowCandidate;
 use ghost_world::shapes::parse_id_string;
 use ghost_world::thermal::is_sunlight;
-use gmind_client::{GameError, GhostClient, KeptReply, MAX_BATCH_CALLS};
+use gmind_client::{GameError, GhostClient, KeptReply, MAX_BATCH_CALLS, RaiderRange};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -105,6 +105,10 @@ pub struct SafetyLimits {
     pub indoors: bool,
     /// Whether the ship has a unit that repairs its own hull.
     pub has_repair_unit: bool,
+    /// Whether the game has told what is fitted to the ship, and none of it is a weapon.
+    pub is_unarmed: bool,
+    /// How long the ship takes to turn right round, or 0 when nobody knows.
+    pub turn_s: f64,
     /// The ship, by ball id, whose pilot has agreed with ours on a spar. It counts as a friend's, and its locks, its hits
     /// and what these do to the hull are no attack. Only for a step that spars, which also keeps this in its
     /// [progress](crate::arbiter::spars_with).
@@ -119,6 +123,17 @@ pub struct SafetyLimits {
     /// Maximum `group_fire` death chance tolerated before escaping (default `MAX_DEATH_CHANCE`, 0.10;
     /// raised up to `MAX_ORDER_DEATH_CHANCE`, 1.0, by `overlay.toml` or a `kite_drill` with `max_death_chance`).
     pub max_death_chance: f64,
+    /// The chance of dying above which an unarmed ship leaves raiders who close in before they open fire (default
+    /// `PROBABLE_LOSS`, 0.50). A mission's or the overlay's `max_death_chance` [takes its place](Self::accept_death_chance).
+    pub max_raid_death_chance: f64,
+    /// How much longer such a ship would go on with its work before it leaves, in seconds, when it works out that chance.
+    /// At 0 it never leaves before they open fire.
+    pub raider_outlook_s: f64,
+    /// Whether the ship has cast gear that works, and so can lose it.
+    pub has_cast_gear: bool,
+    /// The chance of losing the cast gear by then above which such a ship leaves them too, in place of which a mission can
+    /// set its own.
+    pub max_gear_loss_chance: f64,
     /// True while the ship is actively in an armed player fight (ordered pilot attack, player hunt, or winning
     /// defensive duel). While fighting, a non-attacking newcomer does not pull the ship out of its fight unless
     /// they would probably beat us (`> 50%` loss in `duel_policy` or `> 50%` escape death chance in `group_fire`).
@@ -134,6 +149,11 @@ pub struct SafetyLimits {
 }
 
 impl SafetyLimits {
+    /// Takes up a `max_death_chance` that somebody has set, for players and for raiders who close in.
+    pub fn accept_death_chance(&mut self, limit: f64) {
+        (self.max_death_chance, self.max_raid_death_chance) = (limit, limit);
+    }
+
     /// Whether `ship` is the one that ours spars with.
     pub fn is_partner(&self, ship: &NearbyShipSummary) -> bool {
         self.spars_with.as_ref() == Some(&ship.ball_id)
@@ -174,10 +194,16 @@ impl Default for SafetyLimits {
             pilot_profiles: Vec::new(),
             indoors: false,
             has_repair_unit: false,
+            is_unarmed: false,
+            turn_s: 0.0,
             spars_with: None,
             breaks_off_from: None,
             pilot_target: None,
             max_death_chance: crate::group_fire::MAX_DEATH_CHANCE,
+            max_raid_death_chance: crate::group_fire::PROBABLE_LOSS,
+            raider_outlook_s: raid::RAIDER_OUTLOOK_S,
+            has_cast_gear: false,
+            max_gear_loss_chance: raid::MAX_GEAR_LOSS_CHANCE,
             in_fight: false,
             beside_parked: false,
             allow_hot_salved_step: false,
@@ -981,8 +1007,8 @@ pub struct SafetySnapshot {
     pub friends: Vec<NearbyShipSummary>,
     /// The ships of the game in view, nearest first.
     pub npcs: Vec<NearbyShipSummary>,
-    /// What the raiders around the ship could do to it, during an attack and where `SafetyLimits::flee_raiders` asks for
-    /// it.
+    /// What the raiders around the ship could do to it, during an attack, where `SafetyLimits::flee_raiders` asks for it,
+    /// and when they close in on a ship that [had better not stay](Raid::must_not_stay).
     pub raid: Option<Raid>,
     /// Whether the raiders in view could destroy the ship, or one of their hits bring Corruption, before it got away, if
     /// they attacked now. Otherwise their attacks are no reason to leave as long as they do not hit.
@@ -1173,6 +1199,8 @@ impl SafetySnapshot {
             in_mild_sun: self.is_in_mild_sun(limits.sunlit_k),
             corruption: self.corruption(),
             is_immune: self.corruption_immune,
+            turn_s: limits.turn_s,
+            has_cast_gear: limits.has_cast_gear,
         }
     }
 
@@ -1226,7 +1254,12 @@ impl SafetySnapshot {
                 raid.leap_first = true;
             }
         }
-        self.raiders_are_dangerous = raid.is_to_be_avoided() || raid.weapon_overheated;
+        // A ship behind its raised shield cannot move.
+        if limits.is_unarmed && limits.raider_outlook_s > 0.0 && !limits.indoors && !self.cannot_move() {
+            let (max_death_chance, max_gear_loss_chance) = (limits.max_raid_death_chance, limits.max_gear_loss_chance);
+            raid.weigh_staying(&target, limits.raider_outlook_s, max_death_chance, max_gear_loss_chance);
+        }
+        self.raiders_are_dangerous = raid.is_to_be_avoided() || raid.weapon_overheated || raid.must_not_stay();
         let attack = |raider: &&NearbyShipSummary| raider.attacking_me || raider.targeting_me;
         let (vain, counting): (Vec<_>, Vec<_>) =
             self.npcs.iter().filter(attack).cloned().partition(|raider| self.is_harmless(raider, limits));
@@ -1235,7 +1268,11 @@ impl SafetySnapshot {
         self.aggressors.extend(counting);
         self.aggressors.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
         // (the game may list who attacks only seconds after the first hit)
-        let is_told = limits.flee_raiders || is_shot_at || !self.aggressors.is_empty() || self.corruption().is_some();
+        let is_told = limits.flee_raiders
+            || is_shot_at
+            || !self.aggressors.is_empty()
+            || self.corruption().is_some()
+            || raid.must_not_stay();
         self.stands_raiders = limits.stands_raiders && !raid.must_leave();
         let are_deadly = raid.is_worth_a_leap();
         self.raid = is_told.then_some(raid);
@@ -3332,6 +3369,42 @@ async fn see_surroundings(
     .await
 }
 
+/// Marks the raiders who close in on the ship, by how much nearer they have come since a look some seconds ago. One that
+/// passes by comes nearer more slowly than it flies, and the way that the ship itself has flown since does not count. Who
+/// has closed in counts until it moves away again, also while it stays beside the ship and shoots.
+fn see_who_closes_in(client: &mut impl GhostClient, snap: &mut SafetySnapshot) {
+    /// So long after a look the next one tells how fast a raider comes nearer.
+    const TELLS_AFTER_S: f64 = 2.0;
+    /// Who comes nearer at this share of its speed heads within 45 degrees of the ship.
+    const HEADS_FOR_US: f64 = 0.7;
+    /// The ship's own way counts for a tenth more, because the game reads its place and the distances one after the other.
+    const OWN_WAY: f64 = 1.1;
+    /// Who comes nearer at so many times its top speed has not flown that way, but appeared there.
+    const APPEARS: f64 = 5.0;
+    let Some(mut kept) = client.kept() else { return };
+    let (now, own_pos) = (Instant::now(), snap.position);
+    let before = std::mem::take(&mut kept.raider_ranges);
+    for raider in snap.npcs.iter_mut().filter(|raider| !raider.ball_id.is_empty() && raider.distance_m.is_finite()) {
+        let new = RaiderRange { at: now, own_pos, distance_m: raider.distance_m, closing: false };
+        let mut range = before.get(&raider.ball_id).copied().unwrap_or(new);
+        let passed_s = now.duration_since(range.at).as_secs_f64();
+        if passed_s >= TELLS_AFTER_S {
+            let nearer_mps = (range.distance_m - raider.distance_m) / passed_s;
+            // Nobody can tell who has come to whom when the ship's own way is unknown.
+            let own_mps = range.own_pos.zip(own_pos).map_or(f64::INFINITY, |(from, to)| norm(sub(to, from)) / passed_s);
+            let comes_mps = nearer_mps - OWN_WAY * own_mps;
+            let top_mps = raid::top_mps(&raider.type_name);
+            let flies_mps = if raider.speed_known { raider.speed_mps } else { top_mps };
+            let heads_mps = (HEADS_FOR_US * flies_mps).max(CRAFT_PARKED_SPEED_MPS);
+            let has_appeared = comes_mps > APPEARS * top_mps.max(flies_mps);
+            let closing = !has_appeared && (comes_mps >= heads_mps || range.closing && nearer_mps > -heads_mps);
+            range = RaiderRange { closing, ..new };
+        }
+        raider.closing = range.closing;
+        kept.raider_ranges.insert(raider.ball_id.clone(), range);
+    }
+}
+
 async fn see_surroundings_inner(
     client: &mut impl GhostClient,
     [ship, shell, vitals, mut ships]: [Value; 4],
@@ -3374,6 +3447,7 @@ async fn see_surroundings_inner(
     snap.corruption_immune |= just_inoculated(client);
     snap.heat_immune |= just_salved(client);
     snap.since_landing_s = client.since_landing().map(|since| since.as_secs_f64());
+    see_who_closes_in(client, &mut snap);
     let raiders_are_deadly = snap.judge_raiders(limits);
     client.set_harmless(snap.harmless(limits));
     know_tribe(client, &snap, limits).await;

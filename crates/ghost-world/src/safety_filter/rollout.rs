@@ -283,6 +283,14 @@ pub fn estimate_align_seconds(state: &WorldState, target: Vec3) -> f64 {
     ALIGN_COMMAND_OVERHEAD_S + solve_angular_slew_seconds(theta_eff, omega_max, tau_ang)
 }
 
+/// How long a ship with this time constant of its flight ([`LeapShipParams::tau_s`]) takes to turn right round on a
+/// Root 04, from the order on.
+pub fn half_turn_seconds(tau_s: f64) -> f64 {
+    let omega_max = max_angular_speed(ASSEMBLY_BASE_TORQUE, DEFAULT_ROOT_TURN_RADIUS_M);
+    let tau_ang = (tau_s * ASSEMBLY_ANGULAR_AGILITY).max(0.2);
+    ALIGN_COMMAND_OVERHEAD_S + solve_angular_slew_seconds(std::f64::consts::PI, omega_max, tau_ang)
+}
+
 /// Whether the ship is out of the sun and cool sooner by a cast from where it is now than by the plan.
 pub fn cast_is_sooner(state: &WorldState, plan: &BackupPlan) -> bool {
     let cal = SafetyCalibration::default();

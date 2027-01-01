@@ -588,6 +588,14 @@ pub struct ActiveGoal {
     /// persisted to `daemon_state.json`, so restarts never carry stale risk limits).
     #[serde(skip)]
     pub max_death_chance: Option<f64>,
+    /// Optional mission-level time in seconds (default 180, 0 is off) that an unarmed ship would go on with its work
+    /// while raiders close in, by which it works out whether to leave before they open fire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raider_outlook_s: Option<f64>,
+    /// Optional mission-level chance (default 0.10, 1 is off) of losing its cast gear by then above which such a ship
+    /// leaves them too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_gear_loss_chance: Option<f64>,
     /// Additional avoid zones carried by this mission (merged with `overlay.toml` while it runs).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avoid_zones: Vec<crate::overlay::AvoidZone>,
@@ -3612,6 +3620,7 @@ pub fn mission_to_active_goal(
         allowed_scopes: Vec::new(),
         when_attacked: None,
         max_death_chance: None,
+        raider_outlook_s: None, max_gear_loss_chance: None,
         avoid_zones: Vec::new(),
         override_escape: false,
         shield_on_failure: false,
@@ -3652,6 +3661,8 @@ pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str, overlay: &crate::over
     let goal = mission_to_active_goal(&sm.id, sm.priority, sha, &steps)?;
     let has_fight_opts = sm.mission.when_attacked.is_some()
         || sm.mission.max_death_chance.is_some()
+        || sm.mission.raider_outlook_s.is_some()
+        || sm.mission.max_gear_loss_chance.is_some()
         || sm.mission.override_escape
         || sm.mission.on_stranger.is_some()
         || sm.mission.on_escape.is_some();
@@ -3669,6 +3680,8 @@ pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str, overlay: &crate::over
             .collect(),
         when_attacked: sm.mission.when_attacked,
         max_death_chance: sm.mission.max_death_chance,
+        raider_outlook_s: sm.mission.raider_outlook_s,
+        max_gear_loss_chance: sm.mission.max_gear_loss_chance,
         avoid_zones: sm.mission.avoid_zones.clone(),
         override_escape: sm.mission.override_escape,
         shield_on_failure: sm.mission.shield_on_failure,
@@ -4700,6 +4713,8 @@ impl StackWatch {
                 goal.priority = goal_priority(sm.priority);
                 goal.when_attacked = sm.mission.when_attacked;
                 goal.max_death_chance = sm.mission.max_death_chance;
+                goal.raider_outlook_s = sm.mission.raider_outlook_s;
+                goal.max_gear_loss_chance = sm.mission.max_gear_loss_chance;
                 goal.avoid_zones = sm.mission.avoid_zones.clone();
                 goal.override_escape = sm.mission.override_escape;
                 goal.shield_on_failure = sm.mission.shield_on_failure;
@@ -4714,6 +4729,8 @@ impl StackWatch {
                         .contains(&crate::step::Right::AttackPlayer);
                 if goal.when_attacked.is_some()
                     || goal.max_death_chance.is_some()
+                    || goal.raider_outlook_s.is_some()
+                    || goal.max_gear_loss_chance.is_some()
                     || goal.override_escape
                     || goal.on_stranger.is_some()
                     || goal.on_escape.is_some()
@@ -4787,6 +4804,8 @@ impl StackWatch {
                 goal.priority = goal_priority(sm.priority);
                 goal.when_attacked = sm.mission.when_attacked;
                 goal.max_death_chance = sm.mission.max_death_chance;
+                goal.raider_outlook_s = sm.mission.raider_outlook_s;
+                goal.max_gear_loss_chance = sm.mission.max_gear_loss_chance;
                 goal.avoid_zones = sm.mission.avoid_zones.clone();
                 goal.override_escape = sm.mission.override_escape;
                 goal.shield_on_failure = sm.mission.shield_on_failure;
@@ -4801,6 +4820,8 @@ impl StackWatch {
                         .contains(&crate::step::Right::AttackPlayer);
                 if goal.when_attacked.is_some()
                     || goal.max_death_chance.is_some()
+                    || goal.raider_outlook_s.is_some()
+                    || goal.max_gear_loss_chance.is_some()
                     || goal.override_escape
                     || goal.on_stranger.is_some()
                     || goal.on_escape.is_some()
@@ -5471,7 +5492,7 @@ pub(crate) mod tests {
             parked_ok: BTreeMap::from([(0, 12)]),
             allowed_scopes: Vec::new(),
             when_attacked: None,
-            max_death_chance: None,
+            max_death_chance: None, raider_outlook_s: None, max_gear_loss_chance: None,
             avoid_zones: Vec::new(),
             override_escape: false,
         shield_on_failure: false,

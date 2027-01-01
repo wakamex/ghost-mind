@@ -60,9 +60,18 @@ pub struct Mission {
     /// mission flies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when_attacked: Option<WhenAttacked>,
-    /// Optional `group_fire` death-chance limit (`0.0..=1.0`) active only while this mission flies.
+    /// Optional `group_fire` death-chance limit (`0.0..=1.0`) active only while this mission flies. An unarmed ship
+    /// also leaves raiders who close in by it, instead of by 0.50.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_death_chance: Option<f64>,
+    /// Optional time in seconds (default 180) that an unarmed ship would go on with its work while raiders close in,
+    /// by which it works out whether to leave before they open fire. At 0 it never leaves before that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raider_outlook_s: Option<f64>,
+    /// Optional chance (`0.0..=1.0`, default 0.10) of losing its cast gear by then above which such a ship leaves them too.
+    /// At 1 it does not leave for that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_gear_loss_chance: Option<f64>,
     /// Additional avoid zones carried by this mission (merged with `overlay.toml` while it runs).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avoid_zones: Vec<AvoidZone>,
@@ -121,6 +130,8 @@ impl Mission {
             requires: Requirements::default(),
             when_attacked: None,
             max_death_chance: None,
+            raider_outlook_s: None,
+            max_gear_loss_chance: None,
             avoid_zones: Vec::new(),
             override_escape: false,
             shield_on_failure: false,
@@ -303,6 +314,10 @@ fn parse_mission_doc(input: &str, is_kept: bool) -> Result<Mission> {
             #[serde(default)]
             max_death_chance: Option<f64>,
             #[serde(default)]
+            raider_outlook_s: Option<f64>,
+            #[serde(default)]
+            max_gear_loss_chance: Option<f64>,
+            #[serde(default)]
             avoid_zones: Vec<AvoidZone>,
             #[serde(default)]
             override_escape: bool,
@@ -355,6 +370,8 @@ fn parse_mission_doc(input: &str, is_kept: bool) -> Result<Mission> {
             raw.stuck_after_check_ins,
         )?;
         crate::script_ipc::validate_switch_wait_s(raw.switch_wait_s)?;
+        crate::script_ipc::validate_raider_outlook_s(raw.raider_outlook_s)?;
+        crate::script_ipc::validate_max_gear_loss_chance(raw.max_gear_loss_chance)?;
         let steps = parse_mission_values(&raw.steps.into_iter().map(now).collect::<Vec<_>>())?;
         return Ok(Mission {
             format: raw.format,
@@ -364,6 +381,8 @@ fn parse_mission_doc(input: &str, is_kept: bool) -> Result<Mission> {
             requires: raw.requires,
             when_attacked: raw.when_attacked,
             max_death_chance: raw.max_death_chance,
+            raider_outlook_s: raw.raider_outlook_s,
+            max_gear_loss_chance: raw.max_gear_loss_chance,
             avoid_zones: raw.avoid_zones,
             override_escape: raw.override_escape,
             shield_on_failure: raw.shield_on_failure,
@@ -507,6 +526,12 @@ pub fn explain_mission(mission: &Mission, overlay: &LocalOverlay) -> Result<Stri
             fight_opts.push(format!("max_death_chance={limit}"));
         }
         out.push(format!("Fight settings (while flying): {}", fight_opts.join(", ")));
+    }
+    if let Some(secs) = mission.raider_outlook_s {
+        out.push(format!("Raider outlook: {secs:.0} s"));
+    }
+    if let Some(limit) = mission.max_gear_loss_chance {
+        out.push(format!("Max chance of losing the cast gear: {limit}"));
     }
     if let Some(limit) = mission.max_shell_injuries {
         out.push(format!("Max shell injuries: {limit:.1}"));
