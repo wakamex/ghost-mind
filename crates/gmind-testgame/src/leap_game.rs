@@ -871,6 +871,8 @@ pub struct LeapGame {
     pub broken_off: usize,
     /// The piece on the harpoon, and since when. Every one that was, in order.
     reel: Option<(String, f64)>,
+    /// How long the game takes to reel one in.
+    pub reel_s: f64,
     pub taken: Vec<String>,
     /// Pieces taken while at least one mining beam was lit, and pieces that arrived in cargo while lit.
     pub taken_while_lit: Vec<String>,
@@ -1373,6 +1375,7 @@ impl LeapGame {
             extra_nearby: Vec::new(),
             broken_off: 0,
             reel: None,
+            reel_s: REEL_S,
             taken: Vec::new(),
             taken_while_lit: Vec::new(),
             reeled_while_lit: Vec::new(),
@@ -2428,7 +2431,7 @@ impl LeapGame {
                 (self.position, self.velocity) = ([from_star_m, 0.0, 0.0], [0.0; 3]);
             }
         }
-        if let Some((id, _)) = self.reel.take_if(|(_, since_s)| self.time_s >= *since_s + REEL_S) {
+        if let Some((id, _)) = self.reel.take_if(|(_, since_s)| self.time_s >= *since_s + self.reel_s) {
             self.reeled(&id);
         }
         if self.boards_s.first().is_some_and(|at| self.time_s >= *at) {

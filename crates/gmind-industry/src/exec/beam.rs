@@ -46,6 +46,9 @@ const MIN_RELIGHT_CAP_RATIO: f64 = 0.25;
 const LIVE_TAKE_REACH_M: f64 = 2_400.0;
 /// Maximum time to wait on one in-flight `take` reel before treating it as stuck.
 const LIVE_REEL_TIMEOUT: Duration = Duration::from_secs(25);
+/// Time between looks at a piece on its way while the beams stay lit. Most come in within 2.3 s, so
+/// the next `take` must not wait for the slower look at the ship.
+const LIVE_REEL_LOOK: Duration = Duration::from_millis(500);
 /// Grace period after a reeled piece leaves space for `list_cargo` to reflect the gained units.
 const LIVE_CARGO_SETTLE: Duration = Duration::from_secs(2);
 /// Poll intervals used when finishing an in-flight reel after the beams stop.
@@ -863,7 +866,10 @@ impl Beam<'_> {
         loop {
             let ends = length + searched + self.paused;
             let left = ends.saturating_sub(started.elapsed());
-            let tick_wait = if poll.is_zero() { Duration::ZERO } else { ctx.look_due().min(poll) };
+            let mut tick_wait = if poll.is_zero() { Duration::ZERO } else { ctx.look_due().min(poll) };
+            if active_reel.is_some() {
+                tick_wait = tick_wait.min(LIVE_REEL_LOOK);
+            }
             let events: &[&str] = if active_reel.is_some() {
                 &["prompt_opened", "beam_failed", "beam_hit_changed", "module_empty"]
             } else {
@@ -878,6 +884,15 @@ impl Beam<'_> {
             }
             if started.elapsed() >= ends {
                 break;
+            }
+            // Between two looks at the ship only the piece on its way is looked at.
+            if event.is_none() && active_reel.is_some() && !ctx.look_due().is_zero() {
+                if let Some(pick) = pickup.as_deref_mut()
+                    && !self.step_live_pickup(client, pick, active_reel, &mut cut).await?
+                {
+                    break;
+                }
+                continue;
             }
             refused = event.as_ref().and_then(not_activated).or(refused);
             let look = self.look(client, None, ctx).await?;

@@ -498,6 +498,23 @@ mod beam_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn loose_pieces_come_in_during_a_cut_as_fast_as_the_game_reels() {
+        let mut game = asteroid(1_505.0);
+        game.fit_lasers(&[106, 201, 202, 203, 204]);
+        // The median of 1,155 pieces that our ships took aboard.
+        game.reel_s = 2.25;
+        game.later = vec![(10.0, |game| {
+            let place = add(game.position, [0.0, 800.0, 0.0]);
+            game.loose.extend((0..60).map(|n| (format!("loose-{n}"), 1.0, place)));
+        })];
+        harvest(&mut game, &RunOptions::default(), 1, 60).await.unwrap();
+        // Each of the five beams has its own time.
+        let lit_s = game.cuts_s.iter().copied().fold(0.0, f64::max);
+        let per_min = game.reeled_while_lit.len() as f64 * 60.0 / (lit_s - 10.0);
+        assert!(per_min > 18.0, "{per_min:.1} pieces a minute in {lit_s:.0} s of light");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn foreign_full_hold_box_at_every_half_second_never_ends_harvest_early() {
         let mut baseline = asteroid(1_505.0);
         baseline.ore_room = 50.0;

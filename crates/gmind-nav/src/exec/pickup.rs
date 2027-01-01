@@ -1,6 +1,6 @@
 //! Takes loose pieces aboard, such as the ore that a cut breaks off.
 //!
-//! The game reels in one piece at a time, which takes 4 to 20 s whatever its size. A `take` in between ends the
+//! The game reels in one piece at a time, which mostly takes 2 to 5 s whatever its size. A `take` in between ends the
 //! reel before it, and that piece stays outside. No event tells that a piece has come aboard: it is gone from
 //! space then, but also when it has joined another one or somebody else has taken it. So only the hold tells.
 
