@@ -9405,11 +9405,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
     fn note_power_off(&mut self, tick: &Tick) {
         let wants_it = !self.escape.active && self.rests_dark(&tick.world.snap);
         let told = self.polls.cached_abilities().and_then(|v| v["ship_powered"].as_bool());
-        // It stays booked until the power is really back, which the capacitor shows, also while the game still has to
-        // carry out the order.
+        // It stays booked until the power is really back, also while the game still has to carry out the order. Without
+        // power the generator gives nothing and there is no capacitor, so either one shows that it is back. A ship may
+        // have no Capacitor online, or none at all.
+        let snap = &tick.world.snap;
+        let is_back = snap.power_output.is_some_and(|mw| mw > 0.0) || snap.capacitor_capacity > 0.0;
         let is_off = match told {
             Some(false) => wants_it || self.state.power_off,
-            Some(true) if tick.world.snap.capacitor_capacity > 0.0 => wants_it && self.state.power_off,
+            Some(true) if is_back => wants_it && self.state.power_off,
             _ => self.state.power_off,
         };
         let has_changed = is_off != self.state.power_off;

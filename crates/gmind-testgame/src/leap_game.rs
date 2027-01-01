@@ -3253,7 +3253,8 @@ impl LeapGame {
                     "fuel": (self.time_s >= self.fuel_unknown_s).then_some(self.fuel_kg),
                     "fuel_capacity": self.tank_kg,
                     "hull_damage": self.hull_damage(),
-                    "capacitor": charge_mj, "capacitor_capacity": capacity_mj, "power_output": self.generator_mw
+                    "capacitor": charge_mj, "capacitor_capacity": capacity_mj,
+                    "power_output": if self.is_dark { 0.0 } else { self.generator_mw }
                 })
             }
             "get_temperature" if self.shaded() => {

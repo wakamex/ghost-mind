@@ -701,6 +701,28 @@ async fn a_mission_that_flies_has_the_power_back_first() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_ship_with_no_capacitor_has_its_next_mission_go_on_after_a_rest_without_power() {
+    let dir = temp_dir("dark_no_capacitor");
+    let wait = json!([{"do": "wait", "seconds": 20, "reason": "fuel", "until": "fuel_arrives", "power_off": true}]);
+    let (wait, flight) = (wait.to_string(), json!([flight_for(25.0)]).to_string());
+    put_all_on_stack(&dir, &[("rest", wait.as_str())]);
+    let (mut game, _) = game_at_rest();
+    (game.capacitor_mj, game.capacitor_capacity_mj) = (0.0, 0.0);
+    // Nor does any module show as online, so only the generator tells that the power is back.
+    for command in ["list_abilities", "list_modules"] {
+        game.mock.set_default(command, json!({"ship_powered": true, "modules": []}));
+    }
+    Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+    // The next mission comes once the rest has ended. The log holds both sessions.
+    put_all_on_stack(&dir, &[("trip", flight.as_str())]);
+    let (state, log) = Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let orders: Vec<String> = told(&log, "arbiter").into_iter().map(|order| order.0).collect();
+    assert_eq!(orders, ["P1:power", "P1:power", "trip"], "{:?}", named(&log, "goal_failed"));
+    assert!(!game.is_dark && !state.power_off);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_ship_in_sunlight_flies_into_shade_before_it_rests_without_power() {
     let dir = temp_dir("dark_in_shade");
     let fails = r#"[{"do": "call", "command": "jump", "arguments": {}}]"#;
