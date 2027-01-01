@@ -1343,3 +1343,147 @@ async fn no_order_to_a_printer_goes_out_while_the_daemon_flies_a_leap() {
         assert!(norm(sub(there, game.position)) < 5_000.0, "ended at {:?}", game.position);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn repeated_craft_and_install_from_module_starts_each_job_and_refreshes_machines() {
+    let setup = |game: &mut LeapGame| {
+        {
+            let mut p = game.printer.borrow_mut();
+            p.job_s = Some(5.0);
+            p.is_for_emergencies = true;
+        }
+        game.mock.set_default(
+            "list_recipes",
+            json!({"recipes": [{
+                "recipe_id": 233,
+                "name": "Cargo Blister",
+                "outputs_per_run": [{"type_id": 99901, "type_name": "Cargo Blister", "per_run": 1.0}],
+                "inputs_per_run": [{"type_name": "Structural Plate", "per_run": 100.0}]
+            }]}),
+        );
+        game.mock.set_default(
+            "show_info",
+            json!({"type_id": 99901, "name": "Cargo Blister", "group_name": "Cargo Hold", "volume": 100.0, "attributes": []}),
+        );
+        game.mock.set_default(
+            "list_cargo",
+            json!({
+                "containers": [{"container_id": 1, "name": "Cargo Hold", "capacity": 500.0, "free": 400.0, "dedicated": false}],
+                "items": [{"item_id": 1, "type_name": "Structural Plate", "quantity": 1000.0, "volume": 50.0}]
+            }),
+        );
+        game.mock.set_default(
+            "list_modules",
+            json!({"modules": [{
+                "module_id": PRINTER_ID,
+                "type_id": 99001,
+                "type_name": "Emergency Printer",
+                "side": "interior",
+                "online": true,
+                "placement": {"section_id": 1, "level": 0, "x": 0, "y": 0, "rotation": 0}
+            }]}),
+        );
+        game.mock.set_default(
+            "list_fit_spots",
+            json!({"spots": [
+                {"section_id": 1, "level": 0, "x": 0, "y": 0, "rotation": 0},
+                {"section_id": 1, "level": 0, "x": 3, "y": 0, "rotation": 0}
+            ]}),
+        );
+        game.mock.set_default("install_module", json!({"fitted": true}));
+    };
+
+    // 1. Two back-to-back craft + install(from_module) pairs on the same printer:
+    //    both crafts must call start_job (neither may reuse the stale ready job), list_industry
+    //    must be re-read after each install_module, and both installs must fit from -PRINTER_ID.
+    {
+        let (mut game, _) = game_at_rest();
+        setup(&mut game);
+        let mission = json!([
+            {"do": "craft", "module": "Emergency Printer", "recipe_id": 233, "runs": 1},
+            {"do": "install", "from_module": "Emergency Printer"},
+            {"do": "craft", "module": "Emergency Printer", "recipe_id": 233, "runs": 1},
+            {"do": "install", "from_module": "Emergency Printer"}
+        ])
+        .to_string();
+        let dir = temp_dir("repeat_craft_install_from_module");
+        put_on_stack(&dir, &mission);
+        let (state, log) = Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+        let raw_log: Vec<Value> = std::fs::read_to_string(dir.join("watch.ndjson"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(state.goals.is_empty(), "mission must complete cleanly: {:?}", state.goals);
+        assert_eq!(named(&log, "mission_done").len(), 1, "expected mission_done: {log:?}");
+        let printer = game.printer.borrow();
+        assert_eq!(printer.started.len(), 2, "both craft steps must call start_job: {printer:?}");
+        assert!(printer.collected.is_empty(), "LeaveInMachine must skip collect_output: {printer:?}");
+        assert_eq!(printer.fitted.len(), 2, "both install steps must fit from printer: {printer:?}");
+
+        // Verify list_industry was called again right after the first install_module, before the
+        // second start_job (`LeapGame` intercepts `list_industry`/`start_job` before `mock.history`,
+        // so read the full RPC sequence from `watch.ndjson`).
+        let rpc_seq: Vec<&str> = raw_log
+            .iter()
+            .filter_map(|r| r["name"].as_str())
+            .filter(|&name| matches!(name, "install_module" | "list_industry" | "start_job"))
+            .collect();
+        let first_install = rpc_seq
+            .iter()
+            .position(|&c| c == "install_module")
+            .unwrap_or_else(|| panic!("first install_module in log: {rpc_seq:?}"));
+        let second_install = rpc_seq
+            .iter()
+            .rposition(|&c| c == "install_module")
+            .expect("second install_module in log");
+        assert!(second_install > first_install, "must have two distinct install_module calls: {rpc_seq:?}");
+        let between = &rpc_seq[first_install + 1..second_install];
+        let refresh_idx = between
+            .iter()
+            .position(|&c| c == "list_industry")
+            .unwrap_or_else(|| panic!("list_industry must be called again after install_module(from_module): {between:?}"));
+        let second_start_idx = between
+            .iter()
+            .position(|&c| c == "start_job")
+            .unwrap_or_else(|| panic!("second start_job must run after install_module(from_module): {between:?}"));
+        assert!(
+            refresh_idx < second_start_idx,
+            "list_industry must refresh before the second start_job: {between:?}"
+        );
+    }
+
+    // 2. If a ready job of the SAME recipe_id (233) is already sitting in the printer before the
+    //    mission starts, craft(233) -> install(from_module) must clear the pre-existing job via
+    //    collect_output first and still start + install its own job (never counting the old job).
+    {
+        let (mut game, _) = game_at_rest();
+        setup(&mut game);
+        game.call("start_job", json!({"module_id": PRINTER_ID, "recipe_id": 233, "runs": 1}))
+            .await
+            .unwrap();
+        game.time_s += 10.0;
+        let pre_started = game.printer.borrow().started.len();
+        assert_eq!(pre_started, 1);
+        let mission = json!([
+            {"do": "craft", "module": "Emergency Printer", "recipe_id": 233, "runs": 1},
+            {"do": "install", "from_module": "Emergency Printer"}
+        ])
+        .to_string();
+        let dir = temp_dir("stale_same_recipe_before_craft_install");
+        put_on_stack(&dir, &mission);
+        let (state, log) = Box::pin(watch_session(&mut game, &dir, 50, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(state.goals.is_empty(), "mission must complete cleanly: {:?}", state.goals);
+        assert_eq!(named(&log, "mission_done").len(), 1, "expected mission_done: {log:?}");
+        let printer = game.printer.borrow();
+        assert_eq!(printer.collected.len(), 1, "pre-existing ready job must be collected first: {printer:?}");
+        assert_eq!(
+            printer.started.len(),
+            pre_started + 1,
+            "craft step must still start its own job after clearing stale ready job: {printer:?}"
+        );
+        assert_eq!(printer.fitted.len(), 1, "install step must fit the step's own crafted job: {printer:?}");
+    }
+}

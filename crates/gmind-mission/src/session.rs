@@ -2348,7 +2348,16 @@ impl<'a, G: GhostClient> Session<'a, G> {
             return Ok(None);
         };
         self.last_see_ship = Some(self.build_script_see_ship(&tick.world));
+        let had_craft_before_ipc = self.state.goals.iter().any(|g| goal_contains_craft(&g.goal));
         gmind_spec::run_options::on_heap(|| self.service_script_ipc(&tick.world)).await;
+        if !had_craft_before_ipc
+            && self.ship.machines_tick == 0
+            && !self.is_order_out()
+            && self.state.goals.iter().any(|g| goal_contains_craft(&g.goal))
+        {
+            self.refresh_machines().await;
+            tick.world.industry = self.ship.machines.clone();
+        }
         self.flush_orphaned_script_failures();
         gmind_spec::run_options::on_heap(|| self.shield(&mut tick)).await;
         self.watch_dodge(&mut tick);
@@ -6568,14 +6577,18 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 && self.ticks.saturating_sub(last) >= 120
         };
         if is_due && !self.is_order_out() {
-            let machines = self.client.call("list_industry", json!({})).await;
-            self.ship.machines_refused = machines.as_ref().err().map(|error| format!("{error:#}"));
-            if let Ok(machines) = machines {
-                self.ship.machines_tick = self.ticks;
-                self.ship.machines = parse_industry_slots(&machines);
-                self.ship.raw_industry = Some(machines);
-                book_jobs_gone(&mut self.state, &self.ship.machines, &self.options);
-            }
+            self.refresh_machines().await;
+        }
+    }
+
+    async fn refresh_machines(&mut self) {
+        let machines = self.client.call("list_industry", json!({})).await;
+        self.ship.machines_refused = machines.as_ref().err().map(|error| format!("{error:#}"));
+        if let Ok(machines) = machines {
+            self.ship.machines_tick = self.ticks;
+            self.ship.machines = parse_industry_slots(&machines);
+            self.ship.raw_industry = Some(machines);
+            book_jobs_gone(&mut self.state, &self.ship.machines, &self.options);
         }
     }
 
@@ -12017,6 +12030,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 book_craft(&mut self.state, &mut self.ship.machines, win, found, options);
                 if *fit {
                     self.forget_modules();
+                    self.ship.machines_tick = 0;
                 }
             }
             ShipCommand::StartCraft { .. } => {
@@ -12174,8 +12188,24 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         | Step::DetachSection { .. }
                         | Step::CrecheExit { .. }
                         | Step::BoardShip { .. }
+                        | Step::DeliverSection { .. }
+                ) || matches!(
+                    step.as_ref(),
+                    Step::Call { command, .. }
+                        if matches!(command.as_str(), "deliver_section" | "jettison_section")
                 ) {
                     self.forget_modules();
+                    self.ship.machines_tick = 0;
+                    if matches!(
+                        step.as_ref(),
+                        Step::Install { from_module: Some(_), .. } | Step::DeliverSection { .. }
+                    ) || matches!(
+                        step.as_ref(),
+                        Step::Call { command, .. }
+                            if matches!(command.as_str(), "deliver_section" | "jettison_section")
+                    ) {
+                        self.refresh_machines().await;
+                    }
                 }
                 if win.goal_id == "P1:fuel_guard" {
                     if found["loads"].as_u64().unwrap_or(0) > 0 {

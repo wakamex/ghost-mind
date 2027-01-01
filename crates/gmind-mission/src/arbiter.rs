@@ -1183,16 +1183,13 @@ fn tick_goal_kind_inner(
                                                 from_module: Some(from),
                                                 ..
                                             } if matches_machine(from) => {
-                                                // Only skip collect_output when the ready job is ours
-                                                // (either we started it, or the machine already holds
-                                                // the exact recipe_id we asked for). An unrelated
-                                                // stale job in the machine must still be collected first.
-                                                let ready_is_ours = craft_meta.is_some_and(|(want_recipe, started)| {
-                                                    started
-                                                        || world
-                                                            .find_printer(cur_key)
-                                                            .is_some_and(|s| s.recipe_id == Some(want_recipe))
-                                                });
+                                                // Only skip collect_output when this craft step
+                                                // started the ready job itself. A pre-existing
+                                                // ready job (even with the same recipe_id) must
+                                                // still be cleared first so the step never counts
+                                                // a job it did not start.
+                                                let ready_is_ours =
+                                                    craft_meta.is_some_and(|(_, started)| started);
                                                 if ready_is_ours {
                                                     next_mode = Some(CollectMode::LeaveInMachine);
                                                 }
@@ -1201,7 +1198,9 @@ fn tick_goal_kind_inner(
                                             Step::DeliverSection { module, .. }
                                                 if matches_machine(module) =>
                                             {
-                                                next_mode = Some(CollectMode::HandoffSection);
+                                                if craft_meta.is_none_or(|(_, started)| started) {
+                                                    next_mode = Some(CollectMode::HandoffSection);
+                                                }
                                                 break;
                                             }
                                             Step::Call { command, .. }
@@ -1210,7 +1209,9 @@ fn tick_goal_kind_inner(
                                                     "deliver_section" | "jettison_section"
                                                 ) =>
                                             {
-                                                next_mode = Some(CollectMode::HandoffSection);
+                                                if craft_meta.is_none_or(|(_, started)| started) {
+                                                    next_mode = Some(CollectMode::HandoffSection);
+                                                }
                                                 break;
                                             }
                                             _ => {}
@@ -4954,7 +4955,6 @@ pub(crate) fn book_craft(
                 }
             }
             let module = module_of(machine_key);
-            let mut counted = false;
             for wanted in state.goals.iter_mut().filter_map(craft_order) {
                 if let GoalKind::CraftOrder {
                     machine_key: order_key,
@@ -4967,21 +4967,8 @@ pub(crate) fn book_craft(
                     && module_of(active_slot_key.as_deref().unwrap_or(order_key.as_str())) == module
                 {
                     count_batch(wanted);
-                    counted = true;
                     break;
                 }
-            }
-            if !counted
-                && left_ready
-                && let Some(wanted) = state
-                    .goals
-                    .iter_mut()
-                    .find(|g| g.id == *goal_id)
-                    .and_then(craft_order)
-                && let GoalKind::CraftOrder { recipe_id: made, .. } = &*wanted
-                && made == recipe_id
-            {
-                count_batch(wanted);
             }
             let told = json!({"goal_id": goal_id, "machine": machine_key, "recipe_id": recipe_id});
             let (now_is, now_recipe) = if left_ready {
@@ -7931,8 +7918,9 @@ pub(crate) mod tests {
             feral_must_escape: false,
         };
 
-        // 1. Sequence [craft(r292), deliver_section] proposes CollectMode::HandoffSection so craft
-        //    leaves the finished section for the explicit deliver_section step.
+        // 1. Sequence [craft(r292), deliver_section]: an unstarted craft must NOT hand off a
+        //    pre-existing ready section (it must clear it first), whereas once this craft step has
+        //    started its own job (batch_started = true) it proposes CollectMode::HandoffSection.
         let seq_json = json!([
             {"do": "craft", "module": "Emergency Printer", "recipe_id": 292, "runs": 1},
             {"do": "deliver_section", "module": "Emergency Printer"}
@@ -7941,6 +7929,25 @@ pub(crate) mod tests {
         let mut seq_goal =
             mission_to_active_goal("sec-seq", 2, "sha", &crate::step::parse_mission_str(&seq_json).unwrap())
                 .unwrap();
+        let unstarted_tick = tick_goal_kind("sec-seq", 2, &mut seq_goal.goal, &world);
+        assert!(
+            matches!(
+                &unstarted_tick,
+                GoalTick::Propose(ps)
+                    if matches!(
+                        &ps[0].command,
+                        ShipCommand::CollectCraft {
+                            recipe_id: 292,
+                            collect_mode: CollectMode::DeliverSection,
+                            ..
+                        }
+                    )
+            ),
+            "unstarted craft must not hand off pre-existing ready section, got: {unstarted_tick:?}"
+        );
+        if let Some(GoalKind::CraftOrder { batch_started, .. }) = craft_order(&mut seq_goal) {
+            *batch_started = true;
+        }
         let tick = tick_goal_kind("sec-seq", 2, &mut seq_goal.goal, &world);
         assert!(
             matches!(
@@ -7955,7 +7962,7 @@ pub(crate) mod tests {
                         }
                     )
             ),
-            "craft followed by deliver_section must propose HandoffSection, got: {tick:?}"
+            "started craft followed by deliver_section must propose HandoffSection, got: {tick:?}"
         );
 
         // 2. Bare craft(r292) proposes CollectMode::DeliverSection and auto-runs deliver_section on
@@ -8045,8 +8052,9 @@ pub(crate) mod tests {
         assert!(err.contains("CreationError_ConstructionDeliverOnly"), "{err}");
 
         // 5. craft followed by install { from_module } on the same machine skips collect_output
-        //    entirely (CollectMode::LeaveInMachine) so large modules never fail DestinationFull,
-        //    and book_craft advances the craft step while keeping the machine slot Ready.
+        //    (CollectMode::LeaveInMachine) ONLY once this craft step started the job itself.
+        //    A pre-existing ready job of the SAME recipe_id before start_job must NOT be skipped
+        //    or counted as this step's own batch.
         let mut asm_world = world.clone();
         asm_world.industry = parse_industry_slots(&json!({"modules": [
             {"module_id": 22, "name": "Emergency Assembler", "online": true, "job": {"recipe_id": 233, "state": "ready"}}
@@ -8059,6 +8067,53 @@ pub(crate) mod tests {
         let mut hold_goal =
             mission_to_active_goal("hold-seq", 2, "sha", &crate::step::parse_mission_str(&hold_json).unwrap())
                 .unwrap();
+        let unstarted_hold_tick = tick_goal_kind("hold-seq", 2, &mut hold_goal.goal, &asm_world);
+        assert!(
+            matches!(
+                &unstarted_hold_tick,
+                GoalTick::Propose(ps)
+                    if matches!(
+                        &ps[0].command,
+                        ShipCommand::CollectCraft {
+                            recipe_id: 233,
+                            collect_mode: CollectMode::DeliverSection,
+                            ..
+                        }
+                    )
+            ),
+            "unstarted craft must NOT adopt a pre-existing ready job of the same recipe_id, got: {unstarted_hold_tick:?}"
+        );
+        // Even if book_craft sees left_in_machine=true for an unstarted CraftOrder, it must not count a batch.
+        let mut unstarted_st = ArbiterState { goals: vec![hold_goal.clone()], ..ArbiterState::default() };
+        let fake_leave = CommandProposal {
+            priority: 2,
+            goal_id: "hold-seq".into(),
+            resource: asm_world.find_printer("type:emergency assembler").unwrap().resource(),
+            command: ShipCommand::CollectCraft {
+                machine_key: "id:22".into(),
+                recipe_id: 233,
+                fit: false,
+                collect_mode: CollectMode::LeaveInMachine,
+            },
+            reason: "test".into(),
+        };
+        book_craft(&mut unstarted_st, &mut asm_world.industry, &fake_leave, &json!({"left_in_machine": true}), &opts);
+        assert!(
+            matches!(
+                craft_order(&mut unstarted_st.goals[0]),
+                Some(GoalKind::CraftOrder { completed_batches: 0, batch_started: false, .. })
+            ),
+            "book_craft must never count a batch for an unstarted craft step: {:?}",
+            unstarted_st.goals[0]
+        );
+
+        // Once this craft step started its own batch, it uses LeaveInMachine and advances to install.
+        if let Some(GoalKind::CraftOrder { batch_started, active_slot_key, .. }) =
+            craft_order(&mut hold_goal)
+        {
+            *batch_started = true;
+            *active_slot_key = Some("id:22".into());
+        }
         let hold_tick = tick_goal_kind("hold-seq", 2, &mut hold_goal.goal, &asm_world);
         let leave_prop = match hold_tick {
             GoalTick::Propose(ps) => {
