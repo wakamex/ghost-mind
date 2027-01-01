@@ -610,8 +610,9 @@ pub fn enumerate_backups(state: &WorldState, cal: &SafetyCalibration) -> Vec<Bac
         // sublight into its close shade instead of Leaping 30 km through the rock (while
         // keeping `:deep30km` in `plans` for N-1 cover certification). On fast-Leap ships
         // (`>= 6 km/s`, where an unmeasured or slow-release short Leap risks multi-km overshoot),
-        // also prefer a clean direct sublight shade with comfortable thermal margin
-        // (`peak_grace <= 0.50`) over Leaping past it to a farther shade.
+        // also prefer a clean direct sublight shade under mild heat (`<= overheat + 80 K`) over
+        // a short Leap (`<= 6.2 km`) unless the Leap is dramatically cooler (`> 35 K` cooler), or
+        // whenever sublight is within 5 K of the best clean Leap on the same tier.
         let is_deep = |p: &BackupPlan| {
             matches!(
                 &p.primitive,
@@ -635,15 +636,51 @@ pub fn enumerate_backups(state: &WorldState, cal: &SafetyCalibration) -> Vec<Bac
                 && !p.outcome.in_kill_zone
                 && p.outcome.salves_used == 0
         };
+        let best_clean_leap = |from_atlas: bool| -> Option<(f64, f64)> {
+            plans
+                .iter()
+                .filter(|p| {
+                    clean_direct_shade(p)
+                        && p.outcome.from_atlas_fallback == from_atlas
+                        && matches!(p.primitive, BackupPrimitive::Shade { use_leap: true, .. })
+                })
+                .max_by(|a, b| a.outcome.cmp_better(&b.outcome))
+                .and_then(|p| match p.primitive {
+                    BackupPrimitive::Shade { point, .. } => {
+                        Some((dist(state.rests(), point), p.outcome.peak_internal_k))
+                    }
+                    _ => None,
+                })
+        };
+        let best_live_leap = best_clean_leap(false);
+        let best_atlas_leap = best_clean_leap(true);
+        const SHORT_LEAP_PREFER_SUBLIGHT_M: f64 = 6_200.0;
+        const CALM_SUBLIGHT_MAX_WARMER_THAN_LEAP_K: f64 = 35.0;
+        const CALM_SUBLIGHT_NEAR_TIE_K: f64 = 5.0;
         let fast_leap_ship =
             state.ship_params.has_online_leap && state.ship_params.leap_speed_mps >= 6_000.0;
         let shade_tier = |p: &BackupPlan| -> u8 {
             if clean_hold(p) {
                 0
             } else if clean_direct_shade(p) {
+                let best_leap = if p.outcome.from_atlas_fallback {
+                    best_atlas_leap
+                } else {
+                    best_live_leap
+                };
+                let prefer_over_leap = match best_leap {
+                    None => true,
+                    Some((leap_dist_m, leap_peak_k)) => {
+                        let warmer_k = p.outcome.peak_internal_k - leap_peak_k;
+                        warmer_k <= CALM_SUBLIGHT_NEAR_TIE_K
+                            || (leap_dist_m <= SHORT_LEAP_PREFER_SUBLIGHT_M
+                                && warmer_k <= CALM_SUBLIGHT_MAX_WARMER_THAN_LEAP_K)
+                    }
+                };
                 let calm_sublight = fast_leap_ship
                     && matches!(p.primitive, BackupPrimitive::Shade { use_leap: false, .. })
-                    && p.outcome.peak_internal_k <= state.overheat_at_k + 80.0;
+                    && p.outcome.peak_internal_k <= state.overheat_at_k + 80.0
+                    && prefer_over_leap;
                 match (p.outcome.from_atlas_fallback, calm_sublight) {
                     (false, true) => 1,
                     (false, false) => 2,

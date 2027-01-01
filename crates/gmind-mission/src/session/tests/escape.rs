@@ -6087,12 +6087,13 @@ async fn fast_leap_14kmps_heat_escapes_settle_in_shade_without_ping_pong_or_inju
     }
 
     // Proof cases for #74 (74, 104, 134, 152), wall-panic cases (9, 41, 150, 221), review
-    // regression cases (34, 46, 70, 161, 170, 190), additional 14 km/s cases, and 2/6 km/s cases.
+    // regression cases (34, 46, 70, 161, 170, 190), #183 sublight-vs-Leap refinement cases
+    // (142, 296, 376, 421, 425, 448), additional 14 km/s cases, and 2/6 km/s cases.
     // Case 130 has a wall blocking its closer shade under 681 K sun (15 injuries, 1 Leap, resting
     // in shade, down from 185 injuries / 125 Leaps); all other listed cases settle with 0 injuries.
     for case in [
-        74u64, 104, 134, 152, 9, 27, 28, 34, 41, 46, 70, 87, 123, 130, 132, 150, 161, 170, 190,
-        205, 221, 0, 6, 15,
+        74u64, 104, 134, 152, 9, 27, 28, 34, 41, 46, 70, 87, 123, 130, 132, 142, 150, 161, 170,
+        190, 205, 221, 296, 376, 421, 425, 448, 0, 6, 15,
     ] {
         let mut seed = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(case + 1) | 1;
         for _ in 0..5 {

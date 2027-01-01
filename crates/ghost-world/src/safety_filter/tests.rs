@@ -2699,4 +2699,37 @@ fn pure_heat_escape_calm_sublight_gate_only_applies_to_fast_leap_mild_heat() {
         "2 km/s ship must rank purely by time_to_safe_s: {:?}",
         plans[0].primitive
     );
+
+    // 4. Case 376 (6 km/s, sublight 3.06 km vs clean 7.94 km Leap): long Leap is cooler and
+    //    well past short-Leap overshoot risk, so Leap must win over the hotter sublight leg.
+    let case_376 = make_state(560.0, 495.0, 0.0, 6_000.0, 77.7, 3_064.0, 7_936.0);
+    let plans = enumerate_backups(&case_376, &SafetyCalibration::default());
+    assert!(
+        matches!(plans[0].primitive, BackupPrimitive::Shade { use_leap: true, .. }),
+        "case 376 must pick the cooler 7.9 km Leap instead of crawling 3.1 km sublight: {:?}",
+        plans[0].primitive
+    );
+
+    // 5. Case 425 (6.5 km/s estimate, sublight 4.47 km vs 6.53 km Leap) and case 448 (300 K
+    //    start, sublight 2.13 km vs 8.87 km Leap): cooler longer Leap must win.
+    for (label, st) in [
+        ("case 425", make_state(560.0, 480.0, 0.0, 6_500.0, 77.7, 4_468.0, 6_532.0)),
+        ("case 448", make_state(560.0, 300.0, 0.0, 6_500.0, 45.0, 2_130.0, 8_870.0)),
+    ] {
+        let plans = enumerate_backups(&st, &SafetyCalibration::default());
+        assert!(
+            matches!(plans[0].primitive, BackupPrimitive::Shade { use_leap: true, .. }),
+            "{label} must prefer the cooler longer Leap over sublight: {:?}",
+            plans[0].primitive
+        );
+    }
+
+    // 6. Case 221 (6 km/s, close sublight 1.28 km vs 6.01 km Leap): keeps sublight preference.
+    let case_221 = make_state(666.0, 420.0, 0.4, 6_000.0, 45.0, 1_275.0, 6_005.0);
+    let plans = enumerate_backups(&case_221, &SafetyCalibration::default());
+    assert!(
+        matches!(plans[0].primitive, BackupPrimitive::Shade { use_leap: false, .. }),
+        "case 221 must keep sublight over a 6.0 km Leap: {:?}",
+        plans[0].primitive
+    );
 }

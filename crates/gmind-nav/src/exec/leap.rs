@@ -1355,6 +1355,23 @@ impl LeapLeg {
         if !self.leap_mps_measured && self.brake.is_none() && wait_s > 0.05 {
             let probe_at = Instant::now();
             if let Ok(now_ship) = client.call("get_ship_state", json!({})).await {
+                let probe_reply_s = probe_at.elapsed().as_secs_f64();
+                let mut extra_release_s = 0.0;
+                if probe_reply_s.is_finite() && probe_reply_s > RELEASE_DELAY_S + 0.03 {
+                    let seeded_s = probe_reply_s.clamp(RELEASE_DELAY_S, MAX_MEASURED_RELEASE_S);
+                    if let (Some(mut kept), Some(id)) = (client.kept(), now_ship["ball_id"].as_str()) {
+                        let prev = kept
+                            .leap_reply_s
+                            .as_ref()
+                            .filter(|(kept_id, _)| kept_id == id)
+                            .map_or(0.0, |(_, r)| *r);
+                        kept.leap_reply_s = Some((id.to_owned(), prev.max(seeded_s)));
+                    }
+                    if self.reach.is_none() && seeded_s > self.release_delay_s {
+                        extra_release_s = seeded_s - self.release_delay_s;
+                        self.release_delay_s = seeded_s;
+                    }
+                }
                 let live_mps = now_ship["max_speed"].as_f64().unwrap_or(0.0);
                 let pos_now = parse_vec3(&now_ship["position"]);
                 let vel_now = parse_vec3(&now_ship["velocity"]).unwrap_or(velocity);
@@ -1381,10 +1398,10 @@ impl LeapLeg {
                         let real_hold_s = leap_hold_left_s(way_short, vel_now, forward, real_mps, self.tau_s);
                         wait_s = (real_hold_s - self.release_delay_s - self.spare_s).max(0.0);
                     } else {
-                        wait_s = (wait_s - probe_at.elapsed().as_secs_f64()).max(0.0);
+                        wait_s = (wait_s - probe_reply_s - extra_release_s).max(0.0);
                     }
                 } else {
-                    wait_s = (wait_s - probe_at.elapsed().as_secs_f64()).max(0.0);
+                    wait_s = (wait_s - probe_reply_s - extra_release_s).max(0.0);
                 }
             } else {
                 wait_s = (wait_s - probe_at.elapsed().as_secs_f64()).max(0.0);
@@ -2524,6 +2541,108 @@ mod tests {
             game.kept().unwrap().leap_reply_s.is_none(),
             "fast 0.12 s deactivate_module reply must clear stale Kept::leap_reply_s, got {:?}",
             game.kept().unwrap().leap_reply_s
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn push_for_probe_seeds_kept_leap_reply_s_on_slow_server_before_leap_1_ends() {
+        struct SlowReadGame {
+            game: LeapGame,
+            extra_read_s: f64,
+        }
+
+        impl GhostClient for SlowReadGame {
+            type Beside = <LeapGame as GhostClient>::Beside;
+
+            async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+                if command == "get_ship_state" && self.extra_read_s > 0.0 {
+                    tokio::time::advance(Duration::from_secs_f64(self.extra_read_s)).await;
+                }
+                self.game.call(command, arguments).await
+            }
+
+            async fn beside(&self) -> Result<Self::Beside> {
+                self.game.beside().await
+            }
+
+            async fn call_batch(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
+                self.game.call_batch(calls).await
+            }
+
+            async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {
+                self.game.wait_event(names, timeout).await
+            }
+
+            async fn try_claim(&mut self, controller_id: &str, ttl_s: u32) -> Result<Value> {
+                self.game.try_claim(controller_id, ttl_s).await
+            }
+
+            async fn release(&mut self) -> Result<()> {
+                self.game.release().await
+            }
+
+            fn holds_lease(&self) -> bool {
+                self.game.holds_lease()
+            }
+
+            fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+                self.game.kept()
+            }
+
+            fn since_landing(&self) -> Option<Duration> {
+                self.game.since_landing()
+            }
+
+            fn recent_events(&self, name: &str, within: Duration) -> Option<Vec<Value>> {
+                self.game.recent_events(name, within)
+            }
+
+            fn set_harmless(&self, ships: std::collections::HashSet<String>) {
+                self.game.set_harmless(ships);
+            }
+
+            fn is_in_front(&self) -> Option<bool> {
+                self.game.is_in_front()
+            }
+        }
+
+        // Distance 9.5 km (< 1.5 s at the 6.5 km/s estimate) enters push_for on Leap 1.
+        let target = [500_000.0, 9_500.0, 0.0];
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], target, 0.0);
+        game.set_leap_speed(14_000.0);
+        game.release_reply_s = Some(0.25);
+        // Simulate a slow-reply server where `get_ship_state` takes ~0.25 s (READ_S 0.015 + 0.235).
+        let mut slow = SlowReadGame {
+            game,
+            extra_read_s: 0.235,
+        };
+        let opts = RunOptions::default();
+        let mut leg1 = LeapLeg::into(&mut slow, json!(LEAP_ID), target, 6_500.0, &opts).await;
+        while let LegState::Flying(wait) | LegState::Coasting(wait) = leg1.look(&mut slow).await.unwrap() {
+            tokio::time::advance(wait).await;
+        }
+        assert!(
+            (leg1.release_delay_s - 0.25).abs() < 0.03,
+            "Leap 1 push_for probe must raise release_delay_s to ~0.25 s before release, got {:.3}",
+            leg1.release_delay_s
+        );
+        let kept_reply = slow
+            .game
+            .kept()
+            .unwrap()
+            .leap_reply_s
+            .as_ref()
+            .map(|(_, s)| *s)
+            .unwrap_or(0.0);
+        assert!(
+            (kept_reply - 0.25).abs() < 0.03,
+            "Leap 1 push_for probe must seed Kept::leap_reply_s to ~0.25 s, got {kept_reply:.3}"
+        );
+        let rest1 = add(slow.game.position, scale(slow.game.velocity, leg1.tau_s));
+        let err1 = norm(sub(rest1, target));
+        assert!(
+            err1 < 800.0,
+            "Leap 1 on a 14 km/s ship with 0.25 s server reply must land within 800 m (not overshoot by ~2 km), got {err1:.0} m"
         );
     }
 }
