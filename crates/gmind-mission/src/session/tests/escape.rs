@@ -4459,6 +4459,11 @@ async fn open_sunlight_near_enclosing_structure_counts_as_outdoors_while_shaded_
         "open-sunlight escape inside large bounding sphere with online Leap must count as outdoors and engage Leap: choices={:?}",
         named(&log, "escape_shade_choice")
     );
+    let starts = named(&log, "escape_start");
+    assert!(
+        starts.first().is_some_and(|start| start["expected_shell_injuries"].is_number()),
+        "an escape must log the Shell injuries it expects when it begins: {starts:?}"
+    );
 
     // 2. Ship shaded between the structure's walls (inside the same bounding sphere, with an
     //    online Leap fitted and another player nearby) MUST still count as indoors so the daemon

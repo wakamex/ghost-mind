@@ -7374,6 +7374,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
         self.escape.goal_flies_on =
             want_ship(&self.state.goals, world.snap.solar_system_id).any(|goal| flies_on(&goal.goal));
+        self.escape.goal_shade = match first_step(&self.state.goals, world.snap.solar_system_id) {
+            Some(Step::Flight(FlightTo::Point { point, .. })) => {
+                let from_goal_m = |shade: &Vec3| norm(sub(*shade, *point));
+                let shades = world.ws.atlas_shades.iter().copied().filter(|shade| from_goal_m(shade) <= 700.0);
+                shades.min_by(|a, b| from_goal_m(a).total_cmp(&from_goal_m(b)))
+            }
+            _ => None,
+        };
         if world.ws.docked
             || world.snap.is_shaded(self.options.limits.sunlit_k)
             || world.snap.external_k < world.snap.overheat_at_k
@@ -7448,7 +7456,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     self.ordered_flight = None;
                 }
                 if !was_escaping {
-                    self.begin_escape(&contact_label, &reason).await;
+                    self.begin_escape(&contact_label, &reason, backup_injuries(&tick.world.chain_state)).await;
                 }
                 self.follow_escape(&tick.world);
                 self.drop_step_in_the_way(&blocked_slots);
@@ -7717,11 +7725,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             .planned_flight
             .as_ref()
             .map(|p| p.live_remaining(&world.ws, &cal));
-        let backup_injuries = match &world.chain_state {
-            ChainState::Open { plan: Some(plan), .. } => Some(plan.outcome.new_shell_injuries),
-            ChainState::Closed { best_backup, .. } => Some(best_backup.outcome.new_shell_injuries),
-            ChainState::Open { plan: None, .. } => None,
-        };
+        let backup_injuries = backup_injuries(&world.chain_state);
         let standing_injuries = if in_shade {
             0.0
         } else {
@@ -8374,7 +8378,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.under_way.borrow_mut().take_if(|out| in_the_way(&out.order.win));
     }
 
-    async fn begin_escape(&mut self, contact: &str, reason: &str) {
+    async fn begin_escape(&mut self, contact: &str, reason: &str, expected_injuries: Option<f64>) {
+        self.options.log_decision(
+            "escape_start",
+            json!({
+                "contact": contact,
+                "reason": reason,
+                "expected_shell_injuries": expected_injuries.map(|points| (points * 10.0).round() / 10.0),
+            }),
+        );
         self.status.guard_escapes += u64::from(self.options.auto_escape);
         self.status.last_event = Some(format!("escape: {contact}"));
         self.logged.contact = Some(contact.to_owned());
@@ -13602,6 +13614,14 @@ fn collect_strangers(snap: &SafetySnapshot) -> Vec<&crate::safety::NearbyShipSum
         out.push(ship);
     }
     out
+}
+
+/// The new Shell injuries that the safety chain's way out is forecast to cost, if it has one.
+fn backup_injuries(chain: &ChainState) -> Option<f64> {
+    match chain {
+        ChainState::Open { plan, .. } => plan.as_ref().map(|plan| plan.outcome.new_shell_injuries),
+        ChainState::Closed { best_backup, .. } => Some(best_backup.outcome.new_shell_injuries),
+    }
 }
 
 /// Projects additional Shell injuries over `horizon_s` if the ship stays at its current external

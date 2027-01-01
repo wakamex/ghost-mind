@@ -41,8 +41,9 @@ use crate::step::{FlightTo, MissionStep, ModuleTarget, Right, Step, StepResource
 use anyhow::{Context, Result};
 use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
 use ghost_world::safety_filter::{
-    BACKUP_LEAP_MIN_DISTANCE_M, BackupPlan, BackupPrimitive, ChainState, ProposedAction, RiskEnvelope,
-    SafetyCalibration, SafetyContact, WorldState, chain, evaluate_safety_filter,
+    BACKUP_LEAP_MIN_DISTANCE_M, BackupPlan, BackupPrimitive, ChainState, ProposedAction, RAIDER_COMPANY_RANGE_M,
+    RiskEnvelope, SafetyCalibration, SafetyContact, WorldState, chain, evaluate_safety_filter, point_in_hazard_zone,
+    point_in_kill_zone,
 };
 use ghost_world::shapes::{Vec3, norm, sub};
 use gmind_client::GhostClient;
@@ -1384,6 +1385,8 @@ pub struct EscapeMode {
     pub stepped_aside: bool,
     /// Whether it is, or was, from anyone, and not from heat or Strain alone.
     pub from_someone: bool,
+    /// Whether it is, or was, from anything but heat, also from players whom only the mission's step does not allow.
+    pub from_more_than_heat: bool,
     /// Whether the last Leap of the escape is not over yet. The ship may still coast.
     pub is_leaping: bool,
     /// Whether it still turns the ship onto its line or drives it.
@@ -1394,6 +1397,8 @@ pub struct EscapeMode {
     pub rests_here: bool,
     /// Whether a goal waits for the end of the escape to fly on from wherever the ship is then.
     pub goal_flies_on: bool,
+    /// The known shade in which the mission's present flight ends, if it ends in one.
+    pub goal_shade: Option<Vec3>,
     /// Set when an `off_target` cast or failed order left the ship in overheating sunlight so it
     /// seeks shade or casts away immediately instead of waiting to overheat.
     pub leave_sunlight: bool,
@@ -1777,6 +1782,19 @@ impl EscapeMode {
             self.stepped_aside |= steps_aside;
             self.from_someone |= steps_aside || is_attacked || is_weaker;
             self.from_someone |= raiders_only && world.ws.threats.known_hostile_evade;
+            // (an escape that only begins now has nothing from the one before)
+            self.from_more_than_heat = (self.active && self.from_more_than_heat)
+                || self.from_someone
+                || world.ws.threats.known_hostile_evade
+                || world.ws.strain_active()
+                || world.ws.corruption_active()
+                || matches!(
+                    world.chain_state,
+                    ChainState::Open {
+                        contact: SafetyContact::Hit | SafetyContact::Company | SafetyContact::StrainAndCorruption,
+                        ..
+                    }
+                );
             self.from_heat |= is_hot(&world.snap, &options.limits)
                 || self.leave_sunlight
                 || matches!(
@@ -2300,6 +2318,22 @@ impl EscapeMode {
                             }
                         }
                     }
+                };
+                // The mission's own shaded goal is as good as another shade that is no nearer, and ends the trip. In an
+                // escape that is, or was at any time, from somebody or something else than heat the ship goes where the
+                // plan says, and so it does when the goal is in a place that the plan would avoid.
+                let only_heat = !self.from_more_than_heat;
+                let is_clear = |place: Vec3| {
+                    let near_raider = |raider: Vec3| norm(sub(place, raider)) <= RAIDER_COMPANY_RANGE_M;
+                    !point_in_kill_zone(place, &world.ws.kill_zones)
+                        && !point_in_hazard_zone(place, &world.ws.hazard_zones)
+                        && !world.ws.nearby_raiders.iter().any(|raider| raider.pos.is_some_and(near_raider))
+                };
+                let way_m = |place: Vec3| norm(sub(place, world.ws.rests()));
+                let goal_shade = self.goal_shade.filter(|&goal| only_heat && !is_away_leg && is_clear(goal));
+                let dest = match (dest, goal_shade) {
+                    (Some(shade), Some(goal)) if way_m(goal) <= way_m(shade) => Some(goal),
+                    _ => dest,
                 };
                 // Keep a sublight shade latch alive past 15 s as long as the ship keeps closing
                 // distance (>= 50 m within the last 30 s), so multi-minute sublight flights inside
@@ -6051,6 +6085,71 @@ pub(crate) mod tests {
             &json!({"ships": []}),
             &SafetyLimits::default(),
         ))
+    }
+
+    #[test]
+    fn a_hot_ship_escapes_to_its_missions_own_shade_unless_another_is_nearer() {
+        let mut world = hot_world();
+        let mut plan = evaluate_backup_decision(&world.ws).1.unwrap();
+        let other = [40_000.0, 0.0, 0.0];
+        plan.primitive = BackupPrimitive::Shade {
+            occluder_ball_id: "rock-1".into(),
+            point: other,
+            use_leap: true,
+            from_atlas_fallback: false,
+            in_kill_zone: false,
+            despawnable: false,
+            undock_first: false,
+        };
+        world.chain_state = ChainState::Closed { best_backup: plan.clone(), reason: String::new() };
+        world.fitted_leap_id = Some("9".into());
+        // The ship is at 10 km, so the other shade is 30 km away.
+        let (as_near, farther) = ([10_000.0, 30_000.0, 0.0], [10_000.0, 31_000.0, 0.0]);
+        let flies_to = |escape: &mut EscapeMode, world: &ArbiterWorld| {
+            let tick = escape.tick(world, 0.0, &RunOptions::default());
+            let EscapeTick::Active { proposals, .. } = tick else { panic!("{tick:?}") };
+            proposals.iter().find_map(|order| match order.command {
+                ShipCommand::FlyToPoint { point, .. } => Some(point),
+                _ => None,
+            })
+        };
+        let goes_to = |world: &ArbiterWorld, goal_shade: Option<Vec3>, from_someone: bool| {
+            flies_to(&mut EscapeMode { goal_shade, from_someone, ..EscapeMode::default() }, world)
+        };
+        assert_eq!(goes_to(&world, None, false), Some(other));
+        assert_eq!(goes_to(&world, Some(as_near), false), Some(as_near));
+        assert_eq!(goes_to(&world, Some(farther), false), Some(other));
+
+        // Whoever it has fled from may be at the goal, also when they are out of sight.
+        assert_eq!(goes_to(&world, Some(as_near), true), Some(other));
+        // So may players whom only the step's limit makes it leave, of whom nothing but the contact tells.
+        let mut crowd = world.clone();
+        crowd.chain_state =
+            ChainState::Open { contact: SafetyContact::Company, plan: Some(plan), reason: String::new() };
+        let mut escape = EscapeMode { goal_shade: Some(as_near), ..EscapeMode::default() };
+        assert_eq!(flies_to(&mut escape, &crowd), Some(other));
+        assert!(!escape.from_someone);
+        // They still count once only the heat is left to escape from, and no more in the next escape.
+        escape.clear_escape_fly();
+        assert_eq!(flies_to(&mut escape, &world), Some(other));
+        escape.clear_escape_fly();
+        escape.active = false;
+        assert_eq!(flies_to(&mut escape, &world), Some(as_near));
+        // Nor does it go to a goal in a place that the plan would avoid.
+        let [mut kill_zone, mut hazard_zone, mut raider] = [world.clone(), world.clone(), world];
+        kill_zone.ws.kill_zones = vec![(as_near, 5_000.0)];
+        hazard_zone.ws.hazard_zones = vec![(as_near, 5_000.0)];
+        raider.ws.nearby_raiders = vec![ghost_world::safety_filter::NearbyRaider {
+            ball_id: "raider-1".into(),
+            name: "Raider".into(),
+            distance_m: 65_000.0,
+            attacking_me: false,
+            targeting_me: false,
+            pos: Some([10_000.0, 65_000.0, 0.0]),
+        }];
+        for (what, world) in [("kill zone", kill_zone), ("hazard zone", hazard_zone), ("raider", raider)] {
+            assert_eq!(goes_to(&world, Some(as_near), false), Some(other), "{what}");
+        }
     }
 
     #[test]

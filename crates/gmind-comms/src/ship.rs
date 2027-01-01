@@ -2573,6 +2573,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_relay_keeps_the_last_of_several_reports_from_one_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_relay, url) = relay(LocalRelayBuilder::default).await;
+        let alice = Member::new(dir.path(), "alice", &[&url]).await;
+        let bob = Member::new(dir.path(), "bob", &[&url]).await;
+        bob.publishes(&[], &[]).await;
+        let reached = Relays::reach(&bob.keys(), &[RelayUrl::parse(&url).unwrap()]).await.unwrap();
+        let cfg = CommsConfig::load(&alice.config).unwrap();
+        let until_s = now_unix_secs() + 3_600;
+        let viewers = [Viewer { alias: "bob".into(), key: bob.keys().public_key(), until_s, fly: None }];
+
+        let (mut ship, mut sender) = (Ship::default(), Sender::default());
+        for n in 1..=8 {
+            let line = record(n, "poll", "get_ship_state", "here");
+            ship.take(Record::of(&line).unwrap());
+            for (_, went) in sender.send(&cfg, &viewers, &ship, Duration::ZERO).await {
+                went.unwrap();
+            }
+            let (found, _) = reached.all(sealed_for(viewers[0].key, &[NOW]), 1).await;
+            let kept = newest_peer_now_report(&bob.keys(), &alice.keys().public_key(), &found).unwrap();
+            assert!(kept.contains(&line), "report {n} is not the one that the relay keeps: {kept}");
+        }
+    }
+
+    #[tokio::test]
     async fn show_ship_until_flushes_daemon_stopped_immediately_on_shutdown_bypassing_cadence() {
         use gmind_mission::telemetry::LogSink;
 

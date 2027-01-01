@@ -3,7 +3,8 @@
 //! `flown_leaps.json` holds the Leaps, each in a frame of its own: the ship sets out from the origin with the star in the
 //! direction of -x, and distances are in metres. `flown_leaps_baseline.json` holds what the daemon makes of them. A
 //! change that loses a route, injures the pilot more or takes longer in all fails here. After a change that is
-//! meant to do so, or that does better, run the test with `GMIND_ACCEPT_ROUTES=1` and commit the new baseline.
+//! meant to do so, or that does better, run the test with `GMIND_ACCEPT_ROUTES=1` and commit the new baseline. Whatever
+//! the baseline says, a route also fails that injures the pilot more than was forecast for its whole trip.
 
 use super::*;
 use ghost_world::atlas::AtlasShade;
@@ -48,6 +49,43 @@ struct Outcome {
     /// Planner's pre-departure forecast Shell injuries, if `flight_plan` ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     forecast_injuries: Option<f64>,
+    /// Shell injuries forecast for the whole trip, with its escapes ([`total_forecast`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    total_forecast_injuries: Option<f64>,
+}
+
+/// The Shell injuries forecast for a whole trip: by its first plan, by each escape when it began, and by the first plan
+/// after each escape. The other plans are for legs of a trip that is already counted, and a refused one is not flown.
+fn total_forecast(log: &[Value]) -> Option<f64> {
+    let mut total: Option<f64> = None;
+    let mut plans_anew = true;
+    for record in log {
+        let payload = &record["payload"];
+        let counts = match record["name"].as_str() {
+            Some("escape_start") => {
+                plans_anew = true;
+                true
+            }
+            Some("flight_plan") if payload["reachable"] != false => std::mem::replace(&mut plans_anew, false),
+            _ => false,
+        };
+        if let Some(injuries) = payload["expected_shell_injuries"].as_f64().filter(|_| counts) {
+            *total.get_or_insert(0.0) += injuries;
+        }
+    }
+    total
+}
+
+/// The routes that cost over one injury more than was forecast for the whole trip. Without a forecast none is expected.
+fn beyond_forecast(flown: &[Outcome]) -> Vec<String> {
+    let mut beyond = Vec::new();
+    for (number, outcome) in flown.iter().enumerate() {
+        let forecast = outcome.total_forecast_injuries.unwrap_or(0.0);
+        if outcome.injuries > forecast + 1.0 {
+            beyond.push(format!("route {number} costs {:.0} injuries, and {forecast:.1} were forecast", outcome.injuries));
+        }
+    }
+    beyond
 }
 
 async fn fly(number: usize, leap: &FlownLeap) -> Outcome {
@@ -104,6 +142,7 @@ async fn fly(number: usize, leap: &FlownLeap) -> Outcome {
         refused: error.filter(|_| trip_s.is_none()),
         forecast_s,
         forecast_injuries,
+        total_forecast_injuries: total_forecast(&log),
     }
 }
 
@@ -126,6 +165,7 @@ fn fly_all(leaps: &[FlownLeap]) -> Vec<Outcome> {
                     refused: Some(why.downcast_ref::<String>().cloned().unwrap_or_else(|| "panicked".into())),
                     forecast_s: None,
                     forecast_injuries: None,
+                    total_forecast_injuries: None,
                 });
                 flown.push((number, outcome));
             }
@@ -239,7 +279,40 @@ fn every_leap_a_ship_has_flown_can_still_be_flown() {
             losses.len(),
             losses.join("\n")
         );
+        let beyond = beyond_forecast(&flown);
+        assert!(beyond.is_empty(), "{} routes beyond their forecast:\n{}", beyond.len(), beyond.join("\n"));
     });
+}
+
+#[test]
+fn a_route_that_costs_over_one_injury_more_than_its_whole_trip_was_forecast_to_is_told() {
+    let record = |name: &str, injuries: f64| json!({"name": name, "payload": {"expected_shell_injuries": injuries}});
+    let mut refused = record("flight_plan", 50.0);
+    refused["payload"]["reachable"] = json!(false);
+    let log = [
+        refused,
+        record("flight_plan", 2.0),
+        record("flight_plan", 1.0), // a leg of the first
+        record("escape_start", 3.0),
+        record("flight_plan", 4.0),
+        record("flight_plan", 4.0), // a leg of the second
+    ];
+    assert_eq!((total_forecast(&log), total_forecast(&[])), (Some(9.0), None));
+
+    let flown = |injuries: f64, total_forecast_injuries: Option<f64>| Outcome {
+        trip_s: Some(100.0),
+        injuries,
+        peak_k: 600.0,
+        refused: None,
+        forecast_s: None,
+        forecast_injuries: Some(2.0),
+        total_forecast_injuries,
+    };
+    let told = beyond_forecast(&[flown(10.0, Some(9.0)), flown(11.0, Some(9.0)), flown(1.0, None), flown(2.0, None)]);
+    assert_eq!(
+        told,
+        ["route 1 costs 11 injuries, and 9.0 were forecast", "route 3 costs 2 injuries, and 0.0 were forecast"]
+    );
 }
 
 #[test]
@@ -251,6 +324,7 @@ fn a_lost_or_more_harmful_or_slower_route_counts_as_a_loss() {
         refused: None,
         forecast_s: None,
         forecast_injuries: None,
+        total_forecast_injuries: None,
     };
     let before = [outcome(Some(100.0), 0.0), outcome(None, 0.0), outcome(Some(50.0), 2.0)];
     assert_eq!(losses(&before, &before), Vec::<String>::new());
