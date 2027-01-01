@@ -21,8 +21,9 @@ use crate::runner::RunOptions;
 use crate::safety::{NearbyShipSummary, SafetyLimits, SafetySnapshot, is_flown_by_another, list_ships};
 use anyhow::{Context, Result, bail};
 use ghost_world::cast::{
-    CastQuote, CastQuoteRefused, CastQuoteVerdict, HOP_MIN_M, LAID_CAST_SURE,
-    evaluate_cast_quote, evaluate_hop_quote, laid_cast_chance, parse_cast_quote, parse_cast_status,
+    CastQuote, CastQuoteRefused, CastQuoteVerdict, HOP_MIN_M, LAID_CAST_SURE, LIGHT_YEAR_M,
+    evaluate_cast_quote, evaluate_hop_quote, laid_cast_chance, laid_cast_reach_m,
+    parse_cast_quote, parse_cast_status,
 };
 use ghost_world::leap::LeapShipParams;
 use ghost_world::shapes::{Vec3, norm, normalize, parse_id_string, sub};
@@ -56,6 +57,9 @@ const LOOKS: usize = 240;
 /// Looks for the jump that ends a cast to another system: it began 4 s after the arrival, and the ship was
 /// there 11 s later.
 const JUMP_LOOKS: usize = 20;
+/// Error substring emitted when a laid cast's `charge_need` exceeds the combined capacity of the
+/// deployed Cast Torches (fatal without retry and never treated as a ship-capacitor wait).
+pub const LAID_CAST_TORCH_REACH_PREFIX: &str = "exceeds deployed Torch capacity";
 /// Error of a cast after which a ship that was to come along is missing.
 pub const LEFT_BEHIND: &str = "did not come along";
 /// How far a system goes on, in sizes: from there on a quote asks for the power of a cast to another star. A ship
@@ -340,8 +344,11 @@ async fn lay(
 ) -> Result<(SafetySnapshot, bool, Instant)> {
     let label = &goal.label;
     let mut left: Vec<Vec3> = Vec::new();
+    let mut torch_budget: Option<(usize, f64)> = None;
     let (order, all_berthed) = loop {
-        let ready = ready_to_lay(client, goal, &from, along, one_way, min_chance, ctx).await;
+        let ready =
+            ready_to_lay(client, goal, &from, along, one_way, min_chance, &mut torch_budget, ctx)
+                .await;
         if along.is_empty()
             && left.len() < FLIGHTS_ASIDE
             && let Err(refused) = &ready
@@ -374,7 +381,19 @@ async fn lay(
     };
     wait_for_landing_done(client, ctx).await?;
     let laid_at = Instant::now();
-    let laid = client.call("deploy_cast", order).await?;
+    let laid = match client.call("deploy_cast", order).await {
+        Ok(reply) => reply,
+        Err(err) => {
+            let text = format!("{err:#}");
+            if text.contains("RefuseReachCistern") {
+                bail!(
+                    "laid cast to {label} refused (RefuseReachCistern): cast {LAID_CAST_TORCH_REACH_PREFIX}; \
+                     do not wait for ship Capacitors or retry the same cast ({text})"
+                );
+            }
+            return Err(err);
+        }
+    };
     let count = laid["lanterns"].as_array().map_or(0, Vec::len);
     if count < TORCHES {
         let _ = client.call("cast_abort", json!({})).await;
@@ -383,8 +402,104 @@ async fn lay(
     Ok((from, all_berthed, laid_at))
 }
 
+/// Parses `(deployable_count, total_capacity_mj)` from a live `charge_torches` response.
+/// Sums the largest `deployable` individual Torch capacities reported by the game (filling any
+/// unsplit stack shortfall from the game's own reported per-Torch capacity rather than a constant).
+fn parse_deployed_torch_capacity(reply: &Value) -> Option<(usize, f64)> {
+    let deployable = match reply.get("deployable").and_then(Value::as_u64) {
+        Some(0) => return None,
+        Some(n) => (n as usize).min(TORCHES),
+        None => TORCHES,
+    };
+    let mut caps: Vec<f64> = reply["torches"]
+        .as_array()?
+        .iter()
+        .filter_map(|t| t["capacity"].as_f64().filter(|c| c.is_finite() && *c > 0.0))
+        .collect();
+    if caps.is_empty() {
+        return None;
+    }
+    caps.sort_by(|a, b| b.total_cmp(a));
+    let mut total: f64 = caps.iter().take(deployable).sum();
+    if caps.len() < deployable {
+        total += caps[0] * (deployable - caps.len()) as f64;
+    }
+    Some((deployable, total))
+}
+
+fn format_laid_distance(distance_m: f64) -> String {
+    if distance_m >= 0.1 * LIGHT_YEAR_M {
+        format!("{:.1} ly", distance_m / LIGHT_YEAR_M)
+    } else if distance_m >= 1.0e9 {
+        format!("{:.1} Gm", distance_m / 1.0e9)
+    } else {
+        format!("{:.0} km", distance_m / 1.0e3)
+    }
+}
+
+/// Queries the deployed Torches' energy capacity via `charge_torches` (caching across `fly_aside`
+/// retries within one `lay()`) and refuses immediately when `quote.charge_need_mj` exceeds what
+/// the deployed Torches hold, reporting single-cast reach and required casts/Torches at this mass.
+async fn check_laid_torch_reach(
+    client: &mut impl GhostClient,
+    label: &str,
+    quote: &CastQuote,
+    torch_budget: &mut Option<(usize, f64)>,
+) -> Result<()> {
+    let Some(need_mj) = quote.charge_need_mj.filter(|&v| v.is_finite() && v > 0.0) else {
+        return Ok(());
+    };
+    let budget = match *torch_budget {
+        Some(cached) => Some(cached),
+        None => match client.call("charge_torches", json!({})).await {
+            Ok(reply) => {
+                let parsed = parse_deployed_torch_capacity(&reply);
+                *torch_budget = parsed;
+                parsed
+            }
+            Err(err) => {
+                let is_unsupported = err
+                    .downcast_ref::<gmind_client::GameError>()
+                    .is_some_and(|ge| ge.code == -32601)
+                    || {
+                        let low = format!("{err:#}").to_ascii_lowercase();
+                        low.contains("no_mock_reply") || low.contains("unknown command")
+                    };
+                if is_unsupported {
+                    return Ok(());
+                }
+                return Err(err).with_context(|| format!("laid cast to {label} failed while charging Torches"));
+            }
+        },
+    };
+    let Some((deployable, cap_mj)) = budget else {
+        return Ok(());
+    };
+    if need_mj <= cap_mj + 1e-6 {
+        return Ok(());
+    }
+    if let Some(reach_m) = laid_cast_reach_m(quote.distance_m, need_mj, cap_mj)
+        && reach_m > 0.0
+    {
+        let casts = (quote.distance_m / reach_m).ceil().max(2.0) as usize;
+        let torches = casts * deployable;
+        bail!(
+            "laid cast to {label} refused: cast needs {need_mj:.1} MJ, which \
+             {LAID_CAST_TORCH_REACH_PREFIX} ({cap_mj:.1} MJ across {deployable} Torches); \
+             at this mass {deployable} Torches reach ~{}, so {} takes ~{casts} casts ({torches} Torches)",
+            format_laid_distance(reach_m),
+            format_laid_distance(quote.distance_m),
+        );
+    }
+    bail!(
+        "laid cast to {label} refused: cast needs {need_mj:.1} MJ, which \
+         {LAID_CAST_TORCH_REACH_PREFIX} ({cap_mj:.1} MJ across {deployable} Torches)"
+    );
+}
+
 /// Checks what has to be known before the Torches are gone. Returns the order that lays them, whether nothing
 /// is in the line of the cast, and whether every passenger in `along` is berthed to this ship.
+#[allow(clippy::too_many_arguments)]
 async fn ready_to_lay(
     client: &mut impl GhostClient,
     goal: &Goal,
@@ -392,6 +507,7 @@ async fn ready_to_lay(
     along: &[String],
     one_way: bool,
     min_chance: Option<f64>,
+    torch_budget: &mut Option<(usize, f64)>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<(Value, bool, bool)> {
     let label = &goal.label;
@@ -586,6 +702,7 @@ async fn ready_to_lay(
         );
     }
     let all_berthed = check_company(client, label, along, &ctx.limits).await?;
+    check_laid_torch_reach(client, label, &quote, torch_budget).await?;
     if is_clear && let Some(ref sink) = ctx.options.log {
         let plan = json!({"destination": label, "landing_spread_m": quoted_m, "room_m": room_m,
             "chance": chance, "min_chance": floor, "torches_left": left, "along": along});

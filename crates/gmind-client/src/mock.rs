@@ -216,6 +216,7 @@ pub fn validate_command_arguments(
             }
             Ok(())
         }
+        "charge_torches" => check(&[], &["lantern_ids"]),
         "deploy_cast" => check(&[], &["target_id", "lantern_ids", "x", "y", "z", "distance"]),
         "collect_output" => {
             check(&["module_id"], &["module_id", "destination_id"])?;

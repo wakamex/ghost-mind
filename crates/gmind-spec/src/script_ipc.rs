@@ -289,6 +289,11 @@ pub fn classify_reason(error: &str) -> &'static str {
     if unquoted.contains("docked") || unquoted.contains("undock first") {
         return "docked";
     }
+    if lower.contains("exceeds deployed torch capacity")
+        || lower.contains("refusereachcistern")
+    {
+        return "way_blocked";
+    }
     if unquoted.contains("capacitor")
         || unquoted.contains("notenoughenergy")
         || unquoted.contains("no power")

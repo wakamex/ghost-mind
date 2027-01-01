@@ -3419,6 +3419,103 @@ async fn shield_down_respects_mission_max_death_chance_and_reports_stationary_ho
 }
 
 #[tokio::test(start_paused = true)]
+async fn laid_cast_torch_reach_and_refuse_reach_cistern_fail_once_without_retry() {
+    use ghost_world::cast::LIGHT_YEAR_M;
+
+    for (tag, charge_need, deploy_error, expected_deploys) in [
+        ("over_torch_capacity", Some(2_739.0), None, 0usize),
+        (
+            "raw_refuse_reach_cistern",
+            None,
+            Some("Your Capacitors cannot hold enough charge (RefuseReachCistern)".to_owned()),
+            1usize,
+        ),
+    ] {
+        let dir = temp_dir(&format!("laid_cast_reach_{tag}"));
+        let stack = dir.join("stack.toml");
+        let mission = dir.join("jump_out.json");
+        let log_path = dir.join("watch.ndjson");
+        std::fs::write(
+            &mission,
+            json!({
+                "format": 1,
+                "steps": [{"do": "laid_cast", "system": "SYS-B", "one_way": true}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        crate::stack::save_stack_file(
+            &stack,
+            &crate::stack::StackFile {
+                format: 1,
+                missions: vec![crate::stack::StackFileEntry {
+                    assignment_id: None,
+                    id: format!("reach-{tag}"),
+                    priority: 1,
+                    path: mission.display().to_string(),
+                    params: BTreeMap::new(),
+                }],
+            },
+        )
+        .unwrap();
+        let mut game = LeapGame::new([1.2e12, 5.0e11, 0.0], [100_000.0, 0.0, 0.0], 0.0);
+        game.laid.torches = 12;
+        game.laid.distance_m = Some(84.0 * LIGHT_YEAR_M);
+        game.laid.quote_charge_need_mj = charge_need;
+        game.laid.torch_capacity_mj = 138.0;
+        game.laid.deploy_error = deploy_error;
+
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-test").unwrap();
+        let mut cfg = DaemonConfig::with_defaults(stack).unwrap();
+        cfg.status_file = dir.join("status.json");
+        cfg.control_file = dir.join("control.json");
+        cfg.atlas_path = Some(dir.join("atlas.json"));
+        cfg.tick_interval = Duration::from_secs(1);
+        cfg.max_ticks = 6;
+        let opts = RunOptions {
+            poll_interval: Duration::from_secs(1),
+            log: Some(sink.clone()),
+            ..RunOptions::default()
+        };
+        run_arbiter_daemon_session(
+            &mut game,
+            &cfg,
+            &opts,
+            0,
+            EventSignals::new(),
+            LeaseHeartbeat::new(),
+        )
+        .await
+        .unwrap();
+        sink.flush();
+
+        assert_eq!(
+            game.calls.get("deploy_cast").copied().unwrap_or(0),
+            expected_deploys,
+            "{tag}: unexpected deploy_cast count"
+        );
+        assert_eq!(
+            game.calls.get("charge_torches").copied().unwrap_or(0),
+            1,
+            "{tag}: must not retry the laid cast a second time"
+        );
+        assert_eq!(game.laid.torches, 12, "{tag}: no Torches should be spent");
+        let lines = std::fs::read_to_string(&log_path).unwrap();
+        let failed: Vec<Value> = lines
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|v| v["name"] == "goal_failed")
+            .map(|v| v["payload"].clone())
+            .collect();
+        assert_eq!(failed.len(), 1, "{tag}: expected exactly 1 goal_failed, got {failed:?}");
+        assert_eq!(failed[0]["attempts"], json!(1), "{tag}: must fail on attempt 1 without retry: {:?}", failed[0]);
+        assert_eq!(failed[0]["fatal_invalid_params"], json!(true), "{tag}: {:?}", failed[0]);
+        assert_eq!(failed[0]["reason"], json!("way_blocked"), "{tag}: {:?}", failed[0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn laid_cast_in_caustic_and_same_system_miss_stop_without_burning_torches() {
     // 1. Daemon running a laid_cast mission from a Caustic where the game quotes an in-cell
     //    distance (1.2e13 m inside a 50,000 LS Caustic) must fail fatally on attempt 1 with

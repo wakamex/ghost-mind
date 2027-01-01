@@ -12792,6 +12792,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 "cast destination unreachable",
                 "cast split refused",
                 "cast quote refused",
+                crate::exec::laid_cast::LAID_CAST_TORCH_REACH_PREFIX,
+                "RefuseReachCistern",
                 "hidden base cast refused:",
                 "stayed in system ",
                 "would stay inside the current ",

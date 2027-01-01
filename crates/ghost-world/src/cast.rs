@@ -27,6 +27,52 @@ const LAID_SCATTER_PER_QUOTED: f64 = 4.0;
 /// The chance a cast from laid Torches has to give of arriving, and of coming down where it should.
 pub const LAID_CAST_SURE: f64 = 0.95;
 
+/// Light year in metres.
+pub const LIGHT_YEAR_M: f64 = 9_460_730_472_580_800.0;
+
+/// Dimensionless cast-energy curve as a function of distance `d_m` (in metres):
+/// `x^(1/3) * (1 + x)^(2/3)` where `x = d_m / LIGHT_YEAR_M`.
+pub fn cast_energy_curve(distance_m: f64) -> f64 {
+    if !distance_m.is_finite() || distance_m <= 0.0 {
+        return 0.0;
+    }
+    let x = distance_m / LIGHT_YEAR_M;
+    x.cbrt() * (1.0 + x).powf(2.0 / 3.0)
+}
+
+/// Estimates the maximum single-cast reach (m) at the quoted ship mass for a deployed-Torch
+/// energy budget `capacity_mj`, given a live quote (`distance_m`, `charge_need_mj`), by inverting
+/// `cast_energy_curve(reach) = cast_energy_curve(distance_m) * (capacity_mj / charge_need_mj)`.
+pub fn laid_cast_reach_m(distance_m: f64, charge_need_mj: f64, capacity_mj: f64) -> Option<f64> {
+    if !distance_m.is_finite()
+        || distance_m <= 0.0
+        || !charge_need_mj.is_finite()
+        || charge_need_mj <= 0.0
+        || !capacity_mj.is_finite()
+        || capacity_mj <= 0.0
+    {
+        return None;
+    }
+    let target = cast_energy_curve(distance_m) * (capacity_mj / charge_need_mj);
+    if !target.is_finite() || target <= 0.0 {
+        return None;
+    }
+    let mut lo = 0.0_f64;
+    let mut hi = distance_m.max(LIGHT_YEAR_M);
+    while cast_energy_curve(hi) < target && hi < 1.0e24 {
+        hi *= 2.0;
+    }
+    for _ in 0..80 {
+        let mid = 0.5 * (lo + hi);
+        if cast_energy_curve(mid) < target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(0.5 * (lo + hi))
+}
+
 /// The chance that a cast from three laid Torches comes down within `room_m` of its aim, when the game quotes
 /// `landing_spread_m` for it. Over 224 fitted casts, the distances followed this from the quoted spread, which
 /// for casts from three Torches to other stars was 3 millionths of the way.
@@ -46,6 +92,9 @@ pub struct CastQuote {
     pub limit: String,
     pub distance_m: f64,
     pub arrival: f64,
+    /// Energy (MJ) required for the cast reported by `get_cast_quote` (`charge_need`).
+    #[serde(default)]
+    pub charge_need_mj: Option<f64>,
     pub charge_s: Option<f64>,
     pub transit_s: Option<f64>,
     pub landing_spread_m: f64,
@@ -316,6 +365,7 @@ pub fn parse_cast_quote(v: &Value) -> Option<CastQuote> {
             .or_else(|| f64_opt("distance_m"))
             .unwrap_or(0.0),
         arrival: f64_opt("arrival").unwrap_or(1.0),
+        charge_need_mj: f64_opt("charge_need").filter(|&x| x > 0.0),
         charge_s: f64_opt("charge_s"),
         transit_s: f64_opt("transit_s"),
         landing_spread_m: f64_opt("landing_spread")
@@ -1551,6 +1601,37 @@ mod tests {
             CastQuoteVerdict::Refused {
                 reason: "bubble over payload capacity (carry less or fit more Cast Torches)".to_owned(),
             }
+        );
+    }
+
+    #[test]
+    fn parse_charge_need_and_invert_laid_cast_reach_curve() {
+        let q = parse_cast_quote(&json!({
+            "castable": true,
+            "distance": 84.0 * LIGHT_YEAR_M,
+            "charge_need": 2_739.0,
+            "arrival": 1.0,
+            "landing_spread": 1.3e12,
+        }))
+        .unwrap();
+        assert_eq!(q.charge_need_mj, Some(2_739.0));
+
+        // 33,400 t live quotes: 84 ly -> 2,739 MJ and 30 ly -> 993 MJ against 414 MJ (3x 138 MJ Torches)
+        // both invert to ~12.1 ly per laid cast.
+        let reach_84 = laid_cast_reach_m(84.0 * LIGHT_YEAR_M, 2_739.0, 414.0).unwrap() / LIGHT_YEAR_M;
+        let reach_30 = laid_cast_reach_m(30.0 * LIGHT_YEAR_M, 993.0, 414.0).unwrap() / LIGHT_YEAR_M;
+        assert!((reach_84 - 12.14).abs() < 0.1, "reach_84={reach_84}");
+        assert!((reach_30 - 12.13).abs() < 0.1, "reach_30={reach_30}");
+        assert_eq!((84.0 / reach_84).ceil() as usize, 7);
+        assert_eq!((30.0 / reach_30).ceil() as usize, 3);
+
+        // Short in-system distance scales as cube-root in e_hat (half energy -> ~1/8 distance).
+        let hop_d = 1.0e11;
+        let hop_reach = laid_cast_reach_m(hop_d, 800.0, 400.0).unwrap();
+        assert!(
+            (hop_reach / hop_d - 0.125).abs() < 0.01,
+            "expected ~0.125x reach at half energy for short hop, got {}",
+            hop_reach / hop_d
         );
     }
 }

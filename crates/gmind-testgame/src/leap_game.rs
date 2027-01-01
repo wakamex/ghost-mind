@@ -615,9 +615,14 @@ pub struct LaidCasts {
     /// Torches in the hold, and how many the game lays although it quotes three.
     pub torches: usize,
     pub lays: usize,
-    /// The scatter the game quotes, optional quoted distance override, and when the Emitters have settled.
+    /// The scatter the game quotes, optional quoted distance/charge_need overrides, Torch capacity
+    /// reported by `charge_torches` (MJ per Torch), optional `deploy_cast` refusal override, and
+    /// when the Emitters have settled.
     pub scatter_m: f64,
     pub distance_m: Option<f64>,
+    pub quote_charge_need_mj: Option<f64>,
+    pub torch_capacity_mj: f64,
+    pub deploy_error: Option<String>,
     pub settled_s: f64,
     /// Sizes of SYS-A, where the ship is, and of SYS-B as the map shows them, in light seconds.
     pub sizes: [&'static str; 2],
@@ -1422,6 +1427,9 @@ impl LeapGame {
                 lays: 3,
                 scatter_m: 1.3e12,
                 distance_m: None,
+                quote_charge_need_mj: None,
+                torch_capacity_mj: 138.0,
+                deploy_error: None,
                 settled_s: 0.0,
                 sizes: ["8,000 LS", "50,000.5 LS"],
                 visited: true,
@@ -1835,7 +1843,7 @@ impl LeapGame {
             "break_chance": is_shut.then_some(1.0),
             "break_warning": is_shut.then_some(true),
             "warning": is_shut.then_some("This cast is sure to break on the way (arrival 0.0)"),
-            "castable": true, "charge_need": 88.8, "charge_s": 17.3, "cooldown_s": 0.0,
+            "castable": true, "charge_need": self.laid.quote_charge_need_mj.unwrap_or(88.8), "charge_s": 17.3, "cooldown_s": 0.0,
             "distance": self.laid.distance_m.unwrap_or(4.4e17), "fuel_kg": null, "fuel_held_kg": null, "fuel_short": false, "heat_k": 90.5,
             "heat_limit_k": 800.0, "landing_spread": self.laid.scatter_m, "limit": "charge",
             "no_generator": false, "over_capacity": false, "overcharge": 0.0, "temperature_k": 74.5,
@@ -2908,7 +2916,18 @@ impl LeapGame {
                 assert_eq!(args["lanterns"], self.laid.torches.min(3), "not the count a deploy lays");
                 self.quote_laid((args["target_id"] == 0).then(|| [at("x"), at("y"), at("z")]))
             }
+            "charge_torches" => {
+                let n = self.laid.torches.min(3);
+                let cap = self.laid.torch_capacity_mj;
+                let torches: Vec<Value> = (0..n)
+                    .map(|i| json!({"item_id": 5_001 + i as u64, "charge": cap, "capacity": cap}))
+                    .collect();
+                json!({"energy_moved": cap * n as f64, "torches": torches, "deployable": n})
+            }
             "deploy_cast" => {
+                if let Some(ref msg) = self.laid.deploy_error {
+                    return Some(Err(anyhow!(GameError::new(-32000, "refused", msg.clone()))));
+                }
                 assert!(self.landing.is_none(), "laid Torches while a cast was under way");
                 assert!(self.time_s >= self.laid.settled_s, "laid Torches before the Emitters had settled");
                 let point = (args["target_id"] == 0).then(|| [at("x"), at("y"), at("z")]);

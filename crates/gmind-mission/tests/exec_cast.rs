@@ -3908,6 +3908,93 @@ mod laid_cast_tests {
             "must never deploy Cast Torches into star heat"
         );
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn laid_cast_refuses_charge_need_above_torch_capacity_before_deploy_and_allows_below() {
+        use ghost_world::cast::LIGHT_YEAR_M;
+
+        // 1. Castable quote with charge_need (2,739 MJ at 84 ly) above 3 Torches' capacity
+        //    (3 x 138 MJ = 414 MJ): refuses before any deploy_cast, names the reach (~12.1 ly),
+        //    required casts (7) and Torches (21), and classifies as way_blocked (not low_capacitor).
+        let mut heavy = ship();
+        heavy.laid.distance_m = Some(84.0 * LIGHT_YEAR_M);
+        heavy.laid.quote_charge_need_mj = Some(2_739.0);
+        heavy.laid.torch_capacity_mj = 138.0;
+        let opts = options();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = execute_laid_cast(&mut heavy, NEXT.0, NEXT.1, None, &[], true, None, &mut ctx)
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains(LAID_CAST_TORCH_REACH_PREFIX), "{msg}");
+        assert!(msg.contains("2739.0 MJ"), "{msg}");
+        assert!(msg.contains("414.0 MJ"), "{msg}");
+        assert!(msg.contains("12.1 ly"), "expected single-cast reach ~12.1 ly: {msg}");
+        assert!(msg.contains("7 casts"), "expected ~7 casts: {msg}");
+        assert!(msg.contains("21 Torches"), "expected 21 Torches: {msg}");
+        assert_eq!(heavy.calls.get("charge_torches").copied().unwrap_or(0), 1);
+        assert_eq!(heavy.calls.get("deploy_cast").copied().unwrap_or(0), 0);
+        assert!(heavy.laid.laid.is_empty());
+        assert_eq!(
+            gmind_spec::script_ipc::classify_reason(&msg),
+            "way_blocked",
+            "Torch capacity refusal must not classify as low_capacitor: {msg}"
+        );
+
+        // 2. Torch capacity comes from charge_torches, not a constant: with 200 MJ Torches
+        //    (600 MJ across 3), a 550 MJ cast is laid as before while a 650 MJ cast is refused.
+        let mut fits = ship();
+        fits.laid.distance_m = Some(30.0 * LIGHT_YEAR_M);
+        fits.laid.quote_charge_need_mj = Some(550.0);
+        fits.laid.torch_capacity_mj = 200.0;
+        let mut ctx_fits = ExecContext::new(0.0, &opts);
+        let out = execute_laid_cast(&mut fits, NEXT.0, NEXT.1, None, &[], true, None, &mut ctx_fits)
+            .await
+            .expect("550 MJ cast must succeed with 3 x 200 MJ Torches");
+        assert_eq!(out["legs"], json!(1));
+        assert_eq!(fits.calls.get("deploy_cast").copied().unwrap_or(0), 1);
+        assert_eq!(fits.laid.laid.len(), 1);
+
+        let mut over = ship();
+        over.laid.distance_m = Some(30.0 * LIGHT_YEAR_M);
+        over.laid.quote_charge_need_mj = Some(650.0);
+        over.laid.torch_capacity_mj = 200.0;
+        let mut ctx_over = ExecContext::new(0.0, &opts);
+        let err_over =
+            execute_laid_cast(&mut over, NEXT.0, NEXT.1, None, &[], true, None, &mut ctx_over)
+                .await
+                .unwrap_err();
+        assert!(format!("{err_over:#}").contains("600.0 MJ"), "{err_over:#}");
+        assert_eq!(over.calls.get("deploy_cast").copied().unwrap_or(0), 0);
+
+        // 3. Raw RefuseReachCistern from deploy_cast refuses immediately and does not classify
+        //    as low_capacitor.
+        let mut cistern = ship();
+        cistern.laid.deploy_error = Some(
+            "Your Capacitors cannot hold enough energy for this cast (RefuseReachCistern)".into(),
+        );
+        let mut ctx_cistern = ExecContext::new(0.0, &opts);
+        let err_cistern = execute_laid_cast(
+            &mut cistern,
+            NEXT.0,
+            NEXT.1,
+            None,
+            &[],
+            true,
+            None,
+            &mut ctx_cistern,
+        )
+        .await
+        .unwrap_err();
+        let cistern_msg = format!("{err_cistern:#}");
+        assert!(cistern_msg.contains("RefuseReachCistern"), "{cistern_msg}");
+        assert_eq!(cistern.calls.get("deploy_cast").copied().unwrap_or(0), 1);
+        assert_eq!(
+            gmind_spec::script_ipc::classify_reason(&cistern_msg),
+            "way_blocked",
+            "RefuseReachCistern must not classify as low_capacitor: {cistern_msg}"
+        );
+    }
 }
 
 mod home_tests {
