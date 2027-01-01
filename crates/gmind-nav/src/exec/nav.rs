@@ -1364,6 +1364,43 @@ pub async fn check_place(
     keep_off_raiders(client, &snap, place, ctx).await
 }
 
+/// Refuses a place for a longer stay. Unlike [`check_place`], which asks whether the ship could still get away from there,
+/// this keeps it off any raider with a gun within `clear_m` of the place, and off those who are likelier to destroy it
+/// there than it accepts if it first goes on with its work.
+pub async fn check_work_place(
+    client: &mut impl GhostClient,
+    place: Vec3,
+    clear_m: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<()> {
+    let Some(snap) = see_raiders_around(client, ctx).await? else { return Ok(()) };
+    let here = snap.position.context("ship position unavailable")?;
+    let has_gun = |raider: &&NearbyShipSummary| !crate::raid::is_peaceful(raider) && crate::raid::is_armed(raider);
+    let mut raiders: Vec<_> = snap.npcs.iter().filter(has_gun).cloned().collect();
+    place_ships(client, here, &mut raiders).await;
+    for raider in &mut raiders {
+        let least_m = (raider.distance_m - norm(sub(place, here))).abs();
+        raider.distance_m = raider.position.map_or(least_m, |at| norm(sub(at, place)));
+    }
+    // It will only just have landed there.
+    let since_landing_s = Some(0.0);
+    let target =
+        RaidTarget { leap_out_mps: None, corruption: None, since_landing_s, ..snap.as_target(&ctx.limits) };
+    let nearest_m = raiders.iter().map(|raider| raider.distance_m).fold(f64::INFINITY, f64::min);
+    let raid = Raid::new(raiders.into_iter(), target);
+    let dies = raid.death_chance_if_it_stays(&target, ctx.limits.raider_outlook_s);
+    if nearest_m > clear_m && dies <= raid.max_death_chance && !raid.is_to_be_avoided() {
+        return Ok(());
+    }
+    let why = format!(
+        "raiders are still there, the nearest {:.0} km from it: {:.0}% estimated chance of dying if it works there",
+        nearest_m / 1_000.0,
+        100.0 * dies,
+    );
+    ctx.options.log_decision("place_refused", json!({"place": place, "reason": why}));
+    Err(NoWay(why).into())
+}
+
 /// Goes to `wanted` beside an object, or to the safest place within `reach_m` of it when players make that
 /// one dangerous. False when the ship can go to `wanted` as it does without any players around, and an error
 /// of [`NoWay`] when there is no such place, or [raiders](keep_off_raiders) are too close to the object.

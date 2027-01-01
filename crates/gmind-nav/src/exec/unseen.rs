@@ -109,6 +109,12 @@ pub fn goes_home(to: Option<Vec3>, options: &RunOptions) -> bool {
         && !options.is_fleeing
 }
 
+/// Whether an escape that casts straight to this place would give away a hidden base, or home to a stranger seen lately.
+pub fn gives_home_away(client: &mut impl GhostClient, to: Vec3, options: &RunOptions) -> bool {
+    options.overlay.is_hidden_base_point(0, Some(to))
+        || options.overlay.fuel.is_at_home_point(0, Some(to)) && seen_lately(client).is_some()
+}
+
 /// Whether a cast to this place would lead a stranger home (or to a hidden base without a clean stop).
 pub fn leads_home(client: &mut impl GhostClient, to: Option<Vec3>, options: &RunOptions) -> bool {
     if !goes_home(to, options) {
@@ -767,6 +773,7 @@ mod tests {
     use crate::exec::leap_game::{LeapGame, TRANSIT_S};
     use crate::guard::cast_away;
     use crate::overlay::{HiddenBase, LocalOverlay, PilotProfile, PilotThreatTier};
+    use crate::runner::EscapePlace;
     use crate::safety::read_safety_snapshot;
     use crate::telemetry::LogSink;
     use ghost_world::safety_filter::WorldState;
@@ -1222,6 +1229,33 @@ position = [20000000000.0, 0.0, 40000000000.0]
             Box::pin(execute_cast(&mut game, None, Some(HOME), None, false, 0.0, &options)).await.unwrap();
             let is_home = norm(sub(game.position, HOME)) < 1_000.0;
             assert_eq!((game.casts.len(), is_home), (casts, true), "{:?}", game.casts);
+        }
+    }
+
+    /// An escape makes no stop on its way, so it goes to a place that this would give away only when the mission accepts that.
+    #[tokio::test(start_paused = true)]
+    async fn an_escape_goes_where_the_mission_says_unless_that_gives_home_away() {
+        let other = [500_000.0, 0.0, -5.0e10];
+        for (what, options, at, may_reveal, is_seen, gets_there) in [
+            ("home", options_with_home(HOME), HOME, false, false, true),
+            ("home, seen", options_with_home(HOME), HOME, false, true, false),
+            ("home, seen, accepted", options_with_home(HOME), HOME, true, true, true),
+            ("elsewhere, seen", options_with_home(HOME), other, false, true, true),
+            ("hidden base", options_with_hidden_base(HOME), HOME, false, false, false),
+            ("hidden base, accepted", options_with_hidden_base(HOME), HOME, true, false, true),
+        ] {
+            let mut game = LeapGame::new(HERE, HOME, 0.0);
+            if is_seen {
+                put_beside(&mut game, "Stranger", 40.0);
+            }
+            let options = RunOptions { escape_to: Some(EscapePlace { at, may_reveal }), ..options };
+            read_safety_snapshot(&mut game, &options.limits).await.unwrap();
+            game.players.clear();
+            let mut ws = WorldState { pos: HERE, sunlit_external_k: 100.0, ..Default::default() };
+            ws.threats.npc_fire_only = true;
+            cast_away(&mut game, &ws, &options).await.unwrap();
+            let is_there = norm(sub(game.position, at)) < 1_000.0;
+            assert_eq!((game.casts.len(), is_there), (1, gets_there), "{what}: {:?}", game.casts);
         }
     }
 

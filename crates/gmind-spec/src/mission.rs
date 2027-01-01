@@ -60,8 +60,8 @@ pub struct Mission {
     /// mission flies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when_attacked: Option<WhenAttacked>,
-    /// Optional `group_fire` death-chance limit (`0.0..=1.0`) active only while this mission flies. An unarmed ship
-    /// also leaves raiders who close in by it, instead of by 0.50.
+    /// Optional chance of dying (`0.0..=1.0`, default 0.10) above which the ship leaves players or raiders, or keeps away
+    /// from them, while this mission flies. An unarmed ship also leaves raiders who close in by it, instead of by 0.50.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_death_chance: Option<f64>,
     /// Optional time in seconds (default 180) that an unarmed ship would go on with its work while raiders close in,
@@ -104,7 +104,12 @@ pub struct Mission {
     /// Optional mission-supplied Python function run on the ship when strangers are present.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_policy_fn")]
     pub on_stranger: Option<PolicyFn>,
-    /// Optional mission-supplied Python function run on the ship to decide escapes.
+    /// Optional mission-supplied Python function run on the ship to decide escapes. It returns `"default"`, `"stay"`,
+    /// `"escape"`, `"fight"` or `"stop"` (ends the mission), or a dict with that as `action`. For an escape from raiders the
+    /// dict may also have `to` (`"home"` or `[x, y, z]`: where it casts first) and `go_on` (`True`: the mission goes on
+    /// afterwards), and for a harvest or an extract that goes on `wait_s` (how long it waits for them to leave the
+    /// place where it was interrupted, default 600 s), `clear_m` (how far from there they have to be, default 100 km) and
+    /// `max_returns` (how often it sets out for there at most, default 3).
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_policy_fn")]
     pub on_escape: Option<PolicyFn>,
     /// Optional coordinator check-in interval in seconds (default 120 s = 2 minutes).

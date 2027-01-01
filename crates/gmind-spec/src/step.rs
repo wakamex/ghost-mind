@@ -1195,7 +1195,8 @@ pub enum Step {
         /// ending immediately.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         opportunistic: Option<bool>,
-        /// Optional `group_fire` death-chance limit for this drill (0.0 to 1.0; default 0.10; 1.0 turns off leaving).
+        /// Optional death-chance limit for this drill, for players and raiders (0.0 to 1.0; default 0.10; 1.0 turns off
+        /// leaving).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(extend("minimum" = 0, "maximum" = 1.0))]
         max_death_chance: Option<f64>,

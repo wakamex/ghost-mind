@@ -15,17 +15,19 @@ pub use gmind_spec::run_options::RocksSeen;
 
 use crate::exec::{EarlyBeams, ExecContext};
 use crate::exec::beam::{LivePickup, Rock, RockCutState, cut_many_with_pickup};
+use crate::exec::cast::execute_cast;
 use crate::exec::dock::is_full_hold_error;
 use crate::exec::escape::{Interrupted, break_off};
 use crate::exec::gate::{check_signals, check_step_snapshot, verify_snapshot};
 use crate::exec::flight::{break_cloak, is_cloak_refusal};
 use crate::exec::nav::{
-    NoWay, cast_out_cold_space, fly_into_shade, go_beside,
+    NoWay, cast_out_cold_space, check_work_place, fly_into_shade, go_beside,
     travel_point_multihop,
 };
 use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, up_to, wait_out};
 use crate::exec::pickup::pick_up;
 use crate::fuel::tank_fuel_kg;
+use crate::guard::HOP_M;
 use crate::resolve::{
     ResolvedModule, compute_anti_sun_shade_point, parse_vec3, resolve_mining_modules, resolve_target,
 };
@@ -33,7 +35,7 @@ use crate::runner::{POINT_GAP_M, RunOptions, on_heap};
 use crate::safety::read_safety_snapshot;
 use crate::step::{FlightTo, Step, Target};
 use anyhow::{Context, Result, bail};
-use ghost_world::shapes::{norm, parse_id_string, sub};
+use ghost_world::shapes::{Vec3, add, norm, normalize, parse_id_string, scale, sub};
 use gmind_client::GhostClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -66,6 +68,19 @@ const CAST_SETTLES: Duration = Duration::from_secs(30);
 const SETTLE_LOOK: Duration = Duration::from_secs(1);
 /// How many of the last seconds of cutting on a rock tell whether it is worth more of them.
 const MIN_YIELD_SAMPLE_S: f64 = 60.0;
+/// How long a ship that has left its work for raiders waits for them to go, how far from there they have to be then, and
+/// how often it sets out for its work at most, unless its mission says otherwise.
+pub const RAIDERS_LEAVE_WITHIN_S: f64 = 600.0;
+pub const CLEAR_OF_RAIDERS_M: f64 = 100_000.0;
+pub const MAX_RETURNS: u32 = 3;
+/// How often it looks meanwhile.
+const RAIDERS_LOOK: Duration = Duration::from_secs(15);
+/// From this far away it relies on seeing raiders who are still there. They were still listed 2,500 km away.
+const SEES_RAIDERS_WITHIN_M: f64 = 1.2 * HOP_M;
+/// Up to this far it flies back, as after an escape by Leap, because a cast takes about 170 kg of fuel at any distance.
+const FLIES_BACK_WITHIN_M: f64 = 100_000.0;
+/// Error of a harvest or an extract that does not come back to where it works because of raiders.
+pub const RAIDERS_STAY: &str = "raiders keep the ship from its work";
 
 /// Whether a harvest round should take another cut.
 pub fn another_cut_with_cap(
@@ -1547,8 +1562,9 @@ async fn get_into_reach(
     Ok(())
 }
 
-/// How far a harvest has come.
+/// How far a harvest has come. An extract only keeps what its way back needs.
 #[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Haul {
     /// What the hold was worth when it began.
     pub before: Option<f64>,
@@ -1556,14 +1572,78 @@ pub struct Haul {
     pub pieces_taken: usize,
     pub seconds: f64,
     /// Cumulative seconds spent actively cutting rock (used for `max_rock_s`, excluding travel/scan).
-    #[serde(default)]
     pub cut_seconds: f64,
     /// Rocks that are not worth another cut. Uses `BTreeSet` so progress JSON serialization is
     /// deterministic across retries and does not falsely reset consecutive failure counts.
     pub spent: BTreeSet<String>,
     /// How many of them had not run out, but gave fewer pieces than the mission wants in a minute.
-    #[serde(default)]
     pub slow_rocks: usize,
+    /// Where the ship has to come back to, because its mission goes on after an escape from raiders.
+    pub back_to: Option<BackTo>,
+    /// How often it has set out for there, in all, also from nearby.
+    pub set_out_back: u32,
+}
+
+/// The place that a harvest or an extract has left for raiders, and how it comes back to it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct BackTo {
+    pub system: u64,
+    pub place: Vec3,
+    /// How long it waits for the raiders to leave.
+    pub wait_s: f64,
+    /// Within which distance of the place there must be none with a gun.
+    pub clear_m: f64,
+    /// How often it sets out for the place at most.
+    pub max_returns: u32,
+}
+
+/// Waits while raiders are [still at](check_work_place) the place that the ship [had to leave](Haul::back_to), also those
+/// whom it could get away from again, and then goes back there when it cannot work from `reach_m` away. Where it is too far
+/// away to see the raiders, it first casts to where it does.
+/// Fails with [`RAIDERS_STAY`] when they do not leave in time, or when it has set out often enough.
+async fn go_back(client: &mut impl GhostClient, reach_m: f64, ctx: &mut ExecContext<'_>) -> Result<()> {
+    const DOING: &str = "going back to its work";
+    let (options, hull_damage) = (ctx.options, ctx.baseline_hull_damage);
+    let mut haul: Haul = options.progress.get();
+    let Some(BackTo { system, place, wait_s, clear_m, max_returns }) = haul.back_to else { return Ok(()) };
+    let snap = ctx.look(client, DOING).await?;
+    if snap.solar_system_id == system
+        && let Some(way) = snap.position.map(|here| sub(here, place))
+    {
+        if haul.set_out_back >= max_returns {
+            bail!("{RAIDERS_STAY}: it has set out for them {} times", haul.set_out_back);
+        }
+        haul.set_out_back += 1;
+        options.progress.set(&haul);
+        if norm(way) > SEES_RAIDERS_WITHIN_M
+            && let Some(out) = normalize(way)
+        {
+            let before = Some(add(place, scale(out, HOP_M)));
+            on_heap(|| execute_cast(client, None, before, None, false, hull_damage, options)).await?;
+            ctx.look(client, DOING).await?;
+        }
+        let gives_up = Instant::now() + Duration::from_secs_f64(wait_s);
+        while let Err(err) = check_work_place(client, place, clear_m, ctx).await {
+            if !err.is::<NoWay>() {
+                return Err(err);
+            }
+            let left = gives_up.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(err.context(RAIDERS_STAY));
+            }
+            ctx.watch(client, &[], left.min(RAIDERS_LOOK), "waiting for raiders to leave its work").await?;
+        }
+        if norm(way) > reach_m.min(SEES_RAIDERS_WITHIN_M) {
+            if norm(way) > FLIES_BACK_WITHIN_M {
+                on_heap(|| execute_cast(client, None, Some(place), None, false, hull_damage, options)).await?;
+            } else {
+                on_heap(|| travel_point_multihop(client, place, POINT_GAP_M, ctx)).await?;
+            }
+        }
+    }
+    haul.back_to = None;
+    options.progress.set(&haul);
+    Ok(())
 }
 
 /// Executes `Step::Harvest`: checks lens & optional clear exit, approaches rocks into laser range,
@@ -1578,6 +1658,11 @@ pub async fn execute_harvest(
 ) -> Result<Value> {
     ctx.limits.flee_raiders = true;
     ctx.look(client, "starting a harvest").await?;
+    let search_range_m = params
+        .search_range_m
+        .unwrap_or(DEFAULT_HARVEST_SEARCH_RANGE_M)
+        .max(2_500.0);
+    go_back(client, search_range_m, ctx).await?;
     if let Some(cands) = params.require_clear_exit
         && !verify_clear_exit(client, cands).await?
     {
@@ -1651,10 +1736,6 @@ pub async fn execute_harvest(
     let mut dropped_other_ore: Vec<String> = Vec::new();
     let mut last_ball_id = String::new();
     let cut_duration = params.cut_s.unwrap_or(DEFAULT_CUT_S).max(1);
-    let search_range_m = params
-        .search_range_m
-        .unwrap_or(DEFAULT_HARVEST_SEARCH_RANGE_M)
-        .max(2_500.0);
     let mut belt_scanned = false;
     let mut last_scan_summary = BeltScanSummary::default();
     let mut last_rocks_by_type: BTreeMap<String, usize> = BTreeMap::new();
@@ -2500,6 +2581,8 @@ pub async fn execute_extract(
         .as_f64()
         .filter(|r| *r > 1_000.0)
         .unwrap_or(EXTRACTOR_RANGE_M);
+    // All the way, because the rift may have been at the very end of that range from there.
+    go_back(client, 1_000.0, ctx).await?;
 
     let nearby = client
         .call("list_nearby", json!({"distance": 2.0 * range_m}))

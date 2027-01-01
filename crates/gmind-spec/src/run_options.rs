@@ -682,6 +682,14 @@ pub trait CheckInResponder: Send + Sync + fmt::Debug {
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<Option<CheckInReply>>> + Send + 'a>>;
 }
 
+/// The place to which a mission has an escape cast.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EscapePlace {
+    pub at: Vec3,
+    /// Whether the ship casts there even when that gives away home to a stranger, or a hidden base.
+    pub may_reveal: bool,
+}
+
 /// Options controlling mission execution.
 #[derive(Debug, Clone)]
 pub struct RunOptions {
@@ -816,6 +824,9 @@ pub struct RunOptions {
     pub steps_left: Vec<Step>,
     /// Lets casts go although they take somebody along, because the ship is in danger where it is.
     pub is_fleeing: bool,
+    /// Where the mission has an escape from raiders cast first. When that cast is refused or fails, the escape goes where it
+    /// would have gone without it.
+    pub escape_to: Option<EscapePlace>,
     /// Keeps the ship from breaking its cast off for a Leap, because it casts for want of the charge for one.
     pub casts_anyway: bool,
     /// Lets a cast home go straight there although a stranger could follow it, because the ship cannot go by an [empty
@@ -914,6 +925,7 @@ impl Default for RunOptions {
             is_way_home: false,
             steps_left: Vec::new(),
             is_fleeing: false,
+            escape_to: None,
             casts_anyway: false,
             goes_straight: false,
             along: Vec::new(),

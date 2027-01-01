@@ -538,9 +538,15 @@ pub struct Target {
     pub turn_s: f64,
     /// Whether it has cast gear that works, and so can lose it.
     pub has_cast_gear: bool,
+    /// The chance of being destroyed above which it leaves raiders or keeps away from them, when somebody has set one.
+    pub max_death_chance: Option<f64>,
 }
 
 impl Target {
+    fn death_limit(&self) -> f64 {
+        self.max_death_chance.unwrap_or(MAX_DEATH_CHANCE)
+    }
+
     /// In how many seconds a cast takes it away once the game takes one.
     fn cast_s(&self) -> f64 {
         if self.in_mild_sun { HOP_AWAY_S } else { CAST_AWAY_S }
@@ -752,6 +758,17 @@ fn death_chance(raiders: &[NearbyShipSummary], target: &Target, way: Way, case: 
     chances[0].min(1.0)
 }
 
+/// The chance that `raiders` destroy a ship whose cast has formed after `gone_s`.
+fn dies_within(raiders: &[NearbyShipSummary], target: &Target, gone_s: f64) -> f64 {
+    if raiders.is_empty() {
+        return 0.0;
+    }
+    let all_known = raiders.iter().all(|raider| Gun::of(&raider.type_name).doubt == 1.0);
+    let ways = [Way { leap: None, gone_s }; CASES.len()];
+    let ways = if all_known { &ways[..1] } else { &ways[..] };
+    mean(ways, |way, case| death_chance(raiders, target, way, case))
+}
+
 /// The chance that one of `raiders` brings Corruption to the pilot's shell before the ship is gone, in one of the
 /// [`CASES`].
 fn corruption_chance(raiders: &[NearbyShipSummary], way: Way, case: f64) -> f64 {
@@ -825,6 +842,9 @@ pub struct Raid {
     pub damage: f64,
     pub hull_left: f64,
     pub death_chance: f64,
+    /// Above which such chance the ship leaves them or keeps away.
+    #[serde(skip)]
+    pub max_death_chance: f64,
     /// How far Corruption has risen in the pilot's shell already, from 0 to 1.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub corruption: Option<f64>,
@@ -873,6 +893,7 @@ impl Raid {
             damage: raiders.iter().map(|raider| usual_damage(raider, ways)).sum(),
             hull_left: target.hull_left,
             death_chance: mean(ways, dies),
+            max_death_chance: target.death_limit(),
             corruption: target.corruption,
             corruption_chance: mean(by_cast, corrupts),
             leap_first: false,
@@ -891,12 +912,7 @@ impl Raid {
         if closing.is_empty() {
             return;
         }
-        let all_known = closing.iter().all(|raider| Gun::of(&raider.type_name).doubt == 1.0);
-        let dies_within = |target: &Target, gone_s: f64| {
-            let ways = [Way { leap: None, gone_s }; CASES.len()];
-            let ways = if all_known { &ways[..1] } else { &ways[..] };
-            mean(ways, |way, case| death_chance(&closing, target, way, case))
-        };
+        let dies_within = |target: &Target, gone_s: f64| dies_within(&closing, target, gone_s);
         let leaves_s = target.leaves_at_worst_s();
         // The gear goes when the ship has lost the points above that share. What has outlived a share already goes at one
         // of the lower ones, or with the ship.
@@ -925,6 +941,12 @@ impl Raid {
         });
     }
 
+    /// The chance that they destroy the ship if all of them attack now and it goes on with its work for `outlook_s` before
+    /// it leaves. Unlike in [`weigh_staying`](Self::weigh_staying), those count too who do not close in yet.
+    pub fn death_chance_if_it_stays(&self, target: &Target, outlook_s: f64) -> f64 {
+        dies_within(&self.raiders, target, outlook_s + target.leaves_at_worst_s())
+    }
+
     /// Whether the ship is too likely to be destroyed or to lose its cast gear unless it leaves now, although nobody may
     /// have hit it yet.
     pub fn must_not_stay(&self) -> bool {
@@ -938,7 +960,13 @@ impl Raid {
         self.corruption.is_some() && self.brings_corruption()
     }
 
-    /// Whether a hit that brings Corruption is likely before a cast had taken the ship away.
+    /// Whether they are likelier to destroy the ship than it accepts.
+    fn is_deadly(&self) -> bool {
+        self.death_chance > self.max_death_chance
+    }
+
+    /// Whether a hit that brings Corruption is likely before a cast had taken the ship away. That is no chance of dying, so
+    /// its limit is always the same.
     pub fn brings_corruption(&self) -> bool {
         self.corruption_chance > MAX_DEATH_CHANCE
     }
@@ -950,7 +978,7 @@ impl Raid {
     }
 
     pub fn must_leave(&self) -> bool {
-        self.death_chance > MAX_DEATH_CHANCE
+        self.is_deadly()
             || self.is_corrupting()
             || self.weapon_overheated
             || self.must_not_stay()
@@ -959,6 +987,7 @@ impl Raid {
     /// Whether these raiders are dangerous enough for the ship to ask whether it can Leap.
     pub fn is_worth_a_leap(&self) -> bool {
         self.death_chance > WORTH_A_LEAP
+            || self.is_deadly()
             || self.is_corrupting()
             || self.weapon_overheated
             || self.must_not_stay()
@@ -967,7 +996,7 @@ impl Raid {
     /// Whether the ship had better not come to where they could do this. A hit that brings Corruption would end what it
     /// is there for.
     pub fn is_to_be_avoided(&self) -> bool {
-        self.death_chance > MAX_DEATH_CHANCE || self.brings_corruption()
+        self.is_deadly() || self.brings_corruption()
     }
 
     /// The middle of the raiders whose places are known, by how hard each still hits a ship that has Leapt away.
@@ -987,7 +1016,7 @@ impl Raid {
     pub fn reason(&self) -> String {
         let who = listed(self.raiders.iter());
         let takes = if self.leap_first { "a Leap and then a cast have taken" } else { "a cast has taken" };
-        let is_deadly = self.death_chance > MAX_DEATH_CHANCE;
+        let is_deadly = self.is_deadly();
         if let Some(risen) = self.corruption.filter(|_| self.is_corrupting() && !is_deadly) {
             let risen = 100.0 * risen;
             return format!("Corruption is at {risen:.0}% in the pilot's shell, with raiders in reach ({who})");
@@ -1078,7 +1107,7 @@ impl Raid {
         let dps = if exposed_s > 0.0 { raid.damage / exposed_s } else { 0.0 };
         let hull_cap = CLEAR_MAX_HULL_FRAC * target.hull_left.max(0.0);
         let survivable = target.hull_left > 0.0
-            && raid.death_chance <= MAX_DEATH_CHANCE
+            && !raid.is_deadly()
             && !brings_corruption
             && raid.damage <= hull_cap
             && dps <= CLEAR_MAX_DPS;
@@ -1091,7 +1120,7 @@ impl Raid {
             if brings_corruption {
                 limits.push(format!("{:.0}% Corruption chance", 100.0 * corr_chance));
             }
-            if raid.death_chance > MAX_DEATH_CHANCE {
+            if raid.is_deadly() {
                 limits.push(format!("{:.0}% death chance", 100.0 * raid.death_chance));
             }
             if raid.damage > hull_cap {
@@ -1262,9 +1291,10 @@ impl Raid {
         if clear.brings_corruption && !input.target.is_immune {
             return Some(leave("pack brings Corruption without active inoculation".into(), clear.damage, clear.clear_s));
         }
-        if clear.death_chance > MAX_DEATH_CHANCE {
+        let max_death_chance = input.target.death_limit();
+        if clear.death_chance > max_death_chance {
             return Some(leave(
-                format!("{:.0}% estimated death chance exceeds {:.0}%", 100.0 * clear.death_chance, 100.0 * MAX_DEATH_CHANCE),
+                format!("{:.0}% estimated death chance exceeds {:.0}%", 100.0 * clear.death_chance, 100.0 * max_death_chance),
                 clear.damage,
                 clear.clear_s,
             ));
@@ -1435,6 +1465,26 @@ mod tests {
             [("Frail Mycena", 0.0, 14), ("Shambler", 2.0, 4), ("Shambler", 5.0, 4), ("Shambler", 6.0, 5)]
         {
             assert_eq!([most, most + 1].map(|number| leaves(kind, km, number)), [false, true], "{kind} from {km} km");
+        }
+    }
+
+    #[test]
+    fn the_same_raiders_may_come_the_nearer_the_more_risk_a_mission_accepts() {
+        let wrights = |km: u32| raiders(&[("Wright", f64::from(km)); 3]);
+        let target = |max_death_chance| Target { max_death_chance, ..ship(900.0) };
+        // From how near the ship leaves them, and keeps away from a place.
+        let nearest = |limit, is_too_much: fn(Vec<NearbyShipSummary>, Target) -> bool| {
+            (0..100).rev().find(|km| is_too_much(wrights(*km), target(limit)))
+        };
+        let judgements: [fn(Vec<NearbyShipSummary>, Target) -> bool; 2] = [
+            |raiders, target| Raid::new(raiders.into_iter(), target).must_leave(),
+            |raiders, target| Raid::new(raiders.into_iter(), target).is_to_be_avoided(),
+        ];
+        for judgement in judgements {
+            let [careful, usual, bold] = [Some(0.02), None, Some(0.5)].map(|limit| nearest(limit, judgement));
+            assert!(careful > usual && usual > bold && bold.is_some(), "{careful:?} {usual:?} {bold:?}");
+            assert_eq!(nearest(Some(MAX_DEATH_CHANCE), judgement), usual);
+            assert_eq!(nearest(Some(1.0), judgement), None);
         }
     }
 
@@ -1651,6 +1701,19 @@ mod tests {
             let raid = weighed(kinds, closing, hull);
             assert!(!raid.must_leave(), "{raid:?}");
         }
+    }
+
+    #[test]
+    fn a_ship_that_stays_beside_raiders_is_likelier_to_die_than_one_that_leaves_now() {
+        let chances = |kinds: &[(&str, f64)]| {
+            let raid = raid(kinds, 2_100.0);
+            (raid.death_chance_if_it_stays(&ship(2_100.0), RAIDER_OUTLOOK_S), raid.death_chance)
+        };
+        // None of them closes in.
+        let (stays, leaves) = chances(&[("Wright", 9.6); 3]);
+        assert!(stays > 0.9 && leaves < 0.01, "{stays} {leaves}");
+        assert_eq!(chances(&[]), (0.0, 0.0));
+        assert_eq!(chances(&[("Dowser", 1.0); 3]), (0.0, 0.0));
     }
 
     #[test]
