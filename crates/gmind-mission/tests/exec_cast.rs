@@ -3995,6 +3995,391 @@ mod laid_cast_tests {
             "RefuseReachCistern must not classify as low_capacitor: {cistern_msg}"
         );
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn laid_cast_from_caustic_checks_star_map_and_known_star_heat() {
+        use gmind_client::MockClient;
+
+        const LY_M: f64 = gmind_mission::daemon::LIGHT_YEAR_M;
+        const SYS_HOT: u64 = 30_000_009;
+        const CAUSTIC_FROM: u64 = 39_000_101;
+        const CAUSTIC_TO: u64 = 39_000_102;
+
+        struct CausticClient {
+            mock: MockClient,
+            landed: bool,
+            plot_replies: std::collections::BTreeMap<u64, Result<Value, String>>,
+            quote_distances: std::collections::BTreeMap<u64, f64>,
+            hop_spread_m: f64,
+            known_systems_reply: Result<Value, String>,
+            calls: Vec<(String, Value)>,
+        }
+
+        impl CausticClient {
+            fn new(
+                hop_spread_m: f64,
+                known_systems_reply: Result<Value, String>,
+            ) -> Self {
+                let mut mock = MockClient::new();
+                mock.set_default(
+                    "get_temperature",
+                    json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+                );
+                mock.set_default(
+                    "get_vitals",
+                    json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 4114.0, "capacitor_capacity": 4114.0, "fuel": 9000.0}),
+                );
+                mock.set_default(
+                    "get_shell_status",
+                    json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+                );
+                mock.set_default("list_abilities", json!({"ship_powered": true, "modules": []}));
+                mock.set_default("list_modules", json!({"modules": []}));
+                mock.set_default("get_flight_input", json!({"throttle": 0.0}));
+                mock.set_default("list_ships", json!({"ships": []}));
+                mock.set_default("list_landmarks", json!({"landmarks": []}));
+                mock.set_default("list_nearby", json!({"objects": []}));
+                mock.set_default(
+                    "list_cargo",
+                    json!({"items": [{"item_id": 5001, "type_name": "Cast Torch", "quantity": 9.0, "volume": 20.0}]}),
+                );
+                mock.set_default(
+                    "get_map_info",
+                    json!({
+                        "system_id": CAUSTIC_FROM,
+                        "title": "Caustic 39000101",
+                        "header": [{"text": "PRISTINE"}, {"text": "50,000 LS"}],
+                        "celestials": []
+                    }),
+                );
+                mock.set_default("cast_abort", json!({"aborted": "plot"}));
+                mock.set_default(
+                    "charge_torches",
+                    json!({"torches": [
+                        {"item_id": 1, "capacity": 138.0, "charge": 138.0},
+                        {"item_id": 2, "capacity": 138.0, "charge": 138.0},
+                        {"item_id": 3, "capacity": 138.0, "charge": 138.0}
+                    ]}),
+                );
+                Self {
+                    mock,
+                    landed: false,
+                    plot_replies: std::collections::BTreeMap::new(),
+                    quote_distances: std::collections::BTreeMap::new(),
+                    hop_spread_m,
+                    known_systems_reply,
+                    calls: Vec::new(),
+                }
+            }
+        }
+
+        impl GhostClient for CausticClient {
+            type Beside = <MockClient as GhostClient>::Beside;
+            async fn beside(&self) -> anyhow::Result<Self::Beside> {
+                self.mock.beside().await
+            }
+            fn holds_lease(&self) -> bool {
+                self.mock.holds_lease()
+            }
+            async fn try_claim(&mut self, goal_id: &str, priority: u32) -> anyhow::Result<Value> {
+                self.mock.try_claim(goal_id, priority).await
+            }
+            async fn release(&mut self) -> anyhow::Result<()> {
+                self.mock.release().await
+            }
+            async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> anyhow::Result<Option<Value>> {
+                self.mock.wait_event(names, timeout).await
+            }
+            fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+                self.mock.kept()
+            }
+            fn since_landing(&self) -> Option<Duration> {
+                self.mock.since_landing()
+            }
+            fn recent_events(&self, name: &str, within: Duration) -> Option<Vec<Value>> {
+                self.mock.recent_events(name, within)
+            }
+            fn set_harmless(&self, ids: std::collections::HashSet<String>) {
+                self.mock.set_harmless(ids);
+            }
+            fn is_in_front(&self) -> Option<bool> {
+                self.mock.is_in_front()
+            }
+            async fn call(&mut self, command: &str, arguments: Value) -> anyhow::Result<Value> {
+                self.calls.push((command.to_owned(), arguments.clone()));
+                match command {
+                    "get_ship_state" => Ok(if self.landed {
+                        json!({
+                            "in_space": true, "docked": false,
+                            "ball_id": "self-2", "ship_item_id": 100,
+                            "solar_system_id": CAUSTIC_TO,
+                            "position": [1.0e11, 2.0e11, 3.0e11],
+                            "speed": 0.0, "max_speed": 100.0
+                        })
+                    } else {
+                        json!({
+                            "in_space": true, "docked": false,
+                            "ball_id": "self-1", "ship_item_id": 100,
+                            "solar_system_id": CAUSTIC_FROM,
+                            "position": [0.0, 0.0, 0.0],
+                            "speed": 0.0, "max_speed": 100.0
+                        })
+                    }),
+                    "list_known_systems" => {
+                        if arguments["max_jumps"].as_u64().is_some_and(|j| j > 0) {
+                            return Ok(json!({"here": {"id": CAUSTIC_FROM}, "systems": []}));
+                        }
+                        match &self.known_systems_reply {
+                            Ok(v) => Ok(v.clone()),
+                            Err(msg) => anyhow::bail!("{msg}"),
+                        }
+                    }
+                    "get_cast_quote" => {
+                        let tid = arguments["target_id"].as_u64().unwrap_or(0);
+                        let dist = if tid == 0 {
+                            arguments["distance"].as_f64().unwrap_or(13.0 * LY_M)
+                        } else {
+                            self.quote_distances.get(&tid).copied().unwrap_or(13.0 * LY_M)
+                        };
+                        Ok(json!({
+                            "castable": true,
+                            "arrival": 1.0,
+                            "landing_spread": self.hop_spread_m,
+                            "distance": dist,
+                            "charge_need": 400.0,
+                            "temperature_k": 40.0,
+                            "heat_k": 80.0,
+                            "heat_limit_k": 800.0
+                        }))
+                    }
+                    "cast_plot" => {
+                        let tid = arguments["target_id"].as_u64().unwrap_or(0);
+                        match self.plot_replies.get(&tid) {
+                            Some(Ok(v)) => Ok(v.clone()),
+                            Some(Err(msg)) => anyhow::bail!("{msg}"),
+                            None => anyhow::bail!("RefuseNoCastingVector"),
+                        }
+                    }
+                    "deploy_cast" => {
+                        self.landed = true;
+                        Ok(json!({"laid": true, "lanterns": [1, 2, 3]}))
+                    }
+                    "get_cast_status" => Ok(if self.landed {
+                        json!({
+                            "plotted": false, "charging": false,
+                            "phase": {"name": "landing", "left_s": 0.0, "within_system": false},
+                            "arrival": {"outcome": "arrived", "solar_system_id": CAUSTIC_TO}
+                        })
+                    } else {
+                        json!({"plotted": false, "charging": false, "arrival": null})
+                    }),
+                    _ => self.mock.call(command, arguments).await,
+                }
+            }
+        }
+
+        let point_13_ly = [13.0 * LY_M, 0.0, 0.0];
+
+        // 1. From a Caustic where every star on the map is far away (nearest 25 ly), a 13 ly
+        //    point cast counts as cold and is laid without plotting any star.
+        let mut far_stars = CausticClient::new(
+            3.7e11,
+            Ok(json!({
+                "here": {"id": CAUSTIC_FROM, "name": "Caustic 39000101"},
+                "total_matching": 2,
+                "systems": [
+                    {"id": SYS_A, "name": "SYS-A", "distance_ly": 25.0, "stargate_jumps": null},
+                    {"id": SYS_B, "name": "SYS-B", "distance_ly": 78.0, "stargate_jumps": null}
+                ]
+            })),
+        );
+        let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let done = execute_laid_cast(&mut far_stars, None, Some(point_13_ly), None, &[], false, None, &mut ctx)
+            .await
+            .expect("13 ly Caustic hop clear of all mapped stars must lay");
+        assert_eq!(done["legs"], json!(1));
+        assert_eq!(far_stars.calls.iter().filter(|(c, _)| c == "deploy_cast").count(), 1);
+        assert!(
+            far_stars.calls.iter().all(|(c, _)| c != "cast_plot"),
+            "stars ruled out by distance must not call cast_plot"
+        );
+
+        // 2. Origin star SYS-A is 13.0 ly BEHIND the ship (direction [-1, 0, 0]), while aim point
+        //    is 13.0 ly ahead ([+1, 0, 0], 26 ly from SYS-A): plot + abort settles direction and lays.
+        let mut behind_star = CausticClient::new(
+            3.7e11,
+            Ok(json!({
+                "here": {"id": CAUSTIC_FROM, "name": "Caustic 39000101"},
+                "total_matching": 2,
+                "systems": [
+                    {"id": SYS_A, "name": "SYS-A", "distance_ly": 13.0, "stargate_jumps": null},
+                    {"id": SYS_B, "name": "SYS-B", "distance_ly": 76.0, "stargate_jumps": null}
+                ]
+            })),
+        );
+        behind_star.quote_distances.insert(SYS_A, 13.0 * LY_M);
+        behind_star.plot_replies.insert(
+            SYS_A,
+            Ok(json!({
+                "plotted": true,
+                "plot": {
+                    "direction": [-1.0, 0.0, 0.0],
+                    "quote": {"distance": 13.0 * LY_M}
+                }
+            })),
+        );
+        let mut ctx2 = ExecContext::new(0.0, &opts);
+        let done2 = execute_laid_cast(&mut behind_star, None, Some(point_13_ly), None, &[], false, None, &mut ctx2)
+            .await
+            .expect("13 ly hop away from origin star 13 ly behind must lay");
+        assert_eq!(done2["legs"], json!(1));
+        assert_eq!(behind_star.calls.iter().filter(|(c, _)| c == "deploy_cast").count(), 1);
+        assert!(behind_star.calls.iter().any(|(c, a)| c == "cast_plot" && a["target_id"] == json!(SYS_A) && a["align"] == json!(false)));
+        assert!(behind_star.calls.iter().any(|(c, _)| c == "cast_abort"));
+
+        // 3. Point 13 ly away BESIDE hot star SYS-HOT (direction [+1, 0, 0], 1e10 m off star,
+        //    spread 1e9 m, frostline 3e11 m -> ~866 K > 800 K): refused with that star's heat.
+        let mut hot_atlas = ghost_world::Atlas::default();
+        let hsys = hot_atlas.system_mut(SYS_HOT);
+        hsys.system_name = "SYS-HOT".into();
+        hsys.stars = vec![[0.0, 0.0, 0.0]];
+        hsys.frostline_m = Some(3.0e11);
+        let hot_opts = RunOptions {
+            atlas: Some(hot_atlas),
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        };
+        let mut beside_hot = CausticClient::new(
+            1.0e9,
+            Ok(json!({
+                "here": {"id": CAUSTIC_FROM, "name": "Caustic 39000101"},
+                "total_matching": 1,
+                "systems": [
+                    {"id": SYS_HOT, "name": "SYS-HOT", "distance_ly": 13.0, "stargate_jumps": null}
+                ]
+            })),
+        );
+        beside_hot.quote_distances.insert(SYS_HOT, 13.0 * LY_M);
+        beside_hot.plot_replies.insert(
+            SYS_HOT,
+            Ok(json!({
+                "plotted": true,
+                "plot": {
+                    "direction": [1.0, 0.0, 0.0],
+                    "quote": {"distance": 13.0 * LY_M}
+                }
+            })),
+        );
+        let point_beside_hot = [13.0 * LY_M + 1.0e10, 0.0, 0.0];
+        let mut ctx3 = ExecContext::new(0.0, &hot_opts);
+        let err3 = execute_laid_cast(&mut beside_hot, None, Some(point_beside_hot), None, &[], false, None, &mut ctx3)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err3.contains("SYS-HOT") && err3.contains("866 K") && err3.contains("star heat"),
+            "expected refusal naming SYS-HOT and its heat (~866 K), got: {err3}"
+        );
+        assert!(beside_hot.calls.iter().all(|(c, _)| c != "deploy_cast"));
+        assert!(beside_hot.calls.iter().any(|(c, _)| c == "cast_abort"));
+
+        // 4. Star in the 13 ly shell cannot be plotted -> refused naming that star.
+        let mut unplottable = CausticClient::new(
+            3.7e11,
+            Ok(json!({
+                "here": {"id": CAUSTIC_FROM, "name": "Caustic 39000101"},
+                "total_matching": 1,
+                "systems": [
+                    {"id": SYS_A, "name": "SYS-A", "distance_ly": 13.0, "stargate_jumps": null}
+                ]
+            })),
+        );
+        unplottable.quote_distances.insert(SYS_A, 13.0 * LY_M);
+        let mut ctx4 = ExecContext::new(0.0, &opts);
+        let err4 = execute_laid_cast(&mut unplottable, None, Some(point_13_ly), None, &[], false, None, &mut ctx4)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err4.contains("arrival external temperature is unknown") && err4.contains("SYS-A"),
+            "expected unplottable shell refusal naming SYS-A, got: {err4}"
+        );
+        assert!(unplottable.calls.iter().all(|(c, _)| c != "deploy_cast"));
+
+        // 5. Star in the 13 ly shell is beside aim point, but its frostline is unknown in atlas -> refused.
+        let mut uncalibrated = CausticClient::new(
+            1.0e9,
+            Ok(json!({
+                "here": {"id": CAUSTIC_FROM, "name": "Caustic 39000101"},
+                "total_matching": 1,
+                "systems": [
+                    {"id": SYS_HOT, "name": "SYS-HOT", "distance_ly": 13.0, "stargate_jumps": null}
+                ]
+            })),
+        );
+        uncalibrated.quote_distances.insert(SYS_HOT, 13.0 * LY_M);
+        uncalibrated.plot_replies.insert(
+            SYS_HOT,
+            Ok(json!({
+                "plotted": true,
+                "plot": {
+                    "direction": [1.0, 0.0, 0.0],
+                    "quote": {"distance": 13.0 * LY_M}
+                }
+            })),
+        );
+        let mut ctx5 = ExecContext::new(0.0, &opts);
+        let err5 = execute_laid_cast(&mut uncalibrated, None, Some(point_beside_hot), None, &[], false, None, &mut ctx5)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err5.contains("arrival external temperature is unknown") && err5.contains("SYS-HOT"),
+            "expected unknown-frostline refusal naming SYS-HOT, got: {err5}"
+        );
+        assert!(uncalibrated.calls.iter().all(|(c, _)| c != "deploy_cast"));
+
+        // 6. Without any star map (list_known_systems fails OR empty), the old refusal stays.
+        for no_map_reply in [
+            Err("not_on_map".to_owned()),
+            Ok(json!({"here": {"id": CAUSTIC_FROM}, "systems": []})),
+        ] {
+            let mut no_map = CausticClient::new(3.7e11, no_map_reply);
+            let mut ctx6 = ExecContext::new(0.0, &opts);
+            let err6 = execute_laid_cast(&mut no_map, None, Some(point_13_ly), None, &[], false, None, &mut ctx6)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err6.contains("arrival external temperature is unknown (no star frostline in atlas/landmarks or map info)"),
+                "without star map, old refusal must stay, got: {err6}"
+            );
+            assert!(no_map.calls.iter().all(|(c, _)| c != "deploy_cast"));
+        }
+
+        // 7. Truncated star map that stops short of cast reach -> refused fail-closed.
+        let mut truncated = CausticClient::new(
+            3.7e11,
+            Ok(json!({
+                "here": {"id": CAUSTIC_FROM, "name": "Caustic 39000101"},
+                "total_matching": 100,
+                "systems": [
+                    {"id": SYS_A, "name": "SYS-A", "distance_ly": 10.0, "stargate_jumps": null}
+                ]
+            })),
+        );
+        let mut ctx7 = ExecContext::new(0.0, &opts);
+        let err7 = execute_laid_cast(&mut truncated, None, Some(point_13_ly), None, &[], false, None, &mut ctx7)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err7.contains("arrival external temperature is unknown") && err7.contains("short of"),
+            "truncated star map short of cast reach must refuse, got: {err7}"
+        );
+        assert!(truncated.calls.iter().all(|(c, _)| c != "deploy_cast"));
+    }
 }
 
 mod home_tests {

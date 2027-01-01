@@ -20,13 +20,15 @@ use crate::resolve::{count_cargo_qty, object_ball_id, parse_vec3};
 use crate::runner::RunOptions;
 use crate::safety::{NearbyShipSummary, SafetyLimits, SafetySnapshot, is_flown_by_another, list_ships};
 use anyhow::{Context, Result, bail};
+use ghost_world::Atlas;
 use ghost_world::cast::{
     CastQuote, CastQuoteRefused, CastQuoteVerdict, HOP_MIN_M, LAID_CAST_SURE, LIGHT_YEAR_M,
     evaluate_cast_quote, evaluate_hop_quote, laid_cast_chance, laid_cast_reach_m,
     parse_cast_quote, parse_cast_status,
 };
 use ghost_world::leap::LeapShipParams;
-use ghost_world::shapes::{Vec3, norm, normalize, parse_id_string, sub};
+use ghost_world::shapes::{Vec3, norm, normalize, parse_id_string, scale, sub};
+use ghost_world::thermal::{SHADOW_TEMP_K, is_sunlight, star_external_temp_k};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -68,6 +70,14 @@ const EDGE_IN_SIZES: f64 = 2.5;
 /// Quoted distance (m) below which a system-to-system laid cast is checked against the current
 /// system/Caustic radius before laying Torches (~0.1 ly; normal interstellar casts are light-years).
 const SHORT_SYSTEM_CAST_CHECK_M: f64 = 1.0e15;
+/// Distance (m) beyond which a star's radiative heating is negligible (~333,564 LS / ~0.0106 ly;
+/// even a star with a 2e12 m frostline warms a ship to only ~21 K at 1e14 m).
+const INTERSTELLAR_STAR_HEAT_BUFFER_M: f64 = 1.0e14;
+/// Margin (m) covering `list_known_systems` rounding `distance_ly` to 0.1 ly (2x half-ULP slack)
+/// before querying exact distance/direction for stars in the cast-distance shell.
+const KNOWN_SYSTEM_DISTANCE_ROUNDING_M: f64 = 0.1 * LIGHT_YEAR_M;
+/// Maximum systems returned per `list_known_systems` query (catalog schema cap).
+const KNOWN_SYSTEMS_LIMIT: u64 = 25;
 
 /// Where a cast goes.
 pub struct Goal {
@@ -247,6 +257,221 @@ async fn by_gates(client: &mut impl GhostClient, query: Value) -> Result<Vec<u64
     let systems = known["systems"].as_array().into_iter().flatten();
     let reached = systems.filter(|system| system["stargate_jumps"].as_u64().is_some_and(|jumps| jumps > 0));
     Ok(reached.filter_map(|system| system["id"].as_u64()).collect())
+}
+
+/// Estimates arrival external temperature for a `laid_cast` to a point from a starless place beyond
+/// every system's edge (such as a Caustic), using the star map (`list_known_systems`):
+/// 1. Confirms the current place has no stars/celestials, no Stargates, and cold ambient space.
+/// 2. Rules out every known star whose distance shell `|d_star - way_m|` clears landing spread plus
+///    [`INTERSTELLAR_STAR_HEAT_BUFFER_M`] (with rounding slack for `list_known_systems`'s 0.1 ly
+///    distances, refined via `get_cast_quote` when inside the shell).
+/// 3. For any star remaining in the cast-distance shell, settles its direction with a non-aligning
+///    `cast_plot` immediately followed by `cast_abort`; stars on another bearing are ruled out,
+///    while a landing near a known star is checked against that star's calibrated `Atlas` heat.
+/// 4. Returns `Ok(None)` when the current place is not a verified starless Caustic or when the star
+///    map gives no distances (preserving the standard unknown-temperature refusal).
+///
+/// Only stars known to the pilot on the star map are checked; uncharted systems are not listed.
+#[allow(clippy::too_many_arguments)]
+async fn resolve_interstellar_point_arrival_k(
+    client: &mut impl GhostClient,
+    from: &SafetySnapshot,
+    at: Vec3,
+    quoted_m: f64,
+    thermal: &crate::exec::gate::SystemStarThermal,
+    label: &str,
+    atlas: Option<&Atlas>,
+    options: &RunOptions,
+) -> Result<Option<f64>> {
+    if !thermal.stars.is_empty() || !from.external_k.is_finite() || is_sunlight(from.external_k) {
+        return Ok(None);
+    }
+    let Some(here) = from.position else {
+        return Ok(None);
+    };
+    let aim_vec = sub(at, here);
+    let way_m = norm(aim_vec);
+    if !way_m.is_finite() || way_m <= 0.0 {
+        return Ok(None);
+    }
+    let Ok(map_here) = client.call("get_map_info", json!({"system": ""})).await else {
+        return Ok(None);
+    };
+    if !map_here["celestials"].as_array().is_some_and(Vec::is_empty) {
+        return Ok(None);
+    }
+    let Ok(known) = client
+        .call("list_known_systems", json!({"limit": KNOWN_SYSTEMS_LIMIT}))
+        .await
+    else {
+        return Ok(None);
+    };
+    let Some(raw_systems) = known["systems"].as_array() else {
+        return Ok(None);
+    };
+    if raw_systems
+        .iter()
+        .any(|s| s["stargate_jumps"].as_u64().is_some_and(|j| j > 0))
+    {
+        return Ok(None);
+    }
+    if by_gates(client, json!({"max_jumps": 1}))
+        .await
+        .is_ok_and(|gates| !gates.is_empty())
+    {
+        return Ok(None);
+    }
+
+    let mut stars: Vec<(u64, String, f64)> = Vec::new();
+    for entry in raw_systems {
+        let Some(id) = entry["id"]
+            .as_u64()
+            .or_else(|| entry["solar_system_id"].as_u64())
+        else {
+            continue;
+        };
+        if id == from.solar_system_id {
+            continue;
+        }
+        let Some(dist_ly) = entry["distance_ly"]
+            .as_f64()
+            .filter(|d| d.is_finite() && *d >= 0.0)
+        else {
+            continue;
+        };
+        let name = entry["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| id.to_string());
+        stars.push((id, name, dist_ly));
+    }
+    if stars.is_empty() {
+        return Ok(None);
+    }
+
+    let spread_m = quoted_m.max(0.0);
+    let exact_margin_m = spread_m + INTERSTELLAR_STAR_HEAT_BUFFER_M;
+    let coarse_margin_m = exact_margin_m + KNOWN_SYSTEM_DISTANCE_ROUNDING_M;
+    let farthest_listed_m = stars
+        .iter()
+        .map(|(_, _, ly)| *ly * LIGHT_YEAR_M)
+        .fold(0.0_f64, f64::max);
+    let total_matching = known["total_matching"]
+        .as_u64()
+        .or_else(|| known["known_systems"].as_u64());
+    if total_matching.is_some_and(|total| (total as usize) > raw_systems.len())
+        && farthest_listed_m <= way_m + coarse_margin_m
+    {
+        bail!(
+            "laid cast to {label} refused: arrival external temperature is unknown \
+             (star map listed {} of {} known systems out to {:.1} ly, short of {:.1} ly cast reach)",
+            raw_systems.len(),
+            total_matching.unwrap_or(raw_systems.len() as u64),
+            farthest_listed_m / LIGHT_YEAR_M,
+            way_m / LIGHT_YEAR_M
+        );
+    }
+
+    let mut near_lights: Vec<(f64, f64, f64)> = Vec::new();
+    let mut near_names: Vec<String> = Vec::new();
+    for (id, name, dist_ly) in &stars {
+        let d_list_m = *dist_ly * LIGHT_YEAR_M;
+        if (d_list_m - way_m).abs() > coarse_margin_m {
+            continue;
+        }
+        let d_exact_m = client
+            .call("get_cast_quote", json!({"target_id": *id, "lanterns": TORCHES}))
+            .await
+            .ok()
+            .and_then(|q| q["distance"].as_f64())
+            .filter(|d| d.is_finite() && *d > 0.0);
+        if let Some(d_exact) = d_exact_m
+            && (d_exact - way_m).abs() > exact_margin_m
+        {
+            continue;
+        }
+        let plot_res = client
+            .call("cast_plot", json!({"target_id": *id, "align": false}))
+            .await;
+        if plot_res.is_ok() {
+            let _ = client.call("cast_abort", json!({})).await;
+        }
+        let plot_dir = plot_res.as_ref().ok().and_then(|r| {
+            parse_vec3(&r["plot"]["direction"])
+                .or_else(|| parse_vec3(&r["direction"]))
+                .and_then(normalize)
+        });
+        let Some(star_dir) = plot_dir else {
+            bail!(
+                "laid cast to {label} refused: arrival external temperature is unknown \
+                 (star {name} ({id}) is {dist_ly:.1} ly away, matching the {:.1} ly cast distance, \
+                 and could not be plotted to confirm its direction)",
+                way_m / LIGHT_YEAR_M
+            );
+        };
+        let d_plot_m = plot_res.as_ref().ok().and_then(|r| {
+            r["plot"]["quote"]["distance"]
+                .as_f64()
+                .or_else(|| r["quote"]["distance"].as_f64())
+                .or_else(|| r["distance"].as_f64())
+                .filter(|d| d.is_finite() && *d > 0.0)
+        });
+        let d_star_m = d_plot_m.or(d_exact_m).unwrap_or(d_list_m);
+        let radial_unc_m = if d_plot_m.is_some() || d_exact_m.is_some() {
+            0.0
+        } else {
+            KNOWN_SYSTEM_DISTANCE_ROUNDING_M
+        };
+        let star_rel = scale(star_dir, d_star_m);
+        let dist_to_star_m = (norm(sub(aim_vec, star_rel)) - radial_unc_m).max(0.0);
+        if dist_to_star_m > exact_margin_m {
+            continue;
+        }
+        if dist_to_star_m <= crate::exec::gate::STAR_CENTRE_REFUSAL_M {
+            bail!("laid cast to {label} refused: destination is on star {name} ({id})");
+        }
+        let star_thermal = crate::exec::gate::SystemStarThermal::from_atlas(atlas, *id);
+        if !star_thermal.star_frostlines_m.is_empty() {
+            for &(star_pos, fl) in &star_thermal.star_frostlines_m {
+                let d = (dist_to_star_m - norm(star_pos) - spread_m).max(1.0);
+                near_lights.push((fl, d, f64::INFINITY));
+            }
+            near_names.push(format!("{name} ({id})"));
+        } else if let Some(fl) = star_thermal.frostline_m {
+            let d = (dist_to_star_m - spread_m).max(1.0);
+            near_lights.push((fl, d, f64::INFINITY));
+            near_names.push(format!("{name} ({id})"));
+        } else {
+            bail!(
+                "laid cast to {label} refused: arrival external temperature is unknown \
+                 (landing is within {dist_to_star_m:.0} m of known star {name} ({id}), \
+                 whose frostline is unknown in atlas)"
+            );
+        }
+    }
+
+    if near_lights.is_empty() {
+        options.say(&format!(
+            "Interstellar laid cast to {label}: {:.1} ly landing stays clear of all {} known star(s) \
+             on the star map (uncharted stars are not listed); treating arrival as cold ({SHADOW_TEMP_K:.1} K).",
+            way_m / LIGHT_YEAR_M,
+            stars.len()
+        ));
+        return Ok(Some(SHADOW_TEMP_K));
+    }
+
+    let dest_k = star_external_temp_k(&near_lights);
+    if dest_k > ghost_world::safety_filter::EXTREME_HEAT_EXTERNAL_K {
+        bail!(
+            "laid cast to {label} refused: predicted arrival temperature near {} is {dest_k:.0} K \
+             (> {:.0} K star heat, spread {spread_m:.0} m)",
+            near_names.join(", "),
+            ghost_world::safety_filter::EXTREME_HEAT_EXTERNAL_K
+        );
+    }
+    Ok(Some(dest_k))
 }
 
 /// Remaining landing duration (s) when `get_cast_status` reports an active `"landing"` phase
@@ -548,7 +773,23 @@ async fn ready_to_lay(
                 ctx.options.is_fleeing,
                 &format!("laid cast to {label}"),
             )?;
-            let pred = quoted_dest_k.or_else(|| thermal.worst_case_sunlit_k(at, quoted_m));
+            let pred = match quoted_dest_k.or_else(|| thermal.worst_case_sunlit_k(at, quoted_m)) {
+                Some(k) => Some(k),
+                None if !ctx.options.is_fleeing => {
+                    resolve_interstellar_point_arrival_k(
+                        client,
+                        from,
+                        at,
+                        quoted_m,
+                        &thermal,
+                        label,
+                        ctx.options.atlas.as_ref(),
+                        ctx.options,
+                    )
+                    .await?
+                }
+                None => None,
+            };
             if pred.is_none() && !ctx.options.is_fleeing {
                 bail!(
                     "laid cast to {label} refused: arrival external temperature is unknown (no star frostline in atlas/landmarks or map info)"
