@@ -1286,6 +1286,76 @@ struct UninstallCandidate {
     list_index: usize,
 }
 
+const NO_MERGED_SECTIONS: &str = "merged: true, but no earlier merge_section step of this mission brought Sections";
+
+/// Executes `Step::Uninstall` with `merged: true`: takes one matching module off the `merged`
+/// Sections, and none from anywhere else.
+pub async fn execute_uninstall_merged(
+    client: &mut impl GhostClient,
+    module_type: Option<&str>,
+    module_id: Option<u64>,
+    merged: &[u64],
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    let module_type = module_type.map(str::trim).filter(|want| !want.is_empty());
+    if module_id.is_none() && module_type.is_none() {
+        bail!("uninstall step requires type or module_id");
+    }
+    if merged.is_empty() {
+        bail!(NO_MERGED_SECTIONS);
+    }
+    ensure_uncloaked(client, ctx, "uninstall").await?;
+    let mut candidates = modules(client).await?;
+    candidates.retain(|m| {
+        let section_id = parse_u64_id(&m["placement"]["section_id"]).or_else(|| parse_u64_id(&m["section_id"]));
+        let is_named = |want: &str| {
+            ["type_name", "group_name", "name"]
+                .iter()
+                .any(|key| m[*key].as_str().is_some_and(|name| name.eq_ignore_ascii_case(want)))
+        };
+        section_id.is_some_and(|id| merged.contains(&id))
+            && module_id.is_none_or(|id| parse_u64_id(&m["module_id"]) == Some(id))
+            && module_type.is_none_or(is_named)
+    });
+    // Online ones first, as without `merged`.
+    candidates.sort_by_key(|m| m["online"] != true);
+    let Some(chosen) = candidates.first() else {
+        let want = module_type.map_or_else(|| format!("module_id {module_id:?}"), |want| format!("\"{want}\""));
+        bail!("no fitted module matching {want} on the merged Sections {merged:?}");
+    };
+    // The game may still be saving the merge.
+    crate::exec::creche::take_off(client, &chosen["module_id"], ctx).await?;
+    Ok(json!({"type": chosen["type_name"], "module_id": chosen["module_id"]}))
+}
+
+/// The Section and connector at which the `merged` Sections hang on the rest of the ship.
+pub async fn merged_joint(client: &mut impl GhostClient, merged: &[u64]) -> Result<(u64, u64)> {
+    if merged.is_empty() {
+        bail!(NO_MERGED_SECTIONS);
+    }
+    let mut joints = Vec::new();
+    for section in sections(client).await? {
+        let Some(id) = parse_u64_id(&section["section_id"]).filter(|id| merged.contains(id)) else {
+            continue;
+        };
+        for joint in section["joints"].as_array().into_iter().flatten() {
+            if parse_u64_id(&joint["section_id"]).is_some_and(|other| !merged.contains(&other)) {
+                let connector = parse_u64_id(&joint["connector"])
+                    .or_else(|| parse_u64_id(&joint["connector_id"]))
+                    .with_context(|| format!("detach_section: joint on section {id} has no connector id"))?;
+                joints.push((id, connector));
+            }
+        }
+    }
+    match joints[..] {
+        [joint] => Ok(joint),
+        _ => bail!(
+            "detach_section: the merged Sections {merged:?} hang on the rest of the ship by {} joints, not by one",
+            joints.len()
+        ),
+    }
+}
+
 /// Executes `Step::Uninstall`.
 pub async fn execute_uninstall(
     client: &mut impl GhostClient,
@@ -2283,7 +2353,10 @@ pub async fn execute_merge_section(
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
     ensure_uncloaked(client, ctx, "merge_section").await?;
-    let before_count = sections(client).await.map(|s| s.len()).unwrap_or(0);
+    let section_ids = |secs: &[Value]| -> Vec<u64> {
+        secs.iter().filter_map(|s| parse_u64_id(&s["section_id"])).collect()
+    };
+    let before_ids = section_ids(&sections(client).await.unwrap_or_default());
     let mut args = json!({});
     if let Some(bid) = ball_id.map(str::trim).filter(|s| !s.is_empty()) {
         args["ball_id"] = crate::resolve::ball_id_json_value(bid);
@@ -2351,13 +2424,27 @@ pub async fn execute_merge_section(
     }
 
     let result = call_with_fit_retry(client, "merge_section", args, ctx).await?;
-    if before_count > 0 {
-        wait_for_section_change(client, ctx, |secs| secs.len() > before_count).await;
+    // Sections keep their ids through a merge, so the ids that are new are the ones it brought.
+    // The game answers a merge at once, and may show them only much later. Without the ids from
+    // before, none is taken to be new.
+    let mut new_ids = Vec::new();
+    if !before_ids.is_empty() {
+        let poll = ctx.options.poll_interval;
+        let mut patience = Patience::new(60, poll);
+        loop {
+            new_ids = section_ids(&sections(client).await.unwrap_or_default());
+            new_ids.retain(|id| !before_ids.contains(id));
+            if !new_ids.is_empty() || !patience.wait(client, &[], Duration::from_secs(1).min(poll)).await {
+                break;
+            }
+            ctx.look(client, "waiting for the merged Sections").await?;
+        }
     }
 
     Ok(json!({
         "preview": preview,
         "result": result,
+        "new_section_ids": new_ids,
     }))
 }
 

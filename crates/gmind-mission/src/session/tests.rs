@@ -654,6 +654,7 @@ fn step_mismatch_tracker_alerts_once_per_parked_episode_and_checks_mining_beam()
         cancelling: false,
         was_home: false,
         last_can_ball_id: None,
+        merged_section_ids: Vec::new(),
     };
 
     let travel_goal = make_goal(

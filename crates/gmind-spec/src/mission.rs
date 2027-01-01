@@ -778,12 +778,19 @@ pub fn describe_step(step: &Step) -> String {
             section_id,
             module_id,
             connector_id,
+            merged,
             confirm,
             expected_sections_leaving,
             expected_section_ids,
             ..
         } => {
-            if *confirm {
+            if *merged {
+                if *confirm {
+                    "Dry-run and detach the Sections that the last merge_section brought".into()
+                } else {
+                    "Dry-run detach of the Sections that the last merge_section brought".into()
+                }
+            } else if *confirm {
                 format!(
                     "Dry-run and detach section {:?} / module {:?} (connector {:?}) expecting {:?} section(s) {:?}",
                     section_id, module_id, connector_id, expected_sections_leaving, expected_section_ids
@@ -851,12 +858,16 @@ pub fn describe_step(step: &Step) -> String {
         Step::Uninstall {
             module_type,
             module_id,
-        } => match (module_id, module_type) {
-            (Some(id), Some(t)) => format!("Uninstall fitted module \"{t}\" (module_id {id})"),
-            (Some(id), None) => format!("Uninstall fitted module_id {id}"),
-            (None, Some(t)) => format!("Uninstall fitted module \"{t}\""),
-            (None, None) => "Uninstall fitted module".into(),
-        },
+            merged,
+        } => {
+            let text = match (module_id, module_type) {
+                (Some(id), Some(t)) => format!("Uninstall fitted module \"{t}\" (module_id {id})"),
+                (Some(id), None) => format!("Uninstall fitted module_id {id}"),
+                (None, Some(t)) => format!("Uninstall fitted module \"{t}\""),
+                (None, None) => "Uninstall fitted module".into(),
+            };
+            if *merged { format!("{text} from the merged Sections") } else { text }
+        }
         Step::SetModuleOnline { module, online } => format!(
             "Set {} {}",
             module.describe(),

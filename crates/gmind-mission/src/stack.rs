@@ -424,7 +424,7 @@ pub(crate) fn step_resources(step: &Step) -> Vec<ResourceClaim> {
         Step::DetachSection { .. } | Step::MergeSection { .. } | Step::MoveCargo { .. } => {
             claims.push(ResourceClaim::Hull);
         }
-        Step::Uninstall { module_type, module_id } => {
+        Step::Uninstall { module_type, module_id, .. } => {
             if let Some(module_type) = module_type {
                 claims.push(ResourceClaim::Material(format!("module:{}", module_type.to_ascii_lowercase())));
             } else if let Some(id) = module_id {

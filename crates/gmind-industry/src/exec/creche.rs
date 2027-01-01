@@ -1697,7 +1697,7 @@ pub async fn fit_boosters(
 }
 
 /// Takes a module off the ship into its hold. Right after a merge the game refuses that until it has saved the merge.
-async fn take_off(client: &mut impl GhostClient, id: &Value, ctx: &mut ExecContext<'_>) -> Result<()> {
+pub(crate) async fn take_off(client: &mut impl GhostClient, id: &Value, ctx: &mut ExecContext<'_>) -> Result<()> {
     let mut patience = Patience::new(MERGE_SAVED_IN.as_secs() as usize, LOOK);
     while let Err(err) = client.call("uninstall_module", json!({"module_id": id})).await {
         if !err.to_string().contains("Still syncing the last split or merge") || !patience.wait(client, &[], LOOK).await {

@@ -644,6 +644,10 @@ pub struct ActiveGoal {
     /// restarts or supervised swaps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_can_ball_id: Option<String>,
+    /// The Sections that this mission's last `Step::MergeSection` brought, persisted so that later
+    /// steps with `merged: true` name them across daemon restarts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merged_section_ids: Vec<u64>,
     pub goal: GoalKind,
 }
 
@@ -3624,6 +3628,7 @@ pub fn mission_to_active_goal(
         cancelling: false,
         was_home: false,
         last_can_ball_id: None,
+        merged_section_ids: Vec::new(),
         goal,
     })
 }
@@ -5483,6 +5488,7 @@ pub(crate) mod tests {
             cancelling: false,
             was_home: false,
             last_can_ball_id: None,
+            merged_section_ids: Vec::new(),
             goal: GoalKind::CraftOrder {
                 machine_key: "type:emergency printer".into(),
                 recipe_id: 77,

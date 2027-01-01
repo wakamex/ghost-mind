@@ -337,6 +337,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             section_id,
             module_id,
             connector_id,
+            merged,
             confirm,
             expected_sections_leaving,
             expected_section_ids,
@@ -347,6 +348,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             "section_id": section_id,
             "module_id": module_id,
             "connector_id": connector_id,
+            "merged": merged,
             "confirm": confirm,
             "expected_sections_leaving": expected_sections_leaving,
             "expected_section_ids": expected_section_ids,
@@ -395,8 +397,9 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
         Step::Uninstall {
             module_type,
             module_id,
+            merged,
         } => {
-            json!({"action": "uninstall_module", "type": module_type, "module_id": module_id})
+            json!({"action": "uninstall_module", "type": module_type, "module_id": module_id, "merged": merged})
         }
         Step::Cast {
             gate_to,

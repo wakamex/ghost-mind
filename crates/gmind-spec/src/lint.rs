@@ -733,12 +733,28 @@ fn lint_steps_with_system(
             Step::DetachSection {
                 section_id,
                 module_id,
+                connector_id,
+                merged,
                 confirm,
                 expected_sections_leaving,
                 expected_section_ids,
                 ..
             } => {
-                if section_id.is_none() && module_id.is_none() {
+                if *merged
+                    && (section_id.is_some()
+                        || module_id.is_some()
+                        || connector_id.is_some()
+                        || expected_sections_leaving.is_some()
+                        || !expected_section_ids.is_empty())
+                {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "detach_merged_conflict".into(),
+                        message: "detach_section with merged: true takes no section_id, module_id, connector_id or expected_*".into(),
+                    });
+                }
+                if !*merged && section_id.is_none() && module_id.is_none() {
                     diagnostics.push(Diagnostic {
                         severity: Severity::Error,
                         step: Some(idx),
@@ -746,7 +762,7 @@ fn lint_steps_with_system(
                         message: "detach_section requires section_id or module_id".into(),
                     });
                 }
-                if *confirm && expected_sections_leaving.is_none() && expected_section_ids.is_empty() {
+                if !*merged && *confirm && expected_sections_leaving.is_none() && expected_section_ids.is_empty() {
                     diagnostics.push(Diagnostic {
                         severity: Severity::Error,
                         step: Some(idx),
@@ -799,6 +815,7 @@ fn lint_steps_with_system(
             Step::Uninstall {
                 module_type,
                 module_id,
+                ..
             } => {
                 if module_type.as_deref().is_some_and(|t| t.trim().is_empty()) {
                     diagnostics.push(Diagnostic {

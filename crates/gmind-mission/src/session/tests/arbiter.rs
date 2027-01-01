@@ -3688,6 +3688,66 @@ async fn a_mission_that_brings_the_ship_home_keeps_only_the_escape_reserve() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_merged_piece_gives_up_its_engines_and_is_cut_off_again_by_one_order() {
+    use gmind_testgame::creche_game::{CrecheGame, Dock, Find, Outfit};
+    let mission = r#"[
+        {"do": "merge_section"},
+        {"do": "uninstall", "type": "Thruster", "merged": true},
+        {"do": "uninstall", "type": "Thruster", "merged": true},
+        {"do": "uninstall", "type": "Thruster", "merged": true},
+        {"do": "detach_section", "merged": true, "confirm": true},
+        {"do": "uninstall", "type": "Thruster", "merged": true}
+    ]"#;
+    for restarts in [false, true] {
+        let (dir, config) = in_folder("merged_piece");
+        put_on_stack(&dir, mission);
+        let state_path = config.status_file.with_file_name("daemon_state.json");
+        let place = [500_000.0, 0.0, 0.0];
+        let outside = vec![("Thruster", "y-"); 3];
+        let piece = Find { id: "piece", owner: "Keeper", place, cargo: Vec::new(), outside };
+        let mut outfit = Outfit::new(vec![piece]);
+        outfit.pieces.insert("piece", 3);
+        let own_engine = outfit.fit("Thruster", "y-", 0.0, 0.0);
+        let dock = Dock { id: "piece", place, lane: "connect", ready: [1, 1], closes: |_| true, hold: Vec::new() };
+        let mut game = CrecheGame::new(LeapGame::new(place, [0.0; 3], 0.0), vec![dock]).with_outfit(outfit);
+        game.set_docked(Some(0));
+
+        let options = RunOptions::by(LocalOverlay::default());
+        let mut failed = None;
+        let mut restarted = false;
+        // Each round is one daemon: the first one ends after the merge when `restarts`.
+        while failed.is_none() {
+            let signals = Arc::clone(&game.ship.signals);
+            let stack = StackWatch::new(config.stack_file.clone());
+            let mut session =
+                Session::begin(&mut game, Some(&config), stack, &options, 0, signals, LeaseHeartbeat::new()).await;
+            let mut stops = false;
+            for _ in 0..600 {
+                session.step_once().await.unwrap();
+                let state = ArbiterState::load(&state_path).unwrap_or_default();
+                failed = state.failed_missions.values().next().cloned();
+                let has_merged = state.goals.iter().any(|goal| !goal.merged_section_ids.is_empty());
+                stops = restarts && !restarted && has_merged;
+                if failed.is_some() || stops {
+                    break;
+                }
+            }
+            assert!(failed.is_some() || stops, "the order did not end (restarts: {restarts})");
+            restarted |= stops;
+        }
+
+        assert_eq!(restarted, restarts);
+        let why = failed.unwrap();
+        assert!(why.contains("on the merged Sections"), "{why}");
+        let now_s = game.ship.time_s;
+        let outfit = game.outfit.as_ref().unwrap();
+        assert_eq!(outfit.fitted("Thruster", now_s), vec![own_engine]);
+        assert_eq!(outfit.section_ids(), vec![7, 8]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[tokio::test]
 async fn can_put_persists_last_can_ball_id_across_restart_and_defers_auto_update_swap() {
     use crate::daemon::{

@@ -13,7 +13,8 @@ use crate::exec::dock::{FuelWanted, docked, execute_refuel, is_full_hold_error, 
 use crate::exec::fit::{
     execute_deliver_section, execute_detach_section, execute_install, execute_install_exterior,
     execute_link_modules, execute_merge_section, execute_move_cargo, execute_move_module,
-    execute_rename_ship, execute_set_module_online, execute_uninstall, execute_unlink_modules,
+    execute_rename_ship, execute_set_module_online, execute_uninstall, execute_uninstall_merged, execute_unlink_modules,
+    merged_joint,
 };
 use crate::exec::flight::{Destination, fly_into_drill_reach, fly_object_guarded_checked};
 use crate::exec::home::execute_go_home;
@@ -919,6 +920,7 @@ async fn run_step(
             section_id,
             module_id,
             connector_id,
+            merged,
             confirm,
             expected_sections_leaving,
             expected_section_ids,
@@ -926,7 +928,7 @@ async fn run_step(
             allow_links_cut,
         } => {
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
-            let params = crate::exec::fit::DetachSectionParams {
+            let mut params = crate::exec::fit::DetachSectionParams {
                 section_id: *section_id,
                 module_id: *module_id,
                 connector_id: *connector_id,
@@ -936,6 +938,22 @@ async fn run_step(
                 allow_groups_lost: *allow_groups_lost,
                 allow_links_cut: *allow_links_cut,
             };
+            if *merged {
+                if section_id.is_some()
+                    || module_id.is_some()
+                    || connector_id.is_some()
+                    || expected_sections_leaving.is_some()
+                    || !expected_section_ids.is_empty()
+                {
+                    bail!("detach_section with merged: true takes no section_id, module_id, connector_id or expected_*");
+                }
+                let ids = &options.merged_section_ids;
+                let (section, connector) = on_heap(|| merged_joint(client, ids)).await?;
+                params.section_id = Some(section);
+                params.connector_id = Some(connector);
+                // The dry run's guard: these leave, and nothing else.
+                params.expected_section_ids = ids;
+            }
             on_heap(|| execute_detach_section(client, &params, &mut ctx)).await?
         }
         Step::LinkModules {
@@ -991,9 +1009,16 @@ async fn run_step(
         Step::Uninstall {
             module_type,
             module_id,
+            merged,
         } => {
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
-            on_heap(|| execute_uninstall(client, module_type.as_deref(), *module_id, &mut ctx)).await?
+            let module_type = module_type.as_deref();
+            if *merged {
+                let ids = &options.merged_section_ids;
+                on_heap(|| execute_uninstall_merged(client, module_type, *module_id, ids, &mut ctx)).await?
+            } else {
+                on_heap(|| execute_uninstall(client, module_type, *module_id, &mut ctx)).await?
+            }
         }
         Step::Cast {
             gate_to,

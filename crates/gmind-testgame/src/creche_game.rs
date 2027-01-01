@@ -80,6 +80,15 @@ struct Module {
     shows_s: f64,
     works_s: f64,
     gone_s: f64,
+    section: u64,
+}
+
+/// A Section of the ship. A child comes after its parent, and has the connector 1 towards it, while the parent has
+/// the child's id as its connector.
+struct Section {
+    id: u64,
+    parent: Option<u64>,
+    shows_s: f64,
 }
 
 /// What there is to fit the ship with, and how far that has come.
@@ -97,6 +106,10 @@ pub struct Outfit {
     pub refuses_install: fn(usize) -> bool,
     pub beacons: Vec<Vec3>,
     pub merged: Vec<&'static str>,
+    /// By the id of an Assembly, how many Sections it is. They join the ship in a row, and what it has outside is
+    /// spread over them.
+    pub pieces: std::collections::HashMap<&'static str, u64>,
+    sections: Vec<Section>,
     /// Set when what a merge brings stays offline without a reason until it is switched on: for how many seconds after a
     /// module shows the server refuses that.
     pub merged_stays_off: Option<f64>,
@@ -141,6 +154,11 @@ impl Outfit {
             refuses_install: |_| false,
             beacons: Vec::new(),
             merged: Vec::new(),
+            pieces: std::collections::HashMap::new(),
+            sections: vec![
+                Section { id: 7, parent: None, shows_s: 0.0 },
+                Section { id: 8, parent: Some(7), shows_s: 0.0 },
+            ],
             merged_stays_off: None,
             merge_turns_off_own: Vec::new(),
             merge_syncs_s: 0.0,
@@ -167,8 +185,59 @@ impl Outfit {
     pub fn fit(&mut self, kind: &'static str, side: &'static str, shows_s: f64, works_s: f64) -> u64 {
         self.last_id += 1;
         let id = self.last_id;
-        self.modules.push(Module { id, kind, side, shows_s, works_s, gone_s: f64::INFINITY });
+        self.modules.push(Module { id, kind, side, shows_s, works_s, gone_s: f64::INFINITY, section: 7 });
         id
+    }
+
+    /// The ids of the ship's Sections.
+    pub fn section_ids(&self) -> Vec<u64> {
+        self.sections.iter().map(|section| section.id).collect()
+    }
+
+    /// The ids of the modules of this type that are on the ship.
+    pub fn fitted(&self, kind: &str, now_s: f64) -> Vec<u64> {
+        let on = self.modules.iter().filter(|m| m.kind == kind && m.gone_s > now_s);
+        on.map(|m| m.id).collect()
+    }
+
+    fn listed_sections(&self, now_s: f64) -> Value {
+        let shown: Vec<&Section> = self.sections.iter().filter(|section| section.shows_s <= now_s).collect();
+        let sections = shown.iter().map(|section| {
+            let up = section.parent.map(|parent| json!({"connector": 1, "section_id": parent}));
+            let children = shown.iter().filter(|child| child.parent == Some(section.id));
+            let down = children.map(|child| json!({"connector": child.id, "section_id": child.id}));
+            let joints: Vec<Value> = up.into_iter().chain(down).collect();
+            json!({"section_id": section.id, "root": section.parent.is_none(), "joints": joints})
+        });
+        json!({"sections": sections.collect::<Vec<_>>()})
+    }
+
+    /// Cuts the joint at this connector, which takes the side away from the root off the ship.
+    fn detach(&mut self, args: &Value, now_s: f64) -> Result<Value> {
+        let (id, connector) = (args["section_id"].as_u64(), args["connector_id"].as_u64());
+        let at = self.sections.iter().find(|section| Some(section.id) == id);
+        let at = at.ok_or_else(|| refused("unknown_joint"))?;
+        let child = if connector == Some(1) && at.parent.is_some() {
+            at.id
+        } else {
+            let child = self.sections.iter().find(|child| Some(child.id) == connector && child.parent == id);
+            child.ok_or_else(|| refused("unknown_joint"))?.id
+        };
+        let mut leaving = vec![child];
+        for section in &self.sections {
+            if section.parent.is_some_and(|parent| leaving.contains(&parent)) {
+                leaving.push(section.id);
+            }
+        }
+        if args["confirm"] == true {
+            self.sections.retain(|section| !leaving.contains(&section.id));
+            for module in self.modules.iter_mut().filter(|m| leaving.contains(&m.section)) {
+                module.gone_s = module.gone_s.min(now_s);
+            }
+            return Ok(json!({"issued": true}));
+        }
+        let leaving: Vec<Value> = leaving.iter().map(|id| json!({"section_id": id})).collect();
+        Ok(json!({"sections_leaving": leaving, "modules_leaving": [], "groups_lost": [], "links_cut": []}))
     }
 
     /// Puts things into the hold, where they show from a time on.
@@ -206,7 +275,7 @@ impl Outfit {
                 "module_id": m.id, "type_name": m.kind, "name": m.kind, "side": side_kind,
                 "online": self.works(m, now_s),
                 "offline_reason": misaligned.then_some("Held back: must face backward"), "power_draw": draw_mw(m.kind),
-                "placement": {"section_id": 7, "level": 3, "x": m.id % 50, "y": 0, "facing": m.side}
+                "placement": {"section_id": m.section, "level": 3, "x": m.id % 50, "y": 0, "facing": m.side}
             })
         });
         json!({
@@ -255,6 +324,8 @@ impl Outfit {
         let find = |id: &Value| self.finds.iter().position(|find| *id == find.id);
         Some(Ok(match command {
             "list_modules" | "list_abilities" => self.listed(now_s),
+            "list_sections" => self.listed_sections(now_s),
+            "detach_section" => return Some(self.detach(args, now_s)),
             "list_cargo" => {
                 let items = self.hold.iter().filter(|stack| stack.3 <= now_s);
                 let items = items.map(|(id, kind, count, _)| {
@@ -274,7 +345,9 @@ impl Outfit {
                 json!({"title": kind, "item_id": id, "attributes": rows})
             }
             "list_nearby" => {
-                assert_eq!(args["skip_category_ids"], json!([2]), "the decks would fill the list");
+                // (a detach looks for the new ship, far and wide)
+                let far = args["distance"] == 50_000.0;
+                assert!(far || args["skip_category_ids"] == json!([2]), "the decks would fill the list");
                 let finds = self.finds.iter().map(|find| {
                     let kind = if find.outside.is_empty() { "Cargo Container" } else { "Assembly" };
                     (find.id, kind, find.owner, find.place)
@@ -346,11 +419,21 @@ impl Outfit {
                     }
                 }
                 let works_s = if self.merged_stays_off.is_some() { f64::INFINITY } else { now_s + POWERED_S };
-                for (kind, side) in &merged.outside {
+                let count = self.pieces.get(merged.id).copied().unwrap_or(0);
+                for n in 0..count {
+                    let parent = if n == 0 { 7 } else { 100 + n };
+                    self.sections.push(Section { id: 101 + n, parent: Some(parent), shows_s: now_s + MERGED_S });
+                }
+                for (n, (kind, side)) in (0..).zip(&merged.outside) {
                     self.fit(kind, side, now_s + MERGED_S, works_s);
+                    if count > 0 {
+                        self.modules.last_mut().unwrap().section = 101 + n % count;
+                    }
                 }
                 // One that stays off for good, and the game gives no reason.
-                self.fit("Spare Gun", "up", now_s + MERGED_S, f64::INFINITY);
+                if count == 0 {
+                    self.fit("Spare Gun", "up", now_s + MERGED_S, f64::INFINITY);
+                }
                 *docked = None;
                 let fitted = self.modules.iter().filter(|m| m.gone_s > now_s).count();
                 json!({"merged": merged.id, "modules": fitted, "sections": 3})
@@ -542,7 +625,7 @@ impl CrecheGame {
         for command in [
             "set_ship_power", "merge_section", "get_merge_preview", "list_markers", "list_fit_spots",
             "install_module", "list_exterior_spots", "install_exterior_module", "uninstall_module",
-            "set_module_online", "refuel_at_dock", "show_info",
+            "set_module_online", "refuel_at_dock", "show_info", "list_sections", "detach_section",
         ] {
             self.ship.mock.set_default(command, Value::Null);
         }

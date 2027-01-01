@@ -2848,6 +2848,7 @@ async fn orphaned_cast_on_reconnect_is_aborted_and_holds_steps_until_gone() {
         cancelling: false,
         was_home: false,
         last_can_ball_id: None,
+        merged_section_ids: Vec::new(),
         goal: crate::arbiter::GoalKind::Sequence {
             steps: vec![crate::arbiter::GoalKind::DelegatedStep {
                 step: Box::new(crate::step::Step::Flight(crate::step::FlightTo::Home {

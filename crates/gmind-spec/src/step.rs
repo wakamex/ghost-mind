@@ -551,6 +551,10 @@ pub enum Step {
         /// section has a single joint).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         connector_id: Option<u64>,
+        /// Cut off exactly the Sections that the mission's last `merge_section` step brought, at
+        /// whatever joint they hang on. Takes no Section, module, connector or expectation.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        merged: bool,
         /// When `false` (default), runs only the `confirm: false` dry run and logs what would
         /// leave. When `true`, verifies dry-run guards and detaches, logging the new ship.
         #[serde(default)]
@@ -606,6 +610,9 @@ pub enum Step {
         module_type: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         module_id: Option<u64>,
+        /// Take only a module on the Sections that the mission's last `merge_section` step brought.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        merged: bool,
     },
     SetModuleOnline {
         module: ModuleTarget,
@@ -2078,8 +2085,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "detach_section",
         executable: true,
-        fields: "section_id?, module_id?, connector_id?, confirm?, expected_sections_leaving?, expected_section_ids?, allow_groups_lost?, allow_links_cut?",
-        summary: "Dry-run a section detach (confirm:false, default) and log what would leave, or verify dry-run guards and detach with confirm:true logging the new ship",
+        fields: "section_id?, module_id?, connector_id?, merged?, confirm?, expected_sections_leaving?, expected_section_ids?, allow_groups_lost?, allow_links_cut?",
+        summary: "Dry-run a section detach (confirm:false, default) and log what would leave, or verify dry-run guards and detach with confirm:true logging the new ship; merged:true cuts off exactly what the last merge_section brought",
     },
     StepDoc {
         kind: "create_crown",
@@ -2120,8 +2127,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "uninstall",
         executable: true,
-        fields: "type?, module_id?",
-        summary: "Uninstall a fitted module back to cargo by type name or module_id",
+        fields: "type?, module_id?, merged?",
+        summary: "Uninstall a fitted module back to cargo by type name or module_id; merged:true only from the Sections that the last merge_section brought",
     },
     StepDoc {
         kind: "set_module_online",
