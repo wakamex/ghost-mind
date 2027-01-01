@@ -154,6 +154,16 @@ One mission at a time has the ship: the one with the smallest number, until the 
 
 `gmind run stack.toml` flies the same list without the daemon, in the same way, until no mission is left. A change of the file counts within a second here too, a mission that joins has to pass the same checks as those that were there at the start, and the report also names the missions that came and went meanwhile. `gmind explain stack.toml` and `gmind plan stack.toml` show beforehand what it will do.
 
+## Rest with the power off
+
+With its main power off a ship burns no fuel. A `wait` with `"power_off": true` has the daemon switch the power off once the ship is at rest, and keep it off:
+
+```bash
+gmind stack add stack.toml --step '{"do": "wait", "seconds": 172800, "reason": "fuel", "until": "fuel_arrives", "power_off": true}'
+```
+
+The daemon goes on watching, also after a restart of it or of the game. It judges those around as if the ship had its power, so that it leaves a stronger player on sight as always. It brings the power back before an escape, as long as armed raiders attack the ship or are near enough for a fight, before a mission that needs the ship or works its machines, and when the wait ends or you take it off the stack with `gmind stack remove`. After an escape or another mission it switches the power off again if the wait is still on the stack. A ship that has to get into shade, because a mission failed in the sun or its shade is gone, flies there before its power goes off. What a mission [requires](#format) is checked with the power on, before its wait begins. Meanwhile it prints, refines and repairs nothing of its own accord, and fetches no fuel materials. What a trip after the wait lacks in fuel is printed once the wait has ended. Power that goes off without such a wait, as by a tripped breaker, comes back as always. The log, and with it everybody who [sees your ship](comms.md#show-your-ship), has a `power_off` decision with `on_purpose`. `gmind run` without the daemon waits with the power as it is.
+
 ## Out of the Creche
 
 A new ship wakes up inside a Creche, with one Section and no Leap. To fly straight outside the enclosing structure under sublight without outfitting, run a flight `to` the `outside` (`{"do": "flight", "to": "outside"}`), which powers the ship on, undocks if needed, finds the known exit or derives a point outside the enclosing collision hull, and routes out through the detour hook when configured.

@@ -649,6 +649,165 @@ async fn power_that_another_program_cuts_comes_back_soon_each_time() {
     assert!(soon && ordered_s.len() == 2, "{:?}", told(&log, "arbiter"));
 }
 
+/// Waits for fuel with the power off.
+const DARK_WAIT: &str = r#"[{"do": "wait", "seconds": 172800, "reason": "fuel", "until": "fuel_arrives", "power_off": true}]"#;
+
+#[tokio::test(start_paused = true)]
+async fn power_that_a_mission_wants_off_stays_off_also_over_a_restart_until_the_mission_is_gone() {
+    let (dir, (mut game, _)) = (temp_dir("rests_dark"), game_at_rest());
+    // So little that the daemon would not bring back power that went off by itself.
+    game.fuel_kg = 4.9;
+    put_on_stack(&dir, DARK_WAIT);
+    for session in 1..=2 {
+        let (state, log) = Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+        assert!(game.is_dark && state.power_off, "session {session}");
+        assert_eq!(game.calls["set_ship_power"], 1, "session {session}: {:?}", told(&log, "arbiter"));
+        // Each session tells it, for a log that has begun anew.
+        assert_eq!(named(&log, "power_off"), vec![json!({"on_purpose": true}); session]);
+    }
+    put_all_on_stack::<&str>(&dir, &[]);
+    let (state, log) = Box::pin(watch_session(&mut game, &dir, 20, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!game.is_dark && !state.power_off, "{:?}", told(&log, "arbiter"));
+    assert_eq!(named(&log, "power_off").last(), Some(&json!({"on_purpose": false})));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mission_that_flies_has_the_power_back_first() {
+    // The flight comes after the wait, or is a mission of its own beside it. One that has to Leap is checked for its Leap
+    // and its charge before it begins, and the ship shows neither without power.
+    let wait = json!({"do": "wait", "seconds": 20, "reason": "fuel", "until": "fuel_arrives", "power_off": true});
+    let leap = json!({"do": "flight", "to": "point", "point": [521_505.0, 0.0, 0.0], "leap": true});
+    for (tag, flight, leaps) in [("flies", flight_for(25.0), false), ("leaps", leap, true)] {
+        let (mut game, _) = game_at_rest();
+        let mission = json!([wait, flight]).to_string();
+        let (_, log) = watch_game(&mut game, &format!("dark_then_{tag}"), 90, Some(&mission)).await;
+        let orders: Vec<String> = told(&log, "arbiter").into_iter().map(|order| order.0).collect();
+        assert_eq!(orders, ["P1:power", "P1:power", "flight"], "{tag}: {:?}", named(&log, "goal_failed"));
+        assert_eq!((named(&log, "mission_done").len(), game.is_dark), (1, false), "{tag}");
+        assert_eq!(!game.engaged.is_empty(), leaps, "{tag}");
+
+        let (dir, (mut game, _)) = (temp_dir(&format!("dark_beside_{tag}")), game_at_rest());
+        put_on_stack(&dir, DARK_WAIT);
+        let (stack, flight) = (dir.clone(), json!([flight]).to_string());
+        let both = move || put_all_on_stack(&stack, &[("trip", flight.as_str()), ("flight", DARK_WAIT)]);
+        game.then = Some((20.0, Box::new(both)));
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 90, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let orders: Vec<String> = told(&log, "arbiter").into_iter().map(|order| order.0).collect();
+        assert_eq!(orders, ["P1:power", "P1:power", "trip", "P1:power"], "{tag}: {:?}", named(&log, "goal_failed"));
+        assert!(game.is_dark, "{tag}: it rests without power again after the flight");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_in_sunlight_flies_into_shade_before_it_rests_without_power() {
+    let dir = temp_dir("dark_in_shade");
+    let fails = r#"[{"do": "call", "command": "jump", "arguments": {}}]"#;
+    put_all_on_stack(&dir, &[("fails", fails), ("waits", DARK_WAIT)]);
+    let mut game = game_in_sunlight(777.0);
+    game.gate = Some(([0.0; 3], 18_000.0));
+    // Later the resting ship loses its shade.
+    let loses_it: Change = |game| {
+        assert!(game.is_dark && game.shaded(), "at {:?}", game.position);
+        game.position[1] += 1_000.0;
+    };
+    game.later = vec![(200.0, loses_it)];
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 300, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut orders: Vec<String> = told(&log, "arbiter").into_iter().map(|order| order.0).collect();
+    orders.dedup();
+    assert!(game.time_s > 200.0 && game.is_dark && game.shaded(), "at {:?}: {orders:?}", game.position);
+    orders.truncate(3);
+    assert_eq!(orders, ["fails", "P1:park", "P1:power"], "{:?}", told(&log, "arbiter"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_a_mission_requires_is_checked_with_the_power_on_before_it_waits_without() {
+    let (dir, (mut game, _)) = (temp_dir("dark_requires"), game_at_rest());
+    game.fuel_kg = 900.0;
+    put_on_stack(&dir, DARK_WAIT);
+    let steps: Value = serde_json::from_str(DARK_WAIT).unwrap();
+    let requires = json!({"format": 1, "requires": {"min_fuel": 100.0}, "steps": steps}).to_string();
+    let stack = dir.clone();
+    game.then = Some((20.0, Box::new(move || put_all_on_stack(&stack, &[("requires", requires.as_str())]))));
+    let (state, log) = Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let orders: Vec<String> = told(&log, "arbiter").into_iter().map(|order| order.0).collect();
+    assert_eq!(orders, ["P1:power"; 3], "off, on for the check, and off again");
+    let [goal] = &state.goals[..] else { panic!("{:?}", named(&log, "goal_failed")) };
+    assert!(goal.id == "requires" && goal.requires.is_empty() && game.is_dark);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_trip_after_a_wait_without_power_has_its_fuel_printed_once_the_wait_ends() {
+    let (dir, (mut game, _)) = (temp_dir("dark_then_prints"), game_at_rest());
+    let overlay = dir.join("overlay.toml");
+    let policy = "home_system_id = 30000009\nreturn_casts_from_away = 1\nper_cast_fuel_kg = 170.0\n";
+    std::fs::write(&overlay, format!("[fuel]\n{policy}")).unwrap();
+    game.fit_cast_gear();
+    // Enough to rest with, but not for a cast, the way home and the reserve (540 kg).
+    game.fuel_kg = 450.0;
+    {
+        let mut printer = game.printer.borrow_mut();
+        (printer.job_s, printer.is_for_emergencies) = (Some(5.0), true);
+        printer.stock = Some(FuelStock { oxidiser: 45.0, organics_kg: 600.0, ..FuelStock::default() });
+    }
+    let wait = json!({"do": "wait", "seconds": 20, "reason": "fuel", "until": "fuel_arrives", "power_off": true});
+    let cast = json!({"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false});
+    put_on_stack(&dir, &json!([wait, cast]).to_string());
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 200, Some(overlay))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut orders: Vec<String> = told(&log, "arbiter").into_iter().map(|order| order.0).collect();
+    orders.dedup();
+    orders.truncate(4);
+    assert_eq!(orders, ["P1:power", "P1:fuel_print", "P1:fuel_guard", "flight"], "{:?}", told(&log, "arbiter"));
+    assert_eq!((game.casts.len(), game.is_dark), (1, false), "{:?}", named(&log, "goal_failed"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_that_rests_without_power_leaves_a_stronger_one_on_sight() {
+    let beside = temp_dir("dark_odds");
+    let (policy, overlay) = (beside.join("policy.json"), beside.join("overlay.toml"));
+    let mut odds: Value = serde_json::from_str(&fight_policy(0.05, 3_600)).unwrap();
+    odds["us_hull_hp"] = json!(2_100.0);
+    odds["ships"] = json!({"Hammer": {"pilot": "Raider", "loss_as_flown": 0.4}});
+    std::fs::write(&policy, odds.to_string()).unwrap();
+    std::fs::write(&overlay, format!("duel_policy_path = {policy:?}\n")).unwrap();
+    let mut game = LeapGame::new([501_505.0, 0.0, 0.0], [0.0; 3], 0.0);
+    game.fit_cast_gear();
+    // Raider only comes into view, and attacks nobody.
+    let comes: Change = |game| {
+        assert!(game.is_dark, "it does not rest without power");
+        game.players = vec![("Raider", add(game.position, [0.0, 0.0, 900_000.0]), [0.0; 3])];
+    };
+    (game.called, game.later) = (vec![("Raider", "Hammer")], vec![(20.0, comes)]);
+    let (_, log) = watch_game_with(&mut game, "dark_stronger", 75, Some(DARK_WAIT), Some(overlay)).await;
+    let _ = std::fs::remove_dir_all(&beside);
+    let orders = told(&log, "arbiter");
+    let escape = orders.iter().find(|order| order.0.starts_with("P0:"));
+    assert!(escape.is_some_and(|order| order.0 == "P0:power" && order.1 < 25.0), "{orders:?}");
+    assert_eq!(game.casts.len(), 1, "{orders:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_that_rests_without_power_has_it_back_before_it_flees() {
+    let mut game = LeapGame::new([501_505.0, 0.0, 0.0], [0.0; 3], 0.0);
+    game.fit_cast_gear();
+    let attacks: Change = |game| {
+        assert!(game.is_dark, "it does not rest without power");
+        game.players = vec![("Raider", add(game.position, [0.0, 0.0, 30_000.0]), [0.0; 3])];
+        game.attackers = vec!["Raider"];
+    };
+    game.later = vec![(20.0, attacks)];
+    let (_, log) = watch_game(&mut game, "dark_attacked", 60, Some(DARK_WAIT)).await;
+    let orders = told(&log, "arbiter");
+    let escape: Vec<&(String, f64)> = orders.iter().filter(|order| order.0.starts_with("P0:")).collect();
+    assert!(escape.len() > 1 && escape[0].0 == "P0:power" && escape[0].1 < 25.0, "{orders:?}");
+    let left_s = game.flown_from.first().map_or(game.set_out_s, |flight| flight.0);
+    assert!((20.0..35.0).contains(&left_s), "{left_s} s: {orders:?}");
+}
+
 /// As when the generator is offline: the game gives the ship no power, so it can neither fly nor cast away.
 #[tokio::test(start_paused = true)]
 async fn a_ship_that_gets_no_power_leaves_the_lease_free_in_danger_and_flees_once_it_has_some() {

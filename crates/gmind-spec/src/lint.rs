@@ -461,7 +461,7 @@ fn lint_steps_with_system(
                     check_non_negative(*c, idx, "clearance", &mut diagnostics);
                 }
             }
-            Step::Wait { seconds, reason, until } => {
+            Step::Wait { seconds, reason, until, .. } => {
                 if !seconds.is_finite() || *seconds < 0.0 {
                     diagnostics.push(Diagnostic {
                         severity: Severity::Error,

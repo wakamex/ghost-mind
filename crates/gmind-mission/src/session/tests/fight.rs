@@ -829,6 +829,7 @@ async fn mission_fight_settings_apply_while_flying_and_revert_on_end_failure_and
             seconds: 60.0,
             reason: None,
             until: None,
+            power_off: false,
         })],
     )
     .unwrap();
@@ -989,6 +990,28 @@ async fn autonomous_feral_fight_engages_frail_mycena_and_leaves_cairds_reporting
         "breaking off mid-fight above 55% floor must trigger escape: {:?}",
         named(&break_log, "mode")
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_that_rests_without_power_has_it_back_for_raiders_at_hand_and_fights_them() {
+    let mut game = gun_off(0.0);
+    game.players.clear();
+    (game.gun.as_mut().unwrap().loaded, game.gun.as_mut().unwrap().spare) = (4, 60);
+    game.mock.set_default("list_cargo", json!({"items": [{"type_name": "Railgun Slug", "quantity": 60}]}));
+    let come: Change = |game| {
+        assert!(game.is_dark, "it does not rest without power");
+        let (place, seen_s) = (add(game.position, [0.0, 20_000.0, 0.0]), Some(game.time_s - 10.0));
+        game.npcs = ["fm-0", "fm-1"].map(|id| Npc { seen_s, ..Npc::new(id, "Frail Mycena", place) }).into();
+    };
+    game.later = vec![(20.0, come)];
+    let wait = r#"[{"do": "wait", "seconds": 3600, "reason": "fuel", "until": "fuel_arrives", "power_off": true}]"#;
+    let log = watch_fight_by(&mut game, "dark_feral_fight", "leave", 0.05, 3_600, 50, Some(wait)).await;
+    let orders = told(&log, "arbiter");
+    let power_s: Vec<f64> = orders.iter().filter(|order| order.0 == "P1:power").map(|order| order.1).collect();
+    assert!(power_s.len() >= 2 && (20.0..25.0).contains(&power_s[1]), "{orders:?}");
+    let shots = &game.gun.as_ref().unwrap().shots;
+    assert!(!shots.is_empty() && shots.iter().all(|shot| shot.0 > power_s[1]), "{shots:?}, {orders:?}");
+    assert!(escapes(&log).is_empty(), "{:?}", escapes(&log));
 }
 
 #[tokio::test(start_paused = true)]

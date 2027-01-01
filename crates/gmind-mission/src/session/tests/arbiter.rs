@@ -2188,6 +2188,7 @@ async fn automatic_update_installs_with_harmless_stranger_and_resumes_interrupte
                     seconds: 0.4,
                     reason: Some("cooldown between steps".into()),
                     until: Some("0.4 s elapsed".into()),
+                    power_off: false,
                 }),
                 MissionStep::new(Step::RenameShip { name: "Coord-Step-2".into() }),
             ],

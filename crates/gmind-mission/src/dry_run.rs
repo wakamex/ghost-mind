@@ -175,13 +175,16 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             let snap = read_safety_snapshot(client, &options.limits).await?;
             shade::preview(client, &snap, *radius, options).await
         }
-        Step::Wait { seconds, reason, until } => {
+        Step::Wait { seconds, reason, until, power_off } => {
             let mut v = json!({"action": "wait", "seconds": seconds});
             if let Some(r) = reason {
                 v["reason"] = json!(r);
             }
             if let Some(u) = until {
                 v["until"] = json!(u);
+            }
+            if *power_off {
+                v["power_off"] = json!(true);
             }
             v
         }

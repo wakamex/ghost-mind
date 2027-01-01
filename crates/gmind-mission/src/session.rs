@@ -25,7 +25,7 @@ use crate::arbiter::{
     goal_contains_craft, is_armed_player_fight, is_indoors, is_safe_but_hurt, leave_lookout, leaves_shield, log_order, mark_goal_in_flight,
     mark_mission_completed, mark_one_shot_goal_completed, clear_goal_in_flight,
     mission_to_active_goal, note_shield_left, parse_industry_slots, partner, pilot_target_for, progress_of, raise_again, raises_again, retire, should_use_leap, spars_with,
-    stands_raiders, want_ship,
+    stands_raiders, want_ship, wants_power_off,
 };
 use crate::daemon::{
     AutoUpdateConfig, CHARACTER_SHEET_POLL_INTERVAL, CharacterSheetTracker, ContactTracker,
@@ -1682,6 +1682,8 @@ struct Logged {
     duel_gate: Option<String>,
     heat_guard: bool,
     park: bool,
+    /// Whether the ship's power is off on purpose.
+    power_off: bool,
     /// What an escape gets away from whose first order is still to go out.
     contact: Option<String>,
     /// Last emitted `trip_heat_ship` snapshot and timestamp.
@@ -2110,7 +2112,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 st.character_name = character_name;
                 st
             },
-            logged: Logged { mode: "Rest", chain: None, duel_gate: None, heat_guard: false, park: false, contact: None, trip_heat_ship: None },
+            logged: Logged { mode: "Rest", chain: None, duel_gate: None, heat_guard: false, park: false, power_off: false, contact: None, trip_heat_ship: None },
             duel_policy_path: None,
             duel_policy_written: None,
             landmarks_path: None,
@@ -2388,6 +2390,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             return Ok(Some(report));
         }
         let is_parking = gmind_spec::run_options::on_heap(|| self.park(&mut tick)).await;
+        self.note_power_off(&tick);
         let slug_print_active = self.watch_slugs(&mut tick);
         self.watch_fuel(&mut tick, slug_print_active);
         self.watch_debris(&mut tick);
@@ -2435,6 +2438,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if !is_parking && !feral_fighting && !orphan_cast_active && !rejoin_holding && !swap_pending_pre {
             self.watch_chista(&mut tick);
         }
+        self.hold_without_power(&mut tick);
         self.hold_refused(&mut tick);
         self.log_mode(&tick.world);
         self.watch_loss_forecast(&tick);
@@ -7035,6 +7039,38 @@ impl<'a, G: GhostClient> Session<'a, G> {
         Some(duel)
     }
 
+    /// The armed raiders that attack or lock the ship, or are near enough for a fight, which a gun that reaches
+    /// `weapon_range_m` shortens. 0 stands for no gun, or one that is not known.
+    fn ferals_at_hand(snap: &SafetySnapshot, weapon_range_m: f64) -> Vec<crate::NearbyShipSummary> {
+        let mut seen_ball_ids: HashSet<&str> = HashSet::new();
+        let mut at_hand = Vec::new();
+        for npc in snap
+            .npcs
+            .iter()
+            .chain(snap.aggressors.iter().filter(|a| a.npc))
+        {
+            if is_peaceful(npc) || !is_armed(npc) {
+                continue;
+            }
+            if !npc.ball_id.is_empty() && !seen_ball_ids.insert(npc.ball_id.as_str()) {
+                continue;
+            }
+            let base_engage_m = FeralProfile::of(&npc.type_name).engage_range_m;
+            let engage_m = if weapon_range_m > 0.0 {
+                base_engage_m.min(weapon_range_m)
+            } else {
+                base_engage_m
+            };
+            if npc.attacking_me
+                || npc.targeting_me
+                || (npc.distance_m.is_finite() && npc.distance_m <= engage_m)
+            {
+                at_hand.push(npc.clone());
+            }
+        }
+        at_hand
+    }
+
     /// Decides autonomously whether to fight or leave closing/attacking ferals from live hull,
     /// shell, slugs, capacitor, thermal headroom, fitted weapons, and mid-fight hull-vs-kill pace.
     /// Reports every choice and reason in one line via the `fight_or_leave` decision record.
@@ -7075,32 +7111,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
 
         let weapon_range_m = self.ship.fitted.weapon_range_m;
-        let mut seen_ball_ids: HashSet<&str> = HashSet::new();
-        let mut relevant = Vec::new();
-        for npc in snap
-            .npcs
-            .iter()
-            .chain(snap.aggressors.iter().filter(|a| a.npc))
-        {
-            if is_peaceful(npc) || !is_armed(npc) {
-                continue;
-            }
-            if !npc.ball_id.is_empty() && !seen_ball_ids.insert(npc.ball_id.as_str()) {
-                continue;
-            }
-            let base_engage_m = FeralProfile::of(&npc.type_name).engage_range_m;
-            let engage_m = if weapon_range_m > 0.0 {
-                base_engage_m.min(weapon_range_m)
-            } else {
-                base_engage_m
-            };
-            if npc.attacking_me
-                || npc.targeting_me
-                || (npc.distance_m.is_finite() && npc.distance_m <= engage_m)
-            {
-                relevant.push(npc.clone());
-            }
-        }
+        let relevant = Self::ferals_at_hand(snap, weapon_range_m);
         if relevant.is_empty() {
             self.ship.feral_fight = FeralFightTrack::default();
             return (None, false);
@@ -8904,7 +8915,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let first = want_ship(&self.state.goals, snap.solar_system_id)
             .next()
             .filter(|g| {
-                g.steps_done() == 0
+                g.is_before_departure()
                     && (policy.bingo_enforced() || g.has_fuel_override())
                     && (!self.is_way_home(g, snap.solar_system_id) || g.has_fuel_override())
             })?;
@@ -9067,7 +9078,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     want_ship(&self.state.goals, system)
                         .next()
                         .filter(|g| {
-                            g.steps_done() == 0
+                            g.is_before_departure()
                                 && (policy.bingo_enforced() || g.has_fuel_override())
                                 && (!self.is_way_home(g, system) || g.has_fuel_override())
                         })
@@ -9185,6 +9196,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             {
                 if !tick.world.ws.docked
                     && self.rests(system)
+                    && !wants_power_off(&self.state.goals, system)
                     && !self.has_fuel_resupply_or_home_goal()
                 {
                     self.queue_fuel_resupply(shortage, 2, &headroom, resupply_target, None);
@@ -9329,9 +9341,19 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     || (rest_top_up && kg >= MIN_LOADABLE_FUEL_STACK_KG)
             })
         };
-        let (goal_id, command, why) = if !tick.world.ws.ship_powered && fuel_kg > 10.0 {
+        let rests_dark = self.rests_dark(&tick.world.snap);
+        // Power that is off on purpose comes back with any fuel at all, because the ship had it until then.
+        let can_power = fuel_kg > 10.0 || self.state.power_off && fuel_kg > 0.0;
+        let can_go_dark = tick.world.snap.speed < CRAFT_PARKED_SPEED_MPS
+            && !tick.world.ws.cast_plotted
+            && !self.cast_plotted
+            && !self.is_order_out();
+        let (goal_id, command, why) = if !tick.world.ws.ship_powered && !rests_dark && can_power {
             let why = format!("restore ship power (fuel={fuel_kg:.0} kg, ship_powered=false)");
             ("P1:power", ShipCommand::SetShipPower { powered: true }, why)
+        } else if tick.world.ws.ship_powered && rests_dark && can_go_dark {
+            let why = format!("rest with the power off, as a mission asks (fuel={fuel_kg:.0} kg)");
+            ("P1:power", ShipCommand::SetShipPower { powered: false }, why)
         } else if let Some(cargo_kg) = cargo_kg {
             let why = if fuel_kg < FUEL_GUARD_LOW_KG {
                 format!("auto-refuel bays ({fuel_kg:.0} kg < {FUEL_GUARD_LOW_KG:.0} kg; {cargo_kg:.0} kg fuel in cargo)")
@@ -9361,6 +9383,66 @@ impl<'a, G: GhostClient> Session<'a, G> {
             matches!(current_step(&goal.goal), Some(GoalKind::WaitUntil { .. } | GoalKind::RechargeCap { .. }))
         };
         want_ship(&self.state.goals, solar_system_id).next().is_none_or(waits)
+    }
+
+    /// Whether the daemon keeps the ship's main power off, because a mission [waits without it](wants_power_off). Not while
+    /// the ship still has to get [into shade](Self::park), nor while armed raiders are at hand, since it needs the power to
+    /// fight or leave them. They count from as far away as any gun has them fought, because the ship's own one shows only
+    /// with the power on.
+    fn rests_dark(&self, snap: &SafetySnapshot) -> bool {
+        self.daemon.is_some()
+            && self.seek_shade.is_none()
+            && wants_power_off(&self.state.goals, snap.solar_system_id)
+            && Self::ferals_at_hand(snap, 0.0).is_empty()
+    }
+
+    /// Whether the power is off on purpose and comes back once the ship is needed. With empty tanks it does not.
+    fn power_comes_back(&self, snap: &SafetySnapshot) -> bool {
+        self.state.power_off && snap.fuel.is_none_or(|fuel_kg| fuel_kg > 0.0)
+    }
+
+    /// Books whether the power is off on purpose, and tells the log and those who see the ship of it, again in each session.
+    fn note_power_off(&mut self, tick: &Tick) {
+        let wants_it = !self.escape.active && self.rests_dark(&tick.world.snap);
+        let told = self.polls.cached_abilities().and_then(|v| v["ship_powered"].as_bool());
+        // It stays booked until the power is really back, which the capacitor shows, also while the game still has to
+        // carry out the order.
+        let is_off = match told {
+            Some(false) => wants_it || self.state.power_off,
+            Some(true) if tick.world.snap.capacitor_capacity > 0.0 => wants_it && self.state.power_off,
+            _ => self.state.power_off,
+        };
+        let has_changed = is_off != self.state.power_off;
+        if has_changed {
+            self.state.power_off = is_off;
+            self.save();
+        }
+        if has_changed || is_off != self.logged.power_off {
+            self.options.log_decision("power_off", json!({"on_purpose": is_off}));
+            self.logged.power_off = is_off;
+        }
+    }
+
+    /// While the power is off on purpose, holds back the daemon's own work that needs it, and every order of a mission until
+    /// the power is back. With empty tanks it does not come back, and a mission may be what brings the fuel.
+    fn hold_without_power(&self, tick: &mut Tick) {
+        let snap = &tick.world.snap;
+        if self.escape.active || !self.power_comes_back(snap) && !self.rests_dark(snap) {
+            return;
+        }
+        let needs_power = |command: &ShipCommand| {
+            matches!(
+                command,
+                ShipCommand::StartCraft { .. }
+                    | ShipCommand::CollectCraft { .. }
+                    | ShipCommand::RepairHull
+                    | ShipCommand::SwitchGun { .. }
+                    | ShipCommand::FlyToPoint { .. }
+                    | ShipCommand::EscapeCast
+            )
+        };
+        // (the modules all show as offline, so that even the safety would switch guns and reactors)
+        tick.orders.retain(|order| order.priority < 2 && !needs_power(&order.command));
     }
 
     /// Has [Debris refined](crate::refine) at rest. During a step the work beside it sees to that.
@@ -9962,6 +10044,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.craft_checked.retain(|(id, _)| active_ids.contains(id.as_str()));
         self.cast_checked.retain(|(id, _)| active_ids.contains(id.as_str()));
         self.heat_checked.retain(|(id, _)| active_ids.contains(id.as_str()));
+        // Without power the ship shows neither its charge nor what its modules can do, so the checks wait for it.
+        if self.power_comes_back(&world.snap) {
+            return;
+        }
         let system = world.snap.solar_system_id;
         let first = want_ship(&self.state.goals, system).next().map(|goal| goal.id.clone());
         let (mut is_first, mut failed) = (true, None);
@@ -12487,6 +12573,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
             ShipCommand::SetShipPower { powered: true } => {
                 self.polls.invalidate_modules();
                 self.ship.fitted.leap_id = None;
+            }
+            ShipCommand::SetShipPower { powered: false } => {
+                self.state.power_off = true;
+                self.polls.forget_abilities();
             }
             ShipCommand::SwitchGun { module_ids, online } => {
                 let switched: Vec<Value> = found["switched"]

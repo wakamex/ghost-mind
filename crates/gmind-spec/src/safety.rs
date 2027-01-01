@@ -963,8 +963,12 @@ pub struct SafetySnapshot {
     /// more distance than the default, or when nobody is near enough for it to matter.
     pub danger: Option<Exposure>,
     /// Those of the players in view, however far away, against whose ships this one would lose a fight too often. Nobody
-    /// while it is held in place, as by its Displacement Shield, or when the odds are for a ship with another hull.
+    /// while it is [held in place](Self::is_held_in_place), or when the odds are for a ship with another hull.
     pub stronger: Vec<Stronger>,
+    /// Whether the ship is without power and has the fuel to get it back. The players and raiders around it are then
+    /// judged as if it had its power, because it has it back before it leaves.
+    #[serde(skip)]
+    pub can_power_up: bool,
     /// Whether nothing could get the ship away from the players around it, so that it goes on with what
     /// it does until one of them attacks.
     #[serde(default)]
@@ -1238,9 +1242,14 @@ impl SafetySnapshot {
         are_deadly && (is_told || limits.stands_raiders)
     }
 
-    /// Whether the ship has no speed to fly at, as while its Displacement Shield is up, or without fuel.
+    /// Whether the ship has no speed to fly at, as while its Displacement Shield is up, or without fuel or power.
     pub fn cannot_move(&self) -> bool {
         self.max_speed == Some(0.0)
+    }
+
+    /// Whether the ship cannot move, and could not with its power back either.
+    fn is_held_in_place(&self) -> bool {
+        self.cannot_move() && !self.can_power_up
     }
 
     /// Hull agility and current motion profile for ballistic projectile dodge cutoffs, when sublight
@@ -1265,7 +1274,7 @@ impl SafetySnapshot {
             tau_s,
             radius_m,
             speed_mps: self.speed,
-            held_still: self.cannot_move(),
+            held_still: self.is_held_in_place(),
         })
     }
 
@@ -3266,7 +3275,7 @@ fn non_unarmed_alone_forces_leave(snap: &SafetySnapshot, limits: &SafetyLimits) 
     {
         return true;
     }
-    if !snap.cannot_move() {
+    if !snap.is_held_in_place() {
         let is_of_our_hull = |policy: &&Arc<DuelPolicy>| (policy.us_hull_hp - snap.hull_hp).abs() < 0.5;
         if limits.duel_policy.as_ref().filter(is_of_our_hull).is_some()
             && !Stronger::among(&non_unarmed, limits).is_empty()
@@ -3574,6 +3583,16 @@ pub fn leap_out_now(abilities: &Value, dock: &Value, capacitor_mj: f64) -> Optio
         .then(|| group_fire::leap_out_mps(top_mps))
 }
 
+/// What [`leap_out_now`] will be once the ship has its power back. Until then the game shows every module as offline.
+fn leap_out_once_powered(abilities: &Value, dock: &Value) -> Option<f64> {
+    let mut powered = abilities.clone();
+    for module in powered["modules"].as_array_mut().into_iter().flatten() {
+        module["online"] = json!(true);
+        module["abilities"] = json!([{"ability": "activate_effect", "usable": true}]);
+    }
+    leap_out_now(&powered, dock, ESCAPE_LEAP_MIN_CAP_MJ)
+}
+
 /// Judges those around a ship with these abilities and dock: sets [`SafetySnapshot::danger`], [`SafetySnapshot::raid`]
 /// and [`SafetySnapshot::stranded`].
 pub fn judge_company(
@@ -3582,10 +3601,18 @@ pub fn judge_company(
     abilities: &Value,
     dock: &Value,
 ) {
-    snapshot.leap_out_mps = leap_out_now(abilities, dock, snapshot.capacitor);
+    let ab = ghost_world::wire::parse_abilities(abilities);
+    // A ship whose power is just coming back still shows neither speed nor room for charge.
+    let is_dark =
+        ab.ship_powered == Some(false) || snapshot.cannot_move() && snapshot.capacitor_capacity <= 0.0;
+    snapshot.can_power_up = is_dark && snapshot.fuel.is_some_and(|fuel_kg| fuel_kg > 0.0);
+    snapshot.leap_out_mps = if snapshot.can_power_up {
+        leap_out_once_powered(abilities, dock)
+    } else {
+        leap_out_now(abilities, dock, snapshot.capacitor)
+    };
     rejudge_company(snapshot, limits);
     snapshot.judge_raiders(limits);
-    let ab = ghost_world::wire::parse_abilities(abilities);
     let fitted = ghost_world::wire::parse_fitted_modules(abilities);
     // In live `list_abilities`, a Leap without boosters reports `reason: "no_booster"`. Minimal
     // mock fixtures may list only an offline Leap (`reason: "offline"`) while `list_modules` holds
@@ -3620,7 +3647,7 @@ fn abilities_lists_leap_module(abilities: &Value) -> bool {
 /// `snapshot.leap_out_mps` without making any additional RPCs.
 pub fn rejudge_company(snapshot: &mut SafetySnapshot, limits: &SafetyLimits) {
     snapshot.danger = group_fire(snapshot, limits);
-    snapshot.stronger = if snapshot.cannot_move() {
+    snapshot.stronger = if snapshot.is_held_in_place() {
         Vec::new()
     } else {
         stronger_in_view(snapshot, limits)
@@ -4118,6 +4145,7 @@ pub fn snapshot_from_values(
         since_landing_s: None,
         danger: None,
         stronger: Vec::new(),
+        can_power_up: false,
         stranded: false,
         nearby_players,
         all_players,

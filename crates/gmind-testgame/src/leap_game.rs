@@ -963,7 +963,7 @@ pub struct LeapGame {
     pub signals: Arc<EventSignals>,
     pub repair_unit: Option<RepairUnit>,
     pub shield: Option<Shield>,
-    /// Whether the ship's breaker has tripped, which leaves it without power, and what the game refuses for now.
+    /// Whether the ship is without power, as when its breaker has tripped, and what the game refuses for now.
     pub is_dark: bool,
     pub refuses: &'static [&'static str],
     /// What an Armilla among the `raiders` brings to the pilot's shell. Without it, one does nothing.
@@ -3158,6 +3158,10 @@ impl LeapGame {
                 }
                 json!({"issued": true})
             }
+            "set_ship_power" if args["on"] == false => {
+                let changed = !std::mem::replace(&mut self.is_dark, true);
+                json!({"changed": changed, "issued": true, "on": false, "pending": changed})
+            }
             "set_ship_power" if self.is_dark => {
                 self.is_dark = false;
                 json!({"changed": true, "issued": true, "on": true, "pending": true})
@@ -3241,13 +3245,17 @@ impl LeapGame {
                 self.change_ships();
                 json!({"issued": true, "settled": true})
             }
-            "get_vitals" => json!({
-                "hull_hp": 2_100.0,
-                "fuel": (self.time_s >= self.fuel_unknown_s).then_some(self.fuel_kg),
-                "fuel_capacity": self.tank_kg,
-                "hull_damage": self.hull_damage(),
-                "capacitor": self.capacitor_mj, "capacitor_capacity": self.capacitor_capacity_mj, "power_output": self.generator_mw
-            }),
+            "get_vitals" => {
+                let [charge_mj, capacity_mj] =
+                    if self.is_dark { [0.0; 2] } else { [self.capacitor_mj, self.capacitor_capacity_mj] };
+                json!({
+                    "hull_hp": 2_100.0,
+                    "fuel": (self.time_s >= self.fuel_unknown_s).then_some(self.fuel_kg),
+                    "fuel_capacity": self.tank_kg,
+                    "hull_damage": self.hull_damage(),
+                    "capacitor": charge_mj, "capacitor_capacity": capacity_mj, "power_output": self.generator_mw
+                })
+            }
             "get_temperature" if self.shaded() => {
                 json!({"external": self.shade_k, "internal": self.ship.internal_k, "overheat_at": 500.0})
             }
@@ -3974,8 +3982,16 @@ impl LeapGame {
         if let (Ok(told), "list_abilities" | "list_modules", Some(shield)) = (&mut told, command, &self.shield) {
             told["modules"].as_array_mut().unwrap().push(shield.told(self.time_s));
         }
-        if let (Ok(told), "list_abilities", true) = (&mut told, command, self.is_dark) {
-            told["ship_powered"] = json!(false);
+        if let (Ok(told), "list_abilities" | "list_modules", true) = (&mut told, command, self.is_dark) {
+            if command == "list_abilities" {
+                told["ship_powered"] = json!(false);
+            }
+            for module in told["modules"].as_array_mut().into_iter().flatten() {
+                module["online"] = json!(false);
+                for ability in module.get_mut("abilities").and_then(Value::as_array_mut).into_iter().flatten() {
+                    (ability["usable"], ability["reason"]) = (json!(false), json!("ship_powered_off"));
+                }
+            }
         }
         told
     }

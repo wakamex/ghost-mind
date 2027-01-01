@@ -651,13 +651,16 @@ pub fn describe_step(step: &Step) -> String {
             gap.unwrap_or(50.0)
         ),
         Step::Flight(FlightTo::Shade { .. }) => "If sunlit, fly into the nearest shade that the ship knows of".into(),
-        Step::Wait { seconds, reason, until } => match (reason.as_deref(), until.as_deref()) {
-            (Some(r), Some(u)) => {
-                format!("Wait up to {seconds:.0} seconds for {r} (until {u}) while monitoring threats")
-            }
-            (Some(r), None) => format!("Wait up to {seconds:.0} seconds for {r} while monitoring threats"),
-            _ => format!("Hold position for {seconds:.0} seconds while monitoring threats"),
-        },
+        Step::Wait { seconds, reason, until, power_off } => {
+            let what = match (reason.as_deref(), until.as_deref()) {
+                (Some(r), Some(u)) => {
+                    format!("Wait up to {seconds:.0} seconds for {r} (until {u}) while monitoring threats")
+                }
+                (Some(r), None) => format!("Wait up to {seconds:.0} seconds for {r} while monitoring threats"),
+                _ => format!("Hold position for {seconds:.0} seconds while monitoring threats"),
+            };
+            if *power_off { format!("{what}, with the ship's power off until it is needed") } else { what }
+        }
         Step::Recharge { to } => format!("Hold until capacitor reaches {to:.0} MJ"),
         Step::Use { item_type } => format!("Use consumable \"{item_type}\" from cargo"),
         Step::Refuel { amount, .. } => match amount {

@@ -446,6 +446,10 @@ pub enum Step {
         /// How gmind or the caller tells the wait is over (for example "elapsed", "temperature_below_100k").
         #[serde(default, skip_serializing_if = "Option::is_none")]
         until: Option<String>,
+        /// Whether the ship rests with its main power off meanwhile and burns no fuel. The daemon goes on watching, and
+        /// brings the power back for an escape, for a mission that needs the ship, and when the wait ends.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        power_off: bool,
     },
     Use {
         #[serde(rename = "type")]
@@ -1324,7 +1328,9 @@ impl Step {
                 StepSpec { rights: LEAVE_SYS, goes_far: true, ..base("flight", OBS_NAV_SHIP, HullMotion) }
             }
             Step::Flight(_) => base("flight", OBS_NAV_SHIP, HullMotion),
-            Step::Wait { .. } => StepSpec { background: true, ..base("wait", OBS, HullMotion) },
+            Step::Wait { power_off, .. } => {
+                StepSpec { background: true, ..base("wait", if *power_off { OBS_SHIP } else { OBS }, HullMotion) }
+            }
             Step::Use { .. } => StepSpec { background: true, ..base("use", OBS_SHIP, ShipSystem) },
             Step::CreateCrown { .. } => StepSpec { background: true, ..base("create_crown", OBS_CHAR, ShipSystem) },
             Step::CrownShell { .. } => StepSpec { background: true, ..base("crown_shell", OBS_CHAR, ShipSystem) },
@@ -1975,8 +1981,9 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "wait",
         executable: true,
-        fields: "seconds, reason, until",
-        summary: "Hold position for at most seconds while stating what it waits for (reason) and how to tell it is over (until)",
+        fields: "seconds, reason, until, power_off",
+        summary: "Hold position for at most seconds while stating what it waits for (reason) and how to tell it is over (until). \
+            power_off: true has the daemon keep the ship's main power off meanwhile, until the ship is needed",
     },
     StepDoc {
         kind: "recharge",

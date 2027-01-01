@@ -376,6 +376,9 @@ pub enum GoalKind {
         reason: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         until: Option<String>,
+        /// Whether the ship rests with its main power off meanwhile.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        power_off: bool,
     },
     /// Background craft + collect loop on one onboard printer (`target_batches` runs).
     CraftOrder {
@@ -827,9 +830,21 @@ impl ActiveGoal {
             step => std::slice::from_ref(step),
         }
     }
+
+    /// Whether its trip is still to begin, so that it can be held until the fuel for all of it is there. A wait with the
+    /// power off before the trip is none of it, and is not held itself: no fuel is printed until it ends.
+    pub(crate) fn is_before_departure(&self) -> bool {
+        !current_step(&self.goal).is_some_and(GoalKind::waits_dark)
+            && self.steps().iter().take(self.steps_done()).all(GoalKind::waits_dark)
+    }
 }
 
 impl GoalKind {
+    /// Whether it is a wait with the ship's main power off.
+    fn waits_dark(&self) -> bool {
+        matches!(self, GoalKind::WaitUntil { power_off: true, .. })
+    }
+
     /// What a mission calls this step.
     fn name(&self) -> &'static str {
         match self {
@@ -2903,6 +2918,9 @@ pub struct ArbiterState {
     /// persisted so switching it back on by hand keeps it on for that hull across restarts.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub chista_checked_hulls: BTreeSet<u64>,
+    /// Whether the ship's main power is off on purpose, for a `wait` with `power_off`, until it is seen to be back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub power_off: bool,
     pub updated_ms: u64,
     /// The file that [`ArbiterState::save`] writes to, if there is one.
     #[serde(skip)]
@@ -2942,6 +2960,7 @@ impl Default for ArbiterState {
             was_disconnected: false,
             online_modules_by_ship: BTreeMap::new(),
             chista_checked_hulls: BTreeSet::new(),
+            power_off: false,
             updated_ms: now_ms(),
             file: None,
             pending_refine_drop: DropGoods::default(),
@@ -3665,11 +3684,12 @@ pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str, overlay: &crate::over
 /// The loop itself waits and works the machines, and `runner::execute_step` does everything else.
 fn lift(step: &Step) -> GoalKind {
     match step {
-        Step::Wait { seconds, reason, until } => GoalKind::WaitUntil {
+        Step::Wait { seconds, reason, until, power_off } => GoalKind::WaitUntil {
             duration_ms: (*seconds * 1000.0).max(0.0) as u64,
             until_ms: None,
             reason: reason.clone(),
             until: until.clone(),
+            power_off: *power_off,
         },
         Step::Recharge { to } => GoalKind::RechargeCap { target_mj: *to, stays: None },
         Step::Craft { module, module_id, recipe_id, runs, keep, fit, leave } => {
@@ -4267,6 +4287,24 @@ pub(crate) fn active_step_beside_parked(goals: &[ActiveGoal], solar_system_id: u
                 | Step::LaidCast { beside_parked: Some(true), .. }
         )
     )
+}
+
+/// Whether the ship is to rest with its main power off: a mission waits that way, the one that has the ship does not need it
+/// for anything else, and no other works the machines or has a step to do beside it. What a mission requires is checked with
+/// the power on, and its wait begins after that.
+pub(crate) fn wants_power_off(goals: &[ActiveGoal], solar_system_id: u64) -> bool {
+    let waits_dark = |goal: &ActiveGoal| {
+        goal.requires.is_empty() && current_step(&goal.goal).is_some_and(GoalKind::waits_dark)
+    };
+    let does_nothing = |goal: &ActiveGoal| match current_step(&goal.goal) {
+        None | Some(GoalKind::WaitUntil { .. }) => true,
+        Some(GoalKind::CraftOrder { .. } | GoalKind::FinishOrders { .. }) => false,
+        // It has to wait for the ship, or for its next round.
+        Some(_) => goal.needs_ship(),
+    };
+    goals.iter().any(waits_dark)
+        && want_ship(goals, solar_system_id).next().is_none_or(waits_dark)
+        && goals.iter().all(does_nothing)
 }
 
 /// The step that a goal is at.
@@ -6739,6 +6777,7 @@ pub(crate) mod tests {
             fuel_by_tank: Vec::new(),
             danger: None,
             stronger: Vec::new(),
+            can_power_up: false,
             stranded: false,
             nearby_players: Vec::new(),
             all_players: Vec::new(),
@@ -7034,6 +7073,7 @@ pub(crate) mod tests {
             fuel_by_tank: Vec::new(),
             danger: None,
             stronger: Vec::new(),
+            can_power_up: false,
             stranded: false,
             nearby_players: Vec::new(),
             all_players: Vec::new(),
