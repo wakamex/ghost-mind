@@ -2016,11 +2016,12 @@ impl LeapGame {
                 .unwrap_or("rock-1")
                 .to_owned();
             let stalled = self.beam_is_stalled(beam_snap);
+            let empty_solid = self.rock_solid.get(&struck_ball).copied() == Some(0);
             let Some(beam) = self.beams.get_mut(&id) else { continue };
             if std::mem::replace(&mut beam.hit, hits) != hits {
                 self.events.push("beam_hit_changed");
             }
-            if hits != Some(true) || leftover {
+            if hits != Some(true) || leftover || empty_solid {
                 continue;
             }
             beam.bored_s += STEP_S;

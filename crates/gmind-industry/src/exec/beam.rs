@@ -81,6 +81,64 @@ struct ActiveReel {
     gone_since: Option<Instant>,
 }
 
+/// Classification of the rock's state across a single cut, distinguishing rocks that were
+/// already 0-solid empty or never struck by the beam from rocks that were actively cut or cut
+/// empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RockCutState {
+    /// Normal cut that hit the rock without exhausting it.
+    #[default]
+    Active,
+    /// Rock hit solid material during cutting and ran out.
+    CutEmpty,
+    /// Rock reported `get_rock_analysis.solid == 0` before any positive solid was ever seen
+    /// (or vanished before any laser could light).
+    AlreadyEmpty,
+    /// Beam fired without ever striking solid rock (and no 0-solid analysis was observed).
+    NeverHit,
+}
+
+impl RockCutState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::CutEmpty => "cut_empty",
+            Self::AlreadyEmpty => "already_empty",
+            Self::NeverHit => "never_hit",
+        }
+    }
+}
+
+/// Classifies a cut's rock outcome from its observed solid-block analysis and beam contact.
+/// Returns `None` when no beam ever lit and the rock was not reported empty/vanished (for example,
+/// a cut blocked before `start_mining`). Only an actual beam hit (`hit`) or observed solid-block
+/// break (`blocks_broken`) counts as cutting the rock; pre-existing loose pieces picked up nearby
+/// do not turn a missed rock into `CutEmpty`, and a rock is never marked `CutEmpty` while
+/// `used_up` is false (e.g. an adjacent fragment is still being cut).
+pub fn classify_rock_cut_state(
+    initial_solid: Option<u64>,
+    ever_positive_solid: bool,
+    lasers_fired: usize,
+    struck: bool,
+    used_up: bool,
+) -> Option<RockCutState> {
+    if (initial_solid == Some(0) && !ever_positive_solid && used_up)
+        || (lasers_fired == 0 && used_up)
+    {
+        Some(RockCutState::AlreadyEmpty)
+    } else if lasers_fired == 0 {
+        None
+    } else if struck {
+        if used_up {
+            Some(RockCutState::CutEmpty)
+        } else {
+            Some(RockCutState::Active)
+        }
+    } else {
+        Some(RockCutState::NeverHit)
+    }
+}
+
 /// How a cut went.
 #[derive(Debug, Default)]
 pub struct Cut {
@@ -100,6 +158,13 @@ pub struct Cut {
     pub pieces_taken: usize,
     /// Full-hold message if cargo filled during an in-cut pickup.
     pub hold_full: Option<String>,
+    /// First `get_rock_analysis.solid` observed on the target rock during this cut, if available.
+    pub initial_solid: Option<u64>,
+    /// Last `get_rock_analysis.solid` observed on the target rock during this cut, if available.
+    pub final_solid: Option<u64>,
+    /// Whether this rock was already 0-solid empty, never hit, cut empty, or still active (`None`
+    /// when no beam lit and the rock was not reported empty/vanished).
+    pub rock_state: Option<RockCutState>,
 }
 
 /// Summary of one `get_beam_state` poll across all currently lit lasers.
@@ -138,9 +203,15 @@ struct Beam<'a> {
     moves: usize,
     /// Whether `get_rock_analysis` is supported on this target/client (cached `false` if unsupported).
     rock_analysis_supported: bool,
+    /// First `get_rock_analysis.solid` observed per composite rock `ball_id`.
+    initial_solid_by_ball: BTreeMap<String, u64>,
     /// Latest `get_rock_analysis.solid` observed per composite rock `ball_id` (both `ball_id`
     /// and any adjacent struck `hit_ball_id`).
     solid_by_ball: BTreeMap<String, u64>,
+    /// True once any checked rock reported `solid > 0` during this cut.
+    ever_positive_solid: bool,
+    /// True once `solid` decreased on any checked rock during this cut.
+    blocks_broken: bool,
     /// When `solid` last decreased on any tracked rock (or was first seen positive).
     last_block_at: Option<Instant>,
     /// Ball IDs confirmed via `get_rock_analysis` to have `solid == 0` (empty leftover fragments).
@@ -261,7 +332,10 @@ pub async fn cut_many_with_pickup(
         aim_hit_solid: false,
         moves: 0,
         rock_analysis_supported: true,
+        initial_solid_by_ball: BTreeMap::new(),
         solid_by_ball: BTreeMap::new(),
+        ever_positive_solid: false,
+        blocks_broken: false,
         last_block_at: None,
         empty_leftovers: HashSet::new(),
         tried_aims: Vec::new(),
@@ -312,10 +386,22 @@ pub async fn cut_many_with_pickup(
         }
     }
     let lasers_fired = beam.ever_lit_count();
+    let initial_solid = beam.initial_solid_by_ball.get(ball_id).copied();
+    let final_solid = beam.solid_by_ball.get(ball_id).copied();
+    let rock_state = classify_rock_cut_state(
+        initial_solid,
+        beam.ever_positive_solid,
+        lasers_fired,
+        cut.hit || beam.blocks_broken,
+        cut.used_up,
+    );
     Ok(Cut {
         waited_s: (waited + beam.paused).as_secs_f64(),
         blocked_by: beam.blocked_by,
         lasers_fired,
+        initial_solid,
+        final_solid,
+        rock_state,
         ..cut
     })
 }
@@ -477,8 +563,13 @@ impl Beam<'_> {
     }
 
     fn record_rock_solid(&mut self, ball_id: &str, solid: u64, now: Instant) {
+        self.initial_solid_by_ball
+            .entry(ball_id.to_owned())
+            .or_insert(solid);
         if solid == 0 {
             self.empty_leftovers.insert(ball_id.to_owned());
+        } else {
+            self.ever_positive_solid = true;
         }
         match self.solid_by_ball.get(ball_id).copied() {
             None => {
@@ -489,6 +580,7 @@ impl Beam<'_> {
             }
             Some(prev) if solid < prev => {
                 self.solid_by_ball.insert(ball_id.to_owned(), solid);
+                self.blocks_broken = true;
                 self.last_block_at = Some(now);
                 self.aim_hit_solid = true;
                 self.stall_relights = 0;
@@ -1358,6 +1450,51 @@ impl Beam<'_> {
             hitting_positive_solid,
             dark_lit,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_rock_cut_state_distinguishes_already_empty_never_hit_cut_empty_and_active() {
+        assert_eq!(
+            classify_rock_cut_state(Some(0), false, 1, false, true),
+            Some(RockCutState::AlreadyEmpty)
+        );
+        assert_eq!(
+            classify_rock_cut_state(None, false, 0, false, true),
+            Some(RockCutState::AlreadyEmpty)
+        );
+        // Blocked before any laser lit: no rock_state.
+        assert_eq!(classify_rock_cut_state(None, false, 0, false, false), None);
+        assert_eq!(
+            classify_rock_cut_state(None, false, 1, false, true),
+            Some(RockCutState::NeverHit)
+        );
+        assert_eq!(
+            classify_rock_cut_state(Some(100), true, 1, false, false),
+            Some(RockCutState::NeverHit)
+        );
+        assert_eq!(
+            classify_rock_cut_state(Some(50), true, 1, true, true),
+            Some(RockCutState::CutEmpty)
+        );
+        // Target rock at 0 solid while an adjacent fragment is still actively being cut (used_up=false):
+        // must remain Active, never CutEmpty.
+        assert_eq!(
+            classify_rock_cut_state(Some(0), true, 1, true, false),
+            Some(RockCutState::Active)
+        );
+        assert_eq!(
+            classify_rock_cut_state(None, false, 1, true, true),
+            Some(RockCutState::CutEmpty)
+        );
+        assert_eq!(
+            classify_rock_cut_state(Some(500), true, 1, true, false),
+            Some(RockCutState::Active)
+        );
     }
 }
 

@@ -14,7 +14,7 @@ pub use gmind_nav::exec::scan::{check_scan_within, start_scan};
 pub use gmind_spec::run_options::RocksSeen;
 
 use crate::exec::ExecContext;
-use crate::exec::beam::{LivePickup, Rock, cut_many_with_pickup};
+use crate::exec::beam::{LivePickup, Rock, RockCutState, cut_many_with_pickup};
 use crate::exec::escape::break_off;
 use crate::exec::gate::{check_signals, check_step_snapshot, verify_snapshot};
 use crate::exec::flight::{break_cloak, is_cloak_refusal};
@@ -534,10 +534,67 @@ async fn resolve_scanner_module(client: &mut impl GhostClient) -> Option<Value> 
 #[derive(Debug, Default)]
 struct BeltScanSummary {
     scanner_used: bool,
+    no_scanner: bool,
     scans_run: usize,
     signatures_seen: usize,
     signatures_within_range: usize,
     nearest_signature_m: Option<f64>,
+}
+
+fn zero_gain_cut_reason(
+    other_dropped: &[String],
+    effective_yields: &BTreeMap<String, f64>,
+    used_up: bool,
+    rock_state: Option<RockCutState>,
+    missed_count: usize,
+    cut_seconds: f64,
+) -> String {
+    if !other_dropped.is_empty() {
+        format!(
+            "dropped other ore: {} (not in yields {})",
+            other_dropped.join(", "),
+            effective_yields.keys().cloned().collect::<Vec<_>>().join("/")
+        )
+    } else if used_up && rock_state == Some(RockCutState::AlreadyEmpty) {
+        "rock already_empty (0 solid)".to_owned()
+    } else if used_up && rock_state == Some(RockCutState::NeverHit) {
+        "rock never_hit by beam".to_owned()
+    } else if used_up {
+        "rock cut_empty (depleted)".to_owned()
+    } else if missed_count > 0 {
+        format!("missed {missed_count} piece(s)")
+    } else if cut_seconds < 1.0 {
+        format!("laser ran {cut_seconds:.1}s (nothing cut)")
+    } else if rock_state == Some(RockCutState::NeverHit) {
+        format!("rock never_hit by beam in {cut_seconds:.1}s")
+    } else {
+        format!(
+            "no matching regolith dropped in {cut_seconds:.1}s cut (rock may not yield {})",
+            effective_yields.keys().cloned().collect::<Vec<_>>().join("/")
+        )
+    }
+}
+
+fn format_used_up_breakdown(
+    already_empty: usize,
+    never_hit: usize,
+    cut_empty: usize,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if already_empty > 0 {
+        parts.push(format!("{already_empty} already_empty"));
+    }
+    if never_hit > 0 {
+        parts.push(format!("{never_hit} never_hit"));
+    }
+    if cut_empty > 0 {
+        parts.push(format!("{cut_empty} cut_empty"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(", "))
+    }
 }
 
 /// Chooses directional scan cone angle (degrees) based on signature distance: wider sweeps up close
@@ -689,6 +746,13 @@ async fn scan_harvest_belt_signatures(
             summary.signatures_within_range = targets_to_scan.len();
         }
         if targets_to_scan.is_empty() {
+            if summary.signatures_within_range > 0
+                && !summary.scanner_used
+                && scanner_id_cache.is_none()
+                && resolve_scanner_module(client).await.is_none()
+            {
+                summary.no_scanner = true;
+            }
             break;
         }
         // Prefer untouched signatures first, then nearest first.
@@ -707,6 +771,7 @@ async fn scan_harvest_belt_signatures(
             }
         };
         let Some(scanner_id) = scanner_id else {
+            summary.no_scanner = true;
             break;
         };
         summary.scanner_used = true;
@@ -1035,6 +1100,11 @@ pub async fn execute_harvest(
     let mut missed: BTreeMap<String, String> = BTreeMap::new();
     let mut hold_full: Option<String> = None;
     let mut used_up: Vec<Rock> = Vec::new();
+    let mut rocks_cut_before: HashSet<String> = HashSet::new();
+    let mut used_up_counted: HashSet<String> = HashSet::new();
+    let mut already_empty_rocks: usize = 0;
+    let mut never_hit_rocks: usize = 0;
+    let mut cut_empty_rocks: usize = 0;
     let mut left_out: Vec<String> = Vec::new();
     let mut skipped_unreachable: BTreeSet<String> = BTreeSet::new();
     let rocks_seen = &ctx.options.rocks_seen;
@@ -1200,6 +1270,7 @@ pub async fn execute_harvest(
                         "signatures_within_range": last_scan_summary.signatures_within_range,
                         "nearest_signature_m": last_scan_summary.nearest_signature_m,
                         "scanner_used": last_scan_summary.scanner_used,
+                        "no_scanner": last_scan_summary.no_scanner,
                         "scans_run": last_scan_summary.scans_run,
                     }),
                 );
@@ -1234,6 +1305,7 @@ pub async fn execute_harvest(
                     "signatures_within_range": last_scan_summary.signatures_within_range,
                     "nearest_signature_m": last_scan_summary.nearest_signature_m,
                     "scanner_used": last_scan_summary.scanner_used,
+                    "no_scanner": last_scan_summary.no_scanner,
                     "scans_run": last_scan_summary.scans_run,
                 }),
             );
@@ -1335,6 +1407,23 @@ pub async fn execute_harvest(
             hold_full = picked.hold_full;
         }
         let cut_pieces = cut.pieces_taken + post_pieces;
+        let had_prior_cut = rocks_cut_before.contains(&ball_id);
+        let effective_rock_state = match cut.rock_state {
+            Some(RockCutState::AlreadyEmpty | RockCutState::NeverHit) if had_prior_cut => {
+                Some(RockCutState::CutEmpty)
+            }
+            other => other,
+        };
+        if cut.hit || matches!(cut.rock_state, Some(RockCutState::Active | RockCutState::CutEmpty)) {
+            rocks_cut_before.insert(ball_id.clone());
+        }
+        if cut.used_up && used_up_counted.insert(ball_id.clone()) {
+            match effective_rock_state {
+                Some(RockCutState::AlreadyEmpty) => already_empty_rocks += 1,
+                Some(RockCutState::NeverHit) => never_hit_rocks += 1,
+                Some(RockCutState::CutEmpty | RockCutState::Active) | None => cut_empty_rocks += 1,
+            }
+        }
         haul.pieces_taken += cut_pieces;
         let after_cut = client.call("list_cargo", json!({})).await.ok();
         if let Some(cargo) = &after_cut {
@@ -1421,6 +1510,9 @@ pub async fn execute_harvest(
                     "beam_hit": cut.hit,
                     "waited_s": cut.waited_s,
                     "used_up": cut.used_up,
+                    "rock_state": effective_rock_state.map(RockCutState::as_str),
+                    "initial_solid": cut.initial_solid,
+                    "final_solid": cut.final_solid,
                     "pieces_taken": cut_pieces,
                     "pieces_taken_while_cutting": cut.pieces_taken,
                     "pieces_missed": cut_missed,
@@ -1510,25 +1602,14 @@ pub async fn execute_harvest(
                 }
             }
             if cut_pieces == 0 || !other_dropped.is_empty() {
-                last_cut_why = Some(if !other_dropped.is_empty() {
-                    format!(
-                        "dropped other ore: {} (not in yields {})",
-                        other_dropped.join(", "),
-                        effective_yields.keys().cloned().collect::<Vec<_>>().join("/")
-                    )
-                } else if cut.used_up {
-                    "rock depleted".to_owned()
-                } else if !missed.is_empty() {
-                    format!("missed {} piece(s)", missed.len())
-                } else if cut.seconds < 1.0 {
-                    format!("laser ran {:.1}s (nothing cut)", cut.seconds)
-                } else {
-                    format!(
-                        "no matching regolith dropped in {:.1}s cut (rock may not yield {})",
-                        cut.seconds,
-                        effective_yields.keys().cloned().collect::<Vec<_>>().join("/")
-                    )
-                });
+                last_cut_why = Some(zero_gain_cut_reason(
+                    &other_dropped,
+                    &effective_yields,
+                    cut.used_up,
+                    effective_rock_state,
+                    missed.len(),
+                    cut.seconds,
+                ));
             }
         }
         haul.seconds = (earlier + started.elapsed()).as_secs_f64();
@@ -1558,14 +1639,27 @@ pub async fn execute_harvest(
             .nearest_signature_m
             .map(|d| format!(", nearest_sig={:.1} km", d / 1_000.0))
             .unwrap_or_default();
-        let used_up_note = match used_up.len() {
+        let scanner_note = if last_scan_summary.no_scanner
+            && last_scan_summary.signatures_within_range > 0
+        {
+            ", no_scanner"
+        } else {
+            ""
+        };
+        let used_up_count = used_up
+            .len()
+            .max(already_empty_rocks + never_hit_rocks + cut_empty_rocks);
+        let used_up_note = match used_up_count {
             0 => String::new(),
-            n => format!("; {n} place(s) with nothing left to cut"),
+            n => format!(
+                "; {n} place(s) with nothing left to cut{}",
+                format_used_up_breakdown(already_empty_rocks, never_hit_rocks, cut_empty_rocks)
+            ),
         };
         let left_out_note = left_out.last().map_or_else(String::new, |why| {
             format!("; {} left out, the last because {why}", left_out.len())
         });
-        let all_approach_blocked = used_up.is_empty()
+        let all_approach_blocked = used_up_count == 0
             && !left_out.is_empty()
             && left_out.iter().all(|why| {
                 why.contains("blocked")
@@ -1577,7 +1671,7 @@ pub async fn execute_harvest(
             });
         if all_approach_blocked {
             bail!(
-                "harvest of \"{}\" blocked within {:.0} km (saw {}{left_out_note}; scans={}, unresolved_sigs={}/{}{nearest_sig_note})",
+                "harvest of \"{}\" blocked within {:.0} km (saw {}{left_out_note}; scans={}, unresolved_sigs={}/{}{nearest_sig_note}{scanner_note})",
                 params.kind,
                 search_range_m / 1_000.0,
                 seen_summary,
@@ -1587,7 +1681,7 @@ pub async fn execute_harvest(
             );
         }
         bail!(
-            "no harvestable \"{}\" targets found within {:.0} km (saw {}{used_up_note}{left_out_note}; scans={}, unresolved_sigs={}/{}{nearest_sig_note})",
+            "no harvestable \"{}\" targets found within {:.0} km (saw {}{used_up_note}{left_out_note}; scans={}, unresolved_sigs={}/{}{nearest_sig_note}{scanner_note})",
             params.kind,
             search_range_m / 1_000.0,
             seen_summary,
@@ -1617,15 +1711,28 @@ pub async fn execute_harvest(
         && hold_full.is_none()
         && no_targets_left
     {
-        let used_up_note = match used_up.len() {
+        let used_up_count = used_up
+            .len()
+            .max(already_empty_rocks + never_hit_rocks + cut_empty_rocks);
+        let used_up_note = match used_up_count {
             0 => String::new(),
-            n => format!(" ({n} place(s) with nothing left to cut)"),
+            n => format!(
+                " ({n} place(s) with nothing left to cut{})",
+                format_used_up_breakdown(already_empty_rocks, never_hit_rocks, cut_empty_rocks)
+            ),
+        };
+        let scanner_note = if last_scan_summary.no_scanner
+            && last_scan_summary.signatures_within_range > 0
+        {
+            "; no_scanner"
+        } else {
+            ""
         };
         let left_out_note = left_out.last().map_or_else(String::new, |why| {
             format!("; {} left out, the last because {why}", left_out.len())
         });
         bail!(
-            "harvest of \"{}\" ended short of stock ({gained:.1} / {target:.1} after {cuts} cut(s), {pieces_taken} piece(s)): nothing left to cut within {:.1} km{used_up_note}{left_out_note}",
+            "harvest of \"{}\" ended short of stock ({gained:.1} / {target:.1} after {cuts} cut(s), {pieces_taken} piece(s)): nothing left to cut within {:.1} km{used_up_note}{scanner_note}{left_out_note}",
             params.kind,
             search_range_m / 1_000.0,
         );
@@ -1854,5 +1961,56 @@ pub async fn execute_extract(
         "crude_matter": crude,
         "cast_escaped": cast_escaped,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_used_up_breakdown_lists_only_nonzero_categories() {
+        assert_eq!(format_used_up_breakdown(0, 0, 0), "");
+        assert_eq!(format_used_up_breakdown(1, 0, 0), " (1 already_empty)");
+        assert_eq!(format_used_up_breakdown(0, 2, 0), " (2 never_hit)");
+        assert_eq!(format_used_up_breakdown(0, 0, 1), " (1 cut_empty)");
+        assert_eq!(
+            format_used_up_breakdown(1, 1, 2),
+            " (1 already_empty, 1 never_hit, 2 cut_empty)"
+        );
+    }
+
+    #[test]
+    fn zero_gain_cut_reason_preserves_short_cut_and_missed_pieces_when_not_used_up() {
+        let mut yields = BTreeMap::new();
+        yields.insert("Pyroxenite".to_owned(), 1.0);
+        // Short aborted cut (0.46 s, beam_hit=false, used_up=false): keeps "laser ran 0.5s (nothing cut)".
+        assert_eq!(
+            zero_gain_cut_reason(&[], &yields, false, Some(RockCutState::NeverHit), 0, 0.46),
+            "laser ran 0.5s (nothing cut)"
+        );
+        // Missed pieces when not used_up: keeps "missed 2 piece(s)".
+        assert_eq!(
+            zero_gain_cut_reason(&[], &yields, false, Some(RockCutState::NeverHit), 2, 20.0),
+            "missed 2 piece(s)"
+        );
+        // Full-duration cut that never hit without running out reports never_hit.
+        assert_eq!(
+            zero_gain_cut_reason(&[], &yields, false, Some(RockCutState::NeverHit), 0, 20.0),
+            "rock never_hit by beam in 20.0s"
+        );
+        // Used-up outcomes distinguish already_empty, never_hit, and cut_empty.
+        assert_eq!(
+            zero_gain_cut_reason(&[], &yields, true, Some(RockCutState::AlreadyEmpty), 0, 5.0),
+            "rock already_empty (0 solid)"
+        );
+        assert_eq!(
+            zero_gain_cut_reason(&[], &yields, true, Some(RockCutState::NeverHit), 0, 5.0),
+            "rock never_hit by beam"
+        );
+        assert_eq!(
+            zero_gain_cut_reason(&[], &yields, true, Some(RockCutState::CutEmpty), 0, 5.0),
+            "rock cut_empty (depleted)"
+        );
+    }
 }
 

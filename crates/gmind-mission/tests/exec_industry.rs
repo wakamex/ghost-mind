@@ -848,6 +848,175 @@ mod beam_tests {
         assert_eq!(game.flown_from.len(), flights);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn harvest_distinguishes_already_empty_never_hit_and_cut_empty_rocks() {
+        let read_cycles = |path: &std::path::Path| -> Vec<Value> {
+            std::fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .filter(|v| v["name"] == "mining_cycle")
+                .map(|v| v["payload"].clone())
+                .collect()
+        };
+
+        // 1. Rock already 0-solid empty on arrival: mining_cycle logs rock_state="already_empty"
+        //    with initial_solid=0/final_solid=0, and nothing_to_harvest reports already_empty.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let log_path = dir.path().join("already_empty.ndjson");
+            let sink = gmind_mission::telemetry::LogSink::spawn(&log_path, "gmind-test").unwrap();
+            let mut game = asteroid(1_505.0);
+            game.rock_solid.insert("rock-1".into(), 0);
+            let opts = RunOptions { log: Some(sink.clone()), ..RunOptions::default() };
+            let err = harvest(&mut game, &opts, 2, 35).await.unwrap_err();
+            let msg = format!("{err:#}");
+            assert_eq!(
+                gmind_spec::script_ipc::classify_reason(&msg),
+                "nothing_to_harvest",
+                "{msg}"
+            );
+            assert!(msg.contains("1 already_empty"), "expected already_empty in error: {msg}");
+            assert!(!msg.contains("cut_empty"), "already-empty rock must not say cut_empty: {msg}");
+
+            sink.flush();
+            let cycles = read_cycles(&log_path);
+            assert!(!cycles.is_empty(), "expected mining_cycle log entry");
+            assert_eq!(cycles[0]["rock_state"], json!("already_empty"), "{cycles:?}");
+            assert_eq!(cycles[0]["initial_solid"], json!(0), "{cycles:?}");
+            assert_eq!(cycles[0]["final_solid"], json!(0), "{cycles:?}");
+        }
+
+        // 2. Rock never hit by the beam (no 0-solid analysis, beam misses every aim):
+        //    mining_cycle logs rock_state="never_hit", and nothing_to_harvest reports never_hit.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let log_path = dir.path().join("never_hit.ndjson");
+            let sink = gmind_mission::telemetry::LogSink::spawn(&log_path, "gmind-test").unwrap();
+            let mut game = asteroid(1_505.0);
+            game.gone = vec![([0.0; 3], 1_000.0)];
+            let opts = RunOptions { log: Some(sink.clone()), ..RunOptions::default() };
+            let err = harvest(&mut game, &opts, 2, 35).await.unwrap_err();
+            let msg = format!("{err:#}");
+            assert_eq!(
+                gmind_spec::script_ipc::classify_reason(&msg),
+                "nothing_to_harvest",
+                "{msg}"
+            );
+            assert!(msg.contains("1 never_hit"), "expected never_hit in error: {msg}");
+            assert!(!msg.contains("cut_empty"), "never-hit rock must not say cut_empty: {msg}");
+
+            sink.flush();
+            let cycles = read_cycles(&log_path);
+            assert!(!cycles.is_empty(), "expected mining_cycle log entry");
+            assert_eq!(cycles[0]["rock_state"], json!("never_hit"), "{cycles:?}");
+            assert_eq!(cycles[0]["beam_hit"], json!(false), "{cycles:?}");
+        }
+
+        // 3. Rock that yielded pieces during cutting and then ran dry: mining_cycle logs
+        //    rock_state="cut_empty" and nothing_to_harvest reports cut_empty.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let log_path = dir.path().join("cut_empty.ndjson");
+            let sink = gmind_mission::telemetry::LogSink::spawn(&log_path, "gmind-test").unwrap();
+            let mut game = asteroid(1_505.0);
+            game.later = vec![(15.0, |g| {
+                g.gone = vec![([0.0; 3], 1_000.0)];
+            })];
+            let opts = RunOptions { log: Some(sink.clone()), ..RunOptions::default() };
+            let err = harvest(&mut game, &opts, 3, 35).await.unwrap_err();
+            let msg = format!("{err:#}");
+            assert_eq!(
+                gmind_spec::script_ipc::classify_reason(&msg),
+                "nothing_to_harvest",
+                "{msg}"
+            );
+            assert!(msg.contains("1 cut_empty"), "expected cut_empty in error: {msg}");
+            assert!(!msg.contains("already_empty"), "{msg}");
+            assert!(!msg.contains("never_hit"), "{msg}");
+
+            sink.flush();
+            let cycles = read_cycles(&log_path);
+            assert!(
+                cycles.iter().any(|c| c["rock_state"] == json!("cut_empty")),
+                "expected cut_empty mining_cycle: {cycles:?}"
+            );
+        }
+
+        // 4. Missed rock with a pre-existing stray loose piece 400 m away: taking the stray piece
+        //    must NOT turn a never-hit rock into cut_empty.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let log_path = dir.path().join("stray_piece.ndjson");
+            let sink = gmind_mission::telemetry::LogSink::spawn(&log_path, "gmind-test").unwrap();
+            let mut game = asteroid(1_505.0);
+            game.gone = vec![([0.0; 3], 1_000.0)];
+            game.loose.push(("stray-1".to_owned(), 1.0, add(game.position, [0.0, 400.0, 0.0])));
+            let opts = RunOptions { log: Some(sink.clone()), ..RunOptions::default() };
+            let err = harvest(&mut game, &opts, 2, 35).await.unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("1 place(s) with nothing left to cut (1 never_hit)"), "{msg}");
+            assert!(!msg.contains("cut_empty"), "stray piece without beam hit must not be cut_empty: {msg}");
+
+            sink.flush();
+            let cycles = read_cycles(&log_path);
+            assert!(!cycles.is_empty(), "expected mining_cycle log entry");
+            assert_eq!(cycles[0]["rock_state"], json!("never_hit"), "{cycles:?}");
+            assert_eq!(cycles[0]["beam_hit"], json!(false), "{cycles:?}");
+            assert_eq!(cycles[0]["pieces_taken"], json!(1), "{cycles:?}");
+        }
+
+        // 5. Target rock at 0 solid beside an active fragment: cuts with used_up=false must log
+        //    rock_state="active" (never "cut_empty"), and when the fragment later runs dry the
+        //    rock is counted once (not twice).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let log_path = dir.path().join("fragment_active.ndjson");
+            let sink = gmind_mission::telemetry::LogSink::spawn(&log_path, "gmind-test").unwrap();
+            let mut game = asteroid(1_505.0);
+            game.rock_solid.insert("rock-1".into(), 0);
+            game.rock_solid.insert("frag-1".into(), 500);
+            game.fragment_zones.push(([0.0; 3], 600.0, "frag-1".into()));
+            let opts = RunOptions { log: Some(sink.clone()), ..RunOptions::default() };
+            let out = harvest(&mut game, &opts, 2, 10).await.unwrap();
+            assert_eq!(out["cuts"], json!(2), "{out}");
+
+            sink.flush();
+            let cycles = read_cycles(&log_path);
+            assert_eq!(cycles.len(), 2, "{cycles:?}");
+            for c in &cycles {
+                assert_eq!(c["used_up"], json!(false), "{c:?}");
+                assert_eq!(
+                    c["rock_state"],
+                    json!("active"),
+                    "active fragment cut with used_up=false must not log cut_empty: {c:?}"
+                );
+            }
+        }
+
+        // 6. Cut blocked before any laser lights (lasers_fired=0, used_up=false): mining_cycle
+        //    logs rock_state=null (not "never_hit") and does not count the rock as used_up.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let log_path = dir.path().join("blocked_no_beam.ndjson");
+            let sink = gmind_mission::telemetry::LogSink::spawn(&log_path, "gmind-test").unwrap();
+            let mut game = asteroid(1_505.0);
+            // Ship parked directly on the beam line between [500_000, 0, 0] and rock [502_000, 0, 0].
+            game.players = vec![("Blocker", [501_000.0, 0.0, 0.0], [0.0; 3])];
+            let opts = RunOptions { log: Some(sink.clone()), ..RunOptions::default() };
+            let err = harvest(&mut game, &opts, 1, 15).await.unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(!msg.contains("never_hit"), "blocked cut with 0 lasers_fired must not report never_hit: {msg}");
+            assert!(!msg.contains("place(s) with nothing left to cut"), "{msg}");
+
+            sink.flush();
+            let cycles = read_cycles(&log_path);
+            assert!(!cycles.is_empty(), "expected mining_cycle log entry");
+            assert_eq!(cycles[0]["lasers_fired"], json!(0), "{cycles:?}");
+            assert_eq!(cycles[0]["rock_state"], Value::Null, "{cycles:?}");
+        }
+    }
+
     #[test]
     fn a_kept_point_is_the_same_for_every_rock_of_an_asteroid() {
         let rock = Rock { system: 1, centre: CENTRE, radius_m: 210.0 };
@@ -5935,16 +6104,84 @@ mod harvest_tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("Grist:1, Spar:1"), "{msg}");
         assert!(msg.contains("scans=1"), "{msg}");
+        assert!(!msg.contains("no_scanner"), "fitted scanner must not report no_scanner: {msg}");
 
         sink.flush();
         let log_body = std::fs::read_to_string(&log_path).unwrap();
         assert!(log_body.contains("\"name\":\"harvest_search\""), "{log_body}");
         assert!(log_body.contains("\"found\":false"), "{log_body}");
+        assert!(log_body.contains("\"no_scanner\":false"), "{log_body}");
         assert!(log_body.contains("\"Grist\":1"), "{log_body}");
         assert!(log_body.contains("\"Spar\":1"), "{log_body}");
 
         drop(sink);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn harvest_reports_no_scanner_when_unresolved_signatures_exist_without_scanner() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("watch.ndjson");
+        let sink = gmind_mission::telemetry::LogSink::spawn(&log_path, "gmind-test").unwrap();
+
+        let mut client = MockClient::new();
+        seed_clean(&mut client);
+        // Online Cutting Laser only: no Directional Scanner fitted.
+        client.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 1001, "type_name": "Cutting Laser", "online": true}
+            ]}),
+        );
+        client.set_default("list_charges", json!({"loaded": {"type_name": "M-Lens"}, "available": []}));
+        client.set_default("list_nearby", json!({"objects": []}));
+        client.set_default("list_overview", json!({"objects": []}));
+        client.set_default(
+            "list_signatures",
+            json!({"signatures": [
+                {"scan_id": 77, "title": "Rock Blob", "distance": 45_000.0, "direction": [1.0, 0.0, 0.0]}
+            ]}),
+        );
+        client.set_default("list_cargo", json!({"items": []}));
+
+        let mut yields = BTreeMap::new();
+        yields.insert("Tetrataenite".into(), 1.0);
+        let mut opts = fast_opts();
+        opts.log = Some(sink.clone());
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = execute_harvest(
+            &mut client,
+            &HarvestParams {
+                target: None,
+                kind: "Ingot",
+                stock: Some(100.0),
+                yields: &yields,
+                max_cuts: Some(1),
+                cut_s: Some(2),
+                max_rock_s: Some(20),
+                min_pieces_per_min: None,
+                search_range_m: Some(150_000.0),
+                require_clear_exit: None,
+            },
+            &mut ctx,
+        )
+        .await
+        .expect_err("unscanned belt without a scanner must fail with no_scanner");
+        let msg = format!("{err:#}");
+        assert_eq!(
+            gmind_spec::script_ipc::classify_reason(&msg),
+            "nothing_to_harvest",
+            "{msg}"
+        );
+        assert!(msg.contains("scans=0"), "{msg}");
+        assert!(msg.contains("unresolved_sigs=1/1"), "{msg}");
+        assert!(msg.contains("no_scanner"), "expected no_scanner in error: {msg}");
+
+        sink.flush();
+        let log_body = std::fs::read_to_string(&log_path).unwrap();
+        assert!(log_body.contains("\"name\":\"harvest_search\""), "{log_body}");
+        assert!(log_body.contains("\"no_scanner\":true"), "{log_body}");
+        assert!(log_body.contains("\"scanner_used\":false"), "{log_body}");
     }
 
     #[tokio::test]
