@@ -1058,8 +1058,13 @@ pub fn cast_can_recover_after_injuries(
 }
 
 /// Returns `(nearest_cover_m, second_cover_m)` for `target_pos` in `solar_system_id` from remembered
-/// safe atlas shades within 200 km (deduplicated at 500 m, keeping the 200 km blind fallback as
-/// second cover when only one shade is known).
+/// safe atlas shades. Within 200 km (`CAST_RECOVERY_SHADE_RANGE_M`), deduplicates at 500 m and
+/// keeps the 200 km blind fallback as second cover when only one local shade is known. When no
+/// shade lies within 200 km but at least one safe shade is known within the same field
+/// (`ghost_world::atlas::FIELD_M`, 2,000 km), returns that nearest known distance for both slots
+/// so the cast forecast budgets the real escape Leap instead of assuming 200 km. When no safe
+/// shade is known within the field, returns `(None, None)` so callers keep the 200 km blind
+/// fallback.
 pub fn atlas_cast_cover_distances(
     atlas: Option<&ghost_world::Atlas>,
     solar_system_id: u64,
@@ -1072,11 +1077,14 @@ pub fn atlas_cast_cover_distances(
         .safe_shades()
         .into_iter()
         .map(|pt| (pt, ghost_world::shapes::norm(ghost_world::shapes::sub(pt, target_pos))))
-        .filter(|(_, d)| d.is_finite() && *d <= 200_000.0)
+        .filter(|(_, d)| d.is_finite() && *d <= ghost_world::atlas::FIELD_M)
         .collect();
     candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
     let mut kept: Vec<([f64; 3], f64)> = Vec::new();
-    for (pt, d) in candidates {
+    for &(pt, d) in &candidates {
+        if d > CAST_RECOVERY_SHADE_RANGE_M {
+            break;
+        }
         if kept
             .iter()
             .all(|(kpt, _)| ghost_world::shapes::norm(ghost_world::shapes::sub(pt, *kpt)) >= 500.0)
@@ -1087,11 +1095,16 @@ pub fn atlas_cast_cover_distances(
             }
         }
     }
-    let nearest = kept.first().map(|(_, d)| *d);
-    // Keep the 200 km blind fallback as second cover when only one local shade is known
-    // (so losing the lone rock still budgets 200 km + spread).
-    let second = kept.get(1).map(|(_, d)| *d).or_else(|| nearest.map(|_| 200_000.0));
-    (nearest, second)
+    if let Some((_, d0)) = kept.first() {
+        // Keep the 200 km blind fallback as second cover when only one local shade is known
+        // (so losing the lone rock still budgets 200 km + spread).
+        let second = kept.get(1).map_or(CAST_RECOVERY_SHADE_RANGE_M, |(_, d)| *d);
+        return (Some(*d0), Some(second));
+    }
+    match candidates.first() {
+        Some((_, d0)) => (Some(*d0), Some(*d0)),
+        None => (None, None),
+    }
 }
 
 impl SafetySnapshot {
@@ -4494,6 +4507,108 @@ mod certify_cast_context_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn atlas_cast_cover_distances_uses_nearest_shade_beyond_200km_within_field() {
+        let target = [1.0e10, 0.0, 0.0];
+        let shade = |dy: f64| ghost_world::AtlasShade {
+            point: [target[0], dy, 0.0],
+            occluder_ball_id: String::new(),
+            occluder_type_name: String::new(),
+            external_k: 2.7,
+            verified_ms: 1_000,
+            notes: String::new(),
+        };
+
+        // 1. No known shade -> (None, None), keeping the 200 km blind assumption.
+        let empty = ghost_world::Atlas::default();
+        assert_eq!(atlas_cast_cover_distances(Some(&empty), 999, target), (None, None));
+
+        // 2. Nearest known shade at 420 km (beyond 200 km, within 2,000 km field) -> 420 km.
+        let mut far = ghost_world::Atlas::default();
+        far.system_mut(999).shades.push(shade(420_000.0));
+        far.system_mut(999).shades.push(shade(680_000.0));
+        assert_eq!(
+            atlas_cast_cover_distances(Some(&far), 999, target),
+            (Some(420_000.0), Some(420_000.0))
+        );
+
+        // Forecast with 420 km shade covers 420 km + spread, whereas empty atlas stays at 200 km + spread.
+        let snap = snapshot_from_values(
+            &json!({"in_space": true, "solar_system_id": 999, "position": [0.0, 0.0, 0.0], "speed": 0.0, "max_speed": 78.0}),
+            &json!({"external": 2.7, "internal": 20.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 8000.0, "capacitor_capacity": 8000.0, "fuel": 1200.0}),
+            &json!({"ships": []}),
+            &SafetyLimits::default(),
+        );
+        let spread_m = 40_000.0;
+        let (_, far_forecast) = snap.certify_cast_with_budget(
+            Some(target),
+            spread_m,
+            760.0,
+            true,
+            0,
+            &[],
+            Some(&far),
+            Some(2_110.0),
+            None,
+            f64::INFINITY,
+        );
+        let (_, blind_forecast) = snap.certify_cast_with_budget(
+            Some(target),
+            spread_m,
+            760.0,
+            true,
+            0,
+            &[],
+            Some(&empty),
+            Some(2_110.0),
+            None,
+            f64::INFINITY,
+        );
+        let ws = {
+            let mut w = snap.to_world_state(&[]);
+            w.ship_params.leap_speed_mps = 2_110.0;
+            w.ship_params.has_online_leap = true;
+            w
+        };
+        let cal = SafetyCalibration::default();
+        let expected_420 = ghost_world::safety_filter::forecast_cast_commit(
+            &ws,
+            760.0,
+            420_000.0 + spread_m,
+            &cal,
+        );
+        let expected_200 = ghost_world::safety_filter::forecast_cast_commit(
+            &ws,
+            760.0,
+            200_000.0 + spread_m,
+            &cal,
+        );
+        assert!((far_forecast.new_shell_injuries - expected_420.new_shell_injuries).abs() < 1e-6);
+        assert!((blind_forecast.new_shell_injuries - expected_200.new_shell_injuries).abs() < 1e-6);
+        assert!(
+            far_forecast.new_shell_injuries > blind_forecast.new_shell_injuries + 15.0,
+            "420 km forecast ({:.1}) must far exceed 200 km blind forecast ({:.1})",
+            far_forecast.new_shell_injuries,
+            blind_forecast.new_shell_injuries
+        );
+
+        // 3. Single local shade at 50 km still uses 200 km blind fallback as second cover;
+        //    two local shades within 200 km use both.
+        let mut local = ghost_world::Atlas::default();
+        local.system_mut(999).shades.push(shade(50_000.0));
+        assert_eq!(
+            atlas_cast_cover_distances(Some(&local), 999, target),
+            (Some(50_000.0), Some(200_000.0))
+        );
+        local.system_mut(999).shades.push(shade(120_000.0));
+        assert_eq!(
+            atlas_cast_cover_distances(Some(&local), 999, target),
+            (Some(50_000.0), Some(120_000.0))
+        );
     }
 
     #[tokio::test]
