@@ -2884,7 +2884,15 @@ pub async fn watch_cast(
         return Ok(None);
     }
     let limits = SafetyLimits { stands_raiders: true, ..options.limits.clone() };
-    let Ok(snap) = read_safety_snapshot(client, &limits).await else { return Ok(None) };
+    let Ok(mut snap) = read_safety_snapshot(client, &limits).await else { return Ok(None) };
+    if snap.all_players.iter().any(|player| !player.speed_known) {
+        let mut samples = options.known_ship_speeds();
+        if Box::pin(crate::safety::observe_unknown_player_speeds(client, &mut snap, &mut samples, &limits, false)).await {
+            crate::safety::rejudge_company(&mut snap, &limits);
+        }
+        crate::safety::wait_for_speeds(&mut snap, &limits, &samples);
+        options.keep_ship_speeds(samples);
+    }
     if let Some(why) = why_leap_first(&snap, cast, forms_s, &limits).filter(|_| !options.casts_anyway)
         && client.call("cast_abort", json!({})).await.is_ok()
     {

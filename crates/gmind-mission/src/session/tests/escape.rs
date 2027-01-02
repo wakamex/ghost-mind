@@ -167,6 +167,8 @@ async fn an_escape_from_company_ends_in_shade_unless_a_goal_flies_on() {
             Box::pin(watch_session(&mut game, &dir, 5, None)).await.unwrap();
         }
         game.players = vec![beside("First", 0.0), beside("Second", 500.0), beside("Third", 1_000.0)];
+        // (the two looks at whether the three of them move take requests that the Leap wants right after)
+        game.may_wait_s = 3.0;
         // It leaves in a direction of its own each time, and the longest way back into shade takes 130 s
         // plus Escape->Rest settle ticks.
         let (_, log) = Box::pin(watch_session(&mut game, &dir, 200, None)).await.unwrap();
@@ -1568,7 +1570,7 @@ async fn a_ship_that_lands_beside_a_group_is_off_the_moment_the_game_gives_it_ba
 #[tokio::test(start_paused = true)]
 async fn a_ship_the_sun_would_kill_stays_in_shade_beside_a_group_until_it_has_cooled_down_or_is_hit() {
     for (tag, injuries, hits, in_shade, leaves_s) in [
-        ("few_injuries", 2.0, vec![], true, 10.0..12.0),
+        ("few_injuries", 2.0, vec![], true, 0.0..1.5),
         ("cools_down", 97.0, vec![], true, 10.0..12.0),
         ("is_hit", 97.0, vec![(5.0, 26.0)], true, 5.0..6.5),
         ("in_the_sun", 97.0, vec![], false, 0.0..1.5),
@@ -1585,7 +1587,7 @@ async fn a_ship_the_sun_would_kill_stays_in_shade_beside_a_group_until_it_has_co
         }
         game.mock.set_default("get_shell_status", shell(0.0));
         let (_, log) = watch_game(&mut game, tag, 30, None).await;
-        let _ = log;
+        assert_eq!(named(&log, "group_fire")[0]["verdict"], "leave");
         let flown_s = game.flown_from[0].0;
         assert!(leaves_s.contains(&flown_s), "{tag}: off at {flown_s:.1} s");
     }
@@ -6697,11 +6699,11 @@ async fn unarmed_player_at_rest_does_not_start_escape_or_end_step_until_closing_
             true,
         ),
         (
-            "unknown_at_rest_escapes",
+            "unknown_at_rest",
             None,
             None,
-            Some(0.0..10.0),
-            false,
+            None,
+            true,
         ),
         (
             "unarmed_closes_in",
@@ -6845,8 +6847,8 @@ async fn unarmed_players_do_not_delay_crowd_escape_or_rate_limit_leaps() {
     }
 
     // 1. Crowd scene: Rookie (listed unarmed at 5 km) + 1, 3, 5 armed-unknown strangers at
-    //    5.4+ km. Armed strangers alone already require leaving, so escape Leap fires immediately
-    //    on tick 0 without waiting 1 s to verify Rookie or tripping LeapGame's rate-limit wait.
+    //    5.4+ km, who move. Those alone require leaving, so the escape Leap fires as soon as a second look
+    //    has told that, without another 1 s to verify Rookie or tripping LeapGame's rate-limit wait.
     let crowd = |strangers: usize, far: f64, z: f64| -> Vec<(&'static str, Vec3, Vec3)> {
         ["Rookie", "R1", "R2", "R3", "R4", "R5", "R6", "R7"]
             .into_iter()
@@ -6858,7 +6860,7 @@ async fn unarmed_players_do_not_delay_crowd_escape_or_rate_limit_leaps() {
                 } else {
                     [501_505.0, far + 400.0 * i as f64, z]
                 };
-                (name, pos, [0.0; 3])
+                (name, pos, [if i == 0 { 0.0 } else { 10.0 }, 0.0, 0.0])
             })
             .collect()
     };
@@ -6883,10 +6885,9 @@ async fn unarmed_players_do_not_delay_crowd_escape_or_rate_limit_leaps() {
             base_at.expect("unknown crowd must escape"),
             unarmed_at.expect("unarmed+strangers crowd must escape"),
         );
-        // Escape picks a randomized direction so pure turning takes ~1.6-2.4 s; a spurious 1 s
-        // verification wait would push escape past 2.6 s.
+        // Escape picks a randomized direction so pure turning takes ~1.6-2.4 s, after the second look.
         assert!(
-            u < 2.6,
+            u < 3.8,
             "crowd with {strangers} strangers: listing Rookie unarmed slowed escape ({u:.2} s vs {b:.2} s)"
         );
     }

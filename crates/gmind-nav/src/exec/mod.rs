@@ -349,6 +349,9 @@ impl<'a> ExecContext<'a> {
         if rejudge {
             crate::safety::rejudge_company(&mut snap, &self.limits);
         }
+        if needs_passive_observe && self.shaded_leap_plan.is_none() {
+            crate::safety::wait_for_speeds(&mut snap, &self.limits, &self.options.known_ship_speeds());
+        }
         if let Ok(mut lf) = self.options.loss_forecast.lock() {
             let mut dest_is_verified_shade = false;
             let mut fallback_shade = None;
