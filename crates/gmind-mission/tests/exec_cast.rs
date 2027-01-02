@@ -83,6 +83,7 @@ mod cast_tests {
             ];
             game.tribe = Some(vec!["Mate"]);
             let options = RunOptions::default();
+            gmind_spec::friends::know_tribe_now(&mut game, None).await.unwrap();
             let ended = match step {
                 "object" => Box::pin(steer_to_object(&mut game, "rock-1", 500.0, 1_100.0, &options)).await.map(drop),
                 "ship" => Box::pin(rendezvous_with_ship(&mut game, "Mate", 50.0, 75.0, false, 1_100.0, &options)).await.map(drop),

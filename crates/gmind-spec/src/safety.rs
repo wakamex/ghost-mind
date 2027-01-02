@@ -2227,6 +2227,9 @@ pub async fn observe_unknown_player_speeds(
                     p.closing |= prev.closing;
                     p.position = prev.pos;
                     updated.insert(p.ball_id.clone(), (prev.speed_mps, prev.pos, p.closing));
+                } else if cur_err_m > prev.pos_err_m {
+                    // (a ship under way sees less exactly than it did at rest, and takes that much longer to tell)
+                    samples.insert(p.ball_id.clone(), ObservedShipSample { pos_err_m: cur_err_m, ..prev });
                 }
                 continue;
             }
