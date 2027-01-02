@@ -158,9 +158,10 @@ impl IndustrySlot {
 ///
 /// For type-based keys (`"type:assembler"` or `"assembler"`), prefers exact case-insensitive
 /// `type_name` matches before substring fallback (so `"Assembler"` never collides with
-/// `"Emergency Assembler"`), and ranks matching slots `Idle` -> `Ready` -> `Running` with a
-/// deterministic `module_id` tie-breaker so repeated `leave: true` crafts fan out cleanly across
-/// multi-machine hulls.
+/// `"Emergency Assembler"`), and ranks matching slots online before offline, then `Idle` ->
+/// `Ready` -> `Running` with a deterministic `module_id` tie-breaker so repeated `leave: true`
+/// crafts fan out cleanly across multi-machine hulls and skip offline machines when an online
+/// one is available.
 pub fn find_slot<'a>(slots: &'a HashMap<String, IndustrySlot>, machine_key: &str) -> Option<&'a IndustrySlot> {
     let lower = machine_key.to_ascii_lowercase();
     if !lower.starts_with("type:")
@@ -188,8 +189,9 @@ pub fn find_slot<'a>(slots: &'a HashMap<String, IndustrySlot>, machine_key: &str
                 IndustryJobState::Ready => 1u8,
                 IndustryJobState::Running => 2u8,
             };
-            rank(a)
-                .cmp(&rank(b))
+            (!a.online)
+                .cmp(&(!b.online))
+                .then_with(|| rank(a).cmp(&rank(b)))
                 .then_with(|| a.slot_key().cmp(&b.slot_key()))
         });
         matches.into_iter().next()
@@ -250,3 +252,39 @@ pub fn parse_industry_slots(ind: &Value) -> HashMap<String, IndustrySlot> {
 }
 
 pub const SALVAGE: [(&str, u64, f64); 2] = [("Debris", 158, 10.0), ("Cargo Debris", 157, 5.0)];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn find_slot_prefers_online_ready_over_offline_idle() {
+        let slots = parse_industry_slots(&json!({
+            "modules": [
+                {"module_id": 401u64, "name": "Emergency Printer", "online": true, "job": {"state": "ready", "recipe_id": 1}},
+                {"module_id": 402u64, "name": "Emergency Printer", "online": false, "job": null},
+                {"module_id": 403u64, "name": "Emergency Printer", "online": false, "job": {"state": "running", "recipe_id": 2}}
+            ]
+        }));
+        assert_eq!(
+            find_slot(&slots, "type:emergency printer").unwrap().module_id,
+            json!(401u64)
+        );
+        assert_eq!(
+            find_slot(&slots, "Emergency Printer").unwrap().module_id,
+            json!(401u64)
+        );
+
+        let offline_only = parse_industry_slots(&json!({
+            "modules": [
+                {"module_id": 402u64, "name": "Emergency Printer", "online": false, "job": null},
+                {"module_id": 403u64, "name": "Emergency Printer", "online": false, "job": {"state": "running", "recipe_id": 2}}
+            ]
+        }));
+        assert_eq!(
+            find_slot(&offline_only, "type:emergency printer").unwrap().module_id,
+            json!(402u64)
+        );
+    }
+}
