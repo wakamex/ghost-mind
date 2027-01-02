@@ -1428,7 +1428,7 @@ pub fn evaluate_safety_filter(
         && let Some(backup) = if is_in_safe_set(state, cal) {
             best_current.clone()
         } else {
-            best_non_hold_escape(&current_backups).or_else(|| best_current.clone())
+            best_non_hold_escape(&current_backups)
         }
     {
         return SafetyDecision::PreemptForBackup {

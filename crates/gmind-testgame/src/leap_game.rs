@@ -697,6 +697,10 @@ pub struct LeapGame {
     /// `max_speed` drops back to sublight (~0.16 s per online Leap on merged ships; 0.0 by default).
     pub released_s: f64,
     release_at_s: Option<f64>,
+    /// How many of the next orders that would end a Leap (`deactivate_module`, `stop`) the game answers without ending it.
+    pub lost_releases: usize,
+    /// How fast a guided flight turns the ship, as a share of what the live one does.
+    pub turn_share: f64,
     /// Optional explicit reply delay for `deactivate_module` on the Leap module. When `None`, uses
     /// `0.12 s` at the default `order_s` (matching live `RELEASE_DELAY_S = 0.11` and
     /// `engaged_s + release_reply_s = PUSH_BESIDE_S`), or follows any custom `order_s` set by a test.
@@ -1272,6 +1276,8 @@ impl LeapGame {
             engaged_s: 0.19,
             released_s: 0.0,
             release_at_s: None,
+            lost_releases: 0,
+            turn_share: 1.0,
             release_reply_s: None,
             capacitor_mj: 250.0,
             capacitor_capacity_mj: 250.0,
@@ -2197,6 +2203,10 @@ impl LeapGame {
         if !self.leaping() {
             return;
         }
+        if self.lost_releases > 0 {
+            self.lost_releases -= 1;
+            return;
+        }
         if self.released_s <= 0.0 {
             self.finish_leap();
         } else {
@@ -2257,10 +2267,11 @@ impl LeapGame {
         let axis = square_to(line).or_else(|| square_to([0.0, 1.0, 0.0])).unwrap_or([1.0, 0.0, 0.0]);
         let axis = normalize(axis).unwrap();
         let leaping = self.leaping();
+        let (turn_rad_s, turn_rad_s2) = (FLIGHT_TURN_RAD_S * self.turn_share, FLIGHT_TURN_RAD_S2 * self.turn_share);
         let wanted = if leaping {
             (off / (4.0 * SPIN_FADES_S)).min(LEAP_TURN_RAD_S)
         } else {
-            (2.0 * FLIGHT_TURN_RAD_S2 * off).sqrt().min(FLIGHT_TURN_RAD_S).min(off / SETTLES_S)
+            (2.0 * turn_rad_s2 * off).sqrt().min(turn_rad_s).min(off / SETTLES_S)
         };
         let change = sub(scale(axis, wanted), self.spin);
         let share = if leaping {
@@ -2268,7 +2279,7 @@ impl LeapGame {
         } else if off < SETTLES_RAD {
             1.0
         } else {
-            (FLIGHT_TURN_RAD_S2 * STEP_S / norm(change).max(1e-9)).min(1.0)
+            (turn_rad_s2 * STEP_S / norm(change).max(1e-9)).min(1.0)
         };
         self.spin = add(self.spin, scale(change, share));
         let turned = |way: Vec3| normalize(add(way, scale(cross(self.spin, way), STEP_S))).unwrap();

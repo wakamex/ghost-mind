@@ -439,10 +439,10 @@ async fn release_manual_flight(
         let _ = client.call("set_flight_input", manual_keys_json(Keys::default())).await;
         state.held.keys = Keys::default();
     }
+    let mut stopped = false;
     if state.held.leap {
-        if let Some(id) = leap_id {
-            let _ = client.call("deactivate_module", json!({"module_id": id})).await;
-        }
+        gmind_spec::helm::release_leap(client, leap_id).await;
+        stopped = true;
         state.held.leap = false;
         state.leap_since = None;
     }
@@ -454,7 +454,7 @@ async fn release_manual_flight(
         let _ = client.call("set_flight_mode", json!({"assisted": true})).await;
         state.manual = false;
     }
-    if stop_ship {
+    if stop_ship && !stopped {
         let _ = client.call("stop", json!({})).await;
     }
 }

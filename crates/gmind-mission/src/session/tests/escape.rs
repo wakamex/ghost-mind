@@ -4838,6 +4838,43 @@ async fn a_ship_resting_in_full_sun_escapes_before_shell_injury_without_450k_cut
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_ship_that_turns_slowly_escapes_into_far_shade_with_one_leap() {
+    let start = [1.5e10, 0.0, 0.0];
+    let shade = [1.5e10, 70_000.0, 0.0];
+    let dir = temp_dir("slow_turn_far_shade");
+    let mut sunlight = gmind_testgame::Sunlight::of(681.0, start, 350.0);
+    sunlight.shades = vec![(shade, 800.0)];
+    let mut atlas = ghost_world::Atlas::default();
+    let sys = atlas.system_mut(SYS_A);
+    sys.record_stars(&[[0.0; 3]], 1_000);
+    sys.frostline_m = Some(sunlight.frostline_m);
+    sys.shades.push(ghost_world::atlas::AtlasShade {
+        point: shade,
+        occluder_ball_id: "rock-shade".into(),
+        occluder_type_name: "Asteroid".into(),
+        external_k: 2.7,
+        verified_ms: 1_000,
+        notes: String::new(),
+    });
+    atlas.save(&dir.join("atlas.json")).unwrap();
+
+    // The turn takes some 11 s.
+    let mut game = LeapGame::new(start, shade, 150.0);
+    (game.turn_share, game.ship.internal_k) = (0.25, 350.0);
+    game.sunlight = Some(sunlight);
+    game.may_wait_s = f64::INFINITY;
+    let _ = Box::pin(watch_session(&mut game, &dir, 300, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let sun = game.sunlight.as_ref().unwrap();
+    assert!(sun.shaded(game.position), "ended {:.0} m from the shade", norm(sub(game.position, shade)));
+    assert_eq!(sun.injuries, 0.0, "peak {:.0} K", sun.peak_k);
+    assert_eq!(game.engaged.len(), 1, "{:?}", game.engaged);
+    // The Leap starts as soon as the nose is round, not after a first one was given up.
+    let turned_s = game.engaged[0].0 - game.flown_from[0].0;
+    assert!((8.0..16.0).contains(&turned_s), "engaged {turned_s:.1} s after the flight that turns the ship");
+}
+
+#[tokio::test(start_paused = true)]
 async fn open_sunlight_near_enclosing_structure_counts_as_outdoors_while_shaded_inside_counts_as_indoors() {
     // 1. Ship in 666 K open sunlight inside a large structure's outer bounding sphere
     //    (gap=0, pieces=50) with an online Leap fitted and verified shade 5,230 m away (exceeding

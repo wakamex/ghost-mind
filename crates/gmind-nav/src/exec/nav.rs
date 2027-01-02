@@ -322,12 +322,19 @@ pub fn leap_resume_cap_mj_with_drain(
 pub async fn order_flight(client: &mut impl GhostClient, args: Value) -> Result<Value> {
     let mut tries = 0;
     let mut shield_waits = 0usize;
+    let mut leap_waits = 0usize;
     loop {
         let err = match client.call("fly_to", args.clone()).await {
             Ok(reply) => return Ok(reply),
             Err(err) => err,
         };
         let why = err.to_string();
+        if why.contains("The Leap is engaged") && leap_waits < 10 {
+            let _ = client.call("stop", json!({})).await;
+            leap_waits += 1;
+            let _ = client.wait_event(&[], Duration::from_secs(1)).await;
+            continue;
+        }
         if why.contains("Max speed is 0") && shield_waits < 15 {
             // Right after a Displacement Shield deactivation (~11 s drop cycle), the game can
             // still refuse `fly_to` with `Max speed is 0` even after `list_abilities` shows

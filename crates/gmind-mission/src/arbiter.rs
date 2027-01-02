@@ -17,8 +17,8 @@ use crate::exec::craft::{collect_output, start_job_with_exact};
 use crate::exec::dock::{DropGoods, effective_drop};
 use crate::exec::fit::fit_collected;
 use crate::exec::harvest::{BackTo, CLEAR_OF_RAIDERS_M, MAX_RETURNS, RAIDERS_LEAVE_WITHIN_S};
-use crate::exec::leap::AT_REST_MPS;
-use crate::exec::nav::{ensure_within_travel, order_flight};
+use crate::exec::leap::{AT_REST_MPS, LEAPING_MPS};
+use crate::exec::nav::{TRAVEL_MAX_M, order_flight};
 use crate::exec::repair::repair_hull;
 use crate::exec::shade::ways_into_shade;
 use crate::exec::shell::use_item;
@@ -46,7 +46,7 @@ use ghost_world::safety_filter::{
     RiskEnvelope, SafetyCalibration, SafetyContact, WorldState, chain, evaluate_safety_filter, point_in_hazard_zone,
     point_in_kill_zone,
 };
-use ghost_world::shapes::{Vec3, norm, sub};
+use ghost_world::shapes::{Vec3, add, dot, norm, scale, sub};
 use gmind_client::GhostClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1468,8 +1468,11 @@ pub struct EscapeMode {
     pub from_policy_fight: bool,
     /// True on ticks where a heat-only escape above the 800 K cast limit has no shade or motion
     /// escape available and can only wrap Thermal Salves, so helpful steps (Thermal Salve craft,
-    /// jettison, short flights) are not blocked.
+    /// jettison, short flights) are not blocked. Also true while an escape that comes too late leaves the ship to its
+    /// mission's own flight into shade.
     pub salves_only: bool,
+    /// Whether the heat would kill the pilot before the escape gets to its shade, by the last `loss_forecast`.
+    pub is_too_late: bool,
 }
 
 /// The goal id of an escape's order to give the ship its power back.
@@ -2556,7 +2559,22 @@ impl EscapeMode {
                     let need_reissue = freshly_latched
                         || (emergency_leap && !world.ws.leaping && since_issue_ms >= 5_000)
                         || (!world.ws.leaping && world.snap.speed < 15.0 && since_issue_ms >= 3_000);
-                    if need_reissue {
+                    // A Leap that no leg of the daemon's holds any more, as when its release was lost, ends only when it
+                    // is told to, and until then the game takes no flight. The next tick plans from where that leads.
+                    let leaping_mps = (world.ws.ship_params.cruise_speed_mps * 1.5).max(LEAPING_MPS);
+                    let strays = !self.is_leaping
+                        && world.snap.max_speed.is_some_and(|mps| mps > leaping_mps)
+                        && dot(world.ws.vel, sub(point, here)) < 0.0;
+                    if strays {
+                        self.clear_escape_fly();
+                        proposals.push(CommandProposal {
+                            priority: 0,
+                            goal_id: "P0:safety".into(),
+                            resource: ResourceSlot::HullMotion,
+                            command: ShipCommand::Stop,
+                            reason: format!("let go of a Leap that leads away from the goal of the escape ({contact_label})"),
+                        });
+                    } else if need_reissue {
                         self.last_escape_fly = Some((point, world.now_ms));
                         if freshly_latched && !is_away_leg && !to_open_space {
                             let speed_est = if emergency_leap {
@@ -2655,6 +2673,19 @@ impl EscapeMode {
                     .unwrap_or_else(|| "Heat".into());
                 return EscapeTick::Resolved { drop_foreground: false, contact_label };
             }
+            // An escape that the heat outruns is no better than the mission's own flight into shade, which then has the ship.
+            let yields_to_goal = self.is_too_late
+                && self.from_heat
+                && self.goal_shade.is_some()
+                && !self.is_leaping
+                && !want_cast
+                && !has_aggressors
+                && !world.ws.threats.under_active_fire
+                && !world.ws.threats.attacking_me
+                && !world.ws.threats.targeting_me;
+            if yields_to_goal {
+                proposals.retain(|p| !matches!(p.command, ShipCommand::FlyToPoint { .. }));
+            }
             let has_escape_motion = proposals.iter().any(|p| {
                 matches!(
                     p.command,
@@ -2680,7 +2711,7 @@ impl EscapeMode {
                 && !self.is_leaping
                 && !self.leaps_on
                 && self.last_escape_fly.is_none();
-            if salves_only_heat_escape {
+            if salves_only_heat_escape || yields_to_goal {
                 self.salves_only = true;
                 blocked.remove(&ResourceSlot::HullMotion);
                 blocked.remove(&ResourceSlot::CargoTransfer);
@@ -4068,14 +4099,20 @@ async fn execute_arbiter_command_other(
             go_around,
             ..
         } => {
+            let mut aim = *point;
             if let Some(here) = world.snap.position {
-                ensure_within_travel(norm(sub(*point, here)))?;
+                let delta = sub(*point, here);
+                let dist = norm(delta);
+                if dist > TRAVEL_MAX_M {
+                    let step_m = TRAVEL_MAX_M - 10_000.0;
+                    aim = add(here, scale(delta, step_m / dist));
+                }
             }
             let flight = json!({
                 "ball_id": 0,
-                "x": point[0],
-                "y": point[1],
-                "z": point[2],
+                "x": aim[0],
+                "y": aim[1],
+                "z": aim[2],
                 "distance": distance,
                 "go_around": go_around,
             });
@@ -4094,10 +4131,8 @@ async fn execute_arbiter_command_other(
                 world.snap.ship_ball_id.as_deref(),
                 world.fitted_leap_id.clone(),
             );
-            match leap_id {
-                Some(id) => client.call("deactivate_module", json!({"module_id": id})).await,
-                None => Ok(Value::Null),
-            }
+            gmind_spec::helm::release_leap(client, leap_id.as_ref()).await;
+            Ok(Value::Null)
         }
         ShipCommand::EscapeCast => {
             let label = Box::pin(cast_away(client, &world.ws, options)).await?;
@@ -6374,6 +6409,63 @@ pub(crate) mod tests {
         }];
         for (what, world) in [("kill zone", kill_zone), ("hazard zone", hazard_zone), ("raider", raider)] {
             assert_eq!(goes_to(&world, Some(as_near), false), Some(other), "{what}");
+        }
+    }
+
+    /// A hot ship whose escape leads into a shade 30 km away, along x.
+    fn hot_world_with_shade() -> ArbiterWorld {
+        let mut world = hot_world();
+        let mut plan = evaluate_backup_decision(&world.ws).1.unwrap();
+        plan.primitive = BackupPrimitive::Shade {
+            occluder_ball_id: "rock-1".into(),
+            point: [40_000.0, 0.0, 0.0],
+            use_leap: true,
+            from_atlas_fallback: false,
+            in_kill_zone: false,
+            despawnable: false,
+            undock_first: false,
+        };
+        world.chain_state = ChainState::Closed { best_backup: plan, reason: String::new() };
+        world.fitted_leap_id = Some("9".into());
+        world
+    }
+
+    #[test]
+    fn an_escape_ends_a_leap_that_nobody_holds_and_that_leads_away_from_its_shade() {
+        // (speed along x, speed limit, whether a leg holds the Leap, whether the ship is stopped)
+        for (along_mps, limit_mps, is_leaping, stops) in [
+            (-6_000.0, 6_100.0, false, true),
+            (6_000.0, 6_100.0, false, false),
+            (-6_000.0, 6_100.0, true, false),
+            (-6_000.0, 77.7, false, false),
+        ] {
+            let mut world = hot_world_with_shade();
+            (world.ws.vel, world.ws.leaping) = ([along_mps, 0.0, 0.0], true);
+            (world.snap.speed, world.snap.max_speed) = (6_000.0, Some(limit_mps));
+            let mut escape = EscapeMode { is_leaping, ..EscapeMode::default() };
+            let tick = escape.tick(&world, 0.0, &RunOptions::default());
+            let EscapeTick::Active { proposals, .. } = tick else { panic!("{tick:?}") };
+            let case = format!("{along_mps} m/s of {limit_mps}, held: {is_leaping}: {proposals:?}");
+            assert_eq!(proposals.iter().any(|p| p.command == ShipCommand::Stop), stops, "{case}");
+            if stops {
+                assert!(!proposals.iter().any(|p| matches!(p.command, ShipCommand::FlyToPoint { .. })), "{case}");
+                assert!(escape.last_escape_fly.is_none(), "the next tick plans anew");
+            }
+        }
+    }
+
+    #[test]
+    fn an_escape_that_comes_too_late_leaves_the_ship_to_its_missions_flight_into_shade() {
+        let world = hot_world_with_shade();
+        let goal = Some([10_000.0, 31_000.0, 0.0]);
+        for (is_too_late, goal_shade, yields) in [(true, goal, true), (false, goal, false), (true, None, false)] {
+            let mut escape = EscapeMode { is_too_late, goal_shade, ..EscapeMode::default() };
+            let tick = escape.tick(&world, 0.0, &RunOptions::default());
+            let EscapeTick::Active { proposals, blocked_slots, .. } = tick else { panic!("{tick:?}") };
+            let flies = proposals.iter().any(|p| matches!(p.command, ShipCommand::FlyToPoint { .. }));
+            let is_blocked = blocked_slots.contains(&ResourceSlot::HullMotion);
+            let case = format!("too late: {is_too_late}, goal: {goal_shade:?}");
+            assert_eq!((flies, is_blocked, escape.salves_only), (!yields, !yields, yields), "{case}");
         }
     }
 

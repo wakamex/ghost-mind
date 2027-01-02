@@ -11254,6 +11254,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let world = &tick.world;
         let snap = &world.snap;
         let ws = &world.ws;
+        self.escape.is_too_late = false;
         if !snap.in_space || ws.docked {
             let cleared = self
                 .options
@@ -11332,6 +11333,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 pure_shade,
                 self.escape.indoors,
             );
+            self.escape.is_too_late = shade_s.is_some_and(|shade_s| shade_s > hf.death_s);
             let escape_eta_s = if !world.has_cast_gear || heat_escape == Some("escape_shade") {
                 shade_s
             } else {
@@ -13075,6 +13077,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.logged.failed_orders.log(win, error, started_ms, &self.options);
         if matches!(win.command, ShipCommand::EscapeCast) {
             self.escape.note_cast_failed(world.now_ms);
+        }
+        if win.goal_id == "P0:safety" && matches!(win.command, ShipCommand::FlyToPoint { .. }) {
+            self.escape.clear_escape_fly();
         }
         if crate::telemetry::operations::failure_code(error) == "docked" {
             self.polls.forget_dock_status();

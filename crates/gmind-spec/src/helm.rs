@@ -358,6 +358,15 @@ pub fn drill_strategy(lines: &[String]) -> Result<Strategy> {
     Strategy::parse_ours_leaving("moves", &lines.join("\n"))
 }
 
+/// Sends `deactivate_module` for a Leap (when known) and then `stop`.
+/// `deactivate_module` alone can leave a Leap engaged when several Leaps are online.
+pub async fn release_leap(client: &mut impl GhostClient, leap_id: Option<&Value>) {
+    if let Some(id) = leap_id {
+        let _ = client.call("deactivate_module", json!({"module_id": id})).await;
+    }
+    let _ = client.call("stop", json!({})).await;
+}
+
 impl Helm {
     pub fn new(strategy: Strategy, reach_m: f64, leap_id: Value, flyer: Flyer) -> Self {
         Self {
@@ -677,7 +686,7 @@ impl Helm {
 
     /// Lets go of the Leap at once.
     pub async fn drop_leap(&mut self, link: &mut impl GhostClient) {
-        let _ = link.call("deactivate_module", json!({"module_id": self.leap_id})).await;
+        release_leap(link, Some(&self.leap_id)).await;
         (self.held.leap, self.leap_since) = (false, None);
     }
 
@@ -686,13 +695,10 @@ impl Helm {
     /// `stop` follows it.
     pub async fn let_go(&mut self, link: &mut impl GhostClient) {
         let _ = link.call("set_flight_input", keys_json(Keys::default())).await;
-        if self.held.leap {
-            let _ = link.call("deactivate_module", json!({"module_id": self.leap_id})).await;
-        }
         if self.manual {
             let _ = link.call("set_flight_mode", json!({"assisted": true})).await;
         }
-        let _ = link.call("stop", json!({})).await;
+        release_leap(link, self.held.leap.then_some(&self.leap_id)).await;
         (self.held, self.model, self.leap_since, self.steered, self.manual, self.throttle) =
             (Held { engines: true, ..Held::default() }, None, None, None, false, None);
         (self.steer, self.order, self.still_nose) = (None, None, StillNose::default());
