@@ -557,7 +557,11 @@ pub(crate) async fn check_pre_apply_safety(
                 }
                 covered = false;
             }
-            Step::LaidCast { .. } | Step::DuoCast { .. } | Step::ScoutSystem { .. } | Step::KiteDrill { .. } => {
+            Step::LaidCast { .. }
+            | Step::DuoCast { .. }
+            | Step::ScoutSystem { .. }
+            | Step::KiteDrill { .. }
+            | Step::CutShip { .. } => {
                 covered = false;
             }
             _ => {}

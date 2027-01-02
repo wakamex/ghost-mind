@@ -263,6 +263,26 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
                 "target_name": resolved.name,
             })
         }
+        Step::CutShip {
+            target,
+            until,
+            weapons,
+            least_hull,
+            allow_piloted,
+            allow_friend,
+        } => {
+            let resolved = resolve_target(client, target).await?;
+            json!({
+                "action": "cut_ship",
+                "target_ball_id": resolved.ball_id,
+                "target_name": resolved.name,
+                "until": until,
+                "weapons": weapons.as_ref().map(|w| w.iter().map(ModuleTarget::describe).collect::<Vec<_>>()),
+                "least_hull": least_hull,
+                "allow_piloted": allow_piloted.unwrap_or(false),
+                "allow_friend": allow_friend.unwrap_or(false),
+            })
+        }
         Step::SetAssemblyPower { target, on } => {
             let resolved = resolve_target(client, target).await?;
             json!({

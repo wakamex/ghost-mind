@@ -1598,6 +1598,7 @@ pub async fn plan_from_log(
             }
             Step::ScoutSystem { .. }
             | Step::KiteDrill { .. }
+            | Step::CutShip { .. }
             | Step::Weave { .. }
             | Step::LeapBursts { .. }
             | Step::Backtrack { .. }
@@ -1612,6 +1613,7 @@ pub async fn plan_from_log(
                     ps.step,
                     Step::ScoutSystem { .. }
                         | Step::KiteDrill { .. }
+                        | Step::CutShip { .. }
                         | Step::Weave { .. }
                         | Step::LeapBursts { .. }
                         | Step::Backtrack { .. }

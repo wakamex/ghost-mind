@@ -5,7 +5,7 @@ pub mod craft {
     pub use gmind_industry::exec::craft::*;
 }
 
-pub use gmind_combat::exec::{combat, wreck, wreck_fields};
+pub use gmind_combat::exec::{combat, cut_ship, wreck, wreck_fields};
 pub use gmind_industry::exec::{beam, bursts, creche, fit, harvest};
 pub use gmind_nav::exec::{
     ExecContext, Lookout, Progress, UNMET, can, cast, dock, dodge, duo_cast, escape, flight, gate,

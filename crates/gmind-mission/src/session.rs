@@ -904,6 +904,7 @@ pub async fn run_arbiter_daemon_session(
         .await;
         let res = gmind_spec::run_options::on_heap(|| session.run()).await;
         session.options.drain_pending_beam_stops(session.client).await;
+        session.options.drain_pending_weapon_stops(session.client).await;
         res
     };
     beats.beat_while(owner).await
@@ -923,6 +924,7 @@ pub(crate) async fn fly(
     session.state.goals = goals;
     let ended = Box::pin(session.run()).await;
     session.options.drain_pending_beam_stops(session.client).await;
+    session.options.drain_pending_weapon_stops(session.client).await;
     if session.state.goals.is_empty() && session.outcome.as_ref().is_some_and(|outcome| outcome.failed.is_empty()) {
         // The missions are done, but the ship may not be out of danger.
         ended.as_ref().map_err(|error| anyhow::anyhow!("{error:#}"))?;

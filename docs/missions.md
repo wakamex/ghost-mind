@@ -232,6 +232,19 @@ gmind run missions/print-fuel.py printer=Printer runs=3
 
 `printer` is the name of the machine, `Emergency Printer` unless you say otherwise. The fuel goes into the hold, and the ship stays where it is. When materials run out or the hold is full, the mission ends with the game's reason, and a batch that did not fit waits in the printer.
 
+## Cutting a ship
+
+`cut_ship` locks a target ship, aims at it, and holds beam weapons on it until a piece breaks off, the target is destroyed, or hull reaches `least_hull`:
+
+`{"do": "cut_ship", "target": {"assembly": "Parked Hull"}, "until": "piece", "least_hull": 0.25}`
+
+- Fields: `target` (required: `{"assembly": ...}`, `{"ship_item_id": ...}`, type, category, or ball id), `until` (required: `"piece"` or `"destroyed"`), `weapons` (optional list of module targets; when omitted or empty, holds all beam weapons that have a charge and can fire at the same time), `least_hull` (optional hull fraction in `0.0..=1.0`, defaults to `0.05` when `until` is `"piece"`), `allow_piloted` (optional bool, default `false`), and `allow_friend` (optional bool, default `false`).
+- With `until: "piece"`, the step stops as soon as any new ship or piece appears in view and names it with its owner and distance. If the target hull is already at or below `least_hull` before the first shot, the step refuses without firing. With `until: "destroyed"`, it stops when the target is gone or its wreck appears.
+- With `least_hull`, the step stops once the target hull fraction reaches or falls below `least_hull` and reports that no piece came off. As hull approaches `least_hull`, burst length is derived from the damage rate measured so far (half the estimated remaining time to the floor, bounded by `poll_interval`).
+- Every held trigger (`stop_weapon`) is released on every exit path, including cancellation and daemon shutdown.
+- Refusals are reported in plain words: own shield up, the target's shield up, no charge, no energy, the beam overheated (the step waits for overheat to clear before resuming), another ship on the line of fire, or the beam ending on something else than the target (`get_beam_state` `hit_ball_id`).
+- Over relays, `cut_ship` requires the `other-ships` right and the `observe`, `nav`, `ship`, and `combat` scopes. It refuses a target with a pilot aboard or one whose owner or pilot is marked as a friend in the overlay unless `allow_piloted` or `allow_friend` is explicitly `true`.
+
 ## Displacement Shield
 
 `shield up` raises the ship's Displacement Shield, and `shield down` lowers it, in JSON `{"do": "shield", "up": true}`. The next step begins once the ship shows it: behind the shield it cannot move, repair itself or cast, and it can again once the shield has dropped. So a mission for a ship that rests behind its shield begins with `shield down` and ends with `shield up`:

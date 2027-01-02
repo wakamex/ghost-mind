@@ -215,6 +215,16 @@ pub struct WreckLookout {
     pub beacons: Vec<[f64; 3]>,
 }
 
+/// What ends a `cut_ship` step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CutUntil {
+    /// End as soon as a new ship or piece appears in view.
+    Piece,
+    /// End when the target ship is destroyed and its wreck appears.
+    Destroyed,
+}
+
 /// Optional clearing-drill plan for a `wreck_round` step. When set, stops with listed ferals are
 /// assessed for clearing survivability, cleared from standoff with `kite_drill`, and only then
 /// looted. When absent, stops with listed ferals are skipped or turned away from before entering reach.
@@ -1415,6 +1425,27 @@ pub enum Step {
         #[schemars(extend("minimum" = 0))]
         clear_m: Option<f64>,
     },
+    /// Lock a target ship, aim at it, and hold beam weapons on it until a piece breaks off, it is destroyed, or hull
+    /// reaches `least_hull`. Releases the trigger on every exit path (including cancellation and daemon shutdown).
+    /// Requires the `other-ships` right over relays; refuses targets with a pilot aboard or marked as a friend in the
+    /// overlay unless explicitly permitted by `allow_piloted` or `allow_friend`.
+    CutShip {
+        target: Target,
+        until: CutUntil,
+        /// Optional beam weapons to hold. When omitted or empty, holds all beam weapons that have a charge and can fire.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        weapons: Option<Vec<ModuleTarget>>,
+        /// Optional minimum hull fraction (0.0..=1.0) at which to stop even if no piece came off.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("minimum" = 0, "maximum" = 1.0))]
+        least_hull: Option<f64>,
+        /// Allow cutting a target that has a pilot aboard.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_piloted: Option<bool>,
+        /// Allow cutting a target whose owner or pilot is marked as a friend in the overlay.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_friend: Option<bool>,
+    },
     /// Route-aware return home from any solar system to configured `[fuel]` home (`home_system_id`
     /// / `home_point`) or explicit overrides: plans gate hops dynamically via `list_known_systems`,
     /// `add_waypoint`+`get_route`, or local `atlas.json`, casts + jumps each gate with auto-refuel,
@@ -1645,6 +1676,9 @@ impl Step {
                 StepSpec { action, rights, ..base("kite_drill", scopes, HullMotion) }
             }
             Step::Weave { .. } => StepSpec { rights: SPAR, ..base("weave", OBS_NAV_SHIP, HullMotion) },
+            Step::CutShip { .. } => {
+                StepSpec { rights: OTHER_SHIPS, ..base("cut_ship", OBS_NAV_SHIP_COMBAT, HullMotion) }
+            }
             Step::LeapBursts { .. } => base("leap_bursts", OBS_NAV_SHIP, HullMotion),
             // Raw calls can do anything; the strict lint refuses them altogether.
             Step::Call { .. } => base("call", OBS, HullMotion),
@@ -2485,6 +2519,12 @@ pub const STEP_DOCS: &[StepDoc] = &[
         summary: "The target's side of a spar: agree to one slug at a time from the ship of the pilot who asks over gmind comms, fly across their line of sight on legs that change sides by chance, and tell the hull and injuries after each slug",
     },
     StepDoc {
+        kind: "cut_ship",
+        executable: true,
+        fields: "target, until, weapons?, least_hull?, allow_piloted?, allow_friend?",
+        summary: "Lock a target ship, aim at it, and hold beam weapons until the first new piece appears or the target is destroyed (stopping at least_hull if set, releasing the trigger on every exit path). Needs the other-ships right over relays; refuses piloted or overlay-friend targets unless allow_piloted or allow_friend is true",
+    },
+    StepDoc {
         kind: "leap_bursts",
         executable: true,
         fields: "bursts_s?, repeats?, throttles?, clear_m?",
@@ -2834,6 +2874,7 @@ mod tests {
                 {"do": "set_assembly_module_online", "target": hull, "module": "Thruster"},
                 {"do": "detach_section", "section_id": 1001, "connector_id": 2, "expected_sections_leaving": 1},
                 {"do": "merge_section"},
+                {"do": "cut_ship", "target": hull, "until": "piece"},
             ])),
             (&[Right::Jettison], json!([{"do": "loot_nearby"}, {"do": "can_put", "items": {"Water": 50}}, {"do": "move_cargo", "type": "Thruster", "container_id": 5001}, {"do": "wreck_round"}, {"do": "acquire", "item": "Displacement Shield", "loot": true}])),
             (&[Right::Fire], json!([{"do": "kite_drill"}])),
@@ -3066,6 +3107,7 @@ mod tests {
             json!({"do": "wreck_round"}),
             json!({"do": "kite_drill"}),
             json!({"do": "weave", "spar": spar}),
+            json!({"do": "cut_ship", "target": hull, "until": "piece"}),
             json!({"do": "leap_bursts"}),
             json!({"do": "flight", "to": "home"}),
             json!({"do": "call", "command": "get_ship_state"}),

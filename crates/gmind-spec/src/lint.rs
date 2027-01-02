@@ -157,6 +157,7 @@ fn works_where_it_is(step: &Step) -> Option<&'static str> {
     let works = matches!(
         step,
         Step::KiteDrill { .. }
+            | Step::CutShip { .. }
             | Step::LootNearby { .. }
             | Step::TakeNearby { .. }
             | Step::CanPut { .. }
@@ -564,6 +565,41 @@ fn lint_steps_with_system(
                             ms.step.kind()
                         ),
                     });
+                }
+            }
+            Step::CutShip { target, weapons, least_hull, .. } => {
+                if target.is_hardcoded_id() {
+                    diagnostics.push(Diagnostic {
+                        severity: strict_sev,
+                        step: Some(idx),
+                        code: "non_portable_id".into(),
+                        message: "cut_ship target uses a hardcoded ball_id (space ball_ids rotate on server restart); prefer {\"assembly\": \"...\"} or {\"ship_item_id\": ...}".into(),
+                    });
+                }
+                if let Some(hull) = least_hull
+                    && (!hull.is_finite() || !(0.0..=1.0).contains(hull))
+                {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "invalid_least_hull".into(),
+                        message: "cut_ship least_hull must be a finite fraction between 0.0 and 1.0".into(),
+                    });
+                }
+                if let Some(list) = weapons {
+                    for weapon in list {
+                        if weapon.is_hardcoded_id() {
+                            diagnostics.push(Diagnostic {
+                                severity: strict_sev,
+                                step: Some(idx),
+                                code: "non_portable_id".into(),
+                                message: format!(
+                                    "cut_ship weapon {} uses a hardcoded module_id; prefer module type name",
+                                    weapon.describe()
+                                ),
+                            });
+                        }
+                    }
                 }
             }
             Step::SetAssemblyModuleOnline { target, module, .. } => {

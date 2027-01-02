@@ -599,6 +599,7 @@ fn effects(steps: &[MissionStep], per_cast_kg: f64) -> String {
         ),
         (has(Step::leaves_system), "can leave the system".into()),
         (has(|step| matches!(step, Step::BoardShip { .. })), "changes to another ship and leaves this one there".into()),
+        (has(|step| matches!(step, Step::CutShip { .. })), "cuts at another ship with beam weapons".into()),
         (has(|step| matches!(step, Step::Respawn { .. })), "destroys the ship and wakes on a new one at a named respawn place".into()),
         (
             has(|step| matches!(step, Step::SetAssemblyPower { .. } | Step::SetAssemblyModuleOnline { .. })),
@@ -750,6 +751,16 @@ pub fn describe_step(step: &Step) -> String {
         }
         Step::Undock {} => "Undock from current structure".into(),
         Step::BoardShip { target } => format!("Board empty Assembly {}", target.describe()),
+        Step::CutShip { target, until, least_hull, .. } => {
+            let until_word = match until {
+                crate::step::CutUntil::Piece => "piece",
+                crate::step::CutUntil::Destroyed => "destroyed",
+            };
+            match least_hull {
+                Some(h) => format!("Cut {} with beams until {until_word} (least hull {h:.2})", target.describe()),
+                None => format!("Cut {} with beams until {until_word}", target.describe()),
+            }
+        }
         Step::SetAssemblyPower { target, on } => format!(
             "Turn Assembly {} main power {}",
             target.describe(),

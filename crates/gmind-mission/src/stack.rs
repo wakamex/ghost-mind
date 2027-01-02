@@ -482,6 +482,7 @@ pub(crate) fn step_resources(step: &Step) -> Vec<ResourceClaim> {
         | Step::CrecheBay {}
         | Step::WreckRound { .. }
         | Step::KiteDrill { .. }
+        | Step::CutShip { .. }
         | Step::Weave { .. }
         | Step::LeapBursts { .. }
         | Step::Call { .. } => claims.push(ResourceClaim::Hull),

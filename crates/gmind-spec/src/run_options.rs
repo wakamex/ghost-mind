@@ -1023,6 +1023,9 @@ pub struct RunOptions {
     /// Drained once the ship has escaped, or immediately if the server refuses an escape order while
     /// beams are lit.
     pub pending_beam_stops: Arc<std::sync::Mutex<Vec<Value>>>,
+    /// Weapon module IDs held by `cut_ship` whose `stop_weapon` cleanup must run after cancellation
+    /// or drop so triggers are always released.
+    pub pending_weapon_stops: Arc<std::sync::Mutex<Vec<Value>>>,
 }
 
 impl Default for RunOptions {
@@ -1099,6 +1102,7 @@ impl Default for RunOptions {
             instance_id: None,
             defer_beam_stops_on_escape: false,
             pending_beam_stops: Arc::new(std::sync::Mutex::new(Vec::new())),
+            pending_weapon_stops: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 }
@@ -1513,6 +1517,40 @@ impl RunOptions {
         };
         for id in ids {
             let _ = client.call("stop_mining", json!({"module_id": id})).await;
+        }
+    }
+
+    /// Queues held beam weapon module IDs to be released with `stop_weapon` on cleanup.
+    pub fn defer_weapon_stops(&self, module_ids: Vec<Value>) {
+        if module_ids.is_empty() {
+            return;
+        }
+        let Ok(mut pending) = self.pending_weapon_stops.lock() else {
+            return;
+        };
+        for id in module_ids {
+            if !pending.contains(&id) {
+                pending.push(id);
+            }
+        }
+    }
+
+    /// True when one or more held beam weapons are still awaiting deferred `stop_weapon` cleanup.
+    pub fn has_pending_weapon_stops(&self) -> bool {
+        self.pending_weapon_stops
+            .lock()
+            .is_ok_and(|pending| !pending.is_empty())
+    }
+
+    /// Releases every deferred beam weapon in `pending_weapon_stops`, clearing the queue first so
+    /// the lock is never held across an `.await`.
+    pub async fn drain_pending_weapon_stops(&self, client: &mut impl gmind_client::GhostClient) {
+        let ids: Vec<Value> = match self.pending_weapon_stops.lock() {
+            Ok(mut pending) => std::mem::take(&mut *pending),
+            Err(_) => return,
+        };
+        for id in ids {
+            let _ = client.call("stop_weapon", json!({"module_id": id})).await;
         }
     }
 

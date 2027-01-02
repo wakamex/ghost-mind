@@ -290,11 +290,20 @@ pub async fn execute_step(
 ) -> Result<Value> {
     let defer_combat_signal = matches!(
         step,
-        Step::KiteDrill { .. } | Step::Weave { .. } | Step::LeapBursts { .. } | Step::Shield { .. }
+        Step::KiteDrill { .. }
+            | Step::CutShip { .. }
+            | Step::Weave { .. }
+            | Step::LeapBursts { .. }
+            | Step::Shield { .. }
     );
     let mut guarded = crate::exec::gate::GuardedClient::new(client, options, defer_combat_signal);
     let result = Box::pin(execute_step_inner(&mut guarded, step, baseline_hull_damage, options)).await;
-    if let Some(cut) = guarded.cut_reason() {
+    let cut = guarded.cut_reason();
+    drop(guarded);
+    if options.has_pending_weapon_stops() {
+        options.drain_pending_weapon_stops(client).await;
+    }
+    if let Some(cut) = cut {
         return Err(cut.into_error());
     }
     result
@@ -1030,6 +1039,25 @@ async fn run_step(
         Step::BoardShip { target } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             on_heap(|| crate::exec::dock::execute_board_ship(client, target, &mut ctx)).await?
+        }
+        Step::CutShip {
+            target,
+            until,
+            weapons,
+            least_hull,
+            allow_piloted,
+            allow_friend,
+        } => {
+            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            let params = crate::exec::cut_ship::CutShipParams {
+                target: target.clone(),
+                until: *until,
+                weapons: weapons.clone(),
+                least_hull: *least_hull,
+                allow_piloted: allow_piloted.unwrap_or(false),
+                allow_friend: allow_friend.unwrap_or(false),
+            };
+            on_heap(|| crate::exec::cut_ship::execute_cut_ship(client, &params, &mut ctx)).await?
         }
         Step::SetAssemblyPower { target, on } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
