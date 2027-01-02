@@ -18,7 +18,7 @@ use crate::exec::dock::{DropGoods, effective_drop};
 use crate::exec::fit::fit_collected;
 use crate::exec::harvest::{BackTo, CLEAR_OF_RAIDERS_M, MAX_RETURNS, RAIDERS_LEAVE_WITHIN_S};
 use crate::exec::leap::{AT_REST_MPS, LEAPING_MPS};
-use crate::exec::nav::{ensure_within_travel, order_flight};
+use crate::exec::nav::{leg_toward, order_flight};
 use crate::exec::repair::repair_hull;
 use crate::exec::shade::ways_into_shade;
 use crate::exec::shell::use_item;
@@ -1381,6 +1381,8 @@ pub struct EscapeFlyProgress {
     pub started_ms: u64,
     pub best_dist_m: f64,
     pub best_dist_ms: u64,
+    pub last_dist_m: f64,
+    pub growing_ticks: u8,
     pub is_away: bool,
 }
 
@@ -1455,6 +1457,8 @@ pub struct EscapeMode {
     pub is_leaping: bool,
     /// The speed limit that the engines give the ship: the lowest one seen so far. A Leap raises it.
     pub engine_limit_mps: Option<f64>,
+    /// The ship ball ID for which `engine_limit_mps` was learned, so a change of hull starts anew.
+    pub engine_limit_ship: Option<String>,
     /// Whether it still turns the ship onto its line or drives it.
     pub is_driven: bool,
     /// Whether a Leap has taken the ship away since it was last attacked.
@@ -1583,7 +1587,19 @@ impl EscapeMode {
     }
 
     /// Learns the engines' speed limit from a ship that no Leap can be driving.
-    pub(crate) fn note_engine_limit(&mut self, speed_mps: f64, limit_mps: Option<f64>) {
+    /// Resets when `ship_ball_id` changes so a faster hull's engines are not mistaken for a Leap.
+    pub(crate) fn note_engine_limit(
+        &mut self,
+        ship_ball_id: Option<&str>,
+        speed_mps: f64,
+        limit_mps: Option<f64>,
+    ) {
+        if let Some(id) = ship_ball_id
+            && self.engine_limit_ship.as_deref() != Some(id)
+        {
+            self.engine_limit_mps = None;
+            self.engine_limit_ship = Some(id.to_owned());
+        }
         if let Some(mps) = limit_mps.filter(|&mps| mps > 0.0 && (mps <= LEAPING_MPS || speed_mps < AT_REST_MPS)) {
             self.engine_limit_mps = Some(self.engine_limit_mps.map_or(mps, |lowest| lowest.min(mps)));
         }
@@ -1635,6 +1651,8 @@ impl EscapeMode {
             started_ms: now_ms,
             best_dist_m: left_m,
             best_dist_ms: now_ms,
+            last_dist_m: left_m,
+            growing_ticks: 0,
             is_away: false,
         });
     }
@@ -2413,8 +2431,40 @@ impl EscapeMode {
                     reason: format!("escape cast away ({contact_label})"),
                 });
             } else if self.is_leaping && (self.is_driven || !self.leaps_on) {
+                // A driven Leap in the sun that leads away from its shade is let go at once so
+                // the next tick plans anew.
+                let here = world.snap.position.unwrap_or(world.ws.pos);
+                let shade_goal = match backup.as_ref().map(|b| &b.primitive) {
+                    Some(BackupPrimitive::Shade { point, .. }) => Some(*point),
+                    _ => None,
+                };
+                let leaping_mps = (self.engine_limit_mps.unwrap_or(0.0) * 1.5).max(LEAPING_MPS);
+                let moving_away_in_sun = self.is_driven
+                    && !self.leaps_on
+                    && !self.from_someone
+                    && !self.from_raiders
+                    && world.snap.aggressors.is_empty()
+                    && !world.snap.is_shaded(options.limits.sunlit_k)
+                    && world.snap.max_speed.is_some_and(|mps| mps > leaping_mps)
+                    && world.snap.speed >= AT_REST_MPS
+                    && shade_goal.is_some_and(|goal| dot(world.ws.vel, sub(goal, here)) < 0.0);
                 // Where the ship goes next shows from where the Leap has brought it.
                 self.clear_escape_fly();
+                if moving_away_in_sun {
+                    proposals.push(CommandProposal {
+                        priority: 0,
+                        goal_id: "P0:safety".into(),
+                        resource: ResourceSlot::HullMotion,
+                        command: if world.fitted_leap_id.is_some() {
+                            ShipCommand::DeactivateLeap
+                        } else {
+                            ShipCommand::Stop
+                        },
+                        reason: format!(
+                            "let go of a Leap that leads away from shade ({contact_label})"
+                        ),
+                    });
+                }
             } else if (self.rests_here && !self.leaps_on && !is_hot(&world.snap, &options.limits)) || stays_in_shade {
                 // Nothing to do until the fight counts as over, or the ship has cooled down.
             } else if backup.is_some() || opens_range || forced_player_escape {
@@ -2490,6 +2540,7 @@ impl EscapeMode {
                 const SHADE_PROGRESS_STEP_M: f64 = 50.0;
                 const SHADE_STALL_TIMEOUT_MS: u64 = 30_000;
                 let mut just_stalled_pt: Option<Vec3> = None;
+                let mut stopped_away = false;
                 let latch_alive = if let Some((latched_pt, ts)) = self.last_escape_fly {
                     let dist_now = self.route_left_m.unwrap_or_else(|| norm(sub(latched_pt, here)));
                     let rest_dist = norm(sub(latched_pt, world.ws.rests()));
@@ -2497,44 +2548,87 @@ impl EscapeMode {
                         started_ms: ts,
                         best_dist_m: dist_now.max(rest_dist),
                         best_dist_ms: ts,
+                        last_dist_m: dist_now,
+                        growing_ticks: 0,
                         is_away: is_away_leg,
                     });
                     let since_latch = world.now_ms.saturating_sub(prog.started_ms);
-                    // While still braking out of an aborted high-speed outbound Leap, the ship
-                    // coasts farther before turning around; track that apex so the return leg is
-                    // not misclassified as stalled before passing the initial pre-brake position.
-                    if !prog.is_away
-                        && self.route_left_m.is_none()
-                        && dist_now > prog.best_dist_m
-                        && (since_latch < 15_000 || world.ws.speed_mps > world.ws.ship_params.cruise_speed_mps.max(20.0) * 1.1)
-                    {
-                        prog.best_dist_m = dist_now.max(rest_dist);
-                        prog.best_dist_ms = world.now_ms;
-                    }
-                    if dist_now + SHADE_PROGRESS_STEP_M <= prog.best_dist_m {
-                        prog.best_dist_m = dist_now;
-                        prog.best_dist_ms = world.now_ms;
-                    }
-                    let closing = !prog.is_away
-                        && world.now_ms.saturating_sub(prog.best_dist_ms) < SHADE_STALL_TIMEOUT_MS;
-                    if dist_now > 150.0 && ((prog.is_away && since_latch < 15_000) || closing) {
-                        true
-                    } else {
-                        if !prog.is_away
-                            && dist_now > 150.0
-                            && !closing
-                            && !world.ws.leaping
-                            && !world.snap.is_shaded(options.limits.sunlit_k)
-                        {
-                            self.stalled_shade_point = Some(latched_pt);
-                            just_stalled_pt = Some(latched_pt);
-                            self.clear_escape_fly();
+                    let in_sun = !world.snap.is_shaded(options.limits.sunlit_k);
+                    let braking_from_leap = !world.ws.leaping
+                        && world.ws.speed_mps
+                            > world.ws.ship_params.cruise_speed_mps.max(20.0) * 1.1;
+                    if !prog.is_away && in_sun && dist_now > 150.0 && !braking_from_leap {
+                        if dist_now > prog.last_dist_m + 10.0 {
+                            prog.growing_ticks = prog.growing_ticks.saturating_add(1);
+                        } else {
+                            prog.growing_ticks = 0;
                         }
+                    } else {
+                        prog.growing_ticks = 0;
+                    }
+                    prog.last_dist_m = dist_now;
+                    let growing_in_sun =
+                        !prog.is_away && in_sun && dist_now > 150.0 && prog.growing_ticks >= 2;
+                    if growing_in_sun {
+                        stopped_away = true;
+                        self.clear_escape_fly();
                         false
+                    } else {
+                        // While still braking out of an aborted high-speed outbound Leap, the ship
+                        // coasts farther before turning around; track that apex so the return leg is
+                        // not misclassified as stalled before passing the initial pre-brake position.
+                        if !prog.is_away
+                            && self.route_left_m.is_none()
+                            && dist_now > prog.best_dist_m
+                            && (since_latch < 15_000 || world.ws.speed_mps > world.ws.ship_params.cruise_speed_mps.max(20.0) * 1.1)
+                        {
+                            prog.best_dist_m = dist_now.max(rest_dist);
+                            prog.best_dist_ms = world.now_ms;
+                        }
+                        if dist_now + SHADE_PROGRESS_STEP_M <= prog.best_dist_m {
+                            prog.best_dist_m = dist_now;
+                            prog.best_dist_ms = world.now_ms;
+                        }
+                        let closing = !prog.is_away
+                            && world.now_ms.saturating_sub(prog.best_dist_ms) < SHADE_STALL_TIMEOUT_MS;
+                        if dist_now > 150.0 && ((prog.is_away && since_latch < 15_000) || closing) {
+                            true
+                        } else {
+                            if !prog.is_away
+                                && dist_now > 150.0
+                                && !closing
+                                && !world.ws.leaping
+                                && in_sun
+                            {
+                                self.stalled_shade_point = Some(latched_pt);
+                                just_stalled_pt = Some(latched_pt);
+                                self.clear_escape_fly();
+                            }
+                            false
+                        }
                     }
                 } else {
                     false
                 };
+                if stopped_away {
+                    let is_leaping_now = world.ws.leaping
+                        || world.snap.max_speed.is_some_and(|mps| {
+                            mps > (self.engine_limit_mps.unwrap_or(0.0) * 1.5).max(LEAPING_MPS)
+                        });
+                    proposals.push(CommandProposal {
+                        priority: 0,
+                        goal_id: "P0:safety".into(),
+                        resource: ResourceSlot::HullMotion,
+                        command: if is_leaping_now && world.fitted_leap_id.is_some() {
+                            ShipCommand::DeactivateLeap
+                        } else {
+                            ShipCommand::Stop
+                        },
+                        reason: format!(
+                            "stop escape moving away from shade in sunlight ({contact_label})"
+                        ),
+                    });
+                } else {
                 let fallback_latched = self
                     .last_escape_fly
                     .filter(|_| latch_alive)
@@ -2584,6 +2678,8 @@ impl EscapeMode {
                                 started_ms: world.now_ms,
                                 best_dist_m: norm(sub(chosen, here)).max(norm(sub(chosen, world.ws.rests()))),
                                 best_dist_ms: world.now_ms,
+                                last_dist_m: norm(sub(chosen, here)),
+                                growing_ticks: 0,
                                 is_away: is_away_leg,
                             });
                             (chosen, true, 0)
@@ -2619,8 +2715,7 @@ impl EscapeMode {
                     // A Leap that no leg of the daemon's holds any more, as when its release was lost, ends only when it
                     // is told to, and until then the game takes no flight. The next tick plans from where that leads.
                     let leaping_mps = (self.engine_limit_mps.unwrap_or(0.0) * 1.5).max(LEAPING_MPS);
-                    let strays = !self.is_leaping
-                        && world.snap.max_speed.is_some_and(|mps| mps > leaping_mps)
+                    let strays = world.snap.max_speed.is_some_and(|mps| mps > leaping_mps)
                         && dot(world.ws.vel, sub(point, here)) < 0.0;
                     if strays {
                         self.clear_escape_fly();
@@ -2686,6 +2781,7 @@ impl EscapeMode {
                             reason: format!("hold safe stop ({contact_label})"),
                         });
                     }
+                }
                 }
             }
 
@@ -4149,15 +4245,17 @@ async fn execute_arbiter_command_other(
             go_around,
             ..
         } => {
-            if let Some(here) = world.snap.position {
-                ensure_within_travel(norm(sub(*point, here)))?;
-            }
+            let (leg_point, final_leg) = match world.snap.position {
+                Some(here) => leg_toward(here, *point),
+                None => (*point, true),
+            };
+            let leg_distance = if final_leg { *distance } else { 50.0 };
             let flight = json!({
                 "ball_id": 0,
-                "x": point[0],
-                "y": point[1],
-                "z": point[2],
-                "distance": distance,
+                "x": leg_point[0],
+                "y": leg_point[1],
+                "z": leg_point[2],
+                "distance": leg_distance,
                 "go_around": go_around,
             });
             match order_flight(client, flight.clone()).await {
@@ -4176,7 +4274,12 @@ async fn execute_arbiter_command_other(
                 world.fitted_leap_id.clone(),
             );
             match leap_id {
-                Some(id) => client.call("deactivate_module", json!({"module_id": id})).await,
+                Some(id) => {
+                    let leaping_mps =
+                        (world.ws.ship_params.cruise_speed_mps * 1.5).max(LEAPING_MPS);
+                    gmind_spec::helm::release_leap(client, &id, leaping_mps, true).await;
+                    Ok(json!({"released": true, "module_id": id}))
+                }
                 None => Ok(Value::Null),
             }
         }
@@ -6496,8 +6599,12 @@ pub(crate) mod tests {
             (world.ws.vel, world.ws.leaping) = ([along_mps, 0.0, 0.0], true);
             (world.snap.speed, world.snap.max_speed) = (f64::abs(along_mps), Some(limit_mps));
             let mut escape = EscapeMode { is_leaping, ..EscapeMode::default() };
-            escape.note_engine_limit(0.0, at_rest_mps);
-            escape.note_engine_limit(world.snap.speed, world.snap.max_speed);
+            escape.note_engine_limit(world.snap.ship_ball_id.as_deref(), 0.0, at_rest_mps);
+            escape.note_engine_limit(
+                world.snap.ship_ball_id.as_deref(),
+                world.snap.speed,
+                world.snap.max_speed,
+            );
             let tick = escape.tick(&world, 0.0, &RunOptions::default());
             let EscapeTick::Active { proposals, .. } = tick else { panic!("{tick:?}") };
             let case = format!("{along_mps} m/s of {limit_mps}, held: {is_leaping}: {proposals:?}");
@@ -9473,6 +9580,164 @@ pub(crate) mod tests {
         assert_eq!(state.goals[0].completed_steps_count(), 1);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn deactivate_leap_repeats_lost_release() {
+        struct LostReleaseMock {
+            drop_first: bool,
+            deactivates: usize,
+            stops: usize,
+            max_speed: f64,
+        }
+        impl GhostClient for LostReleaseMock {
+            type Beside = Self;
+            async fn beside(&self) -> Result<Self::Beside> {
+                anyhow::bail!("unused")
+            }
+            async fn call(&mut self, command: &str, _arguments: Value) -> Result<Value> {
+                match command {
+                    "deactivate_module" => {
+                        self.deactivates += 1;
+                        if self.drop_first {
+                            self.drop_first = false;
+                        } else {
+                            self.max_speed = 76.0;
+                        }
+                        Ok(json!({"issued": true}))
+                    }
+                    "stop" => {
+                        self.stops += 1;
+                        Ok(json!({"issued": true}))
+                    }
+                    "get_ship_state" => Ok(json!({"max_speed": self.max_speed})),
+                    _ => Ok(json!({})),
+                }
+            }
+            fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+                None
+            }
+            fn since_landing(&self) -> Option<std::time::Duration> {
+                None
+            }
+            fn recent_events(&self, _name: &str, _within: std::time::Duration) -> Option<Vec<Value>> {
+                None
+            }
+            fn set_harmless(&self, _ships: std::collections::HashSet<String>) {}
+            fn is_in_front(&self) -> Option<bool> {
+                None
+            }
+            fn holds_lease(&self) -> bool {
+                true
+            }
+            async fn try_claim(&mut self, _controller_id: &str, _ttl_seconds: u32) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn release(&mut self) -> Result<()> {
+                Ok(())
+            }
+            async fn wait_event(
+                &mut self,
+                _names: &[&str],
+                timeout: std::time::Duration,
+            ) -> Result<Option<Value>> {
+                tokio::time::advance(timeout).await;
+                Ok(None)
+            }
+        }
+        let mut world = world_of(ship_at_rest());
+        world.fitted_leap_id = Some(json!(101));
+        let opts = RunOptions::default();
+        let mut client = LostReleaseMock {
+            drop_first: true,
+            deactivates: 0,
+            stops: 0,
+            max_speed: 7_100.0,
+        };
+        execute_arbiter_command(&mut client, &world, &ShipCommand::DeactivateLeap, 0.0, &opts)
+            .await
+            .unwrap();
+        assert_eq!((client.deactivates, client.stops), (2, 2));
+    }
+
+    #[test]
+    fn escape_moving_away_in_sun_stops_within_two_ticks_on_engines_and_leap() {
+        let shade = [10_000.0, 0.0, 0.0];
+        let make_world = |pos: Vec3, vel: Vec3, speed: f64, max_speed: Option<f64>, now_ms: u64| {
+            let mut snap = crate::safety::snapshot_from_values(
+                &json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": pos, "speed": speed, "max_speed": max_speed}),
+                &json!({"external": 620.0, "internal": 505.0, "overheat_at": 500.0}),
+                &json!({"shell_points": 5.0, "shell_points_cap": 100.0}),
+                &json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+                &json!({"ships": []}),
+                &SafetyLimits::default(),
+            );
+            snap.max_speed = max_speed;
+            let mut world = world_of(snap);
+            world.now_ms = now_ms;
+            world.ws.pos = pos;
+            world.ws.vel = vel;
+            world.ws.speed_mps = speed;
+            world.fitted_leap_id = Some(json!(9));
+            let mut plan = evaluate_backup_decision(&world.ws).1.unwrap();
+            plan.primitive = BackupPrimitive::Shade {
+                occluder_ball_id: "rock-1".into(),
+                point: shade,
+                use_leap: false,
+                from_atlas_fallback: false,
+                in_kill_zone: false,
+                despawnable: false,
+                undock_first: false,
+            };
+            world.chain_state = ChainState::Closed {
+                best_backup: plan,
+                reason: "sunlight".into(),
+            };
+            world
+        };
+        let opts = RunOptions::default();
+
+        // Engines: moving away from shade stops within two ticks.
+        let mut eng = EscapeMode::default();
+        let _ = eng.tick(&make_world([0.0, 0.0, 0.0], [50.0, 0.0, 0.0], 50.0, Some(78.0), 1_000), 0.0, &opts);
+        let _ = eng.tick(&make_world([-200.0, 0.0, 0.0], [-50.0, 0.0, 0.0], 50.0, Some(78.0), 2_000), 0.0, &opts);
+        match eng.tick(&make_world([-400.0, 0.0, 0.0], [-50.0, 0.0, 0.0], 50.0, Some(78.0), 3_000), 0.0, &opts) {
+            EscapeTick::Active { proposals, .. } => {
+                assert!(
+                    proposals.iter().any(|p| matches!(p.command, ShipCommand::Stop)),
+                    "expected Stop after moving away on engines for two ticks: {proposals:?}"
+                );
+                assert!(eng.last_escape_fly.is_none());
+            }
+            other => panic!("expected Active, got {other:?}"),
+        }
+
+        // Known Leap moving away from shade lets go at once.
+        let mut leap = EscapeMode {
+            is_leaping: true,
+            is_driven: true,
+            ..Default::default()
+        };
+        match leap.tick(&make_world([0.0, 0.0, 0.0], [-2_000.0, 0.0, 0.0], 2_000.0, Some(7_200.0), 1_000), 0.0, &opts) {
+            EscapeTick::Active { proposals, .. } => {
+                assert!(
+                    proposals.iter().any(|p| matches!(p.command, ShipCommand::DeactivateLeap)),
+                    "expected DeactivateLeap for a known Leap moving away from shade: {proposals:?}"
+                );
+            }
+            other => panic!("expected Active, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn note_engine_limit_resets_on_new_hull() {
+        let mut esc = EscapeMode::default();
+        esc.note_engine_limit(Some("hull-a"), 0.0, Some(77.7));
+        assert_eq!(esc.engine_limit_mps, Some(77.7));
+        esc.note_engine_limit(Some("hull-b"), 0.0, Some(720.0));
+        assert_eq!(esc.engine_limit_mps, Some(720.0));
+        let threshold = (esc.engine_limit_mps.unwrap_or(0.0) * 1.5).max(LEAPING_MPS);
+        assert!(720.0 <= threshold, "faster hull engines must not be taken for a Leap");
+    }
+
     #[test]
     fn escape_fly_closing_requires_accepted_order_and_progress() {
         let mut world = hot_world();
@@ -9495,6 +9760,8 @@ pub(crate) mod tests {
             started_ms: 1_000,
             best_dist_m: 40_000.0,
             best_dist_ms: 1_000,
+            last_dist_m: 40_000.0,
+            growing_ticks: 0,
             is_away: false,
         });
         assert!(!esc.escape_fly_closing(&world));

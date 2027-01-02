@@ -499,7 +499,7 @@ async fn release_manual_flight(
     }
     if state.held.leap {
         if let Some(id) = leap_id {
-            let _ = client.call("deactivate_module", json!({"module_id": id})).await;
+            gmind_spec::helm::release_leap(client, id, crate::exec::leap::LEAPING_MPS, stop_ship).await;
         }
         state.held.leap = false;
         state.leap_since = None;

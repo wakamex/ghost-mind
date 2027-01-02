@@ -23,6 +23,69 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::Instant;
 
+/// Speed limit (m/s) above which a ship is treated as leaping when no higher engine limit is known.
+pub const LEAPING_MPS: f64 = 500.0;
+/// Maximum follow-up checks when `release_leap` repeats a release that left the Leap running.
+const MAX_RELEASE_RETRIES: u32 = 10;
+
+/// Sends `deactivate_module` for `module_id` and `stop`, returning how long `deactivate_module`
+/// took to answer (s).
+pub async fn send_leap_release(client: &mut impl GhostClient, module_id: &Value) -> f64 {
+    let ordered_at = Instant::now();
+    let _ = client.call("deactivate_module", json!({"module_id": module_id})).await;
+    let reply_s = ordered_at.elapsed().as_secs_f64();
+    let _ = client.call("stop", json!({})).await;
+    reply_s
+}
+
+/// Lets go of a Leap, checks that the ship's speed limit is back below `leaping_mps`, and repeats
+/// `deactivate_module` and `stop` while it stays at or above that limit. When `stop_first` is
+/// false, the first attempt omits `stop` so a working release preserves the ship's flight, and
+/// `stop` is only added if a retry is needed.
+/// Returns how long the first `deactivate_module` answer took (s).
+pub async fn release_leap(
+    client: &mut impl GhostClient,
+    module_id: &Value,
+    leaping_mps: f64,
+    stop_first: bool,
+) -> f64 {
+    let threshold = leaping_mps.max(LEAPING_MPS);
+    let first_reply_s = if stop_first {
+        send_leap_release(client, module_id).await
+    } else {
+        let ordered_at = Instant::now();
+        let _ = client.call("deactivate_module", json!({"module_id": module_id})).await;
+        ordered_at.elapsed().as_secs_f64()
+    };
+    for _ in 0..MAX_RELEASE_RETRIES {
+        let Ok(ship) = client.call("get_ship_state", json!({})).await else {
+            break;
+        };
+        let Some(max_speed) = ship["max_speed"].as_f64() else {
+            break;
+        };
+        if max_speed < threshold {
+            break;
+        }
+        // Give a normal release (~0.11 s) a moment to take effect before treating it as lost.
+        let settle = Duration::from_millis(150);
+        let _ = client.wait_event(&[], settle).await;
+        let Ok(ship) = client.call("get_ship_state", json!({})).await else {
+            break;
+        };
+        let Some(max_speed) = ship["max_speed"].as_f64() else {
+            break;
+        };
+        if max_speed < threshold {
+            break;
+        }
+        // The game accepts one `stop` per second.
+        let _ = client.wait_event(&[], Duration::from_secs(1) - settle).await;
+        let _ = send_leap_release(client, module_id).await;
+    }
+    first_reply_s
+}
+
 /// The eyes look so often while the helm flies, as its rules want.
 pub const LOOK: Duration = Duration::from_millis(250);
 /// The helm's orders count so long after the look that they answer.
@@ -317,6 +380,7 @@ pub struct Helm {
     model: Option<(Instant, Moving)>,
     still_nose: StillNose,
     leap_since: Option<Instant>,
+    leap_dropped_at: Option<Instant>,
     steered: Option<Instant>,
     /// Whether the helm turned Assisted Flight off, and where it set the throttle.
     manual: bool,
@@ -373,6 +437,7 @@ impl Helm {
             model: None,
             still_nose: StillNose::default(),
             leap_since: None,
+            leap_dropped_at: None,
             steered: None,
             manual: false,
             throttle: None,
@@ -489,6 +554,12 @@ impl Helm {
         if self.held.leap && !look.shows_leap && self.leap_since.is_some_and(|since| since.elapsed() >= SHOWN_WITHIN) {
             (self.held.leap, self.leap_since) = (false, None);
         }
+        let repeat_drop = !self.held.leap
+            && look.shows_leap
+            && self.leap_dropped_at.is_some_and(|at| at.elapsed() >= SHOWN_WITHIN);
+        if !look.shows_leap {
+            self.leap_dropped_at = None;
+        }
         let distance_m = norm(look.to_target);
         if self.steer.as_ref().is_none_or(|(id, _)| id != ball_id) {
             self.end_record();
@@ -594,14 +665,14 @@ impl Helm {
                 wants.leap = false;
             }
         }
-        let leap = wants.leap && !self.fires && self.charge.is_some();
+        let leap = if repeat_drop { false } else { wants.leap && !self.fires && self.charge.is_some() };
         let key = |heading| self.flyer.keys(&then, heading, wants.turns, leap, LOOK.as_secs_f64());
         let keys = wants.heading.map_or(Keys::default(), key);
         let throttle = if wants.engines { 1.0 } else { 0.0 };
         orders.throttle = (self.throttle != Some(throttle)).then_some(throttle);
         // Keys that came while Assisted Flight was still on do not count, so they go out again with manual flight.
         orders.keys = (keys != self.held.keys || orders.manual && keys != Keys::default()).then_some(keys);
-        orders.leap = (leap != self.held.leap).then_some(leap);
+        orders.leap = (repeat_drop || leap != self.held.leap).then_some(leap);
         orders.charge = self.charge.is_none_or(|(at, _)| at.elapsed() >= CHARGE_EVERY);
         self.held = Held { keys, leap, engines: wants.engines, ..Held::default() };
         self.model = Some((look.asked + Duration::from_secs_f64(COUNTS_AFTER_S), then));
@@ -654,10 +725,12 @@ impl Helm {
                 let engaged = link.call("activate_module", json!({"module_id": self.leap_id})).await;
                 self.held.leap = engaged.is_ok_and(|reply| reply["active"] != false);
                 self.leap_since = self.held.leap.then(Instant::now);
+                self.leap_dropped_at = None;
             }
             // A Leap that has dropped out by itself is refused here, which ends nothing.
             Some(false) => {
                 let _ = link.call("deactivate_module", json!({"module_id": self.leap_id})).await;
+                self.leap_dropped_at = Some(Instant::now());
             }
             None => {}
         }
@@ -675,10 +748,11 @@ impl Helm {
         }
     }
 
-    /// Lets go of the Leap at once.
+    /// Lets go of the Leap at once. If the ship's state still shows Leap speed on later looks,
+    /// [`Self::steer`] repeats the release without waiting here.
     pub async fn drop_leap(&mut self, link: &mut impl GhostClient) {
         let _ = link.call("deactivate_module", json!({"module_id": self.leap_id})).await;
-        (self.held.leap, self.leap_since) = (false, None);
+        (self.held.leap, self.leap_since, self.leap_dropped_at) = (false, None, Some(Instant::now()));
     }
 
     /// Lets go of the keys and the Leap, turns Assisted Flight on again where the helm turned it off, and stops the ship, so
@@ -693,8 +767,8 @@ impl Helm {
             let _ = link.call("set_flight_mode", json!({"assisted": true})).await;
         }
         let _ = link.call("stop", json!({})).await;
-        (self.held, self.model, self.leap_since, self.steered, self.manual, self.throttle) =
-            (Held { engines: true, ..Held::default() }, None, None, None, false, None);
+        (self.held, self.model, self.leap_since, self.leap_dropped_at, self.steered, self.manual, self.throttle) =
+            (Held { engines: true, ..Held::default() }, None, None, None, None, false, None);
         (self.steer, self.order, self.still_nose) = (None, None, StillNose::default());
         self.end_record();
     }
@@ -712,8 +786,8 @@ impl Helm {
         if self.manual {
             let _ = link.call("set_flight_mode", json!({"assisted": true})).await;
         }
-        (self.held, self.model, self.leap_since, self.steered, self.manual, self.throttle) =
-            (Held { engines: true, ..Held::default() }, None, None, None, false, None);
+        (self.held, self.model, self.leap_since, self.leap_dropped_at, self.steered, self.manual, self.throttle) =
+            (Held { engines: true, ..Held::default() }, None, None, None, None, false, None);
         (self.steer, self.order, self.still_nose) = (None, None, StillNose::default());
         self.end_record();
     }
@@ -944,6 +1018,185 @@ mod tests {
             nine_leaps.steer(&json!("enemy-1"), &look, 35.0, None).leap,
             Some(true),
             "9 online Leaps (18 MW) must not start a Leap when 2 MJ spare cannot cover 4.5 MJ step drain"
+        );
+    }
+
+    struct LostReleaseClient {
+        drop_first: bool,
+        deactivates: usize,
+        stops: usize,
+        max_speed: f64,
+    }
+
+    impl LostReleaseClient {
+        fn new(max_speed: f64) -> Self {
+            Self {
+                drop_first: true,
+                deactivates: 0,
+                stops: 0,
+                max_speed,
+            }
+        }
+    }
+
+    impl GhostClient for LostReleaseClient {
+        type Beside = Self;
+        async fn beside(&self) -> Result<Self::Beside> {
+            anyhow::bail!("unused")
+        }
+        async fn call(&mut self, command: &str, _arguments: Value) -> Result<Value> {
+            match command {
+                "deactivate_module" => {
+                    self.deactivates += 1;
+                    if self.drop_first {
+                        self.drop_first = false;
+                    } else {
+                        self.max_speed = 76.0;
+                    }
+                    Ok(json!({"issued": true}))
+                }
+                "stop" => {
+                    self.stops += 1;
+                    Ok(json!({"issued": true}))
+                }
+                "get_ship_state" => Ok(json!({"max_speed": self.max_speed})),
+                _ => Ok(json!({})),
+            }
+        }
+        fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+            None
+        }
+        fn since_landing(&self) -> Option<Duration> {
+            None
+        }
+        fn recent_events(&self, _name: &str, _within: Duration) -> Option<Vec<Value>> {
+            None
+        }
+        fn set_harmless(&self, _ships: std::collections::HashSet<String>) {}
+        fn is_in_front(&self) -> Option<bool> {
+            None
+        }
+        fn holds_lease(&self) -> bool {
+            true
+        }
+        async fn try_claim(&mut self, _controller_id: &str, _ttl_seconds: u32) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn release(&mut self) -> Result<()> {
+            Ok(())
+        }
+        async fn wait_event(&mut self, _names: &[&str], timeout: Duration) -> Result<Option<Value>> {
+            tokio::time::advance(timeout).await;
+            Ok(None)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn release_leap_and_helm_methods_repeat_a_lost_release() {
+        let strat = drill_strategy(&["otherwise: keep 30 km".to_owned()]).unwrap();
+        let flyer = Flyer {
+            leap_mps: 7_000.0,
+            engine_mps: 78.0,
+            tau_s: 4.6,
+            drag_aside: 1.5,
+            turns_rad_s: 1.6,
+            turn_lag_s: 2.3,
+        };
+
+        let mut direct = LostReleaseClient::new(7_100.0);
+        release_leap(&mut direct, &json!(99), LEAPING_MPS, true).await;
+        assert_eq!((direct.deactivates, direct.stops), (2, 2), "release_leap must repeat lost release");
+
+        let mut helm = Helm::new(strat.clone(), 45_000.0, json!(99), flyer);
+        helm.held.leap = true;
+        let mut drop_client = LostReleaseClient::new(7_100.0);
+        let dropped_at = Instant::now();
+        helm.drop_leap(&mut drop_client).await;
+        assert_eq!(drop_client.deactivates, 1, "drop_leap sends one deactivate without waiting");
+        assert_eq!(dropped_at.elapsed(), Duration::ZERO, "drop_leap must not wait");
+
+        let look = |shows_leap| Look {
+            asked: Instant::now(),
+            ship_ball_id: None,
+            ship: [0.0; 3],
+            velocity: [0.0; 3],
+            nose: [1.0, 0.0, 0.0],
+            up: UP,
+            to_target: [0.0, 0.0, 45_000.0],
+            friends: Vec::new(),
+            shows_leap,
+            assisted: false,
+        };
+        tokio::time::advance(Duration::from_millis(250)).await;
+        let early = helm.steer(&json!("enemy-1"), &look(true), 5.0, None);
+        assert_eq!(early.leap, None, "must not repeat before SHOWN_WITHIN elapses");
+
+        tokio::time::advance(Duration::from_millis(400)).await;
+        let repeat = helm.steer(&json!("enemy-1"), &look(true), 5.0, None);
+        assert_eq!(repeat.leap, Some(false), "steer must repeat a lost release after SHOWN_WITHIN");
+        helm.give(&mut drop_client, repeat).await;
+        assert_eq!(drop_client.deactivates, 2, "give must send the repeated deactivate");
+
+        tokio::time::advance(Duration::from_millis(250)).await;
+        let cool = helm.steer(&json!("enemy-1"), &look(true), 5.0, None);
+        assert_eq!(cool.leap, None, "must not repeat on every look");
+
+        tokio::time::advance(Duration::from_millis(400)).await;
+        let cleared = helm.steer(&json!("enemy-1"), &look(false), 5.0, None);
+        assert_eq!(cleared.leap, None, "must clear once shows_leap is false");
+
+        let mut helm = Helm::new(strat.clone(), 45_000.0, json!(99), flyer);
+        helm.held.leap = true;
+        let mut let_go_client = LostReleaseClient::new(7_100.0);
+        let let_go_at = Instant::now();
+        helm.let_go(&mut let_go_client).await;
+        assert_eq!((let_go_client.deactivates, let_go_client.stops), (1, 1), "let_go sends deactivate and stop");
+        assert_eq!(let_go_at.elapsed(), Duration::ZERO, "let_go must not wait");
+
+        let mut helm = Helm::new(strat, 45_000.0, json!(99), flyer);
+        helm.held.leap = true;
+        let mut release_client = LostReleaseClient::new(7_100.0);
+        let release_at = Instant::now();
+        helm.release(&mut release_client, false).await;
+        assert_eq!(release_client.deactivates, 1, "release sends one deactivate without waiting");
+        assert_eq!(release_at.elapsed(), Duration::ZERO, "release must not wait");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn helm_gives_keys_in_the_look_that_repeats_a_lost_release() {
+        let strat = drill_strategy(&["otherwise: keep 30 km".to_owned()]).unwrap();
+        let flyer = Flyer {
+            leap_mps: 7_000.0,
+            engine_mps: 78.0,
+            tau_s: 4.6,
+            drag_aside: 1.5,
+            turns_rad_s: 1.6,
+            turn_lag_s: 2.3,
+        };
+        let mut helm = Helm::new(strat, 45_000.0, json!(99), flyer);
+        helm.charge = Some((Instant::now(), 1_000.0));
+        helm.held.leap = true;
+        let mut client = LostReleaseClient::new(7_100.0);
+        helm.drop_leap(&mut client).await;
+
+        tokio::time::advance(SHOWN_WITHIN + Duration::from_millis(50)).await;
+        let look = Look {
+            asked: Instant::now(),
+            ship_ball_id: None,
+            ship: [0.0; 3],
+            velocity: [0.0; 3],
+            nose: [1.0, 0.0, 0.0],
+            up: UP,
+            to_target: [0.0, 0.0, 45_000.0],
+            friends: Vec::new(),
+            shows_leap: true,
+            assisted: false,
+        };
+        let orders = helm.steer(&json!("enemy-1"), &look, 5.0, None);
+        assert_eq!(orders.leap, Some(false), "must repeat the lost release");
+        assert!(
+            orders.keys.is_some_and(|keys| keys != Keys::default()),
+            "helm must still give steering keys in the look that repeats the release: {orders:?}"
         );
     }
 }

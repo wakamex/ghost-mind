@@ -7662,7 +7662,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
             is_safe_but_hurt(&ws, &tick.envelope, &SafetyCalibration::default())
         };
         let leap = self.ship.leap.as_ref().filter(|leap| leap.flees());
-        self.escape.note_engine_limit(world.snap.speed, world.snap.max_speed);
+        self.escape.note_engine_limit(
+            world.snap.ship_ball_id.as_deref(),
+            world.snap.speed,
+            world.snap.max_speed,
+        );
         (self.escape.is_leaping, self.escape.is_driven) = (leap.is_some(), leap.is_some_and(|leap| !leap.coasts));
         if !world.snap.is_shaded(self.options.limits.sunlit_k) {
             self.options.note_sunlit_temp(
@@ -12738,8 +12742,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
         // The ship stands where it was to find shade, or gets no nearer, and is in the sun all the
         // same. So the next look has to find it another place.
         let end_lower = end.to_ascii_lowercase();
+        // Arriving at an intermediate leg short of a shade beyond TRAVEL_MAX_M is not a failed
+        // shade: return false so the next leg is issued instead of blacklisting the shade.
+        let arrived_at_target = end_lower.starts_with("arrived")
+            && !world.snap.position.is_some_and(|here| norm(sub(point, here)) > gap_m.max(2_000.0));
         let is_over = end_lower.starts_with("blocked")
-            || end_lower.starts_with("arrived")
+            || arrived_at_target
             || end_lower.contains("stall")
             || end_lower.contains("timed out")
             || end_lower.contains("timeout");
@@ -13279,14 +13287,19 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         Some(id.clone()),
                     )
                     .unwrap_or(id);
+                    let (leg_point, final_leg) = match world.snap.position {
+                        Some(here) => crate::exec::nav::leg_toward(here, *point),
+                        None => (*point, true),
+                    };
                     let is_attacked = !world.snap.aggressors.is_empty();
                     let leg = if self.escape.leaps_on || close_armed_attacker_needs_leap_first(&world.ws, is_attacked) {
-                        LeapLeg::away(self.client, id, *point, &self.options).await
-                    } else if *into_shade {
+                        LeapLeg::away(self.client, id, leg_point, &self.options).await
+                    } else if *into_shade && final_leg {
                         let leap_mps = world.ws.ship_params.leap_speed_mps;
-                        LeapLeg::into(self.client, id, *point, leap_mps, &self.options).await
+                        LeapLeg::into(self.client, id, leg_point, leap_mps, &self.options).await
                     } else {
-                        LeapLeg::toward(self.client, id, *point, *distance, &self.options).await
+                        let leg_gap = if final_leg { *distance } else { 50.0 };
+                        LeapLeg::toward(self.client, id, leg_point, leg_gap, &self.options).await
                     };
                     let leap = LeapUnderWay { goal_id: win.goal_id.clone(), leg, coasts: false, due: Instant::now() };
                     let look = leap.look(self.client, options).await;
@@ -13589,8 +13602,21 @@ impl<'a, G: GhostClient> Session<'a, G> {
             }
         }
         // A flight that the game did not take is not under way, and must not count as if it were.
-        if win.goal_id == "P0:safety" && matches!(win.command, ShipCommand::FlyToPoint { .. }) {
+        if win.goal_id == "P0:safety"
+            && let ShipCommand::FlyToPoint { point, into_shade, .. } = &win.command
+        {
             self.escape.clear_escape_fly();
+            let repeats =
+                error.contains("and travel covers ") || error.contains("cast closer first");
+            if repeats && *into_shade {
+                self.options.no_shade.add(
+                    self.client,
+                    Some("P0:safety"),
+                    &world.snap,
+                    *point,
+                    "refused: beyond single-order travel limit",
+                );
+            }
             self.escape.last_escape_error = Some(error.to_owned());
         }
         if crate::telemetry::operations::failure_code(error) == "docked" {

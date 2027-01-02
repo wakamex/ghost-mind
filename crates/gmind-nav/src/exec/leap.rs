@@ -100,7 +100,7 @@ const OTHER_LINES: u32 = 3;
 /// to each side.
 const LINES_APART_M: f64 = 300.0;
 /// A ship whose speed or speed limit is lower than this after `STALLED_LOOKS` is not leaping.
-pub const LEAPING_MPS: f64 = 500.0;
+pub const LEAPING_MPS: f64 = gmind_spec::helm::LEAPING_MPS;
 const STALLED_LOOKS: u32 = 10;
 /// Slow enough for guided flight to take over, or for a cast to be plotted. At 7 km/s the coast down takes about 13 s.
 pub const COASTED_MPS: f64 = 200.0;
@@ -704,6 +704,10 @@ pub struct LeapLeg {
     release_ordered_at: Option<Instant>,
     /// When the Leap was last told to end, whether or not that is being measured.
     last_release: Option<Instant>,
+    /// True after `Phase::Coast` has observed `max_speed` drop below Leap speed since the last release.
+    release_saw_low: bool,
+    /// True once a release was resent immediately because `max_speed` rose back to Leap speed after dipping low.
+    release_resent_after_low: bool,
     release_last_leaping_s: Option<f64>,
     /// Elapsed time (s) of the `deactivate_module` RPC itself inside `release()`.
     release_reply_s: Option<f64>,
@@ -772,6 +776,8 @@ impl LeapLeg {
             sublight_max_mps: 0.0,
             release_ordered_at: None,
             last_release: None,
+            release_saw_low: false,
+            release_resent_after_low: false,
             release_last_leaping_s: None,
             release_reply_s: None,
             leap_mps_measured: false,
@@ -1222,23 +1228,28 @@ impl LeapLeg {
                 let leaping_threshold_mps = (self.sublight_max_mps * 1.5).max(LEAPING_MPS);
                 let max_speed = ship["max_speed"].as_f64().unwrap_or(0.0);
                 let ordered_s = self.release_ordered_at.map(|at| at.elapsed().as_secs_f64());
-                // The leg goes on until the Leap has ended, wherever the ship is by then: one that runs on takes the ship
-                // along, and the game takes no flight while it does.
-                if max_speed >= leaping_threshold_mps && speed >= AT_REST_MPS {
+                // The leg goes on until the Leap has ended, wherever the ship is or how slow it still moves:
+                // one that runs on takes the ship along, and the game takes no flight while it does.
+                if max_speed >= leaping_threshold_mps {
                     if let (Some(mut kept), Some(id)) = (client.kept(), ship["ball_id"].as_str()) {
                         kept.leap = Some((id.to_owned(), max_speed));
                         self.leap_mps = Some(max_speed);
                         self.leap_mps_measured = true;
                     }
+                    let rose_back = self.release_saw_low && !self.release_resent_after_low;
                     let lost_s = release_lost_s(client, ship["ball_id"].as_str());
-                    if self.last_release.is_none_or(|at| at.elapsed().as_secs_f64() >= lost_s) {
+                    if rose_back || self.last_release.is_none_or(|at| at.elapsed().as_secs_f64() >= lost_s) {
                         // (how long this one took tells nothing of how long a release takes)
                         (self.release_ordered_at, self.release_reply_s) = (None, None);
                         self.order_release(client).await;
+                        if rose_back {
+                            self.release_resent_after_low = true;
+                        }
                     }
                     self.release_last_leaping_s = self.release_ordered_at.and(ordered_s);
                     return Ok(LegState::Coasting(FIRST_LOOK));
                 }
+                self.release_saw_low = true;
                 if let Some(elapsed_s) = ordered_s {
                     self.release_ordered_at = None;
                     let reply_s = self.release_reply_s.take();
@@ -1577,14 +1588,12 @@ impl LeapLeg {
     async fn order_release(&mut self, client: &mut impl GhostClient) -> f64 {
         let ordered_at = Instant::now();
         self.last_release = Some(ordered_at);
-        let _ = client
-            .call("deactivate_module", json!({"module_id": self.module_id}))
-            .await;
-        let reply_s = ordered_at.elapsed().as_secs_f64();
+        self.release_saw_low = false;
+        self.release_resent_after_low = false;
+        let reply_s = gmind_spec::helm::send_leap_release(client, &self.module_id).await;
         if let Some((push_started, _, _)) = self.push_start {
             self.push_reply_s = Some((push_started.elapsed().as_secs_f64(), reply_s));
         }
-        let _ = client.call("stop", json!({})).await;
         reply_s
     }
 
@@ -2765,6 +2774,130 @@ mod tests {
         assert!(
             err1 < 800.0,
             "Leap 1 on a 14 km/s ship with 0.25 s server reply must land within 800 m (not overshoot by ~2 km), got {err1:.0} m"
+        );
+    }
+
+    struct ScriptedCoastGame {
+        states: std::collections::VecDeque<(f64, f64)>,
+        deactivates: usize,
+        stops: usize,
+    }
+
+    impl GhostClient for ScriptedCoastGame {
+        type Beside = Self;
+        async fn call(&mut self, command: &str, _arguments: Value) -> Result<Value> {
+            match command {
+                "get_ship_state" => {
+                    let (max_speed, speed) = self.states.pop_front().unwrap_or((76.0, 0.0));
+                    Ok(json!({
+                        "ball_id": "self-1",
+                        "position": [0.0, 0.0, 0.0],
+                        "velocity": [speed, 0.0, 0.0],
+                        "speed": speed,
+                        "max_speed": max_speed,
+                    }))
+                }
+                "deactivate_module" => {
+                    self.deactivates += 1;
+                    Ok(json!({"issued": true}))
+                }
+                "stop" => {
+                    self.stops += 1;
+                    Ok(json!({"issued": true}))
+                }
+                _ => Ok(json!({})),
+            }
+        }
+        async fn beside(&self) -> Result<Self::Beside> {
+            anyhow::bail!("unused")
+        }
+        async fn wait_event(&mut self, _names: &[&str], timeout: Duration) -> Result<Option<Value>> {
+            tokio::time::advance(timeout).await;
+            Ok(None)
+        }
+        async fn try_claim(&mut self, _controller_id: &str, _ttl_s: u32) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn release(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn holds_lease(&self) -> bool {
+            true
+        }
+        fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+            None
+        }
+        fn since_landing(&self) -> Option<Duration> {
+            None
+        }
+        fn recent_events(&self, _name: &str, _within: Duration) -> Option<Vec<Value>> {
+            None
+        }
+        fn set_harmless(&self, _ships: std::collections::HashSet<String>) {}
+        fn is_in_front(&self) -> Option<bool> {
+            None
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn coast_resends_at_once_when_limit_dips_low_then_rises_back() {
+        let mut game = ScriptedCoastGame {
+            states: std::collections::VecDeque::from([
+                (76.0, 250.0),
+                (7_200.0, 250.0),
+                (7_200.0, 250.0),
+                (76.0, 10.0),
+            ]),
+            deactivates: 0,
+            stops: 0,
+        };
+        let opts = RunOptions::default();
+        let mut leg = LeapLeg::into(&mut game, json!(LEAP_ID), [50_000.0, 0.0, 0.0], 7_200.0, &opts).await;
+        leg.phase = Phase::Coast;
+        leg.last_release = Some(Instant::now());
+        leg.release_ordered_at = Some(Instant::now());
+        leg.release_saw_low = false;
+        leg.release_resent_after_low = false;
+
+        // Dip below Leap speed marks release_saw_low without resending.
+        let s1 = leg.look(&mut game).await.unwrap();
+        assert!(matches!(s1, LegState::Coasting(_)), "{s1:?}");
+        assert!(leg.release_saw_low);
+        assert_eq!((game.deactivates, game.stops), (0, 0));
+
+        // Rising back to Leap speed immediately resends deactivate_module + stop once.
+        let s2 = leg.look(&mut game).await.unwrap();
+        assert!(matches!(s2, LegState::Coasting(_)), "{s2:?}");
+        assert!(leg.release_resent_after_low);
+        assert_eq!((game.deactivates, game.stops), (1, 1));
+
+        // Staying high on the next look does not resend again on every look.
+        let s3 = leg.look(&mut game).await.unwrap();
+        assert!(matches!(s3, LegState::Coasting(_)), "{s3:?}");
+        assert_eq!((game.deactivates, game.stops), (1, 1));
+
+        // Dropping low below AT_REST_MPS finishes the leg.
+        let s4 = leg.look(&mut game).await.unwrap();
+        assert!(matches!(s4, LegState::Over), "{s4:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn coast_does_not_end_while_limit_is_leaping_even_below_at_rest() {
+        let mut game = ScriptedCoastGame {
+            states: std::collections::VecDeque::from([(7_200.0, 12.0)]),
+            deactivates: 0,
+            stops: 0,
+        };
+        let opts = RunOptions::default();
+        let mut leg = LeapLeg::into(&mut game, json!(LEAP_ID), [50_000.0, 0.0, 0.0], 7_200.0, &opts).await;
+        leg.phase = Phase::Coast;
+        leg.last_release = Some(Instant::now());
+        leg.release_ordered_at = Some(Instant::now());
+
+        let state = leg.look(&mut game).await.unwrap();
+        assert!(
+            matches!(state, LegState::Coasting(_)),
+            "limit at Leap speed below AT_REST_MPS must keep coasting, got {state:?}"
         );
     }
 

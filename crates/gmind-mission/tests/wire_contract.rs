@@ -526,13 +526,22 @@ async fn jump_gate_60km_away_waits_for_suppression_uses_multihop_and_jumps_clean
         "max_speed": 77.7,
         "solar_system_id": 30000001
     });
-    let at_gate = json!({
+    let at_gate_leaping = json!({
         "ball_id": "9000000000000000001",
         "in_space": true,
         "berthed": false,
         "position": [58_960.6, 0.0, 2_156.1],
         "speed": 0.0,
         "max_speed": 6_996.0,
+        "solar_system_id": 30000001
+    });
+    let at_gate = json!({
+        "ball_id": "9000000000000000001",
+        "in_space": true,
+        "berthed": false,
+        "position": [58_960.6, 0.0, 2_156.1],
+        "speed": 0.0,
+        "max_speed": 77.7,
         "solar_system_id": 30000001
     });
     let post_jump_loading = json!({
@@ -552,12 +561,14 @@ async fn jump_gate_60km_away_waits_for_suppression_uses_multihop_and_jumps_clean
         "max_speed": 77.7,
         "solar_system_id": 30000002
     });
-    // Until about the look that engages the Leap, then from there to the jump. Both places are on the line, so the nose
-    // points along it from either.
+    // Until about the look that engages the Leap, then one look arriving under Leap speed, then
+    // after the Leap is released until the jump. Both places are on the line, so the nose points
+    // along it from either.
     for _ in 0..6 {
         client.push_reply("get_ship_state", at_start.clone());
     }
-    for _ in 0..6 {
+    client.push_reply("get_ship_state", at_gate_leaping);
+    for _ in 0..5 {
         client.push_reply("get_ship_state", at_gate.clone());
     }
     client.push_reply("get_ship_state", post_jump_loading);
