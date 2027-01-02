@@ -66,6 +66,35 @@ mod cast_tests {
         (game, ended)
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_stranger_ends_a_step_that_looks_by_itself_only_when_told_to_move() {
+        use gmind_mission::exec::flight::{rendezvous_with_ship, steer_to_object};
+        const HERE: Vec3 = [500_000.0, 0.0, 0.0];
+        for (speed_mps, step) in [(0.0, "object"), (20.0, "object"), (0.0, "ship"), (20.0, "ship"), (0.0, "cast")] {
+            let to = [500_000.0, 0.0, 5.0e10];
+            let mut game = LeapGame::new(HERE, to, 0.0);
+            game.sunny_k = 300.0;
+            game.ship.hull_damage = 1_100.0;
+            game.rock = Some((add(HERE, [0.0, 0.0, 3_000.0]), 100.0));
+            // One laser is enough for what is left of the hull. The game does not tell how fast they fly.
+            game.players = vec![
+                ("Stranger", add(HERE, [0.0, 5_700.0, 2_000.0]), [speed_mps, 0.0, 0.0]),
+                ("Mate", add(HERE, [0.0, 0.0, -2_000.0]), [0.0; 3]),
+            ];
+            game.tribe = Some(vec!["Mate"]);
+            let options = RunOptions::default();
+            gmind_spec::friends::know_tribe_now(&mut game, None).await.unwrap();
+            let ended = match step {
+                "object" => Box::pin(steer_to_object(&mut game, "rock-1", 500.0, 1_100.0, &options)).await.map(drop),
+                "ship" => Box::pin(rendezvous_with_ship(&mut game, "Mate", 50.0, 75.0, false, 1_100.0, &options)).await.map(drop),
+                _ => Box::pin(execute_cast(&mut game, None, Some(to), None, false, 1_100.0, &options)).await.map(drop),
+            };
+            let what = format!("{step}, {speed_mps} m/s: {ended:?}");
+            assert_eq!(ended.is_ok(), speed_mps == 0.0, "{what}");
+            assert!(ended.is_ok() || ended.unwrap_err().is::<Interrupted>(), "{what}");
+        }
+    }
+
     const RAIDER: &str = "Shambler";
 
     fn put_beside(game: &mut LeapGame, name: &'static str, km: f64) {
@@ -2795,7 +2824,8 @@ mod laid_cast_tests {
         for (charged_s, lands) in [(60.0, true), (10.0, true), (6.0, false)] {
             let mut game = ship();
             let players = |game: &mut LeapGame| {
-                game.players = vec![("Stranger", add(HERE, [0.0, 2_000.0, 0.0]), [0.0; 3]); 4];
+                let here = (add(HERE, [0.0, 2_000.0, 0.0]), [10.0, 0.0, 0.0]);
+                game.players = ["First", "Second", "Third", "Fourth"].map(|name| (name, here.0, here.1)).into();
             };
             game.later = vec![(5.0, players), (charged_s, |game| game.capacitor_mj = 100.0)];
             let ended = cast(&mut game, NEXT, &[], &options()).await;

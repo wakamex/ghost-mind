@@ -44,7 +44,7 @@ async fn an_escape_goes_on_to_the_next_shade_when_it_finds_no_way_to_one() {
 
 #[tokio::test(start_paused = true)]
 async fn an_escape_ends_in_the_sun_only_when_there_is_no_shade_away_from_those_it_left() {
-    let beside = |name, y: f64| (name, [503_000.0, y, 0.0], [0.0; 3]);
+    let beside = |name, y: f64| (name, [503_000.0, y, 0.0], [10.0, 0.0, 0.0]);
     // The shade of a large rock reaches far beyond those beside it.
     for (tag, radius_m, hits) in [
         ("no_shade_at_all", 1.0, vec![]),
@@ -148,11 +148,12 @@ async fn a_ship_that_found_no_shade_casts_away_when_the_next_one_is_far() {
 async fn an_escape_from_company_ends_in_shade_unless_a_goal_flies_on() {
     // The ship leaves the shade of one rock, and is in the sun when they are out of reach.
     let (rock, other) = ([500_000.0, 0.0, 68_000.0], [500_000.0, 0.0, 0.0]);
-    let beside = |name, y: f64| (name, [503_000.0, y, 0.0], [0.0; 3]);
+    let beside = |name, y: f64| (name, [503_000.0, y, 0.0], [10.0, 0.0, 0.0]);
     let goal = r#"[{"do": "flight", "to": "point", "point": [500000.0, 100000.0, 0.0]}]"#;
     for (tag, mission, ends) in [
         ("no_goal", None, (vec!["Rest", "Escape", "Rest"], true)),
-        ("goal", Some(goal), (vec!["Rest", "Escape", "Mission", "Rest"], false)),
+        // (the flight begins before a second look tells that they move)
+        ("goal", Some(goal), (vec!["Rest", "Mission", "Escape", "Mission", "Rest"], false)),
         // This one has flown its round before they come, and the next is not due yet.
         ("next_round", Some(ROUNDS), (vec!["Rest", "Mission", "Rest", "Rest", "Escape", "Rest"], true)),
     ] {
@@ -167,6 +168,8 @@ async fn an_escape_from_company_ends_in_shade_unless_a_goal_flies_on() {
             Box::pin(watch_session(&mut game, &dir, 5, None)).await.unwrap();
         }
         game.players = vec![beside("First", 0.0), beside("Second", 500.0), beside("Third", 1_000.0)];
+        // (the two looks at whether the three of them move take requests that the Leap wants right after)
+        game.may_wait_s = 3.0;
         // It leaves in a direction of its own each time, and the longest way back into shade takes 130 s
         // plus Escape->Rest settle ticks.
         let (_, log) = Box::pin(watch_session(&mut game, &dir, 200, None)).await.unwrap();
@@ -1552,7 +1555,7 @@ async fn a_ship_that_lands_beside_a_group_is_off_the_moment_the_game_gives_it_ba
     // Right before its nose.
     let place = |km: f64| [500_000.0 - km * 1_000.0, 0.0, 0.0];
     game.players = [("First", 3.0), ("Second", 4.0), ("Third", 5.0)]
-        .map(|(name, km)| (name, place(km), [0.0; 3]))
+        .map(|(name, km)| (name, place(km), [10.0, 0.0, 0.0]))
         .into();
     let (_, log) = watch_game(&mut game, "landing_beside_a_group", 26, None).await;
     let verdict = &named(&log, "group_fire")[0];
@@ -1567,15 +1570,16 @@ async fn a_ship_that_lands_beside_a_group_is_off_the_moment_the_game_gives_it_ba
 
 #[tokio::test(start_paused = true)]
 async fn a_ship_the_sun_would_kill_stays_in_shade_beside_a_group_until_it_has_cooled_down_or_is_hit() {
+    // When it sets off for the Leap. How long it turns first depends on the way out, which is drawn.
     for (tag, injuries, hits, in_shade, leaves_s) in [
-        ("few_injuries", 2.0, vec![], true, 0.0..1.5),
-        ("cools_down", 97.0, vec![], true, 10.0..12.0),
-        ("is_hit", 97.0, vec![(5.0, 26.0)], true, 5.0..6.5),
-        ("in_the_sun", 97.0, vec![], false, 0.0..1.5),
+        ("few_injuries", 2.0, vec![], true, 0.0..4.5),
+        ("cools_down", 97.0, vec![], true, 10.0..11.0),
+        ("is_hit", 97.0, vec![(5.0, 26.0)], true, 5.0..5.5),
+        ("in_the_sun", 97.0, vec![], false, 0.0..1.0),
     ] {
         let (mut game, _) = if in_shade { game_at_rest() } else { (game_in_sunlight(77.7), [0.0; 3]) };
         game.players = [("First", 3_000.0), ("Second", 4_000.0), ("Third", 5_000.0)]
-            .map(|(name, y)| (name, add(game.position, [0.0, y, 0.0]), [0.0; 3]))
+            .map(|(name, y)| (name, add(game.position, [0.0, y, 0.0]), [10.0, 0.0, 0.0]))
             .into();
         game.hits = hits;
         game.ship.internal_k = 300.0;
@@ -1586,9 +1590,23 @@ async fn a_ship_the_sun_would_kill_stays_in_shade_beside_a_group_until_it_has_co
         game.mock.set_default("get_shell_status", shell(0.0));
         let (_, log) = watch_game(&mut game, tag, 30, None).await;
         assert_eq!(named(&log, "group_fire")[0]["verdict"], "leave");
-        let flown_s = game.flown_from[0].0;
-        assert!(leaves_s.contains(&flown_s), "{tag}: off at {flown_s:.1} s");
+        // Before that it may be sent to the shade where it already is.
+        let leapt_s = game.engaged[0].0;
+        let set_off_s = game.flown_from.iter().map(|from| from.0).take_while(|at_s| *at_s < leapt_s).last().unwrap();
+        assert!(leaves_s.contains(&set_off_s), "{tag}: off at {set_off_s:.1} s, Leap at {leapt_s:.1} s");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hot_ship_stays_in_shade_beside_two_idle_strangers() {
+    let (mut game, _) = game_at_rest();
+    game.players = [("First", 1_600.0), ("Second", 6_900.0)].map(|(name, y)| (name, add(game.position, [0.0, y, 0.0]), [0.0; 3])).into();
+    // So the sun injures the Shell on any way out.
+    game.ship.internal_k = 495.0;
+    let wait = r#"[{"do": "wait", "seconds": 40, "reason": "hold_on_site", "until": "timer_elapsed"}]"#;
+    let (_, log) = watch_game(&mut game, "two_idle_strangers", 60, Some(wait)).await;
+    assert!(game.engaged.is_empty() && named(&log, "escape_start").is_empty(), "{:?}", named(&log, "escape_start"));
+    assert_eq!(named(&log, "mission_done").len(), 1, "{:?}", named(&log, "goal_error"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1624,7 +1642,7 @@ async fn a_group_in_the_creche_does_not_stop_the_way_out_though_the_ship_has_a_l
         let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
         let beside = |z: f64| [500_000.0, 0.0, z];
         game.players = [("First", 3_000.0), ("Second", 4_000.0), ("Third", 5_000.0)]
-            .map(|(name, z)| (name, beside(z), [0.0; 3]))
+            .map(|(name, z)| (name, beside(z), [10.0, 0.0, 0.0]))
             .into();
         let tag = format!("indoors_{begun}");
         let (_, log) = watch_game(&mut game, &tag, 2, Some(&format!("[{step}]"))).await;
@@ -2175,7 +2193,7 @@ async fn a_cast_that_a_group_interrupts_half_way_goes_on_from_beside_them() {
     game.fit_cast_gear();
     game.reach_m = 60e9;
     game.players = [("First", 3e3), ("Second", 4e3), ("Third", 5e3)]
-        .map(|(name, y)| (name, add(half_way, [0.0, y, 0.0]), [0.0; 3]))
+        .map(|(name, y)| (name, add(half_way, [0.0, y, 0.0]), [10.0, 0.0, 0.0]))
         .into();
     let cast = r#"[{"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}]"#;
     let (_, log) = watch_game(&mut game, "half_way", 200, Some(cast)).await;
@@ -2214,7 +2232,7 @@ async fn a_mission_recharges_where_it_is_also_in_the_sun() {
 #[tokio::test(start_paused = true)]
 async fn no_goal_goes_into_shade_beside_players() {
     let rock = [520_000.0, 0.0, 0.0];
-    let beside_it = |name, y: f64| (name, [521_000.0, y, 0.0], [0.0; 3]);
+    let beside_it = |name, y: f64| (name, [521_000.0, y, 0.0], [10.0, 0.0, 0.0]);
     for players in [vec![], vec![beside_it("First", 1_500.0), beside_it("Second", -1_500.0)]] {
         let mut game = LeapGame::new([500_000.0, 0.0, 0.0], rock, 0.0);
         (game.rock, game.sunny_k) = (Some((rock, 1_000.0)), 200.0);
@@ -2283,9 +2301,9 @@ async fn a_step_that_says_so_goes_on_beside_parked_players_whom_the_overlay_woul
 async fn the_daemon_leaps_out_of_a_group_it_could_not_leave_in_time_and_logs_the_verdicts() {
     let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
     game.players = vec![
-        ("First", [500_000.0, 3_000.0, 0.0], [0.0; 3]),
-        ("Second", [500_000.0, 4_000.0, 0.0], [0.0; 3]),
-        ("Third", [500_000.0, 5_000.0, 0.0], [0.0; 3]),
+        ("First", [500_000.0, 3_000.0, 0.0], [10.0, 0.0, 0.0]),
+        ("Second", [500_000.0, 4_000.0, 0.0], [10.0, 0.0, 0.0]),
+        ("Third", [500_000.0, 5_000.0, 0.0], [10.0, 0.0, 0.0]),
     ];
     let (_, log) = watch_game(&mut game, "group", 60, None).await;
     assert_eq!(game.engaged.len(), 1);
@@ -2308,7 +2326,7 @@ async fn the_daemon_leaps_past_others_who_stand_on_its_way_out() {
     // It picks a way of its own each time.
     for _ in 0..5 {
         let here = [500_000.0, 0.0, 0.0];
-        let beside = |names: [&'static str; 3], y: f64| names.map(|name| (name, add(here, [0.0, y, 0.0]), [0.0; 3]));
+        let beside = |names: [&'static str; 3], y: f64| names.map(|name| (name, add(here, [0.0, y, 0.0]), [10.0, 0.0, 0.0]));
         let mut game = LeapGame::new(here, [0.0; 3], 0.0);
         let groups = [beside(["First", "Second", "Third"], 3e3), beside(["Fourth", "Fifth", "Sixth"], -60e3)];
         game.players = groups.concat();
@@ -2368,7 +2386,7 @@ async fn a_mission_goes_on_beside_friends_until_one_of_them_hits_the_ship() {
         let (mut game, _) = game_at_rest();
         game.tribe = tribe;
         let come: Change = |game| {
-            let place = |name, y| (name, [501_505.0, y, 0.0], [0.0; 3]);
+            let place = |name, y| (name, [501_505.0, y, 0.0], [10.0, 0.0, 0.0]);
             game.players = vec![place("Mate", 2_000.0), place("Pal", -3_000.0), place("Drifter", 9_000.0)];
         };
         game.later = std::iter::once((10.0, come)).chain(later).collect();
@@ -6697,11 +6715,11 @@ async fn unarmed_player_at_rest_does_not_start_escape_or_end_step_until_closing_
             true,
         ),
         (
-            "unknown_at_rest_escapes",
+            "unknown_at_rest",
             None,
             None,
-            Some(0.0..10.0),
-            false,
+            None,
+            true,
         ),
         (
             "unarmed_closes_in",
@@ -6769,7 +6787,7 @@ async fn travel_past_resting_unarmed_player_completes_without_phantom_speed_esca
         ("fly_12km_unarmed_3000m_behind", unarmed, [501_505.0, 3_000.0, -3_000.0], [0.0; 3], &fly_12km, true),
         ("fly_300m_unarmed_5000m_aside", unarmed, [501_505.0, 5_000.0, 0.0], [0.0; 3], &fly_300m, true),
         ("fly_1200m_unarmed_5000m_aside", unarmed, [501_505.0, 5_000.0, 0.0], [0.0; 3], &fly_1200m, true),
-        ("fly_12km_unknown_5000m_beside_aborts", unknown, [501_505.0, 5_000.0, 6_000.0], [0.0; 3], &fly_12km, false),
+        ("fly_12km_unknown_5000m_beside", unknown, [501_505.0, 5_000.0, 6_000.0], [0.0; 3], &fly_12km, true),
         ("fly_1200m_unarmed_moving_6mps_aborts", unarmed, [501_505.0, 5_000.0, 0.0], [0.0, -6.0, 0.0], &fly_1200m, false),
     ] {
         let beside = temp_dir(&format!("{tag}_overlay"));
@@ -6795,12 +6813,15 @@ async fn travel_past_resting_unarmed_player_completes_without_phantom_speed_esca
         if expect_done {
             assert_eq!(
                 done, 1,
-                "{tag}: travel past resting unarmed player must complete cleanly; events={events:#?}"
+                "{tag}: travel past a resting player must complete; events={events:#?}"
             );
+            // Somebody who may be armed is no reason to leave either, before it is told that they stay in place.
+            let left_them = named(&log, "escape_start").iter().any(|escape| escape["contact"] == "Company");
+            assert!(!left_them, "{tag}: events={events:#?}");
         } else {
             assert_eq!(
                 done, 0,
-                "{tag}: unknown or moving player must still abort/escape travel; events={events:#?}"
+                "{tag}: a moving player must still abort/escape travel; events={events:#?}"
             );
         }
     }
@@ -6842,8 +6863,8 @@ async fn unarmed_players_do_not_delay_crowd_escape_or_rate_limit_leaps() {
     }
 
     // 1. Crowd scene: Rookie (listed unarmed at 5 km) + 1, 3, 5 armed-unknown strangers at
-    //    5.4+ km. Armed strangers alone already require leaving, so escape Leap fires immediately
-    //    on tick 0 without waiting 1 s to verify Rookie or tripping LeapGame's rate-limit wait.
+    //    5.4+ km, who move. Those alone require leaving, so the escape Leap fires as soon as a second look
+    //    has told that, without another 1 s to verify Rookie or tripping LeapGame's rate-limit wait.
     let crowd = |strangers: usize, far: f64, z: f64| -> Vec<(&'static str, Vec3, Vec3)> {
         ["Rookie", "R1", "R2", "R3", "R4", "R5", "R6", "R7"]
             .into_iter()
@@ -6855,7 +6876,7 @@ async fn unarmed_players_do_not_delay_crowd_escape_or_rate_limit_leaps() {
                 } else {
                     [501_505.0, far + 400.0 * i as f64, z]
                 };
-                (name, pos, [0.0; 3])
+                (name, pos, [if i == 0 { 0.0 } else { 10.0 }, 0.0, 0.0])
             })
             .collect()
     };
@@ -6880,10 +6901,9 @@ async fn unarmed_players_do_not_delay_crowd_escape_or_rate_limit_leaps() {
             base_at.expect("unknown crowd must escape"),
             unarmed_at.expect("unarmed+strangers crowd must escape"),
         );
-        // Escape picks a randomized direction so pure turning takes ~1.6-2.4 s; a spurious 1 s
-        // verification wait would push escape past 2.6 s.
+        // Escape picks a randomized direction so pure turning takes ~1.6-2.4 s, after the second look.
         assert!(
-            u < 2.6,
+            u < 3.8,
             "crowd with {strangers} strangers: listing Rookie unarmed slowed escape ({u:.2} s vs {b:.2} s)"
         );
     }

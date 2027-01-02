@@ -1329,7 +1329,7 @@ use crate::exec::pace::{SOON, arrival_due};
 use crate::exec::route::back_off_if_touching;
 use crate::resolve::{add, scale};
 use crate::runner::on_heap;
-use crate::safety::{SafetySnapshot, read_safety_snapshot, verify_unknown_player_speeds};
+use crate::safety::{SafetySnapshot, look, verify_unknown_player_speeds};
 use anyhow::{Context, bail};
 use ghost_world::shapes::Sphere;
 
@@ -1345,7 +1345,9 @@ pub async fn tell_parked_from_moving(
         && snap.danger.is_none()
     {
         let sample_wait = up_to(Duration::from_secs(2), ctx.options.poll_interval);
-        verify_unknown_player_speeds(client, snap, &mut ctx.observed_ship_samples, sample_wait).await;
+        let mut samples = ctx.options.known_ship_speeds();
+        verify_unknown_player_speeds(client, snap, &mut samples, sample_wait).await;
+        ctx.options.keep_ship_speeds(samples);
     }
 }
 
@@ -1416,7 +1418,7 @@ pub async fn approach_object_for_harvest(
                 return Err(NoWay("the approach did not end in time".into()).into());
             }
 
-            let mut snap = read_safety_snapshot(client, &ctx.limits).await?;
+            let mut snap = look(client, &ctx.limits, ctx.options).await?;
             tell_parked_from_moving(client, &mut snap, ctx).await;
             verify_snapshot(
                 client,

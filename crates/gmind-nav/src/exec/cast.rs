@@ -32,7 +32,7 @@ use crate::guard::{cast_to_cold_space, evaluate_guard_chain};
 use crate::resolve::{add, count_cargo_qty, norm, normalize_gate_name, parse_vec3, resolve_stargate, scale, sub};
 use crate::runner::{POINT_GAP_M, RunOptions, on_heap};
 use crate::safety::{
-    SafetyLimits, SafetySnapshot, count_with, ensure_certified,
+    SafetyLimits, SafetySnapshot, count_with, ensure_certified, look,
     read_safety_snapshot, resolve_cast_leap_speed_mps,
 };
 use anyhow::{Context, Result, anyhow, bail};
@@ -659,7 +659,7 @@ async fn execute_cast_depth(
                 while waited < wait_total {
                     check_signals(client, options, &options.limits, "cast cooldown wait", false).await?;
                     waited += wait_for(client, &[], (wait_total - waited).min(slice)).await;
-                    let cur = read_safety_snapshot(client, &options.limits).await?;
+                    let cur = look(client, &options.limits, options).await?;
                     verify_snapshot(
                         client,
                         &cur,
@@ -2801,7 +2801,7 @@ async fn align_cast_plot(
         }
 
         if check_inflight {
-            let cur = read_safety_snapshot(client, &options.limits).await?;
+            let cur = look(client, &options.limits, options).await?;
             if let Err(reasons) = check_step_snapshot(
                 client,
                 &cur,
@@ -2884,7 +2884,7 @@ pub async fn watch_cast(
         return Ok(None);
     }
     let limits = SafetyLimits { stands_raiders: true, ..options.limits.clone() };
-    let Ok(snap) = read_safety_snapshot(client, &limits).await else { return Ok(None) };
+    let Ok(snap) = look(client, &limits, options).await else { return Ok(None) };
     if let Some(why) = why_leap_first(&snap, cast, forms_s, &limits).filter(|_| !options.casts_anyway)
         && client.call("cast_abort", json!({})).await.is_ok()
     {

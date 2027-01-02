@@ -99,6 +99,9 @@ const LANDING_HOLD_S: f64 = 7.1;
 pub const MIN_SHIELD_DROP_S: f64 = 8.0;
 /// The ship leaves once its chance of dying, if they all attack, is above this.
 pub const MAX_DEATH_CHANCE: f64 = 0.10;
+/// Default probability that a verified parked, non-locking, non-firing player who has never shot
+/// and is not a known hostile opens fire unprovoked during a pass through their reach.
+pub const PARKED_OPEN_FIRE_CHANCE: f64 = 0.15;
 /// Loss/death probability threshold above which a newcomer would probably beat us during an active fight.
 pub const PROBABLE_LOSS: f64 = 0.50;
 /// Highest `group_fire` death-chance limit a mission, order, or overlay may set (1.0 turns off leaving).
@@ -262,6 +265,11 @@ impl Arms {
         self.0.pilots.len()
     }
 
+    /// Whether shared weapon records list `player` (by decimal `pilot_id` or pilot name).
+    pub fn knows_pilot(&self, player: &NearbyShipSummary) -> bool {
+        self.lookup(&self.0.pilots, player).is_some()
+    }
+
     /// Whether shared weapon records explicitly list `player` as unarmed (either an empty weapon
     /// map in `pilots` or an entry in `unarmed`, checked by decimal `pilot_id` first and then
     /// pilot name). An explicit armed entry in `pilots` always overrides `unarmed`.
@@ -315,9 +323,10 @@ impl Arms {
         seen_from(&active, here, place).iter().map(|player| self.comes_in_s(player)).fold(f64::INFINITY, f64::min)
     }
 
-    /// The weapons of `player`.
-    fn shots<'a>(&'a self, player: &'a NearbyShipSummary) -> Vec<Shot<'a>> {
+    /// The weapons of `player`, each weighted by `fire_chance` (in `0.0..=1.0`).
+    fn shots<'a>(&'a self, player: &'a NearbyShipSummary, fire_chance: f64) -> Vec<Shot<'a>> {
         let leap_mps = self.lookup(&self.0.leap_mps, player).copied().unwrap_or(UNKNOWN_LEAP_MPS);
+        let fire_chance = if fire_chance.is_finite() { fire_chance.clamp(0.0, 1.0) } else { 1.0 };
         let shot = |name, together, other: Option<&'a Weapon>, assumed: bool| {
             let range_m = other.map_or(LASER_KILL_RANGE_M, |weapon| weapon.range_m);
             let short_m = player.distance_m - range_m;
@@ -326,7 +335,7 @@ impl Arms {
             } else {
                 0.0
             };
-            Shot { player, name, together, other, assumed, range_m, from_s, until_s: f64::INFINITY }
+            Shot { player, name, together, other, assumed, range_m, from_s, until_s: f64::INFINITY, fire_chance }
         };
         let listed = self.lookup(&self.0.pilots, player).into_iter().flatten();
         let mut shots: Vec<Shot<'a>> = listed
@@ -389,11 +398,20 @@ impl Arms {
                 CuttingLens::ALL.into_iter().flat_map(lens).collect()
             };
             let mut next = vec![0.0; dead + 1];
-            for (count_chance, together) in &shot.together {
-                for (each_chance, damage) in &each {
-                    let step = (damage * together / BIN_HP).ceil() as usize;
-                    for (taken, chance) in chances.iter().enumerate().filter(|(_, c)| **c > 0.0) {
-                        next[(taken + step).min(dead)] += chance * count_chance * each_chance;
+            let fire_chance = shot.fire_chance.clamp(0.0, 1.0);
+            let stay_quiet = 1.0 - fire_chance;
+            if stay_quiet > 0.0 {
+                for (taken, chance) in chances.iter().enumerate().filter(|(_, c)| **c > 0.0) {
+                    next[taken] += chance * stay_quiet;
+                }
+            }
+            if fire_chance > 0.0 {
+                for (count_chance, together) in &shot.together {
+                    for (each_chance, damage) in &each {
+                        let step = (damage * together / BIN_HP).ceil() as usize;
+                        for (taken, chance) in chances.iter().enumerate().filter(|(_, c)| **c > 0.0) {
+                            next[(taken + step).min(dead)] += chance * fire_chance * count_chance * each_chance;
+                        }
                     }
                 }
             }
@@ -417,6 +435,8 @@ struct Shot<'a> {
     /// Seconds until it can open fire, and until the ship is out of its reach.
     from_s: f64,
     until_s: f64,
+    /// Probability in `[0.0, 1.0]` that this player opens fire during the pass.
+    fire_chance: f64,
 }
 
 impl Shot<'_> {
@@ -436,6 +456,7 @@ fn weapons<'a>(
     players: &'a [NearbyShipSummary],
     arms: &'a Arms,
     count_shielded_after_drop: bool,
+    fire_chance_of: impl Fn(&NearbyShipSummary) -> f64,
 ) -> Vec<Vec<Shot<'a>>> {
     let mut nearest_first: Vec<&NearbyShipSummary> = players
         .iter()
@@ -445,7 +466,7 @@ fn weapons<'a>(
     nearest_first
         .into_iter()
         .map(|player| {
-            let mut shots = arms.shots(player);
+            let mut shots = arms.shots(player, fire_chance_of(player));
             if count_shielded_after_drop && player.is_shielded_non_aggressor() {
                 for shot in &mut shots {
                     shot.from_s += MIN_SHIELD_DROP_S;
@@ -499,7 +520,7 @@ fn fired_on<'a>(
 
 /// The chance that `players` kill a ship that stays where it is for `gone_s` more seconds, and is then gone.
 pub fn chance_to_die_by(gone_s: f64, players: &[NearbyShipSummary], arms: &Arms, hull_left: f64) -> f64 {
-    let players = weapons(players, arms, false);
+    let players = weapons(players, arms, false, |_| 1.0);
     let fired_on = players.iter().filter_map(|shots| {
         let in_time = shots.iter().filter(|shot| shot.from_s < gone_s).map(|shot| Shot { until_s: gone_s, ..shot.clone() });
         in_time.max_by(|a, b| arms.usual_damage(a).total_cmp(&arms.usual_damage(b)))
@@ -547,6 +568,9 @@ pub struct Exposure {
     /// Death-chance ceiling above which `must_leave()` triggers (defaults to `MAX_DEATH_CHANCE`).
     #[serde(skip, default = "default_max_death_chance")]
     pub max_death_chance: f64,
+    /// Estimated harm of fleeing into heat from the current place (0.0 when cold, mild, or immune).
+    #[serde(skip)]
+    pub heat_death_chance: f64,
 }
 
 fn default_max_death_chance() -> f64 {
@@ -580,7 +604,21 @@ impl Exposure {
         busy_s: f64,
         dodge: Option<DodgeProfile>,
     ) -> Self {
-        let players = weapons(players, arms, busy_s > 0.0);
+        Self::with_odds(players, arms, hull_left, leap_out_mps, busy_s, dodge, |_| 1.0)
+    }
+
+    /// Evaluates exposure with per-player probability of opening fire (`fire_chance_of`).
+    pub fn with_odds(
+        players: &[NearbyShipSummary],
+        arms: &Arms,
+        hull_left: f64,
+        leap_out_mps: f64,
+        busy_s: f64,
+        dodge: Option<DodgeProfile>,
+        fire_chance_of: impl Fn(&NearbyShipSummary) -> f64,
+    ) -> Self {
+        let count_shielded_after_drop = busy_s > 0.0;
+        let players = weapons(players, arms, count_shielded_after_drop, fire_chance_of);
         let fired_on = LEAP_STARTS_S.map(|start_s| fired_on(&players, arms, leap_out_mps, busy_s, start_s, dodge));
         let chances = fired_on.iter().map(|shots| arms.death_chance(shots, hull_left));
         let death_chance = chances.sum::<f64>() / LEAP_STARTS_S.len() as f64;
@@ -605,6 +643,7 @@ impl Exposure {
             seconds_to_safety: shots.iter().map(|shot| shot.until_s).fold(0.0, f64::max),
             death_chance,
             max_death_chance: MAX_DEATH_CHANCE,
+            heat_death_chance: 0.0,
         }
     }
 
@@ -612,6 +651,14 @@ impl Exposure {
     pub fn with_max_death_chance(mut self, max_death_chance: f64) -> Self {
         if max_death_chance.is_finite() {
             self.max_death_chance = max_death_chance.clamp(0.0, MAX_ORDER_DEATH_CHANCE);
+        }
+        self
+    }
+
+    /// Records the estimated heat harm of fleeing from this place (clamped to `0.0..=1.0`).
+    pub fn with_heat_death_chance(mut self, heat_death_chance: f64) -> Self {
+        if heat_death_chance.is_finite() {
+            self.heat_death_chance = heat_death_chance.clamp(0.0, 1.0);
         }
         self
     }
@@ -629,7 +676,9 @@ impl Exposure {
     }
 
     pub fn must_leave(&self) -> bool {
-        self.max_death_chance < 1.0 && self.death_chance > self.max_death_chance
+        self.max_death_chance < 1.0
+            && self.death_chance > self.max_death_chance
+            && self.death_chance > self.heat_death_chance
     }
 
     /// Who could fire on the ship, in words (marking assumed weapons explicitly).
@@ -689,20 +738,44 @@ pub struct Company {
     hull_left: f64,
     leap_out_mps: f64,
     max_death_chance: f64,
+    fire_chances: HashMap<String, f64>,
 }
 
 impl Company {
     /// `danger` is the danger at `here`, where the ship is. A player without a position counts as being as
     /// near to any other place as they can be.
     pub fn new(here: Vec3, players: Vec<NearbyShipSummary>, arms: Arc<Arms>, danger: &Exposure) -> Self {
-        let Exposure { hull_left, leap_out_mps, max_death_chance, .. } = *danger;
-        Self { here, players, arms, hull_left, leap_out_mps, max_death_chance }
+        let Exposure {
+            hull_left,
+            leap_out_mps,
+            max_death_chance,
+            ..
+        } = *danger;
+        Self {
+            here,
+            players,
+            arms,
+            hull_left,
+            leap_out_mps,
+            max_death_chance,
+            fire_chances: HashMap::new(),
+        }
+    }
+
+    /// Attaches per-player open-fire probabilities (by `ball_id`) for parked, quiet players.
+    pub fn with_fire_chances(mut self, fire_chances: HashMap<String, f64>) -> Self {
+        self.fire_chances = fire_chances;
+        self
     }
 
     /// The danger to the ship at `place` while everyone else stays where they are.
+    /// Staying at the current place (e.g. in shade) has 0 departure heat harm, so `heat_death_chance` is 0.0.
     pub fn danger_at(&self, place: Vec3) -> Exposure {
-        Exposure::new(&self.seen_from(place), &self.arms, self.hull_left, self.leap_out_mps)
-            .with_max_death_chance(self.max_death_chance)
+        let seen = self.seen_from(place);
+        Exposure::with_odds(&seen, &self.arms, self.hull_left, self.leap_out_mps, 0.0, None, |p| {
+            self.fire_chances.get(&p.ball_id).copied().unwrap_or(1.0)
+        })
+        .with_max_death_chance(self.max_death_chance)
     }
 
     /// The danger at `place`, or where the ship would first have to leave on the straight way there.
@@ -726,7 +799,7 @@ impl Company {
         for player in &mut players {
             player.distance_m = (player.distance_m - around_m).max(0.0);
         }
-        fired_on(&weapons(&players, &self.arms, false), &self.arms, self.leap_out_mps, 0.0, slowest_s, None).is_empty()
+        fired_on(&weapons(&players, &self.arms, false, |_| 1.0), &self.arms, self.leap_out_mps, 0.0, slowest_s, None).is_empty()
     }
 
     /// Where the ship can go and stay to work on `body`: `wanted`, or else the safest place `gap_m` from its
@@ -739,17 +812,19 @@ impl Company {
         let behind = self.players.iter().filter_map(|player| normalize(sub(body.center, player.position?)));
         let around = behind.chain(all_round()).map(|way| {
             let place = add(body.center, scale(way, body.radius + gap_m));
-            (self.danger_at(place).death_chance, place)
+            let danger = self.danger_at(place);
+            (danger.death_chance, danger.must_leave(), place)
         });
-        let mut around: Vec<(f64, Vec3)> = around.collect();
+        let mut around: Vec<(f64, bool, Vec3)> = around.collect();
         around.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let safe = around
+        let place = around
             .iter()
-            .take_while(|(chance, _)| self.max_death_chance >= 1.0 || *chance <= self.max_death_chance);
-        let place = safe.map(|(_, place)| *place).find(|place| is_safe(*place));
+            .filter(|(_, must_leave, _)| !*must_leave)
+            .map(|(_, _, place)| *place)
+            .find(|place| is_safe(*place));
         place.ok_or_else(|| {
-            let danger = self.danger_at(around[0].1);
-            if danger.must_leave() { danger } else { self.danger_up_to(around[0].1) }
+            let danger = self.danger_at(around[0].2);
+            if danger.must_leave() { danger } else { self.danger_up_to(around[0].2) }
         })
     }
 
@@ -1094,12 +1169,12 @@ mod tests {
             name: "OldName".into(),
             ..ships(&[("OldName", 10.0)]).remove(0)
         };
-        let renamed_shots = arms.shots(&renamed);
+        let renamed_shots = arms.shots(&renamed, 1.0);
         assert_eq!(renamed_shots.len(), 1);
         assert_eq!(renamed_shots[0].likeliest(), 4.0);
         assert_eq!(arms.comes_in_s(&NearbyShipSummary { distance_m: 15_000.0, ..renamed }), 2.0);
 
-        let legacy_shots = arms.shots(&legacy);
+        let legacy_shots = arms.shots(&legacy, 1.0);
         assert_eq!(legacy_shots.len(), 1);
         assert_eq!(legacy_shots[0].likeliest(), 1.0);
         assert_eq!(arms.comes_in_s(&NearbyShipSummary { distance_m: 17_000.0, ..legacy }), 1.0);
@@ -1275,5 +1350,63 @@ mod tests {
         assert!(!arms.is_unarmed(&mk("ArmedPilot", Some(42002))));
         // An unlisted pilot is NOT considered unarmed.
         assert!(!arms.is_unarmed(&mk("Stranger", Some(99999))));
+    }
+
+    #[test]
+    fn parked_group_odds_heat_and_explicit_limit_decide_must_leave() {
+        let arms: Arms = serde_json::from_str(
+            r#"{
+                "pilots": {
+                    "B1": {"Cutting Laser": 1},
+                    "B2": {"Cutting Laser": 1},
+                    "B3": {"Cutting Laser": 1},
+                    "B4": {"Cutting Laser": 1},
+                    "B5": {"Cutting Laser": 1}
+                }
+            }"#,
+        )
+        .unwrap();
+        let goal = [65_000.0, 0.0, 0.0];
+        let players: Vec<NearbyShipSummary> = [("B1", 2.0), ("B2", 5.0), ("B3", 8.0), ("B4", 11.0), ("B5", 17.0)]
+            .into_iter()
+            .map(|(name, km)| NearbyShipSummary {
+                ball_id: format!("id-{name}"),
+                name: name.into(),
+                distance_m: km * 1_000.0,
+                speed_mps: 0.0,
+                speed_known: true,
+                position: Some([goal[0] + km * 1_000.0, 0.0, 0.0]),
+                ..NearbyShipSummary::default()
+            })
+            .collect();
+
+        // All five firing at once gives a materially higher death chance than parked quiet odds.
+        let all_attack = Exposure::new(&players, &arms, 4_900.0, leap_out_mps(TWIN_BOOSTERS));
+        let parked = Exposure::with_odds(&players, &arms, 4_900.0, leap_out_mps(TWIN_BOOSTERS), 0.0, None, |_| {
+            PARKED_OPEN_FIRE_CHANCE
+        });
+        assert!(parked.death_chance < all_attack.death_chance, "{parked:?} vs {all_attack:?}");
+        assert!(parked.death_chance > 0.0, "estimate must remain positive: {parked:?}");
+        assert!(!parked.must_leave(), "{parked:?}");
+
+        // Even if death_chance exceeds max_death_chance, larger heat harm holds the flight.
+        let hot_hold = parked
+            .clone()
+            .with_max_death_chance(0.0)
+            .with_heat_death_chance(0.50);
+        assert!(!hot_hold.must_leave(), "larger heat harm must keep ship from fleeing: {hot_hold:?}");
+
+        // With 0 heat harm, a mission max_death_chance below the estimate turns back.
+        let strict_cold = parked.clone().with_max_death_chance(0.0);
+        assert!(strict_cold.must_leave(), "mission max_death_chance below estimate must turn back: {strict_cold:?}");
+
+        // Company carries per-player fire chances and heat/limit flags to the goal.
+        let fire_chances: HashMap<String, f64> =
+            players.iter().map(|p| (p.ball_id.clone(), PARKED_OPEN_FIRE_CHANCE)).collect();
+        let company = Company::new([0.0; 3], players, Arc::new(arms), &parked)
+            .with_fire_chances(fire_chances);
+        let at_goal = company.danger_at(goal);
+        assert!(!at_goal.must_leave(), "{at_goal:?}");
+        assert!(!company.danger_up_to(goal).must_leave());
     }
 }

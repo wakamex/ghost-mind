@@ -19,8 +19,8 @@ use crate::resolve::{
     add, norm, object_ball_id, parse_vec3, record_permanent_leap_refusal, resolve_usable_leap_id,
     scale, sub,
 };
-use crate::runner::RunOptions;
-use crate::safety::{SafetySnapshot, read_safety_snapshot, read_safety_snapshot_with};
+use crate::runner::{RunOptions, on_heap};
+use crate::safety::{SafetySnapshot, judge_players, look, read_safety_snapshot, read_safety_snapshot_with};
 use anyhow::{Context, Result, ensure};
 use ghost_world::flight::{Held, Keys, Moving, UP};
 use ghost_world::leap::Stretch;
@@ -645,7 +645,7 @@ async fn rendezvous_with_ship_inner(
     if way["distance"].as_f64().is_some_and(|d| d <= ready_m)
         && ship_state["speed"].as_f64().is_some_and(|s| s < 1.0)
     {
-        let snap = read_safety_snapshot(client, &options.limits).await?;
+        let snap = look(client, &options.limits, options).await?;
         verify_snapshot(client, &snap, baseline_hull_damage, &options.limits, options, "aborted rendezvous for safety").await?;
         return Ok(RendezvousOutcome::Arrived(snap));
     }
@@ -821,8 +821,9 @@ async fn rendezvous_loop(
                 ("get_flight_input", json!({})),
             ];
             extra.extend(state.around.iter().map(|ship| ("get_direction", json!({"ball_id": ship.ball_id}))));
-            let (snap, [ship, ships], mut replies) =
+            let (mut snap, [ship, ships], mut replies) =
                 read_safety_snapshot_with(client, &options.limits, &extra).await?;
+            on_heap(|| judge_players(client, &mut snap, &options.limits, options, false, false)).await;
             verify_snapshot(
                 client,
                 &snap,
@@ -1596,7 +1597,7 @@ async fn try_clear_overlapping_obstacle(
                 let _ = client.call("stop", json!({})).await;
                 break;
             }
-            let snap = read_safety_snapshot(client, &options.limits).await?;
+            let snap = look(client, &options.limits, options).await?;
             verify_snapshot(
                 client,
                 &snap,
@@ -1704,7 +1705,7 @@ async fn monitor_guided_flight_outcome(
             let _ = client.call("stop", json!({})).await;
             return Err(NoWay("guided flight did not finish before safety poll timeout".into()).into());
         }
-        let snap = read_safety_snapshot(client, &options.limits).await?;
+        let snap = look(client, &options.limits, options).await?;
         verify_snapshot(client, &snap, baseline_hull_damage, &options.limits, options, "aborted flight for safety").await?;
         look_after(client, &snap, options).await;
         if let Some(ctx) = ctx.as_deref_mut() {

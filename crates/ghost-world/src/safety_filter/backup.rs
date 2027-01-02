@@ -1276,8 +1276,28 @@ pub fn evaluate_safety_filter(
         }
         let best_escape = best_non_hold_escape(&current_backups);
         let backup_strictly_safer = best_escape.as_ref().is_some_and(|b| {
-            b.outcome.survived_to_safe
-                && (!live.survives || b.outcome.new_shell_injuries + 0.05 < live.new_shell_injuries)
+            if !b.outcome.survived_to_safe {
+                return false;
+            }
+            if !live.survives {
+                return true;
+            }
+            // When the flight allows no injuries and continuing would injure while retreating to
+            // shade is still injury-free, break off to abort safely with zero injuries.
+            if plan.max_shell_injuries <= 0.0
+                && b.outcome.new_shell_injuries <= 0.01
+                && live.new_shell_injuries > 0.05
+            {
+                return true;
+            }
+            // Turning back leaves the ship in shade where it must start the flight again, so
+            // weigh retreating plus restarting from that shade against finishing the leg.
+            let mut from_backup = rested_world_state(state);
+            from_backup.pos = backup_end_point(b, state.pos);
+            let restart = plan.live_remaining(&from_backup, cal);
+            restart.survives
+                && b.outcome.new_shell_injuries + restart.new_shell_injuries + 0.05
+                    < live.new_shell_injuries
         });
         let active_or_hot = state.leaping
             || state.speed_mps > 1.0

@@ -945,7 +945,7 @@ async fn a_shield_step_already_in_requested_state_completes_without_blocking_on_
     let close: Change = |game| {
         let beside = add(game.position, [0.0, 0.0, 22_000.0]);
         game.players = ["Raider", "Second", "Third"]
-            .map(|name| (name, beside, [0.0; 3]))
+            .map(|name| (name, beside, [10.0, 0.0, 0.0]))
             .into();
     };
     let gone: Change = |game| {

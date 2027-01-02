@@ -1664,21 +1664,10 @@ async fn harvest_parked_ok_verifies_null_speed_ships_and_blocks_movers_or_excess
             ]
         }),
     );
-    // Players sit at -X (behind ship), rock sits at +X (in front), so beam corridor is clear:
-    // - Tick 1 build_live_world_state: 2 players (-X), 1 Ingot occluder (+X)
-    // - execute_harvest verify_unknown_player_speeds: 2 players sample 1 (-X) + 2 players sample 2 (-X)
-    // - execute_harvest target_pos: 1 Ingot (+X)
-    // - Tick 2 build_live_world_state: 2 players (-X)
+    // Players sit at -X (behind ship), rock sits at +X (in front), so beam corridor is clear.
     let behind = json!({"direction": [-1.0, 0.0, 0.0], "distance": 1000.0, "centre_distance": 1000.0});
     let in_front = json!({"direction": [1.0, 0.0, 0.0], "distance": 900.0, "centre_distance": 900.0});
-    client.push_reply("get_direction", behind.clone());
-    client.push_reply("get_direction", behind.clone());
-    client.push_reply("get_direction", in_front.clone());
-    client.push_reply("get_direction", behind.clone());
-    client.push_reply("get_direction", behind.clone());
-    client.push_reply("get_direction", behind.clone());
-    client.push_reply("get_direction", behind.clone());
-    client.push_reply("get_direction", in_front.clone());
+    client.set_of_ball("get_direction", "9000000000000000710", in_front);
     client.set_default("get_direction", behind);
     client.set_default("list_charges", json!({"loaded": {"item_id": 1}, "available": []}));
     client.set_default("start_mining", json!({"ok": true}));

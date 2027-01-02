@@ -3329,6 +3329,7 @@ async fn shield_down_respects_mission_max_death_chance_and_reports_stationary_ho
         log: Some(sink1.clone()),
         ..RunOptions::by(LocalOverlay {
             arms: std::sync::Arc::new(arms.clone()),
+            avoid_pilots: vec!["GateWatcher".into()],
             ..LocalOverlay::default()
         })
     };

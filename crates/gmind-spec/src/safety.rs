@@ -16,6 +16,7 @@ use crate::raid::{self, Raid, Target};
 use crate::resolve::{
     add, centre_told, norm, normalize, object_ball_id, parse_vec3, reach_told, scale, shades_behind, sub,
 };
+use crate::run_options::{RunOptions, on_heap};
 use crate::shields::{ShieldFeed, TargetShieldReading};
 use crate::sightings::Sightings;
 use anyhow::{Context, Result};
@@ -1927,6 +1928,368 @@ pub async fn verify_unknown_player_speeds(
 /// multiple unarmed ships never crowd out Leap RPCs.
 const UNARMED_REVERIFY_INTERVAL: Duration = Duration::from_secs(6);
 
+// Fetches our own ship position in the same `call_batch` before and after `get_direction`
+// (and optionally `list_ships`) so flying or Leaping between separate RPCs cannot turn a
+// stationary player into a phantom mover.
+async fn sample_positions_batched(
+    client: &mut impl GhostClient,
+    snap: &mut SafetySnapshot,
+    ids: &[String],
+    include_list_ships: bool,
+) -> HashMap<String, ([f64; 3], f64)> {
+    let mut out: HashMap<String, ([f64; 3], f64)> = HashMap::new();
+    let mut did_list_ships = !include_list_ships;
+    let mut offset = 0usize;
+    let bracket_ship_state = include_list_ships || snap.speed >= 1.0 || snap.position.is_none();
+    while offset < ids.len() {
+        let need_list = !did_list_ships;
+        let overhead = match (bracket_ship_state, need_list) {
+            (true, true) => 3,
+            (true, false) => 2,
+            (false, true) => 1,
+            (false, false) => 0,
+        };
+        let chunk_len = MAX_BATCH_CALLS.saturating_sub(overhead).max(1);
+        let chunk = &ids[offset..(offset + chunk_len).min(ids.len())];
+        offset += chunk.len();
+
+        let mut calls: Vec<(&str, Value)> = Vec::with_capacity(chunk.len() + overhead);
+        if bracket_ship_state {
+            calls.push(("get_ship_state", json!({})));
+        }
+        if need_list {
+            calls.push(("list_ships", json!({})));
+            did_list_ships = true;
+        }
+        for id in chunk {
+            calls.push(("get_direction", json!({"ball_id": id})));
+        }
+        if bracket_ship_state {
+            calls.push(("get_ship_state", json!({})));
+        }
+
+        let Ok(mut reps) = client.call_batch(&calls).await else {
+            continue;
+        };
+        if reps.len() < chunk.len() + overhead {
+            continue;
+        }
+        let st_after = if bracket_ship_state {
+            reps.pop().and_then(Result::ok)
+        } else {
+            None
+        };
+        let mut it = reps.into_iter();
+        let st_before = if bracket_ship_state {
+            it.next().and_then(Result::ok)
+        } else {
+            None
+        };
+        let ships_rep = if need_list {
+            it.next().and_then(Result::ok)
+        } else {
+            None
+        };
+
+        if let Some(ships2) = ships_rep {
+            let mut dist2: HashMap<String, f64> = HashMap::new();
+            for entry in ships2["ships"].as_array().into_iter().flatten() {
+                let bid = entry["ball_id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| entry["ball_id"].as_u64().map(|n| n.to_string()))
+                    .unwrap_or_default();
+                if let Some(d) = entry["distance"].as_f64().filter(|v| v.is_finite()) {
+                    dist2.insert(bid, d);
+                }
+            }
+            for p in &mut snap.nearby_players {
+                if let Some(&d) = dist2.get(&p.ball_id) {
+                    p.distance_m = d;
+                }
+            }
+            for p in &mut snap.all_players {
+                if let Some(&d) = dist2.get(&p.ball_id) {
+                    p.distance_m = d;
+                }
+            }
+        }
+
+        let pos_before = st_before.as_ref().and_then(|v| parse_vec3(&v["position"]));
+        let pos_after = st_after.as_ref().and_then(|v| parse_vec3(&v["position"]));
+        if let Some(pos) = pos_after.or(pos_before) {
+            snap.position = Some(pos);
+        }
+        if let Some(spd) = st_after
+            .as_ref()
+            .or(st_before.as_ref())
+            .and_then(|v| v["speed"].as_f64())
+            .filter(|v| v.is_finite())
+        {
+            snap.speed = spd;
+        }
+
+        let prefix = if need_list { 2usize } else { 1usize };
+        let span = (chunk.len() + prefix) as f64;
+        let batch_err_m = match (pos_before, pos_after) {
+            (Some(pb), Some(pa)) => 0.5 * norm(sub(pa, pb)),
+            _ => 0.0,
+        };
+
+        for (i, (bid, rep)) in chunk.iter().zip(it).enumerate() {
+            let ship_pos = match (pos_before, pos_after) {
+                (Some(pb), Some(pa)) => {
+                    let frac = (prefix + i) as f64 / span;
+                    Some(add(pb, scale(sub(pa, pb), frac)))
+                }
+                _ => pos_after.or(pos_before).or(snap.position),
+            };
+            if let (Some(sp), Ok(dir_reply)) = (ship_pos, rep)
+                && let Some(dir) = parse_vec3(&dir_reply["direction"])
+                && let Some(dist) = dir_reply["centre_distance"]
+                    .as_f64()
+                    .or_else(|| dir_reply["distance"].as_f64())
+                && dist.is_finite()
+            {
+                out.insert(bid.clone(), (add(sp, scale(dir, dist)), batch_err_m));
+            }
+        }
+    }
+    out
+}
+
+/// Measures speeds for unknown-speed players qualifying for parked odds across consecutive
+/// ordinary looks: no sleep, no extra second batch, and no `get_direction` RPCs while a Leap is
+/// ordered or under way. On the first look, only records a sample (`speed_known` stays `false`);
+/// on the next look, compares against that sample to set `speed_mps`, `speed_known = true`, and
+/// `closing`. A distance without a direction only ever shows that they move, never that they are parked, and two places
+/// show that only when they are further apart in time than their error could hide. Returns `true` when any player's speed or closing flag was updated.
+pub async fn observe_unknown_player_speeds(
+    client: &mut impl GhostClient,
+    snap: &mut SafetySnapshot,
+    samples: &mut HashMap<String, ObservedShipSample>,
+    limits: &SafetyLimits,
+    leap_active: bool,
+) -> bool {
+    let active_ids: HashSet<String> = snap
+        .nearby_players
+        .iter()
+        .chain(&snap.all_players)
+        .map(|p| p.ball_id.clone())
+        .collect();
+    samples.retain(|id, _| active_ids.contains(id));
+
+    let now = tokio::time::Instant::now();
+    let skip_direction_probe =
+        leap_active || snap.speed >= 500.0 || snap.max_speed.is_some_and(|v| v >= 500.0);
+    let mut probe_ids: Vec<String> = Vec::new();
+    let mut candidate_ids: HashSet<String> = HashSet::new();
+    let mut tangential_reprobe_queued = false;
+
+    for p in &snap.all_players {
+        if p.speed_known || p.ball_id.is_empty() {
+            continue;
+        }
+        if !may_qualify_for_parked_odds(p, limits, snap.hull_hp) {
+            continue;
+        }
+        candidate_ids.insert(p.ball_id.clone());
+        if skip_direction_probe
+            || snap.position.is_none()
+            || (p.distance_m > 100_000.0 && !snap.danger.as_ref().is_some_and(|d| d.counts(&p.ball_id)))
+        {
+            continue;
+        }
+        if let Some(prev) = samples.get(&p.ball_id).copied() {
+            let elapsed = now.duration_since(prev.at);
+            let dt = elapsed.as_secs_f64().max(0.25);
+            let delta = prev.distance_m - p.distance_m;
+            let own_move = prev
+                .own_pos
+                .zip(snap.position)
+                .map_or(snap.speed * dt, |(oa, ob)| norm(sub(ob, oa)));
+            let radial_moving = ((delta.abs() - own_move) / dt).max(0.0) >= CRAFT_PARKED_SPEED_MPS;
+            if !prev.verified {
+                // (sooner, the error of the two places could hide that they move)
+                if !radial_moving && elapsed.as_secs_f64() >= clear_after_s(&prev) {
+                    probe_ids.push(p.ball_id.clone());
+                }
+            } else if !radial_moving && prev.speed_mps < CRAFT_PARKED_SPEED_MPS {
+                let stale = elapsed >= UNARMED_REVERIFY_INTERVAL || prev.pos.is_none();
+                if stale && !tangential_reprobe_queued {
+                    tangential_reprobe_queued = true;
+                    probe_ids.push(p.ball_id.clone());
+                }
+            }
+        } else {
+            probe_ids.push(p.ball_id.clone());
+        }
+    }
+
+    if candidate_ids.is_empty() {
+        return false;
+    }
+
+    // Cap to at most one `get_direction` probe per look so passive speed observation never crowds
+    // out Leap or combat RPCs, except for those on whom a decision to leave rests.
+    let must_be_told = |id: &String| snap.danger.as_ref().is_some_and(|danger| danger.must_leave() && danger.counts(id));
+    probe_ids.sort_by_key(|id| !must_be_told(id));
+    let told_now = probe_ids.iter().filter(|id| must_be_told(id)).count();
+    probe_ids.truncate(told_now.max(1));
+
+    let cur_positions = if !probe_ids.is_empty() {
+        Box::pin(sample_positions_batched(client, snap, &probe_ids, false)).await
+    } else {
+        HashMap::new()
+    };
+
+    let now1 = tokio::time::Instant::now();
+    let mut updated: HashMap<String, (f64, Option<[f64; 3]>, bool)> = HashMap::new();
+    for p in &mut snap.all_players {
+        if p.speed_known || !candidate_ids.contains(&p.ball_id) {
+            continue;
+        }
+        let queried = cur_positions.get(&p.ball_id).copied();
+        let (cur_pos, cur_err_m) = queried.map_or((p.position, 0.0), |(pt, err)| (Some(pt), err));
+        let Some(prev) = samples.get(&p.ball_id).copied() else {
+            samples.insert(
+                p.ball_id.clone(),
+                ObservedShipSample {
+                    pos: cur_pos,
+                    own_pos: snap.position,
+                    pos_err_m: cur_err_m,
+                    distance_m: p.distance_m,
+                    speed_mps: 0.0,
+                    closing: false,
+                    verified: false,
+                    at: now1,
+                },
+            );
+            continue;
+        };
+
+        let dt = now1.duration_since(prev.at).as_secs_f64().max(0.25);
+        let delta = prev.distance_m - p.distance_m;
+        let own_move = prev
+            .own_pos
+            .zip(snap.position)
+            .map_or(snap.speed * dt, |(oa, ob)| norm(sub(ob, oa)));
+
+        // Re-use a verified stationary anchor when we skipped `get_direction` (e.g. while Leaping
+        // or between periodic tangential re-probes), still catching radial motion immediately.
+        if prev.verified && queried.is_none() {
+            let (moved_radially, closing_now) =
+                if let (Some(prev_pos), Some(here)) = (prev.pos, snap.position) {
+                    let expected_dist = norm(sub(prev_pos, here));
+                    let pos_tol_m = prev.pos_err_m + (snap.speed * 0.15).max(5.0);
+                    let radial_drift = (p.distance_m - expected_dist).abs();
+                    let radial_closing = expected_dist - p.distance_m;
+                    let closing = radial_closing > pos_tol_m + 50.0
+                        || (radial_closing > pos_tol_m
+                            && (radial_closing - pos_tol_m) / dt >= CRAFT_PARKED_SPEED_MPS);
+                    (radial_drift > pos_tol_m, closing)
+                } else {
+                    ((delta.abs() - own_move) > 5.0, (delta - own_move) > 50.0)
+                };
+            let is_closing = prev.closing || closing_now;
+            let spd = if is_closing {
+                prev.speed_mps.max(CRAFT_PARKED_SPEED_MPS)
+            } else if moved_radially {
+                ((delta.abs() - own_move) / dt).max(CRAFT_PARKED_SPEED_MPS)
+            } else {
+                prev.speed_mps
+            };
+            let pos = (spd < CRAFT_PARKED_SPEED_MPS).then_some(prev.pos).flatten();
+            p.speed_mps = spd;
+            p.speed_known = true;
+            p.closing |= is_closing;
+            p.position = pos;
+            if is_closing && !prev.closing {
+                samples.insert(p.ball_id.clone(), ObservedShipSample { closing: true, ..prev });
+            }
+            updated.insert(p.ball_id.clone(), (spd, pos, p.closing));
+            continue;
+        }
+
+        let (speed_mps, is_closing) = if let (Some(a), Some(b)) = (prev.pos, cur_pos) {
+            let moved_vec = sub(b, a);
+            let err_tol = prev.pos_err_m + cur_err_m;
+            let eff_mps = (norm(moved_vec) - err_tol).max(0.0) / dt;
+            let toward_us = snap
+                .position
+                .and_then(|here| normalize(sub(here, a)))
+                .map_or(0.0, |dir| (ghost_world::shapes::dot(moved_vec, dir) - err_tol).max(0.0));
+            if eff_mps < CRAFT_PARKED_SPEED_MPS && (norm(moved_vec) + err_tol) / dt >= CRAFT_PARKED_SPEED_MPS {
+                // Too little time for the error of the two places: what was known stays, and so does the first place.
+                if prev.verified {
+                    p.speed_mps = prev.speed_mps;
+                    p.speed_known = true;
+                    p.closing |= prev.closing;
+                    p.position = prev.pos;
+                    updated.insert(p.ball_id.clone(), (prev.speed_mps, prev.pos, p.closing));
+                } else if cur_err_m > prev.pos_err_m {
+                    // (a ship under way sees less exactly than it did at rest, and takes that much longer to tell)
+                    samples.insert(p.ball_id.clone(), ObservedShipSample { pos_err_m: cur_err_m, ..prev });
+                }
+                continue;
+            }
+            (eff_mps, (eff_mps >= CRAFT_PARKED_SPEED_MPS && toward_us > 0.0) || toward_us > 50.0)
+        } else {
+            // A way sideways or the ship's own can hide how they move, so this is the least speed they have.
+            let least_mps = ((delta.abs() - own_move) / dt).max(0.0);
+            let is_closing = (delta - own_move) > 50.0 || (delta - own_move) / dt >= CRAFT_PARKED_SPEED_MPS;
+            if least_mps < CRAFT_PARKED_SPEED_MPS && !is_closing {
+                // A place seen before stays, so that the next direction can be compared with it.
+                if prev.pos.is_none() {
+                    samples.insert(
+                        p.ball_id.clone(),
+                        ObservedShipSample {
+                            pos: cur_pos,
+                            own_pos: snap.position,
+                            pos_err_m: cur_err_m,
+                            distance_m: p.distance_m,
+                            at: now1,
+                            ..prev
+                        },
+                    );
+                }
+                continue;
+            }
+            (least_mps, is_closing)
+        };
+        p.speed_mps = speed_mps;
+        p.speed_known = true;
+        p.closing |= is_closing;
+        p.position = cur_pos.or(prev.pos);
+        samples.insert(
+            p.ball_id.clone(),
+            ObservedShipSample {
+                pos: p.position,
+                own_pos: snap.position,
+                pos_err_m: cur_err_m,
+                distance_m: p.distance_m,
+                speed_mps,
+                closing: p.closing,
+                verified: true,
+                at: now1,
+            },
+        );
+        updated.insert(p.ball_id.clone(), (speed_mps, p.position, p.closing));
+    }
+    if updated.is_empty() {
+        return false;
+    }
+    for p in &mut snap.nearby_players {
+        if let Some(&(spd, pos, closing)) = updated.get(&p.ball_id) {
+            p.speed_mps = spd;
+            p.speed_known = true;
+            p.closing |= closing;
+            p.position = pos;
+        }
+    }
+    true
+}
+
 async fn verify_selected_player_speeds(
     client: &mut impl GhostClient,
     snap: &mut SafetySnapshot,
@@ -1941,136 +2304,6 @@ async fn verify_selected_player_speeds(
         .map(|p| p.ball_id.clone())
         .collect();
     samples.retain(|id, _| active_ids.contains(id));
-
-    // Fetches our own ship position in the same `call_batch` before and after `get_direction`
-    // (and optionally `list_ships`) so flying or Leaping between separate RPCs cannot turn a
-    // stationary player into a phantom mover.
-    async fn sample_positions_batched(
-        client: &mut impl GhostClient,
-        snap: &mut SafetySnapshot,
-        ids: &[String],
-        include_list_ships: bool,
-    ) -> HashMap<String, ([f64; 3], f64)> {
-        let mut out: HashMap<String, ([f64; 3], f64)> = HashMap::new();
-        let mut did_list_ships = !include_list_ships;
-        let mut offset = 0usize;
-        let bracket_ship_state = include_list_ships || snap.speed >= 1.0 || snap.position.is_none();
-        while offset < ids.len() {
-            let need_list = !did_list_ships;
-            let overhead = match (bracket_ship_state, need_list) {
-                (true, true) => 3,
-                (true, false) => 2,
-                (false, true) => 1,
-                (false, false) => 0,
-            };
-            let chunk_len = MAX_BATCH_CALLS.saturating_sub(overhead).max(1);
-            let chunk = &ids[offset..(offset + chunk_len).min(ids.len())];
-            offset += chunk.len();
-
-            let mut calls: Vec<(&str, Value)> = Vec::with_capacity(chunk.len() + overhead);
-            if bracket_ship_state {
-                calls.push(("get_ship_state", json!({})));
-            }
-            if need_list {
-                calls.push(("list_ships", json!({})));
-                did_list_ships = true;
-            }
-            for id in chunk {
-                calls.push(("get_direction", json!({"ball_id": id})));
-            }
-            if bracket_ship_state {
-                calls.push(("get_ship_state", json!({})));
-            }
-
-            let Ok(mut reps) = client.call_batch(&calls).await else {
-                continue;
-            };
-            if reps.len() < chunk.len() + overhead {
-                continue;
-            }
-            let st_after = if bracket_ship_state {
-                reps.pop().and_then(Result::ok)
-            } else {
-                None
-            };
-            let mut it = reps.into_iter();
-            let st_before = if bracket_ship_state {
-                it.next().and_then(Result::ok)
-            } else {
-                None
-            };
-            let ships_rep = if need_list {
-                it.next().and_then(Result::ok)
-            } else {
-                None
-            };
-
-            if let Some(ships2) = ships_rep {
-                let mut dist2: HashMap<String, f64> = HashMap::new();
-                for entry in ships2["ships"].as_array().into_iter().flatten() {
-                    let bid = entry["ball_id"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .or_else(|| entry["ball_id"].as_u64().map(|n| n.to_string()))
-                        .unwrap_or_default();
-                    if let Some(d) = entry["distance"].as_f64().filter(|v| v.is_finite()) {
-                        dist2.insert(bid, d);
-                    }
-                }
-                for p in &mut snap.nearby_players {
-                    if let Some(&d) = dist2.get(&p.ball_id) {
-                        p.distance_m = d;
-                    }
-                }
-                for p in &mut snap.all_players {
-                    if let Some(&d) = dist2.get(&p.ball_id) {
-                        p.distance_m = d;
-                    }
-                }
-            }
-
-            let pos_before = st_before.as_ref().and_then(|v| parse_vec3(&v["position"]));
-            let pos_after = st_after.as_ref().and_then(|v| parse_vec3(&v["position"]));
-            if let Some(pos) = pos_after.or(pos_before) {
-                snap.position = Some(pos);
-            }
-            if let Some(spd) = st_after
-                .as_ref()
-                .or(st_before.as_ref())
-                .and_then(|v| v["speed"].as_f64())
-                .filter(|v| v.is_finite())
-            {
-                snap.speed = spd;
-            }
-
-            let prefix = if need_list { 2usize } else { 1usize };
-            let span = (chunk.len() + prefix) as f64;
-            let batch_err_m = match (pos_before, pos_after) {
-                (Some(pb), Some(pa)) => 0.5 * norm(sub(pa, pb)),
-                _ => 0.0,
-            };
-
-            for (i, (bid, rep)) in chunk.iter().zip(it).enumerate() {
-                let ship_pos = match (pos_before, pos_after) {
-                    (Some(pb), Some(pa)) => {
-                        let frac = (prefix + i) as f64 / span;
-                        Some(add(pb, scale(sub(pa, pb), frac)))
-                    }
-                    _ => pos_after.or(pos_before).or(snap.position),
-                };
-                if let (Some(sp), Ok(dir_reply)) = (ship_pos, rep)
-                    && let Some(dir) = parse_vec3(&dir_reply["direction"])
-                    && let Some(dist) = dir_reply["centre_distance"]
-                        .as_f64()
-                        .or_else(|| dir_reply["distance"].as_f64())
-                    && dist.is_finite()
-                {
-                    out.insert(bid.clone(), (add(sp, scale(dir, dist)), batch_err_m));
-                }
-            }
-        }
-        out
-    }
 
     let now_check = tokio::time::Instant::now();
     let is_leaping = snap.speed >= 500.0 || snap.max_speed.is_some_and(|v| v >= 500.0);
@@ -3532,15 +3765,17 @@ fn non_unarmed_alone_forces_leave(snap: &SafetySnapshot, limits: &SafetyLimits) 
         } else {
             limits.max_death_chance
         };
-        let danger = Exposure::with_dodge(
+        let danger = Exposure::with_odds(
             &non_unarmed,
             &limits.arms,
             hull_left,
             leap_out_mps,
             0.0,
             snap.dodge_profile(),
+            |p| player_open_fire_chance(p, limits, snap.hull_hp),
         )
-        .with_max_death_chance(effective_max_death);
+        .with_max_death_chance(effective_max_death)
+        .with_heat_death_chance(escape_heat_harm(snap, limits.sunlit_k));
         if danger.must_leave() {
             return true;
         }
@@ -3884,6 +4119,48 @@ pub async fn read_safety_snapshot_with(
     Ok((snap, told, replies.collect()))
 }
 
+/// [`read_safety_snapshot`] for a step that breaks off by what it tells of the players around the ship.
+pub async fn look(client: &mut impl GhostClient, limits: &SafetyLimits, options: &RunOptions) -> Result<SafetySnapshot> {
+    let mut snap = read_safety_snapshot(client, limits).await?;
+    on_heap(|| judge_players(client, &mut snap, limits, options, false, false)).await;
+    Ok(snap)
+}
+
+/// Judges the players around the ship by what earlier looks told of how fast they fly, and looks at them once more where
+/// that is open. `is_leaping` while the connection has no room for it, and `has_changed` when `snap` has since it was judged.
+pub async fn judge_players(
+    client: &mut impl GhostClient,
+    snap: &mut SafetySnapshot,
+    limits: &SafetyLimits,
+    options: &RunOptions,
+    is_leaping: bool,
+    mut has_changed: bool,
+) {
+    let is_attacked = !snap.aggressors.is_empty()
+        || !snap.stronger.is_empty()
+        || snap.all_players.iter().any(|p| p.attacking_me || p.targeting_me);
+    let verifies = limits.beside_parked && snap.all_players.iter().any(|p| !p.speed_known);
+    let observes = !verifies
+        && !is_attacked
+        && snap.all_players.iter().any(|p| !p.speed_known && may_qualify_for_parked_odds(p, limits, snap.hull_hp));
+    let mut samples = options.known_ship_speeds();
+    if verifies {
+        on_heap(|| verify_unknown_player_speeds(client, snap, &mut samples, Duration::from_secs(1))).await;
+        has_changed = true;
+    } else if observes {
+        has_changed |= on_heap(|| observe_unknown_player_speeds(client, snap, &mut samples, limits, is_leaping)).await;
+    }
+    if has_changed {
+        rejudge_company(snap, limits);
+    }
+    if observes && !is_leaping {
+        wait_for_speeds(snap, limits, &samples);
+    }
+    if verifies || observes {
+        options.keep_ship_speeds(samples);
+    }
+}
+
 /// How fast a Leap started now would carry the ship away from others, in m/s on average, for a ship with
 /// these abilities, dock and charge. `None` while the Leap cannot start.
 #[doc(hidden)]
@@ -3964,6 +4241,35 @@ pub fn rejudge_company(snapshot: &mut SafetySnapshot, limits: &SafetyLimits) {
     } else {
         stronger_in_view(snapshot, limits)
     };
+}
+
+/// How long after the first look at somebody the error of the two places can no longer hide that they move.
+fn clear_after_s(first: &ObservedShipSample) -> f64 {
+    (2.0 * first.pos_err_m / CRAFT_PARKED_SPEED_MPS).max(0.5)
+}
+
+/// Puts a decision to leave off to a next look where it rests only on players who may be parked and were first seen so
+/// lately that nobody can tell yet. Whoever attacks, locks, closes in or is known to be hostile counts at once, and so does
+/// somebody whose place the game did not tell.
+fn wait_for_speeds(snap: &mut SafetySnapshot, limits: &SafetyLimits, samples: &HashMap<String, ObservedShipSample>) {
+    if !snap.danger.as_ref().is_some_and(Exposure::must_leave) {
+        return;
+    }
+    let now = tokio::time::Instant::now();
+    // (twice as long, since the second place has an error too)
+    let is_open = |first: &ObservedShipSample| {
+        !first.verified && first.pos.is_some() && now.duration_since(first.at).as_secs_f64() < 2.0 * clear_after_s(first)
+    };
+    let mut if_parked = snap.clone();
+    for p in &mut if_parked.all_players {
+        if !p.speed_known && may_qualify_for_parked_odds(p, limits, snap.hull_hp) && samples.get(&p.ball_id).is_some_and(is_open) {
+            (p.speed_known, p.speed_mps) = (true, 0.0);
+        }
+    }
+    let danger = group_fire(&if_parked, limits);
+    if !danger.as_ref().is_some_and(Exposure::must_leave) {
+        snap.danger = danger;
+    }
 }
 
 /// Whether `player` is verified stationary (`speed_known && speed_mps < 5 m/s`), non-attacking,
@@ -4110,6 +4416,156 @@ pub fn stronger_in_view(snapshot: &SafetySnapshot, limits: &SafetyLimits) -> Vec
     odds.map(|_| Stronger::among(&active, limits)).unwrap_or_default()
 }
 
+/// Whether `player` is listed as an explicit hostile in `avoid_pilots` or a hostile tier in `pilot_profiles`.
+pub fn is_known_hostile_pilot(player: &NearbyShipSummary, limits: &SafetyLimits) -> bool {
+    limits
+        .avoid_pilots
+        .iter()
+        .any(|h| h.eq_ignore_ascii_case(&player.name))
+        || limits.pilot_profiles.iter().any(|p| {
+            p.name.eq_ignore_ascii_case(&player.name)
+                && !matches!(
+                    p.tier,
+                    crate::overlay::PilotThreatTier::Neutral
+                        | crate::overlay::PilotThreatTier::Friend
+                )
+        })
+}
+
+/// Probability in `[0.0, 1.0]` that `player` opens fire during a pass through their reach.
+/// Any attack, lock, closing, unverified speed, movement, recent shot, known hostile, or
+/// duel-policy killer counts as `1.0`. Verified parked, quiet players who have not fired recently
+/// use [`group_fire::PARKED_OPEN_FIRE_CHANCE`], scaled down by duel odds when a matching
+/// `duel_policy` knows the ship or pilot.
+pub fn player_open_fire_chance(
+    player: &NearbyShipSummary,
+    limits: &SafetyLimits,
+    hull_hp: f64,
+) -> f64 {
+    if player.attacking_me
+        || player.targeting_me
+        || player.closing
+        || !player.speed_known
+        || player.speed_mps >= CRAFT_PARKED_SPEED_MPS
+        || is_known_hostile_pilot(player, limits)
+        || fired_recently(player, limits)
+    {
+        return 1.0;
+    }
+    let is_of_our_hull = |policy: &&Arc<DuelPolicy>| (policy.us_hull_hp - hull_hp).abs() < 0.5;
+    if let Some(loss) = limits
+        .duel_policy
+        .as_ref()
+        .filter(is_of_our_hull)
+        .and_then(|policy| policy.loss_to(&player.ship_name, &player.name))
+    {
+        let base = if limits.in_fight {
+            group_fire::PROBABLE_LOSS.max(limits.leave_on_sight_above)
+        } else {
+            limits.leave_on_sight_above
+        };
+        let ceiling = base.max(limits.max_death_chance);
+        if ceiling < 1.0 && loss > ceiling {
+            return 1.0;
+        }
+        return group_fire::PARKED_OPEN_FIRE_CHANCE * (0.5 + 0.5 * loss.clamp(0.0, 1.0));
+    }
+    group_fire::PARKED_OPEN_FIRE_CHANCE
+}
+
+/// Whether `player` could qualify for parked-quiet odds once their speed is verified parked
+/// (not friend/hostile/locking/attacking/closing, no recent shot, and not above duel-policy ceiling).
+pub fn may_qualify_for_parked_odds(
+    player: &NearbyShipSummary,
+    limits: &SafetyLimits,
+    hull_hp: f64,
+) -> bool {
+    if player.friend
+        || player.attacking_me
+        || player.targeting_me
+        || player.closing
+        || is_known_hostile_pilot(player, limits)
+        || fired_recently(player, limits)
+    {
+        return false;
+    }
+    let is_of_our_hull = |policy: &&Arc<DuelPolicy>| (policy.us_hull_hp - hull_hp).abs() < 0.5;
+    if let Some(loss) = limits
+        .duel_policy
+        .as_ref()
+        .filter(is_of_our_hull)
+        .and_then(|policy| policy.loss_to(&player.ship_name, &player.name))
+    {
+        let base = if limits.in_fight {
+            group_fire::PROBABLE_LOSS.max(limits.leave_on_sight_above)
+        } else {
+            limits.leave_on_sight_above
+        };
+        let ceiling = base.max(limits.max_death_chance);
+        return ceiling >= 1.0 || loss <= ceiling;
+    }
+    true
+}
+
+/// The chance that heat kills the ship on a Leap escape into the sun at `snapshot`: that its injuries fill the shell, or it
+/// gets too hot, before it is in shade again.
+/// Uses `snapshot.external_k` when sunlit, or `snapshot.thermal_model.sunlit_external_k` when in shade
+/// with known hot sunlight outside. Returns `0.0` when cold, mild, at post-landing sentinel temperature,
+/// or heat-immune.
+pub fn escape_heat_harm(snapshot: &SafetySnapshot, sunlit_k: f64) -> f64 {
+    if snapshot.heat_immune
+        || !snapshot.internal_k.is_finite()
+        || !snapshot.overheat_at_k.is_finite()
+        || snapshot.overheat_at_k <= 0.0
+    {
+        return 0.0;
+    }
+    let outside_k = if snapshot.external_k.is_finite()
+        && snapshot.external_k >= sunlit_k
+        && !ghost_world::thermal::is_post_landing_sentinel_temp(snapshot.external_k)
+    {
+        snapshot.external_k
+    } else if let Some(model) = snapshot.thermal_model
+        && model.sunlit_external_k.is_finite()
+        && model.sunlit_external_k >= sunlit_k
+        && !ghost_world::thermal::is_post_landing_sentinel_temp(model.sunlit_external_k)
+    {
+        model.sunlit_external_k
+    } else {
+        return 0.0;
+    };
+    // (how long the way to the next shade takes is not known, so it is taken as random with this mean)
+    const MEAN_ESCAPE_S: f64 = 20.0;
+    let loss = ghost_world::thermal::forecast_heat_loss(
+        snapshot.internal_k,
+        outside_k,
+        snapshot.overheat_at_k,
+        snapshot.heat_grace,
+        snapshot.heat_triggered,
+        0.0,
+        snapshot.shell_points,
+        snapshot.shell_points_cap,
+        snapshot.tau_s.unwrap_or(ghost_world::thermal::DEFAULT_TAU_HEAT_S),
+        ghost_world::thermal::DEFAULT_LEAP_HEAT_OFFSET_K,
+        0.0,
+        0.0,
+        false,
+        &SafetyCalibration::default(),
+    );
+    loss.map_or(0.0, |loss| (-loss.death_s / MEAN_ESCAPE_S).exp())
+}
+
+fn fire_chances_for(
+    players: &[NearbyShipSummary],
+    limits: &SafetyLimits,
+    hull_hp: f64,
+) -> std::collections::HashMap<String, f64> {
+    players
+        .iter()
+        .map(|p| (p.ball_id.clone(), player_open_fire_chance(p, limits, hull_hp)))
+        .collect()
+}
+
 fn group_fire(snapshot: &SafetySnapshot, limits: &SafetyLimits) -> Option<Exposure> {
     let leap_out_mps = snapshot.leap_out_mps.filter(|_| !limits.keep_distance)?;
     let hull_left = snapshot.hull_hp - snapshot.hull_damage;
@@ -4119,8 +4575,17 @@ fn group_fire(snapshot: &SafetySnapshot, limits: &SafetyLimits) -> Option<Exposu
         limits.max_death_chance
     };
     let active = players_for_limits(&snapshot.all_players, limits);
-    let danger = Exposure::with_dodge(&active, &limits.arms, hull_left, leap_out_mps, 0.0, snapshot.dodge_profile())
-        .with_max_death_chance(effective_max_death);
+    let danger = Exposure::with_odds(
+        &active,
+        &limits.arms,
+        hull_left,
+        leap_out_mps,
+        0.0,
+        snapshot.dodge_profile(),
+        |p| player_open_fire_chance(p, limits, snapshot.hull_hp),
+    )
+    .with_max_death_chance(effective_max_death)
+    .with_heat_death_chance(escape_heat_harm(snapshot, limits.sunlit_k));
     Some(Exposure { held_s: group_fire::hold_left_s(snapshot.since_landing_s), ..danger })
 }
 
@@ -4145,7 +4610,22 @@ pub async fn see_company(
     let mut players = players_for_limits(&snap.all_players, limits);
     players.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
     place_ships(client, here, &mut players).await;
-    Some(Company::new(here, players, limits.arms.clone(), danger))
+    let fire_chances = fire_chances_for(&players, limits, snap.hull_hp);
+    Some(Company::new(here, players, limits.arms.clone(), danger).with_fire_chances(fire_chances))
+}
+
+/// Whether the ship may not go to `place` only as long as nobody knows that some players, whose speed the game does not
+/// tell, are parked.
+pub fn is_free_if_parked(company: &Company, snap: &SafetySnapshot, limits: &SafetyLimits, place: [f64; 3]) -> bool {
+    let mut players = players_for_limits(&snap.all_players, limits);
+    if players.iter().any(|p| p.attacking_me || p.targeting_me) || !company.danger_at(place).must_leave() {
+        return false;
+    }
+    for p in players.iter_mut().filter(|p| !p.speed_known && may_qualify_for_parked_odds(p, limits, snap.hull_hp)) {
+        (p.speed_known, p.speed_mps) = (true, 0.0);
+    }
+    let fire_chances = fire_chances_for(&players, limits, snap.hull_hp);
+    !company.clone().with_fire_chances(fire_chances).danger_at(place).must_leave()
 }
 
 /// The players around the ship where `world` has them, like [`see_company`] without asking the game.
@@ -4155,7 +4635,8 @@ pub fn company_in(
     limits: &SafetyLimits,
 ) -> Option<Company> {
     let players = players_for_limits(&players_in(world, snap), limits);
-    Some(Company::new(snap.position?, players, limits.arms.clone(), snap.danger.as_ref()?))
+    let fire_chances = fire_chances_for(&players, limits, snap.hull_hp);
+    Some(Company::new(snap.position?, players, limits.arms.clone(), snap.danger.as_ref()?).with_fire_chances(fire_chances))
 }
 
 /// The players around the ship, each with the position that `world` knows of them.
@@ -4770,13 +5251,20 @@ pub struct HoldBlocker {
 pub fn danger_meanwhile_detail(
     players: &[NearbyShipSummary],
     snap: &SafetySnapshot,
-    arms: &Arms,
+    limits: &SafetyLimits,
     busy_s: f64,
-    max_death_chance: f64,
 ) -> Option<(String, Vec<HoldBlocker>)> {
     let now = snap.danger.as_ref()?;
-    let danger = Exposure::with_dodge(players, arms, now.hull_left, now.leap_out_mps, busy_s, snap.dodge_profile())
-        .with_max_death_chance(max_death_chance);
+    let danger = Exposure::with_odds(
+        players,
+        &limits.arms,
+        now.hull_left,
+        now.leap_out_mps,
+        busy_s,
+        snap.dodge_profile(),
+        |p| player_open_fire_chance(p, limits, snap.hull_hp),
+    )
+    .with_max_death_chance(limits.max_death_chance);
     if !danger.must_leave() {
         return None;
     }

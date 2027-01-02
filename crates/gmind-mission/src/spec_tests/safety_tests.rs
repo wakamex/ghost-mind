@@ -415,6 +415,56 @@ mod tests {
         )
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_moving_ship_takes_nobody_for_parked_before_it_has_seen_them_stay_in_place() {
+        // The ship flies along x or rests, and every look finds them by distance alone, or by direction as well.
+        let look = |own_x: f64, own_mps: f64, place: Vec3, top_mps: f64| {
+            let here = [own_x, 0.0, 0.0];
+            let ships = json!({"ships": [
+                {"ball_id": "7", "name": "Stranger", "npc": false, "distance": norm(sub(place, here)), "speed": null}
+            ]});
+            let state = json!({"in_space": true, "ball_id": "self-1", "position": here, "speed": own_mps, "max_speed": top_mps});
+            let mut client = MockClient::new();
+            client.set_default("get_ship_state", state.clone());
+            let way = normalize(sub(place, here)).unwrap();
+            client.set_default("get_direction", json!({"direction": way, "centre_distance": norm(sub(place, here))}));
+            let temperature = json!({"external": 2.7, "internal": 100.0});
+            let vitals = json!({"hull_hp": 2_100.0, "hull_damage": 0.0});
+            let snap = snapshot_from_values(&state, &temperature, &json!({}), &vitals, &ships, &SafetyLimits::default());
+            (client, snap)
+        };
+        let along = [100.0, 0.0, 0.0];
+        // (at a right angle to the line between the two)
+        let sideways = [1.5, 10.0, 0.0];
+        // How fast the ship flies and how they move, whether directions may be asked for, and what is known in the end.
+        for (tag, own_mps, theirs, top_mps, leaps, knows, parked) in [
+            ("comes after a Leap", 100.0, along, 7_000.0, true, false, false),
+            ("stays, seen from a Leap", 100.0, [0.0; 3], 7_000.0, true, false, false),
+            ("comes after a flight", 100.0, along, 143.0, false, true, false),
+            ("stays, seen from a flight", 100.0, [0.0; 3], 143.0, false, true, true),
+            ("drifts sideways past a resting ship", 0.0, sideways, 143.0, false, true, false),
+            ("drifts sideways, known by distance alone", 0.0, sideways, 143.0, true, false, false),
+            ("stays beside a resting ship", 0.0, [0.0; 3], 143.0, false, true, true),
+        ] {
+            let options = RunOptions::default();
+            let mut last = None;
+            for at in 0..4 {
+                let passed_s = f64::from(at);
+                let place = add([-20_000.0, 3_000.0, 0.0], scale(theirs, passed_s));
+                let (mut client, mut snap) = look(own_mps * passed_s, own_mps, place, top_mps);
+                let mut samples = options.known_ship_speeds();
+                observe_unknown_player_speeds(&mut client, &mut snap, &mut samples, &SafetyLimits::default(), leaps).await;
+                options.keep_ship_speeds(samples);
+                last = Some(snap.all_players[0].clone());
+                tokio::time::advance(Duration::from_secs(1)).await;
+            }
+            let them = last.unwrap();
+            assert_eq!(them.speed_known, knows, "{tag}");
+            let chance = player_open_fire_chance(&them, &SafetyLimits::default(), 2_100.0);
+            assert_eq!(chance < 1.0, parked, "{tag}: {} m/s, {chance}", them.speed_mps);
+        }
+    }
+
     #[test]
     fn accepts_clean_space_snapshot() {
         let snap = safe_snapshot();
@@ -2154,10 +2204,15 @@ tier = "hunter"
         let resting_by_name = make_snap("UnarmedByName", 99999, 0.0, false, false, false);
         assert!(company_refusals(&resting_by_name, &limits).is_empty());
 
-        // 2. Unlisted player at rest at 5,748 m still triggers refusal and danger under present rules.
+        // 2. Unlisted player at rest at 5,748 m still triggers distance refusal when no Leap is
+        //    ready, and gets parked-quiet odds when a Leap is ready (triggering leave once speed
+        //    is unknown or moving).
         let mut unlisted = make_snap("Stranger", 55555, 0.0, false, false, false);
         assert!(!company_refusals(&unlisted, &limits).is_empty());
         unlisted.leap_out_mps = Some(4_000.0);
+        rejudge_company(&mut unlisted, &limits);
+        assert!(unlisted.danger.as_ref().is_some_and(|d| !d.must_leave()));
+        unlisted.all_players[0].speed_known = false;
         rejudge_company(&mut unlisted, &limits);
         assert!(unlisted.danger.as_ref().is_some_and(|d| d.must_leave()));
 
@@ -2279,6 +2334,157 @@ tier = "hunter"
         assert!(
             !dir_calls.is_empty() && dir_calls.iter().all(|c| c["ball_id"] == "p_rookie"),
             "only listed unarmed player may be probed, got: {dir_calls:?}"
+        );
+    }
+
+    #[test]
+    fn parked_weak_group_near_goal_in_sunlight_does_not_turn_flight_back() {
+        let arms: Arc<Arms> = Arc::new(
+            serde_json::from_str(
+                r#"{
+                    "pilots": {
+                        "BeginnerA": {"Cutting Laser": 1},
+                        "BeginnerB": {"Cutting Laser": 1},
+                        "BeginnerC": {"Cutting Laser": 1},
+                        "BeginnerD": {"Cutting Laser": 1},
+                        "BeginnerE": {"Cutting Laser": 1},
+                        "KillerOne": {"Cutting Laser": 4}
+                    }
+                }"#,
+            )
+            .unwrap(),
+        );
+        let policy = Arc::new(
+            DuelPolicy::from_json_str(
+                r#"{
+                    "schema": "ghost.duel_policy.v1",
+                    "valid_until_utc": "2099-01-01T00:00:00Z",
+                    "us_hull_hp": 4900.0,
+                    "ships": {
+                        "StarterA": {"pilot": "BeginnerA", "loss_as_flown": 0.0},
+                        "StarterB": {"pilot": "BeginnerB", "loss_as_flown": 0.0},
+                        "StarterC": {"pilot": "BeginnerC", "loss_as_flown": 0.0},
+                        "StarterD": {"pilot": "BeginnerD", "loss_as_flown": 0.0},
+                        "StarterE": {"pilot": "BeginnerE", "loss_as_flown": 0.0},
+                        "HunterShip": {"pilot": "KillerOne", "loss_as_flown": 0.85}
+                    }
+                }"#,
+            )
+            .unwrap(),
+        );
+        let shade = [0.0, 0.0, 0.0];
+        let goal = [65_000.0, 0.0, 0.0];
+        let beginners: Vec<NearbyShipSummary> = [
+            ("BeginnerA", "StarterA", 2_000.0),
+            ("BeginnerB", "StarterB", 5_000.0),
+            ("BeginnerC", "StarterC", 8_000.0),
+            ("BeginnerD", "StarterD", 11_000.0),
+            ("BeginnerE", "StarterE", 17_000.0),
+        ]
+        .into_iter()
+        .map(|(name, ship, km_m)| NearbyShipSummary {
+            ball_id: format!("ball-{name}"),
+            name: name.into(),
+            ship_name: ship.into(),
+            distance_m: km_m,
+            speed_mps: 0.0,
+            speed_known: true,
+            position: Some([goal[0] + km_m, 0.0, 0.0]),
+            ..NearbyShipSummary::default()
+        })
+        .collect();
+
+        let limits = SafetyLimits {
+            arms,
+            duel_policy: Some(policy),
+            sunlit_k: 300.0,
+            ..SafetyLimits::default()
+        };
+        let mut snap = safe_snapshot();
+        snap.in_space = true;
+        snap.position = Some(goal);
+        snap.hull_hp = 4_900.0;
+        snap.hull_damage = 0.0;
+        snap.leap_out_mps = Some(4_000.0);
+        snap.external_k = 511.0;
+        snap.internal_k = 350.0;
+        snap.overheat_at_k = 400.0;
+        snap.shell_points = 10.0;
+        snap.shell_points_cap = 100.0;
+        snap.heat_grace = 0.25;
+        snap.all_players = beginners.clone();
+        snap.nearby_players = beginners.clone();
+        assert!(escape_heat_harm(&snap, limits.sunlit_k) > 0.0);
+        rejudge_company(&mut snap, &limits);
+        let danger = snap.danger.as_ref().expect("group_fire exposure must exist");
+        assert!(!danger.must_leave(), "parked weak beginners in sun must not abort flight: {danger:?}");
+        assert!(company_refusals(&snap, &limits).is_empty());
+        assert!(
+            danger_meanwhile_detail(&snap.all_players, &snap, &limits, 11.1).is_none(),
+            "danger_meanwhile_detail must agree with group_fire for the parked weak group"
+        );
+
+        // Starting in shade (2.7 K) 65 km from the goal with 511 K sunlight outside:
+        // escape_heat_harm uses thermal_model.sunlit_external_k, and Company lets the flight go on.
+        let mut world = WorldState::default();
+        for p in &beginners {
+            world.nearby_players.push(ghost_world::safety_filter::NearbyPlayer {
+                ball_id: p.ball_id.clone(),
+                name: p.name.clone(),
+                pos: p.position.unwrap(),
+                radius_m: 100.0,
+                speed_mps: p.speed_mps,
+            });
+        }
+        let mut at_shade = snap.clone();
+        at_shade.position = Some(shade);
+        at_shade.external_k = 2.7;
+        at_shade.thermal_model = Some(at_shade.thermal_model_for(511.0));
+        assert!(escape_heat_harm(&at_shade, limits.sunlit_k) > 0.0, "shade with hot sun outside must report heat harm");
+        rejudge_company(&mut at_shade, &limits);
+        let company = company_in(&world, &at_shade, &limits).expect("company must exist");
+        assert!(!company.danger_up_to(goal).must_leave());
+        assert!(!company.danger_at(goal).must_leave());
+
+        // When live list_ships omits speed (speed_known = false), known beginners still qualify
+        // for speed verification in ExecContext::read / Session::observe.
+        let mut omitted_speed = beginners[0].clone();
+        omitted_speed.speed_known = false;
+        assert!(may_qualify_for_parked_odds(&omitted_speed, &limits, snap.hull_hp));
+
+        // With one locking or firing, their open-fire chance is 1.0 and preflight refuses.
+        let mut locking = snap.clone();
+        locking.all_players[0].targeting_me = true;
+        locking.nearby_players[0].targeting_me = true;
+        locking.aggressors.push(locking.all_players[0].clone());
+        assert_eq!(player_open_fire_chance(&locking.all_players[0], &limits, locking.hull_hp), 1.0);
+        rejudge_company(&mut locking, &limits);
+        assert!(
+            !matches!(evaluate_preflight(&locking, &limits), SafetyVerdict::Safe),
+            "locking player must refuse preflight"
+        );
+
+        // With one known killer among them, it leaves as today.
+        let mut with_killer = snap.clone();
+        with_killer.all_players[4].name = "KillerOne".into();
+        with_killer.all_players[4].ship_name = "HunterShip".into();
+        with_killer.nearby_players[4].name = "KillerOne".into();
+        with_killer.nearby_players[4].ship_name = "HunterShip".into();
+        assert_eq!(player_open_fire_chance(&with_killer.all_players[4], &limits, with_killer.hull_hp), 1.0);
+        rejudge_company(&mut with_killer, &limits);
+        assert!(!with_killer.stronger.is_empty());
+        assert!(!company_refusals(&with_killer, &limits).is_empty());
+
+        // With a mission max_death_chance below the estimate, leaving shade toward the goal turns back.
+        let mut strict_limits = limits.clone();
+        strict_limits.accept_death_chance(danger.death_chance * 0.5);
+        let mut strict_shade = at_shade.clone();
+        rejudge_company(&mut strict_shade, &strict_limits);
+        let strict_company = company_in(&world, &strict_shade, &strict_limits).expect("company must exist");
+        assert!(
+            strict_company.danger_at(goal).must_leave(),
+            "mission max_death_chance below estimate must turn back: {:?}",
+            strict_company.danger_at(goal)
         );
     }
 }

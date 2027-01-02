@@ -52,9 +52,10 @@ use crate::exec::dock::{DropGoods, Keep};
 use crate::exec::gate::{check_signals, check_stop_only, verify_snapshot};
 use crate::exec::gun_power::power_gun;
 use crate::exec::shell::look_after;
-use crate::runner::RunOptions;
+use crate::group_fire::Company;
+use crate::runner::{RunOptions, on_heap};
 use crate::safety::{
-    NearbyShipSummary, ObservedShipSample, SafetyLimits, SafetySnapshot, read_safety_snapshot,
+    NearbyShipSummary, SafetyLimits, SafetySnapshot, judge_players, read_safety_snapshot,
 };
 use anyhow::Result;
 use ghost_world::shapes::{Vec3, norm, sub};
@@ -138,9 +139,6 @@ pub struct ExecContext<'a> {
     /// Bulk goods to leave behind (jettisoned with floor 0 and proactively after looting/refining),
     /// unless explicitly protected by `keep`.
     pub drop: DropGoods,
-    /// Consecutive position/distance samples for `speed: null` nearby ships (build 3871971+),
-    /// used to verify `parked_ok` without re-sleeping on every poll.
-    pub observed_ship_samples: HashMap<String, ObservedShipSample>,
     /// What a flight that the step set out on looks out for, when the step asks for that.
     pub lookout: Option<Lookout>,
     /// The lasers that a harvest wants lit on the way to its rock, as soon as they reach it.
@@ -190,7 +188,6 @@ impl<'a> ExecContext<'a> {
             thrown: Vec::new(),
             keep: options.overlay.keep.clone(),
             drop: options.overlay.drop.clone(),
-            observed_ship_samples: HashMap::new(),
             lookout: None,
             early_beams: None,
             stop_in_mild_sun_m: None,
@@ -281,23 +278,44 @@ impl<'a> ExecContext<'a> {
         Ok(())
     }
 
+    /// The players around the ship, to tell how dangerous `place` is. Where only ships whose speed the game does not tell
+    /// speak against it, a ship at rest looks at them a second time, as they may be parked.
+    pub async fn company_for(
+        &mut self,
+        client: &mut impl GhostClient,
+        snap: &mut SafetySnapshot,
+        place: Vec3,
+    ) -> Option<Company> {
+        let company = Box::pin(crate::safety::see_company(client, snap, &self.limits)).await?;
+        if snap.speed >= crate::safety::CRAFT_PARKED_SPEED_MPS
+            || !crate::safety::is_free_if_parked(&company, snap, &self.limits, place)
+        {
+            return Some(company);
+        }
+        // (a first look of just now is too near to this one to tell anything)
+        let mut samples = self.options.known_ship_speeds();
+        samples.retain(|_, sample| sample.verified);
+        Box::pin(crate::safety::verify_unknown_player_speeds(client, snap, &mut samples, Duration::from_secs(1))).await;
+        self.options.keep_ship_speeds(samples);
+        crate::safety::rejudge_company(snap, &self.limits);
+        Box::pin(crate::safety::see_company(client, snap, &self.limits)).await
+    }
+
     /// Reads how the ship and its company are.
     pub async fn read(&mut self, client: &mut impl GhostClient) -> Result<SafetySnapshot> {
         let mut snap = read_safety_snapshot(client, &self.limits).await?;
-        if self.limits.beside_parked && snap.all_players.iter().any(|p| !p.speed_known) {
-            Box::pin(crate::safety::verify_unknown_player_speeds(
-                client,
-                &mut snap,
-                &mut self.observed_ship_samples,
-                Duration::from_secs(1),
-            ))
-            .await;
-            crate::safety::rejudge_company(&mut snap, &self.limits);
-        }
+        let mut has_changed = false;
         if !snap.is_shaded(self.limits.sunlit_k) {
             self.options
                 .note_sunlit_temp(snap.solar_system_id, snap.position, snap.external_k);
+        } else if let Some(here) = snap.position
+            && let Some(sunlit_k) = crate::exec::route::estimate_sunlit_external_k(&snap, here, self.options)
+        {
+            snap.thermal_model = Some(snap.thermal_model_for(sunlit_k));
+            has_changed = !snap.all_players.is_empty();
         }
+        let is_leaping = self.shaded_leap_plan.is_some();
+        on_heap(|| judge_players(client, &mut snap, &self.limits, self.options, is_leaping, has_changed)).await;
         if let Ok(mut lf) = self.options.loss_forecast.lock() {
             let mut dest_is_verified_shade = false;
             let mut fallback_shade = None;

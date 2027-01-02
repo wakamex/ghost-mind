@@ -3727,6 +3727,8 @@ struct Wire {
     at_s: f64,
     /// How long requests have waited for room so far.
     waited_s: f64,
+    /// The latest requests with their times, for the message when there are too many.
+    lately: VecDeque<(f64, String)>,
     /// Whether an answer was lost here. It is of no more use then.
     is_cut: bool,
     /// What all connections know, as in the client.
@@ -3735,7 +3737,7 @@ struct Wire {
 
 impl Default for Wire {
     fn default() -> Self {
-        Self { room: REQUESTS_AT_ONCE, at_s: 0.0, waited_s: 0.0, is_cut: false, kept: Arc::default() }
+        Self { room: REQUESTS_AT_ONCE, at_s: 0.0, waited_s: 0.0, lately: VecDeque::new(), is_cut: false, kept: Arc::default() }
     }
 }
 
@@ -3747,6 +3749,11 @@ impl Wire {
         let wait_s = (-self.room).max(0.0) / REQUESTS_PER_S;
         self.waited_s += wait_s;
         wait_s
+    }
+
+    /// The latest requests, one after the other.
+    fn told(&self) -> String {
+        self.lately.iter().map(|(at_s, what)| format!("{at_s:.2} {what}")).collect::<Vec<_>>().join("; ")
     }
 }
 
@@ -3817,12 +3824,16 @@ async fn pass_on(link: &mut impl Reach, seconds: f64) {
 }
 
 /// Takes `count` requests from what the game allows on a connection, after a wait for room as in the client.
-async fn take_requests(link: &mut impl Reach, count: usize) {
+async fn take_requests(link: &mut impl Reach, count: usize, what: String) {
     let wait_s = link.on(|game, wire| {
         game.catch_up();
+        wire.lately.push_back((game.time_s, what));
+        while wire.lately.len() > 60 {
+            wire.lately.pop_front();
+        }
         let (now_s, wait_s) = (game.time_s, wire.take(count, game.time_s));
         assert!(wait_s == 0.0 || !game.leaping() || game.may_wait_s > NO_ROOM_S, "a Leap has to wait {wait_s:.2} s for room at {now_s:.1} s");
-        assert!(wire.waited_s < game.may_wait_s, "more requests than the game takes at {now_s:.1} s");
+        assert!(wire.waited_s < game.may_wait_s, "more requests than the game takes at {now_s:.1} s: {}", wire.told());
         wait_s
     });
     pass_on(link, wait_s).await;
@@ -3845,7 +3856,7 @@ async fn call_on(link: &mut impl Reach, command: &str, arguments: Value) -> Resu
         game.count(command);
         (game.takes_s(command, &arguments), game.order_s)
     });
-    take_requests(link, 1).await;
+    take_requests(link, 1, command.to_owned()).await;
     let held_s = link.on(|game, _| game.holds_back_s(command, &arguments));
     pass_on(link, held_s).await;
     // A Leap engages at once, and the game answers when the ship shows it. A printer is as quick, and only a wreck that is
@@ -3881,7 +3892,8 @@ fn is_batchable_read(command: &str) -> bool {
 
 async fn call_batch_on(link: &mut impl Reach, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
     // A batch counts as one request more than it has calls.
-    take_requests(link, calls.len() + 1).await;
+    let what = calls.iter().map(|(command, _)| *command).collect::<Vec<_>>().join("+");
+    take_requests(link, calls.len() + 1, what).await;
     let held_s = link.on(|game, _| game.stop_mining_wait_s());
     pass_on(link, held_s).await;
     hear(link).await?;
@@ -3942,13 +3954,13 @@ macro_rules! serve {
             }
 
             async fn try_claim(&mut self, _controller_id: &str, _ttl_seconds: u32) -> Result<Value> {
-                take_requests(self, 1).await;
+                take_requests(self, 1, "claim".to_owned()).await;
                 pass_on(self, READ_S).await;
                 self.on(|game, _| game.lease_out())
             }
 
             async fn release(&mut self) -> Result<()> {
-                take_requests(self, 1).await;
+                take_requests(self, 1, "release".to_owned()).await;
                 pass_on(self, READ_S).await;
                 self.on(|game, _| game.take_lease_back());
                 Ok(())

@@ -1162,7 +1162,7 @@ async fn an_order_that_takes_long_waits_for_a_player_who_could_kill_the_ship_mea
             let (mut game, _) = game_at_rest();
             put_aboard(&mut game, stacks);
             game.printer.borrow_mut().job_s = Some(5.0);
-            game.players = vec![("Neighbour", [501_505.0, km * 1_000.0, 0.0], [0.0; 3])];
+            game.players = vec![("Neighbour", [501_505.0, km * 1_000.0, 0.0], [10.0, 0.0, 0.0])];
             game.later = vec![(40.0, |game| game.players.clear())];
             let (_, log) = watch_flight_and_prints(&mut game, &tag, 120, [&flight, &prints(1)]).await;
             let (printer, held) = (game.printer.borrow(), named(&log, "held"));
@@ -1179,7 +1179,7 @@ async fn a_refuelling_waits_for_somebody_very_near_unless_the_ship_cannot_move()
     for (cruise_mps, km, waits) in [(777.0, 3.0, true), (777.0, 15.0, false), (0.0, 3.0, false)] {
         let (mut game, _) = game_at_rest();
         (game.cruise_mps, game.fuel_kg, game.hold_kg) = (cruise_mps, 500.0, 700.0);
-        game.players = vec![("Neighbour", [501_505.0, km * 1_000.0, 0.0], [0.0; 3])];
+        game.players = vec![("Neighbour", [501_505.0, km * 1_000.0, 0.0], [10.0, 0.0, 0.0])];
         game.later = vec![(40.0, |game| game.players.clear())];
         let (_, log) = watch_game(&mut game, "refuel_beside", 60, Some(r#"[{"do": "refuel", "to_kg": 900.0}]"#)).await;
         let done_s = told(&log, "mission_done").first().map(|done| done.1);

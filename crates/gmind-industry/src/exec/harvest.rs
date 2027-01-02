@@ -32,7 +32,7 @@ use crate::resolve::{
     ResolvedModule, compute_anti_sun_shade_point, parse_vec3, resolve_mining_modules, resolve_target,
 };
 use crate::runner::{POINT_GAP_M, RunOptions, on_heap};
-use crate::safety::read_safety_snapshot;
+use crate::safety::{look, read_safety_snapshot};
 use crate::step::{FlightTo, Step, Target};
 use anyhow::{Context, Result, bail};
 use ghost_world::shapes::{Vec3, add, norm, normalize, parse_id_string, scale, sub};
@@ -1264,7 +1264,7 @@ async fn scan_harvest_belt_signatures(
         summary.scanner_used = true;
 
         check_signals(client, ctx.options, &ctx.limits, "harvest belt scan", false).await?;
-        let snap = read_safety_snapshot(client, &ctx.limits).await?;
+        let snap = look(client, &ctx.limits, ctx.options).await?;
         verify_snapshot(client, &snap, ctx.baseline_hull_damage, &ctx.limits, ctx.options, "aborted during harvest belt scan").await?;
 
         let chosen = &targets_to_scan[0];
@@ -2075,7 +2075,7 @@ pub async fn execute_harvest(
         }
         let went_for_shade = shaded_rock_id.as_deref() == Some(ball_id.as_str());
 
-        let mut snap = match read_safety_snapshot(client, &ctx.limits).await {
+        let mut snap = match look(client, &ctx.limits, ctx.options).await {
             Ok(snap) => snap,
             Err(err) => {
                 ctx.drop_early_beams(client, false).await;
@@ -2747,7 +2747,7 @@ pub async fn execute_extract(
         if Instant::now() >= deadline || want.is_some_and(|w| crude >= w) {
             break;
         }
-        let snap = read_safety_snapshot(client, &ctx.limits).await?;
+        let snap = look(client, &ctx.limits, ctx.options).await?;
         if let Err(reasons) = check_step_snapshot(
             client,
             &snap,

@@ -653,6 +653,10 @@ pub struct WorldState {
     /// be engaged.
     #[serde(default)]
     pub indoors: bool,
+    /// True when a prior look at the current place found a shade escape Leap blocked by an
+    /// obstacle, so backup simulations work out the heat of the open sublight way without a Leap.
+    #[serde(default)]
+    pub shade_leap_blocked: bool,
     /// Remaining planned flight path currently under way, if any. Used by `evaluate_safety_filter`
     /// to compare continuing on the active path against turning back to shade.
     #[serde(default)]
@@ -852,7 +856,7 @@ impl WorldState {
         }
     }
 
-    pub(crate) fn effective_sublight_offset_k(&self, cal: &SafetyCalibration) -> f64 {
+    pub fn effective_sublight_offset_k(&self, cal: &SafetyCalibration) -> f64 {
         if (self.flight_offset_k - crate::thermal::DEFAULT_FLIGHT_HEAT_OFFSET_K).abs() > 1e-6 {
             self.flight_offset_k.max(0.0)
         } else {
@@ -990,6 +994,7 @@ impl Default for WorldState {
             min_salves_explore: None,
             mission_goal: None,
             indoors: false,
+            shade_leap_blocked: false,
             planned_flight: None,
         }
     }
