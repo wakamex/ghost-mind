@@ -667,6 +667,11 @@ pub struct ActiveGoal {
     /// steps with `merged: true` name them across daemon restarts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub merged_section_ids: Vec<u64>,
+    /// The Section that this mission's last `Step::DeliverSection` attached, persisted so that
+    /// later `install` and `install_exterior` steps with `delivered: true` name it across daemon
+    /// restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_section_id: Option<u64>,
     pub goal: GoalKind,
 }
 
@@ -3699,6 +3704,7 @@ pub fn mission_to_active_goal(
         was_home: false,
         last_can_ball_id: None,
         merged_section_ids: Vec::new(),
+        delivered_section_id: None,
         goal,
     })
 }
@@ -5596,6 +5602,7 @@ pub(crate) mod tests {
             was_home: false,
             last_can_ball_id: None,
             merged_section_ids: Vec::new(),
+            delivered_section_id: None,
             goal: GoalKind::CraftOrder {
                 machine_key: "type:emergency printer".into(),
                 recipe_id: 77,

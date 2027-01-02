@@ -59,6 +59,25 @@ use std::time::Duration;
 
 
 
+fn delivered_section_id(
+    options: &RunOptions,
+    step: &str,
+    section_id: Option<u64>,
+    has_spot: bool,
+) -> Result<u64> {
+    if section_id.is_some() || has_spot {
+        bail!("{step} with delivered: true takes no section_id or spot");
+    }
+    options
+        .delivered_section_id
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .with_context(|| {
+            format!("{step} with delivered: true requires an earlier deliver_section step that recorded a new section_id")
+        })
+}
+
 /// What has come of a flight.
 #[derive(Debug, Clone, Serialize)]
 pub struct RunReport {
@@ -919,15 +938,21 @@ async fn run_step(
             module_type,
             from_module,
             section_id,
+            delivered,
             spot,
         } => {
+            let target_section = if *delivered {
+                Some(delivered_section_id(options, "install", *section_id, spot.is_some())?)
+            } else {
+                *section_id
+            };
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
             on_heap(|| {
                 execute_install(
                     client,
                     module_type.as_deref(),
                     from_module.as_ref(),
-                    *section_id,
+                    target_section,
                     spot.as_ref(),
                     &mut ctx,
                 )
@@ -938,15 +963,21 @@ async fn run_step(
             module_type,
             facing,
             section_id,
+            delivered,
             spot,
         } => {
+            let target_section = if *delivered {
+                Some(delivered_section_id(options, "install_exterior", *section_id, spot.is_some())?)
+            } else {
+                *section_id
+            };
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
             on_heap(|| {
                 execute_install_exterior(
                     client,
                     module_type,
                     facing.as_deref(),
-                    *section_id,
+                    target_section,
                     spot.as_ref(),
                     &mut ctx,
                 )

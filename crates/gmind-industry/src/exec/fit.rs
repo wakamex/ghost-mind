@@ -1683,13 +1683,17 @@ pub async fn execute_deliver_section(
         kept.note_grown();
     }
     let (new_ids, unknown) = sections_that_came(client, before, ctx).await?;
+    let new_section_id = new_ids.first().copied();
+    if let Ok(mut guard) = ctx.options.delivered_section_id.lock() {
+        *guard = new_section_id;
+    }
 
     Ok(json!({
         "builder_id": resolved.module_id,
         "port": port_pair,
         "item_connector": ic,
         "rotation": rot,
-        "new_section_id": new_ids.first(),
+        "new_section_id": new_section_id,
         "reason": unknown,
         "result": result,
     }))
@@ -2536,7 +2540,12 @@ async fn find_interior_spot(
                 }
             }
             None => {
-                return Ok(listed.into_iter().next());
+                if let Some(found) = listed
+                    .into_iter()
+                    .find(|spot| section_id.is_none_or(|sid| parse_u64_id(&spot["section_id"]) == Some(sid)))
+                {
+                    return Ok(Some(found));
+                }
             }
         }
         if count == 0 || truncated == Some(false) || (truncated.is_none() && count < 60) {

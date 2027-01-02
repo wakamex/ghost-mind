@@ -4467,6 +4467,119 @@ mod fit_tests {
     }
 
     #[tokio::test]
+    async fn deliver_section_then_install_and_install_exterior_with_delivered_target_new_section() {
+        let mut client = MockClient::new();
+        client.set_default("list_abilities", json!({"modules": []}));
+        client.set_default("get_vitals", json!({"engine_output": 100.0, "engine_output_max": 100.0}));
+        client.set_default("get_temperature", json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}));
+        client.set_default("show_info", json!({"powergrid_usage_mw": 0.0}));
+        client.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 502, "type_name": "Assembler", "group_name": "Industry", "online": true}
+            ]}),
+        );
+        client.set_default(
+            "list_cargo",
+            json!({"items": [
+                {"item_id": 901, "type_name": "Ore Hold", "quantity": 1},
+                {"item_id": 902, "type_name": "Thruster", "quantity": 1}
+            ]}),
+        );
+        client.push_reply(
+            "list_sections",
+            json!({"sections": [
+                {"section_id": 200, "root": true, "free_connectors": [2]}
+            ]}),
+        );
+        client.set_default(
+            "list_sections",
+            json!({"sections": [
+                {"section_id": 200, "root": true, "free_connectors": []},
+                {"section_id": 300, "root": false, "free_connectors": [5]}
+            ]}),
+        );
+        client.set_default(
+            "list_deliver_ports",
+            json!({"ports": [
+                {"port": [200, 2], "fits": [{"item_connector": 1, "rotation": 90}]}
+            ]}),
+        );
+        client.set_default("deliver_section", json!({"ok": true}));
+        client.set_default(
+            "list_fit_spots",
+            json!({
+                "spots": [
+                    {"section_id": 200, "level": 0, "x": 1, "y": 1, "rotation": 0},
+                    {"section_id": 300, "level": 0, "x": 2, "y": 3, "rotation": 0}
+                ],
+                "truncated": false
+            }),
+        );
+        client.set_default(
+            "list_exterior_spots",
+            json!({
+                "spots": [
+                    {"section_id": 200, "facing": "y-", "level": 0, "x": 0, "y": 0, "quarter_turns": 0},
+                    {"section_id": 300, "facing": "y-", "level": 0, "x": 1, "y": 2, "quarter_turns": 1}
+                ],
+                "truncated": false
+            }),
+        );
+        client.set_default("install_module", json!({"fitted": true}));
+        client.set_default("install_exterior_module", json!({"fitted": true}));
+
+        let steps = parse_mission_str(
+            r#"[
+                {"do": "deliver_section", "module": {"type": "Assembler"}},
+                {"do": "install", "type": "Ore Hold", "delivered": true},
+                {"do": "install_exterior", "type": "Thruster", "delivered": true}
+            ]"#,
+        )
+        .unwrap();
+        let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+
+        // Without an earlier deliver_section, delivered: true fails.
+        let err = gmind_mission::runner::execute_step(&mut client, &steps[1].step, 0.0, &opts)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("deliver_section"), "{err:#}");
+
+        for ms in &steps {
+            gmind_mission::runner::execute_step(&mut client, &ms.step, 0.0, &opts)
+                .await
+                .unwrap();
+        }
+        assert_eq!(*opts.delivered_section_id.lock().unwrap(), Some(300));
+        let interior_spots = client
+            .history()
+            .iter()
+            .find(|c| c.command == "list_fit_spots")
+            .expect("list_fit_spots call");
+        assert_eq!(interior_spots.arguments["section_id"], 300);
+        let interior = client
+            .history()
+            .iter()
+            .find(|c| c.command == "install_module")
+            .expect("install_module call");
+        assert_eq!(interior.arguments["section_id"], 300);
+        assert_eq!(interior.arguments["item_id"], 901);
+        let exterior_spots = client
+            .history()
+            .iter()
+            .find(|c| c.command == "list_exterior_spots")
+            .expect("list_exterior_spots call");
+        assert_eq!(exterior_spots.arguments["section_id"], 300);
+        let exterior = client
+            .history()
+            .iter()
+            .find(|c| c.command == "install_exterior_module")
+            .expect("install_exterior_module call");
+        assert_eq!(exterior.arguments["section_id"], 300);
+        assert_eq!(exterior.arguments["item_id"], 902);
+    }
+
+    #[tokio::test]
     async fn detach_section_enforces_dry_run_guards_before_confirm() {
         // Real Ghost Protocol wire format: code -32000, data.code "game_error",
         // data.detail.reason "confirm_needed" with sections_leaving / modules_leaving / etc.

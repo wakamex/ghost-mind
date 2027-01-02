@@ -12146,6 +12146,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
             goal.and_then(|g| g.last_can_ball_id.clone()),
         ));
         options.merged_section_ids = goal.map(|g| g.merged_section_ids.clone()).unwrap_or_default();
+        options.delivered_section_id = Arc::new(std::sync::Mutex::new(
+            goal.and_then(|g| g.delivered_section_id),
+        ));
         options.is_script_order = goal.is_some_and(|g| g.order_id.is_some());
         options.override_escape = goal.is_some_and(|g| g.override_escape);
         options.live_policy = goal.and_then(|g| self.build_live_policy_hook(g, &options, &tick.world));
@@ -13052,6 +13055,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 {
                     let ids = found["new_section_ids"].as_array().into_iter().flatten();
                     goal.merged_section_ids = ids.filter_map(Value::as_u64).collect();
+                }
+                if matches!(step.as_ref(), Step::DeliverSection { .. })
+                    && let Some(goal) = self.state.goals.iter_mut().find(|g| g.id == win.goal_id)
+                {
+                    goal.delivered_section_id = found["new_section_id"].as_u64();
                 }
                 if let Step::CanTake { ball_id } = step.as_ref() {
                     if found["partial"] == true

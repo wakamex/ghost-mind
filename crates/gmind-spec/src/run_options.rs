@@ -721,6 +721,9 @@ pub struct RunOptions {
     /// The Sections that the last `Step::MergeSection` of this mission brought, which later steps
     /// with `merged: true` go by.
     pub merged_section_ids: Vec<u64>,
+    /// The Section that the last `Step::DeliverSection` of this mission attached, which later
+    /// `install` and `install_exterior` steps with `delivered: true` go by.
+    pub delivered_section_id: Arc<std::sync::Mutex<Option<u64>>>,
     /// Recent jettison timestamps shared across steps and missions in this session to pace `can_put`
     /// and jettison helpers under the game's 5-in-5-minutes rate limit.
     pub jettison_times: Arc<std::sync::Mutex<std::collections::VecDeque<tokio::time::Instant>>>,
@@ -891,6 +894,7 @@ impl Default for RunOptions {
             character_name: None,
             last_can_ball_id: Arc::new(std::sync::Mutex::new(None)),
             merged_section_ids: Vec::new(),
+            delivered_section_id: Arc::new(std::sync::Mutex::new(None)),
             jettison_times: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             last_sunlit_k: Arc::new(std::sync::Mutex::new(None)),
             poll_interval: Duration::from_secs(2),

@@ -755,6 +755,7 @@ pub fn describe_step(step: &Step) -> String {
             module_type,
             from_module,
             section_id,
+            delivered,
             spot,
         } => {
             let what = match (module_type, from_module) {
@@ -763,30 +764,36 @@ pub fn describe_step(step: &Step) -> String {
                 (None, Some(b)) => format!("finished output directly from {}", b.describe()),
                 (None, None) => "interior module".into(),
             };
-            match (spot, section_id) {
-                (Some(s), _) => format!(
+            match (spot, section_id, delivered) {
+                (Some(s), _, _) => format!(
                     "Install {what} at section {} level {} ({}, {}) rotation {:?}",
                     s.section_id, s.level, s.x, s.y, s.rotation
                 ),
-                (None, Some(sec)) => format!("Install {what} onto section {sec}"),
-                (None, None) => format!("Install {what}"),
+                (None, _, true) => format!("Install {what} onto the delivered Section"),
+                (None, Some(sec), false) => format!("Install {what} onto section {sec}"),
+                (None, None, false) => format!("Install {what}"),
             }
         }
         Step::InstallExterior {
             module_type,
             facing,
             section_id,
+            delivered,
             spot,
-        } => match (spot, section_id) {
-            (Some(s), _) => format!(
+        } => match (spot, section_id, delivered) {
+            (Some(s), _, _) => format!(
                 "Install exterior module \"{module_type}\" at section {} level {} ({}, {}) rotation {:?}",
                 s.section_id, s.level, s.x, s.y, s.rotation
             ),
-            (None, Some(sec)) => format!(
+            (None, _, true) => format!(
+                "Install exterior module \"{module_type}\" on the delivered Section (facing {:?})",
+                facing
+            ),
+            (None, Some(sec), false) => format!(
                 "Install exterior module \"{module_type}\" on section {sec} (facing {:?})",
                 facing
             ),
-            (None, None) => format!(
+            (None, None, false) => format!(
                 "Install exterior module \"{module_type}\" (facing {:?})",
                 facing
             ),

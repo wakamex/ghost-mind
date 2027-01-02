@@ -384,6 +384,7 @@ fn lint_steps_with_system(
     }
 
     let mut left_system = false;
+    let mut delivered_section = false;
     for (idx, ms) in steps.iter().enumerate() {
         if ms.risk.has_any() {
             diagnostics.push(Diagnostic {
@@ -586,9 +587,26 @@ fn lint_steps_with_system(
             Step::Install {
                 module_type,
                 from_module,
+                section_id,
+                delivered,
                 spot,
-                ..
             } => {
+                if *delivered && (section_id.is_some() || spot.is_some()) {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "install_delivered_conflict".into(),
+                        message: "install with delivered: true takes no section_id or spot".into(),
+                    });
+                }
+                if *delivered && !delivered_section {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "delivered_without_deliver_section".into(),
+                        message: "install with delivered: true requires an earlier deliver_section step in the same mission".into(),
+                    });
+                }
                 if from_module.is_none() && module_type.as_deref().is_none_or(|t| t.trim().is_empty()) {
                     diagnostics.push(Diagnostic {
                         severity: Severity::Error,
@@ -624,9 +642,26 @@ fn lint_steps_with_system(
             Step::InstallExterior {
                 module_type,
                 section_id,
+                delivered,
                 spot,
                 ..
             } => {
+                if *delivered && (section_id.is_some() || spot.is_some()) {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "install_exterior_delivered_conflict".into(),
+                        message: "install_exterior with delivered: true takes no section_id or spot".into(),
+                    });
+                }
+                if *delivered && !delivered_section {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "delivered_without_deliver_section".into(),
+                        message: "install_exterior with delivered: true requires an earlier deliver_section step in the same mission".into(),
+                    });
+                }
                 if is_known_interior_module(module_type) {
                     diagnostics.push(Diagnostic {
                         severity: Severity::Error,
@@ -1854,6 +1889,7 @@ fn lint_steps_with_system(
             _ => {}
         }
         left_system |= ms.step.leaves_system();
+        delivered_section |= matches!(ms.step, Step::DeliverSection { .. });
     }
 
     if !ends_in_safe_cover(&steps) {
@@ -2627,6 +2663,69 @@ mod tests {
                 .any(|d| d.code == "dock_incomplete_port_pair" && d.severity == Severity::Error),
             "{:?}",
             rep.diagnostics
+        );
+    }
+
+    #[test]
+    fn lint_validates_install_delivered_section() {
+        let valid = lint_str(
+            r#"[
+                {"do": "deliver_section", "module": {"type": "Assembler"}},
+                {"do": "install", "type": "Ore Hold", "delivered": true},
+                {"do": "install_exterior", "type": "Thruster", "delivered": true}
+            ]"#,
+            LintOptions { strict: true },
+        );
+        assert_eq!(valid.error_count(), 0, "{:?}", valid.diagnostics);
+
+        let no_deliver = lint_str(
+            r#"[
+                {"do": "install", "type": "Ore Hold", "delivered": true},
+                {"do": "install_exterior", "type": "Thruster", "delivered": true},
+                {"do": "deliver_section", "module": {"type": "Assembler"}}
+            ]"#,
+            LintOptions::default(),
+        );
+        assert_eq!(
+            no_deliver
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == "delivered_without_deliver_section" && d.severity == Severity::Error)
+                .count(),
+            2,
+            "{:?}",
+            no_deliver.diagnostics
+        );
+
+        let conflict = lint_str(
+            r#"[
+                {"do": "deliver_section", "module": {"type": "Assembler"}},
+                {"do": "install", "type": "Ore Hold", "delivered": true, "section_id": 100},
+                {"do": "install_exterior", "type": "Thruster", "delivered": true, "section_id": 100},
+                {"do": "install", "type": "Ore Hold", "delivered": true, "spot": {"section_id": 100, "level": 0, "x": 0, "y": 0}},
+                {"do": "install_exterior", "type": "Thruster", "delivered": true, "spot": {"section_id": 100, "level": 0, "x": 0, "y": 0}}
+            ]"#,
+            LintOptions::default(),
+        );
+        assert_eq!(
+            conflict
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == "install_delivered_conflict" && d.severity == Severity::Error)
+                .count(),
+            2,
+            "{:?}",
+            conflict.diagnostics
+        );
+        assert_eq!(
+            conflict
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == "install_exterior_delivered_conflict" && d.severity == Severity::Error)
+                .count(),
+            2,
+            "{:?}",
+            conflict.diagnostics
         );
     }
 }

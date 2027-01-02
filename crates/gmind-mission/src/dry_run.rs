@@ -294,24 +294,28 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             module_type,
             from_module,
             section_id,
+            delivered,
             spot,
         } => json!({
             "action": "install_module",
             "type": module_type,
             "from_module": from_module.as_ref().map(ModuleTarget::describe),
             "section_id": section_id,
+            "delivered": delivered,
             "spot": spot,
         }),
         Step::InstallExterior {
             module_type,
             facing,
             section_id,
+            delivered,
             spot,
         } => json!({
             "action": "install_exterior_module",
             "type": module_type,
             "facing": facing,
             "section_id": section_id,
+            "delivered": delivered,
             "spot": spot,
         }),
         Step::MoveModule {

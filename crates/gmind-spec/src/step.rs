@@ -546,6 +546,10 @@ pub enum Step {
         from_module: Option<ModuleTarget>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         section_id: Option<u64>,
+        /// Fit onto the Section that the mission's last `deliver_section` step attached. Takes no
+        /// `section_id` or `spot`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        delivered: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         spot: Option<InteriorSpot>,
     },
@@ -556,6 +560,10 @@ pub enum Step {
         facing: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         section_id: Option<u64>,
+        /// Fit onto the Section that the mission's last `deliver_section` step attached. Takes no
+        /// `section_id` or `spot`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        delivered: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         spot: Option<ExteriorSpot>,
     },
@@ -2116,14 +2124,14 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "install",
         executable: true,
-        fields: "type?, from_module?, section_id?, spot?",
-        summary: "Fit an interior module from cargo or directly from a finished printer/assembler job (via negative module_id) onto an optional section or exact listed fit spot",
+        fields: "type?, from_module?, section_id?, delivered?, spot?",
+        summary: "Fit an interior module from cargo or directly from a finished printer/assembler job (via negative module_id) onto an optional section, the last delivered section (delivered:true), or an exact listed fit spot",
     },
     StepDoc {
         kind: "install_exterior",
         executable: true,
-        fields: "type, facing?, section_id?, spot?",
-        summary: "Fit an exterior module from cargo by type name on an optional section_id, hull facing, or exact listed fit spot",
+        fields: "type, facing?, section_id?, delivered?, spot?",
+        summary: "Fit an exterior module from cargo by type name on an optional section_id, the last delivered section (delivered:true), hull facing, or exact listed fit spot",
     },
     StepDoc {
         kind: "move_module",
