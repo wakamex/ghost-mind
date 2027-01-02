@@ -690,6 +690,140 @@ async fn sunlit_jump_with_salves_certifies_and_zero_salve_uncertified_reports_ex
 }
 
 #[tokio::test]
+async fn shaded_jump_checks_far_gate_sun_with_pilot_injuries() {
+    use ghost_world::atlas::{Atlas, AtlasLandmark};
+    use gmind_mission::safety::{certify_jump_live_to, ensure_certified, snapshot_from_values};
+
+    let make_snap = |shell_points: f64, fuel: f64| {
+        let ship = json!({"in_space": true, "ball_id": "9000000000000000001", "position": [10_000.0, 0.0, 0.0], "speed": 0.0, "solar_system_id": 30000001});
+        let temp = json!({"external": 2.7, "internal": 340.0, "overheat_at": 500.0});
+        let shell = json!({"shell_points": shell_points, "shell_points_cap": 100.0});
+        let vitals = json!({"capacitor": 240.0, "capacitor_capacity": 257.0, "fuel": fuel, "hull_damage": 0.0, "hull_hp": 2100.0});
+        let ships = json!({"ships": []});
+        snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, &SafetyLimits::default())
+    };
+
+    let mut atlas = Atlas::default();
+    let origin = atlas.system_mut(30000001);
+    origin.system_name = "SYS-ORIGIN".into();
+
+    // Hot destination: return gate at 1e10 m with frostline_m = (700/150)^2 * 1e10 => ~700 K.
+    let hot = atlas.system_mut(30000002);
+    hot.system_name = "SYS-HOT".into();
+    hot.record_stars(&[[0.0, 0.0, 0.0]], 1_000);
+    hot.frostline_m = Some((700.0_f64 / 150.0).powi(2) * 1.0e10);
+    hot.record_landmark(AtlasLandmark {
+        kind: "gate".into(),
+        name: "Stargate (SYS-ORIGIN)".into(),
+        position: [1.0e10, 0.0, 0.0],
+        radius_m: None,
+        to_system_id: Some(30000001),
+        to_system_name: Some("SYS-ORIGIN".into()),
+        frostline_m: None,
+        sun_frostline_m: None,
+    });
+
+    // Cold destination: return gate at frostline => ~150 K.
+    let cold = atlas.system_mut(30000003);
+    cold.system_name = "SYS-COLD".into();
+    cold.record_stars(&[[0.0, 0.0, 0.0]], 1_000);
+    cold.frostline_m = Some(1.0e10);
+    cold.record_landmark(AtlasLandmark {
+        kind: "gate".into(),
+        name: "Stargate (SYS-ORIGIN)".into(),
+        position: [1.0e10, 0.0, 0.0],
+        radius_m: None,
+        to_system_id: Some(30000001),
+        to_system_name: Some("SYS-ORIGIN".into()),
+        frostline_m: None,
+        sun_frostline_m: None,
+    });
+
+    let mut client = MockClient::new();
+    client.set_default("list_cargo", json!({"items": []}));
+
+    // 95 injuries, 0 salves, 700 K far gate, no known shade, no fuel to cast out -> refused with reason.
+    let hurt_no_fuel = make_snap(95.0, 0.0);
+    let err = ensure_certified(
+        "jump",
+        certify_jump_live_to(&mut client, &hurt_no_fuel, &[], Some(&atlas), Some("SYS-HOT"), false).await,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("700 K") && err.contains("shell=95.0/100.0") && err.contains("thermal_salves=0"),
+        "expected far-gate refusal reason, got: {err}"
+    );
+
+    // Same ship with 10 injuries -> allowed.
+    let light_injuries = make_snap(10.0, 0.0);
+    assert!(
+        ensure_certified(
+            "jump",
+            certify_jump_live_to(&mut client, &light_injuries, &[], Some(&atlas), Some("SYS-HOT"), false).await,
+        )
+        .is_ok(),
+        "10-injury ship should be allowed into 700 K far gate"
+    );
+
+    // Same 95-injury ship with Thermal Salves -> allowed.
+    client.set_default(
+        "list_cargo",
+        json!({"items": [{"type_name": "Thermal Salve", "quantity": 12}]}),
+    );
+    assert!(
+        ensure_certified(
+            "jump",
+            certify_jump_live_to(&mut client, &hurt_no_fuel, &[], Some(&atlas), Some("SYS-HOT"), false).await,
+        )
+        .is_ok(),
+        "95-injury ship with salves should be allowed into 700 K far gate"
+    );
+    client.set_default("list_cargo", json!({"items": []}));
+
+    // Same 95-injury ship with fuel for a cast out -> allowed.
+    let hurt_with_fuel = make_snap(95.0, 500.0);
+    assert!(
+        ensure_certified(
+            "jump",
+            certify_jump_live_to(&mut client, &hurt_with_fuel, &[], Some(&atlas), Some("SYS-HOT"), false).await,
+        )
+        .is_ok(),
+        "95-injury ship with fuel to cast out should be allowed into 700 K far gate"
+    );
+
+    // Same 95-injury ship into a cold system -> allowed.
+    assert!(
+        ensure_certified(
+            "jump",
+            certify_jump_live_to(&mut client, &hurt_no_fuel, &[], Some(&atlas), Some("SYS-COLD"), false).await,
+        )
+        .is_ok(),
+        "95-injury ship should be allowed into a cold system"
+    );
+
+    // Same 95-injury ship into an unknown system -> allowed.
+    assert!(
+        ensure_certified(
+            "jump",
+            certify_jump_live_to(&mut client, &hurt_no_fuel, &[], Some(&atlas), Some("SYS-UNKNOWN"), false).await,
+        )
+        .is_ok(),
+        "95-injury ship should be allowed into an unknown system"
+    );
+
+    // An escape through a gate is never refused for far-gate sun/injuries.
+    assert!(
+        ensure_certified(
+            "jump",
+            certify_jump_live_to(&mut client, &hurt_no_fuel, &[], Some(&atlas), Some("SYS-HOT"), true).await,
+        )
+        .is_ok(),
+        "escape through a gate must never be refused for far-gate sun/injuries"
+    );
+}
+
+#[tokio::test]
 async fn sunlit_goal_failed_seeks_shade_automatically_never_parks_sunlit() {
     let dir = temp_dir("goal_failed_shade");
     let stack_path = dir.join("stack.toml");

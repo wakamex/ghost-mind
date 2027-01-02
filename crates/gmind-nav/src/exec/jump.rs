@@ -10,7 +10,7 @@ use crate::exec::nav::{leaps_to_gate, travel_to_gate};
 use crate::exec::pace::{Patience, SOON};
 use crate::resolve::{reach_told, resolve_stargate, resolve_target};
 use crate::runner::{RunOptions, on_heap};
-use crate::safety::{certify_jump_live, ensure_certified, read_safety_snapshot};
+use crate::safety::{certify_jump_live_to, ensure_certified, read_safety_snapshot};
 use crate::step::Target;
 use anyhow::{Context, Result, bail};
 use gmind_client::GhostClient;
@@ -412,7 +412,15 @@ pub async fn execute_jump(
         }
         ensure_certified(
             "jump",
-            certify_jump_live(client, &snap, &options.overlay.avoid_zones).await,
+            certify_jump_live_to(
+                client,
+                &snap,
+                &options.overlay.avoid_zones,
+                options.atlas.as_ref(),
+                gate_to,
+                options.is_fleeing,
+            )
+            .await,
         )?;
         let gate = Gate::find(client, gate_to, target).await?;
         if !gate.takes_cast()? {
@@ -496,7 +504,15 @@ pub async fn execute_jump(
     let pre = read_safety_snapshot(client, &options.limits).await?;
     ensure_certified(
         "jump",
-        certify_jump_live(client, &pre, &options.overlay.avoid_zones).await,
+        certify_jump_live_to(
+            client,
+            &pre,
+            &options.overlay.avoid_zones,
+            options.atlas.as_ref(),
+            gate_to.or(Some(label.as_str())),
+            options.is_fleeing,
+        )
+        .await,
     )?;
     let mut ctx = ExecContext::new(baseline_hull_damage, options);
     let _ = rebalance_overloaded_holds(client, options).await;
@@ -514,7 +530,15 @@ pub async fn execute_jump(
             let retry_pre = read_safety_snapshot(client, &options.limits).await?;
             ensure_certified(
                 "jump",
-                certify_jump_live(client, &retry_pre, &options.overlay.avoid_zones).await,
+                certify_jump_live_to(
+                    client,
+                    &retry_pre,
+                    &options.overlay.avoid_zones,
+                    options.atlas.as_ref(),
+                    gate_to.or(Some(label.as_str())),
+                    options.is_fleeing,
+                )
+                .await,
             )?;
             Box::pin(order_jump(client, &ball_id, &mut ctx)).await?
         }

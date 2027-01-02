@@ -1673,6 +1673,53 @@ pub async fn count_salves_quick(client: &mut impl GhostClient) -> u32 {
     u32::try_from(salves).unwrap_or(u32::MAX)
 }
 
+/// Minimum blind-arrival escape distance (m) assumed on the far side of a hot Stargate when no
+/// shade is known within `CAST_RECOVERY_SHADE_RANGE_M` (200 km) and no cast out is available.
+const JUMP_BLIND_COVER_DIST_M: f64 = 400_000.0;
+
+/// Looks up the destination system ID, return Stargate position, and predicted external
+/// temperature (K) at the return gate in `gate_to` pointing back to `origin_system_id`.
+/// Returns `None` when the destination system, return gate position, stars, or frostline are
+/// missing from the atlas.
+fn far_gate_landing(
+    atlas: &ghost_world::Atlas,
+    origin_system_id: u64,
+    gate_to: &str,
+) -> Option<(u64, [f64; 3], f64)> {
+    let trimmed = gate_to.trim();
+    let stripped = trimmed
+        .strip_prefix("Stargate (")
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(trimmed)
+        .trim();
+    if stripped.is_empty() {
+        return None;
+    }
+    let dest_sys = stripped
+        .parse::<u64>()
+        .ok()
+        .or_else(|| atlas.system_id_by_name(stripped))?;
+    if dest_sys == origin_system_id {
+        return None;
+    }
+    let sys = atlas.system(dest_sys)?;
+    let back_name = atlas
+        .system(origin_system_id)
+        .map(|s| s.system_name.trim())
+        .filter(|n| !n.is_empty());
+    let origin_id_str = origin_system_id.to_string();
+    let lm = sys
+        .landmarks
+        .iter()
+        .find(|lm| lm.to_system_id == Some(origin_system_id))
+        .or_else(|| back_name.and_then(|n| sys.find_landmark(n, Some("gate"))))
+        .or_else(|| sys.find_landmark(&origin_id_str, Some("gate")))?;
+    let dest_k = back_name
+        .and_then(|n| atlas.gate_landing_external_k(dest_sys, n, 0.0).ok())
+        .or_else(|| atlas.landing_external_k(dest_sys, lm.position, 0.0).ok())?;
+    Some((dest_sys, lm.position, dest_k))
+}
+
 /// Runs the shared `ghost_world::safety_filter` certifier on a Stargate jump.
 ///
 /// Fast-paths when shaded (0 extra RPCs); when sunlit, reads live `list_cargo` Thermal Salves
@@ -1683,17 +1730,86 @@ pub async fn certify_jump_live(
     snapshot: &SafetySnapshot,
     avoid_zones: &[AvoidZone],
 ) -> SafetyDecision {
+    certify_jump_live_to(client, snapshot, avoid_zones, None, None, false).await
+}
+
+/// Runs the shared `ghost_world::safety_filter` certifier on a Stargate jump, and when not
+/// fleeing (`!is_fleeing`), also checks whether the ship can survive the sun at the return gate
+/// on the far side using `atlas` (`gate_landing_external_k`). A destination system or gate that
+/// the atlas does not know is never a reason to refuse.
+pub async fn certify_jump_live_to(
+    client: &mut impl GhostClient,
+    snapshot: &SafetySnapshot,
+    avoid_zones: &[AvoidZone],
+    atlas: Option<&ghost_world::Atlas>,
+    gate_to: Option<&str>,
+    is_fleeing: bool,
+) -> SafetyDecision {
     let cal = SafetyCalibration::default();
     let mut ws = snapshot.to_world_state(avoid_zones);
-    if snapshot.external_k >= ghost_world::SHADOW_TEMP_K {
-        ws.thermal_salves = count_salves_quick(client).await;
+    let mut live_salves: Option<u32> = None;
+    let origin_decision = if snapshot.external_k >= ghost_world::SHADOW_TEMP_K {
+        let salves = count_salves_quick(client).await;
+        live_salves = Some(salves);
+        ws.thermal_salves = salves;
         let first = evaluate_safety_filter(&ws, &ProposedAction::Jump, &cal);
         if matches!(first, SafetyDecision::Allow { .. }) {
-            return first;
+            first
+        } else {
+            ws = build_live_world_state(client, snapshot, avoid_zones).await;
+            live_salves = Some(ws.thermal_salves);
+            evaluate_safety_filter(&ws, &ProposedAction::Jump, &cal)
         }
-        ws = build_live_world_state(client, snapshot, avoid_zones).await;
+    } else {
+        evaluate_safety_filter(&ws, &ProposedAction::Jump, &cal)
+    };
+    if !matches!(origin_decision, SafetyDecision::Allow { .. }) || is_fleeing {
+        return origin_decision;
     }
-    evaluate_safety_filter(&ws, &ProposedAction::Jump, &cal)
+    let Some((dest_sys, dest_pos, dest_k)) = atlas
+        .zip(gate_to)
+        .and_then(|(at, g)| far_gate_landing(at, snapshot.solar_system_id, g))
+    else {
+        return origin_decision;
+    };
+    if dest_k + cal.idle_heat_offset_k < snapshot.overheat_at_k {
+        return origin_decision;
+    }
+    if has_fuel_for_cast_out(snapshot.fuel, 0.0, 0.0, dest_k) {
+        return origin_decision;
+    }
+    let salves = match live_salves {
+        Some(n) => n,
+        None => count_salves_quick(client).await,
+    };
+    let (nearest_cover_m, second_cover_m) = atlas_cast_cover_distances(atlas, dest_sys, dest_pos);
+    let has_nearby_shade = nearest_cover_m.is_some();
+    let cover_dist_m = if has_nearby_shade {
+        second_cover_m.or(nearest_cover_m).unwrap_or(CAST_RECOVERY_SHADE_RANGE_M)
+    } else {
+        JUMP_BLIND_COVER_DIST_M
+    };
+    let mut dest_ws = snapshot.to_world_state(avoid_zones);
+    dest_ws.thermal_salves = salves;
+    let thermal = ghost_world::safety_filter::forecast_cast_commit(&dest_ws, dest_k, cover_dist_m, &cal);
+    if !thermal.survives {
+        let cover_note = if has_nearby_shade {
+            format!("nearest shade {:.0} km away", cover_dist_m / 1_000.0)
+        } else {
+            "no known shade within 200 km and no fuel to cast out".to_owned()
+        };
+        return SafetyDecision::RejectInfeasible {
+            best_backup: None,
+            reason: format!(
+                "far gate in system {dest_sys} sits in {dest_k:.0} K sun (shell={:.1}/{:.1}, projected={:.1}, new_injuries={:.1}, thermal_salves={salves}, {cover_note})",
+                snapshot.shell_points,
+                snapshot.shell_points_cap,
+                thermal.shell_points,
+                thermal.new_shell_injuries,
+            ),
+        };
+    }
+    origin_decision
 }
 
 /// Runs the shared `ghost_world::safety_filter` certifier on `StartMining`.

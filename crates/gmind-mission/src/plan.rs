@@ -1696,7 +1696,19 @@ async fn resolve_step(
             }
             ensure_certified(
                 "jump",
-                crate::safety::certify_jump_live(client, snap, &overlay.avoid_zones).await,
+                crate::safety::certify_jump_live_to(
+                    client,
+                    snap,
+                    &overlay.avoid_zones,
+                    options.atlas.as_ref(),
+                    if matches!(planned_system, PlannedSystem::Current) {
+                        gate_to.as_deref()
+                    } else {
+                        None
+                    },
+                    options.is_fleeing,
+                )
+                .await,
             )?;
             let gate = Gate::find(client, gate_to.as_deref(), target.as_ref()).await?;
             let mut detail = json!({"action": "jump", "gate_ball_id": gate.ball_id, "label": gate.label});
