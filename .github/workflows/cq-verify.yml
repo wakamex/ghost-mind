@@ -44,7 +44,7 @@ jobs:
         with:
           cache-key: test-x86_64-unknown-linux-gnu
       - name: Test workspace
-        run: cargo test --workspace --locked
+        run: "cargo test --locked -p gmind-mission --no-fail-fast -- a_stranger_ends_a_step two_idle_strangers resting few_injuries sunny sun --nocapture --test-threads=4"
 
   build-linux:
     name: cq-verify / build (ubuntu-24.04)

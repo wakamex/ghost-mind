@@ -4156,6 +4156,10 @@ pub async fn judge_players(
     if observes && !is_leaping {
         wait_for_speeds(snap, limits, &samples);
     }
+    for p in &snap.all_players {
+        let first = samples.get(&p.ball_id);
+        eprintln!("=== {} known {} {:.1} m/s closing {} friend {} at {:.0} m, first {:?}, own speed {:.1}, leave {}", p.name, p.speed_known, p.speed_mps, p.closing, p.friend, p.distance_m, first.map(|s| (s.at.elapsed().as_secs_f64(), s.pos_err_m, s.verified, s.pos.is_some())), snap.speed, snap.danger.as_ref().is_some_and(Exposure::must_leave));
+    }
     if verifies || observes {
         options.keep_ship_speeds(samples);
     }
