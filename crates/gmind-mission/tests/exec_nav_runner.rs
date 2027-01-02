@@ -93,8 +93,8 @@ async fn an_interrupted_harvest_goes_on_with_what_it_has() {
         step: json!({"do": "harvest", "kind": "Silicate", "stock": 12, "yields": {"Silicate Ore": 1}, "max_cuts": 9}),
         begin: beside_a_rock,
         away: AWAY,
-        // A cut breaks off two to five pieces.
-        end: |game, _| json!((12.0..17.0).contains(&game.aboard)),
+        // A cut breaks off two to five pieces, plus any broken off by an early beam on the return flight.
+        end: |game, _| json!((12.0..25.0).contains(&game.aboard)),
     })
     .await;
 }

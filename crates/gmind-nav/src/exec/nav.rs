@@ -1713,18 +1713,38 @@ pub async fn fly_into_shade(
             here = next;
         }
     }
+    let mut arrived = None;
     if far_m >= gmind_spec::solids::REACH_M
         || stretch.leap_m > 0.0 && leaps_there(client, stretch, place.shade_point, ctx).await?
     {
         ctx.darken_early_beams(client).await;
-        let early_beams = ctx.early_beams.take();
-        let res = travel(client, &spot(place.shade_point), gap_m, None, Some(&body), ctx).await;
-        ctx.early_beams = early_beams;
-        res?;
+        travel(client, &spot(place.shade_point), gap_m, None, Some(&body), ctx).await?;
         // What was read in flight is off by how far the ship had flown meanwhile.
         place = compute_anti_sun_shade_point(client, &place.target_ball_id, clearance_m).await?;
+        // Skip the follow-up `fly_point_direct` order when already at the recomputed shade point
+        // with beams lit (`fly_point_guarded_inner` calls `darken_early_beams` before ordering a
+        // flight), or when `travel` already stopped within `stop_in_mild_sun_m` in mild sunlight.
+        if let Ok(snap) = ctx.read(client).await
+            && let Some(here) = snap.position
+        {
+            let dist_m = norm(sub(place.shade_point, here));
+            if ctx.stops_in_mild_sun(&snap, dist_m)
+                || (ctx.has_early_beams_lit()
+                    && snap.is_shaded(ctx.options.limits.sunlit_k)
+                    && dist_m <= gap_m + 50.0)
+            {
+                arrived = Some(snap);
+            }
+        }
     }
-    let mut flown = fly_point_direct(client, place.shade_point, gap_m, ctx).await?;
+    let mut flown = match arrived {
+        Some(snap) => json!({
+            "point": place.shade_point,
+            "external_k": snap.external_k,
+            "shaded": snap.is_shaded(ctx.options.limits.sunlit_k),
+        }),
+        None => fly_point_direct(client, place.shade_point, gap_m, ctx).await?,
+    };
     flown["shade_point"] = json!(place.shade_point);
     Ok(flown)
 }
@@ -2142,7 +2162,7 @@ async fn travel_styled_inner(
             )
         })
         .await?;
-        let stops_short = ctx.sees_others(&snap);
+        let stops_short = ctx.sees_others(&snap) || ctx.stops_in_mild_sun(&snap, dist);
         if dist <= gap_m + 50.0 || stops_short {
             ctx.shaded_leap_plan = None;
             let _ = client.call("stop", json!({})).await;
@@ -3398,7 +3418,11 @@ impl TravelLeg {
                     }
                     return Err(break_off(client, "aborted during multi-hop travel", &reasons).await);
                 }
-                if ctx.sees_others(&snap) {
+                if ctx.sees_others(&snap)
+                    || snap.position.is_some_and(|pos| {
+                        ctx.stops_in_mild_sun(&snap, norm(sub(self.to.center, pos)) - self.to.radius)
+                    })
+                {
                     if let Some(ref mut leap) = self.leap {
                         leap.release(client).await;
                     }
