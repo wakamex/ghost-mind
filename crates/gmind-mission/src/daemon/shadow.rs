@@ -108,8 +108,6 @@ impl ContactTracker {
         ws.threats.leap_first = self.leaving;
 
         let mut emitted = 0u64;
-        let mut any_estimate_evade = false;
-        let mut any_non_estimate_evade = false;
         for ship in players {
             let prev = self.seen.get(&ship.ball_id).copied();
             // Extract real world-frame 3D position resolved via `get_direction` (skipping the
@@ -202,7 +200,6 @@ impl ContactTracker {
             let parked_harmless_by_duel = !attacks_us
                 && crate::safety::is_parked_harmless_by_duel(&unarmed_check_ship, snap.hull_hp, limits);
             let on_sight = stronger.map(|other| PilotThreatAction::Evade { prefer_cast: true, reason: other.reason() });
-            let mut from_estimate = false;
             let overlay_action = if ship.is_shielded_non_aggressor() && !attacks_us {
                 PilotThreatAction::Watch {
                     reason: format!(
@@ -232,17 +229,14 @@ impl ContactTracker {
                     None if !snap.stranded && !limits.in_fight => overlay.evaluate_pilot_threat(&effective_ship, closing),
                     Some(danger)
                         if self.leaving && danger.to_leave().any(|p| p.ball_id == ship.ball_id) =>
-                    {
-                        from_estimate = !attacks_us && !closing && !own_closing && stronger.is_none();
                         PilotThreatAction::Evade {
-                            prefer_cast: false,
-                            reason: if danger.must_leave() {
-                                danger.reason()
-                            } else {
-                                "still leaving the players around the ship".into()
-                            },
-                        }
-                    }
+                        prefer_cast: false,
+                        reason: if danger.must_leave() {
+                            danger.reason()
+                        } else {
+                            "still leaving the players around the ship".into()
+                        },
+                    },
                     _ if counts || in_clearance || tier_str != "unknown" => PilotThreatAction::Watch {
                         reason: format!(
                             "player \"{}\" sighted at {:.1} km, {}",
@@ -348,15 +342,7 @@ impl ContactTracker {
                 }
             };
 
-            if attacks_us || closing || own_closing {
-                any_non_estimate_evade = true;
-            }
             if mark_hostile_evade {
-                if from_estimate {
-                    any_estimate_evade = true;
-                } else {
-                    any_non_estimate_evade = true;
-                }
                 ws.threats.known_hostile_evade = true;
                 if let Some(pos) = resolved_pos.or_else(|| {
                     ws.nearby_players
@@ -438,15 +424,6 @@ impl ContactTracker {
             }
         }
 
-        ws.threats.estimate_only = ws.threats.known_hostile_evade
-            && any_estimate_evade
-            && !any_non_estimate_evade
-            && !ws.threats.under_active_fire
-            && !ws.threats.attacking_me
-            && !ws.threats.targeting_me
-            && snap.aggressors.is_empty()
-            && !snap.hit_by_another
-            && snap.stronger.is_empty();
         emitted
     }
 }

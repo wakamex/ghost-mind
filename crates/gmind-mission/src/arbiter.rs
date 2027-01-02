@@ -2249,7 +2249,6 @@ impl EscapeMode {
             }
             // The estimate for raiders counts on the whole Leap. The cast can charge as soon as the ship only coasts.
             let want_cast = !stand_and_fight
-                && !(stays_in_shade && world.ws.threats.estimate_only)
                 && !self.leaps_on
                 && !(raiders_only && self.is_driven)
                 && world.now_ms >= self.cast_backoff_until_ms

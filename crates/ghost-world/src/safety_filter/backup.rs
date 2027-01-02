@@ -1208,13 +1208,6 @@ pub fn evaluate_safety_filter(
         let in_shade_now =
             state.external_k + cal.idle_heat_offset_k + state.thermal_residual_k < state.overheat_at_k;
         let could_be_killed = state.threats.leap_first;
-        // Over an estimate alone while resting in shade (nobody targeting, attacking, or closing
-        // in), never pick an open way that injures the Shell; stay or move within shade instead.
-        let estimate_in_shade = in_shade_now
-            && state.threats.estimate_only
-            && !state.threats.under_active_fire
-            && !state.threats.attacking_me
-            && !state.threats.targeting_me;
         // Every way begins with the Leap out of their reach.
         let leaps_out = could_be_killed && close_armed_attacker_needs_leap_first(state, false);
         let mut ways_out = current_backups.iter().filter(|b| match b.primitive {
@@ -1225,9 +1218,7 @@ pub fn evaluate_safety_filter(
         let clean_escape = ways_out.clone().find(|b| {
             b.outcome.certified && b.outcome.new_shell_injuries <= 0.01 && !state.heat_triggered
         });
-        let survivable = |b: &&BackupPlan| {
-            could_be_killed && b.outcome.survived_to_safe && !estimate_in_shade
-        };
+        let survivable = |b: &&BackupPlan| could_be_killed && b.outcome.survived_to_safe;
         if let Some(escape) = clean_escape.or_else(|| ways_out.find(survivable)).cloned() {
             return SafetyDecision::PreemptForBackup {
                 backup: escape,

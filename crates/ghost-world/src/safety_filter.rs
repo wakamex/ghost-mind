@@ -489,10 +489,6 @@ pub struct ThreatSnapshot {
     /// this is `true`.
     #[serde(default)]
     pub npc_fire_only: bool,
-    /// True when `known_hostile_evade` was raised solely from a hypothetical damage estimate
-    /// (nobody targeting, attacking, or closing in).
-    #[serde(default)]
-    pub estimate_only: bool,
     /// Distance to the nearest NPC raider in `list_ships` (m).
     #[serde(default)]
     pub nearest_raider_m: Option<f64>,
