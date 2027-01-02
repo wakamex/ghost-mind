@@ -2795,7 +2795,7 @@ mod laid_cast_tests {
         for (charged_s, lands) in [(60.0, true), (10.0, true), (6.0, false)] {
             let mut game = ship();
             let players = |game: &mut LeapGame| {
-                game.players = vec![("Stranger", add(HERE, [0.0, 2_000.0, 0.0]), [0.0; 3]); 4];
+                game.players = vec![("Stranger", add(HERE, [0.0, 2_000.0, 0.0]), [10.0, 0.0, 0.0]); 4];
             };
             game.later = vec![(5.0, players), (charged_s, |game| game.capacitor_mj = 100.0)];
             let ended = cast(&mut game, NEXT, &[], &options()).await;

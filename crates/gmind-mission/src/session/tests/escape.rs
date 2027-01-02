@@ -152,7 +152,8 @@ async fn an_escape_from_company_ends_in_shade_unless_a_goal_flies_on() {
     let goal = r#"[{"do": "flight", "to": "point", "point": [500000.0, 100000.0, 0.0]}]"#;
     for (tag, mission, ends) in [
         ("no_goal", None, (vec!["Rest", "Escape", "Rest"], true)),
-        ("goal", Some(goal), (vec!["Rest", "Escape", "Mission", "Rest"], false)),
+        // (the flight begins before a second look tells that they move)
+        ("goal", Some(goal), (vec!["Rest", "Mission", "Escape", "Mission", "Rest"], false)),
         // This one has flown its round before they come, and the next is not due yet.
         ("next_round", Some(ROUNDS), (vec!["Rest", "Mission", "Rest", "Rest", "Escape", "Rest"], true)),
     ] {
