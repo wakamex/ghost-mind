@@ -415,6 +415,50 @@ mod tests {
         )
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_moving_ship_takes_nobody_for_parked_before_it_has_seen_them_stay_in_place() {
+        // The ship flies along x, and every look finds them by distance alone, or by direction as well.
+        let look = |own_x: f64, place: Vec3, top_mps: f64| {
+            let here = [own_x, 0.0, 0.0];
+            let ships = json!({"ships": [
+                {"ball_id": "7", "name": "Stranger", "npc": false, "distance": norm(sub(place, here)), "speed": null}
+            ]});
+            let state = json!({"in_space": true, "ball_id": "self-1", "position": here, "speed": 100.0, "max_speed": top_mps});
+            let mut client = MockClient::new();
+            client.set_default("get_ship_state", state.clone());
+            let way = normalize(sub(place, here)).unwrap();
+            client.set_default("get_direction", json!({"direction": way, "centre_distance": norm(sub(place, here))}));
+            let temperature = json!({"external": 2.7, "internal": 100.0});
+            let vitals = json!({"hull_hp": 2_100.0, "hull_damage": 0.0});
+            let snap = snapshot_from_values(&state, &temperature, &json!({}), &vitals, &ships, &SafetyLimits::default());
+            (client, snap)
+        };
+        // Whether they move with the ship or stay, whether directions may be asked for, and what is known in the end.
+        for (tag, their_mps, top_mps, leaps, knows, parked) in [
+            ("comes after a Leap", 100.0, 7_000.0, true, false, false),
+            ("stays, seen from a Leap", 0.0, 7_000.0, true, false, false),
+            ("comes after a flight", 100.0, 143.0, false, true, false),
+            ("stays, seen from a flight", 0.0, 143.0, false, true, true),
+        ] {
+            let options = RunOptions::default();
+            let mut last = None;
+            for at in 0..4 {
+                let passed_s = f64::from(at);
+                let place = [-20_000.0 + their_mps * passed_s, 3_000.0, 0.0];
+                let (mut client, mut snap) = look(100.0 * passed_s, place, top_mps);
+                let mut samples = options.known_ship_speeds();
+                observe_unknown_player_speeds(&mut client, &mut snap, &mut samples, &SafetyLimits::default(), leaps).await;
+                options.keep_ship_speeds(samples);
+                last = Some(snap.all_players[0].clone());
+                tokio::time::advance(Duration::from_secs(1)).await;
+            }
+            let them = last.unwrap();
+            assert_eq!(them.speed_known, knows, "{tag}");
+            let chance = player_open_fire_chance(&them, &SafetyLimits::default(), 2_100.0);
+            assert_eq!(chance < 1.0, parked, "{tag}: {} m/s, {chance}", them.speed_mps);
+        }
+    }
+
     #[test]
     fn accepts_clean_space_snapshot() {
         let snap = safe_snapshot();

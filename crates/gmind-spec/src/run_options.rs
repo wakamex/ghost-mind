@@ -15,7 +15,7 @@ use crate::wreck_clock::WreckClock;
 use anyhow::{Result, bail};
 use ghost_world::safety_filter::{SafetyCalibration, WorldState};
 use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, parse_id_string, scale, sub};
-use gmind_client::GhostClient;
+use gmind_client::{GhostClient, ObservedShipSample};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -933,6 +933,9 @@ pub struct RunOptions {
     /// blocking step executors (`ExecContext::read`) so step-level alerts and clearing records stay
     /// in sync without duplicates or orphaned active records.
     pub loss_forecast: Arc<std::sync::Mutex<LossForecastTracker>>,
+    /// Where ships were whose speed the game does not tell. The daemon loop and the step that flies go by the same, as
+    /// one of them would else stop the ship over and over for a player whom the other has seen to be parked.
+    pub ship_speeds: Arc<std::sync::Mutex<HashMap<String, ObservedShipSample>>>,
     /// Active planned flight path currently under way, shared between flight execution and the
     /// safety filter so PSF compares continuing on path against turning back to shade.
     pub planned_flight: Arc<std::sync::Mutex<Option<ghost_world::PlannedFlightPath>>>,
@@ -1067,6 +1070,7 @@ impl Default for RunOptions {
             live_policy: None,
             policy_defers_combat_signal: false,
             loss_forecast: Arc::default(),
+            ship_speeds: Arc::default(),
             planned_flight: Arc::default(),
             flight_shell: Arc::default(),
             has_cast_gear: Arc::default(),
@@ -1631,6 +1635,16 @@ impl RunOptions {
             },
         };
         to.filter(|_| fuel.home_id(atlas).is_some())
+    }
+
+    /// What is known so far of ships whose speed the game does not tell.
+    pub fn known_ship_speeds(&self) -> HashMap<String, ObservedShipSample> {
+        self.ship_speeds.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Keeps what a look told of ships whose speed the game does not tell.
+    pub fn keep_ship_speeds(&self, samples: HashMap<String, ObservedShipSample>) {
+        *self.ship_speeds.lock().unwrap_or_else(PoisonError::into_inner) = samples;
     }
 
     /// Records the latest observed sunlit external temperature at `position` in `solar_system_id`.

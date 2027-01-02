@@ -1345,7 +1345,9 @@ pub async fn tell_parked_from_moving(
         && snap.danger.is_none()
     {
         let sample_wait = up_to(Duration::from_secs(2), ctx.options.poll_interval);
-        verify_unknown_player_speeds(client, snap, &mut ctx.observed_ship_samples, sample_wait).await;
+        let mut samples = ctx.options.known_ship_speeds();
+        verify_unknown_player_speeds(client, snap, &mut samples, sample_wait).await;
+        ctx.options.keep_ship_speeds(samples);
     }
 }
 

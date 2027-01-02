@@ -54,7 +54,7 @@ use crate::exec::gun_power::power_gun;
 use crate::exec::shell::look_after;
 use crate::runner::RunOptions;
 use crate::safety::{
-    NearbyShipSummary, ObservedShipSample, SafetyLimits, SafetySnapshot, read_safety_snapshot,
+    NearbyShipSummary, SafetyLimits, SafetySnapshot, read_safety_snapshot,
 };
 use anyhow::Result;
 use ghost_world::shapes::{Vec3, norm, sub};
@@ -138,9 +138,6 @@ pub struct ExecContext<'a> {
     /// Bulk goods to leave behind (jettisoned with floor 0 and proactively after looting/refining),
     /// unless explicitly protected by `keep`.
     pub drop: DropGoods,
-    /// Consecutive position/distance samples for `speed: null` nearby ships (build 3871971+),
-    /// used to verify `parked_ok` without re-sleeping on every poll.
-    pub observed_ship_samples: HashMap<String, ObservedShipSample>,
     /// What a flight that the step set out on looks out for, when the step asks for that.
     pub lookout: Option<Lookout>,
     /// The lasers that a harvest wants lit on the way to its rock, as soon as they reach it.
@@ -188,7 +185,6 @@ impl<'a> ExecContext<'a> {
             thrown: Vec::new(),
             keep: options.overlay.keep.clone(),
             drop: options.overlay.drop.clone(),
-            observed_ship_samples: HashMap::new(),
             lookout: None,
             early_beams: None,
             stop_on_pilot: None,
@@ -292,25 +288,27 @@ impl<'a> ExecContext<'a> {
             });
         let mut rejudge = false;
         if needs_active_verify {
+            let mut samples = self.options.known_ship_speeds();
             Box::pin(crate::safety::verify_unknown_player_speeds(
                 client,
                 &mut snap,
-                &mut self.observed_ship_samples,
+                &mut samples,
                 Duration::from_secs(1),
             ))
             .await;
+            self.options.keep_ship_speeds(samples);
             rejudge = true;
         } else if needs_passive_observe {
-            // Never spend extra `get_direction` RPCs inside step poll loops; compare consecutive
-            // `list_ships` distances against own movement at zero RPC cost.
+            let mut samples = self.options.known_ship_speeds();
             rejudge = Box::pin(crate::safety::observe_unknown_player_speeds(
                 client,
                 &mut snap,
-                &mut self.observed_ship_samples,
+                &mut samples,
                 &self.limits,
-                true,
+                self.shaded_leap_plan.is_some(),
             ))
             .await;
+            self.options.keep_ship_speeds(samples);
         }
         if !snap.is_shaded(self.limits.sunlit_k) {
             self.options

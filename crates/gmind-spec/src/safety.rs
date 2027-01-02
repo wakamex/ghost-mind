@@ -2061,7 +2061,8 @@ async fn sample_positions_batched(
 /// ordinary looks: no sleep, no extra second batch, and no `get_direction` RPCs while a Leap is
 /// ordered or under way. On the first look, only records a sample (`speed_known` stays `false`);
 /// on the next look, compares against that sample to set `speed_mps`, `speed_known = true`, and
-/// `closing`. Returns `true` when any player's speed or closing flag was updated.
+/// `closing`. While the ship itself moves, a distance without a direction only ever shows that they move, never that
+/// they are parked. Returns `true` when any player's speed or closing flag was updated.
 pub async fn observe_unknown_player_speeds(
     client: &mut impl GhostClient,
     snap: &mut SafetySnapshot,
@@ -2079,7 +2080,7 @@ pub async fn observe_unknown_player_speeds(
 
     let now = tokio::time::Instant::now();
     let skip_direction_probe =
-        leap_active || snap.speed >= 1.0 || snap.danger.as_ref().is_some_and(Exposure::must_leave);
+        leap_active || snap.speed >= 500.0 || snap.max_speed.is_some_and(|v| v >= 500.0);
     let mut probe_ids: Vec<String> = Vec::new();
     let mut candidate_ids: HashSet<String> = HashSet::new();
     let mut tangential_reprobe_queued = false;
@@ -2112,7 +2113,7 @@ pub async fn observe_unknown_player_speeds(
                     probe_ids.push(p.ball_id.clone());
                 }
             } else if !radial_moving && prev.speed_mps < CRAFT_PARKED_SPEED_MPS {
-                let stale = elapsed >= UNARMED_REVERIFY_INTERVAL;
+                let stale = elapsed >= UNARMED_REVERIFY_INTERVAL || prev.pos.is_none();
                 if stale && !tangential_reprobe_queued {
                     tangential_reprobe_queued = true;
                     probe_ids.push(p.ball_id.clone());
@@ -2217,8 +2218,27 @@ pub async fn observe_unknown_player_speeds(
         } else if snap.speed < CRAFT_PARKED_SPEED_MPS && own_move < CRAFT_PARKED_SPEED_MPS * dt {
             (delta.abs() / dt, delta > 50.0 || (delta / dt).max(0.0) >= CRAFT_PARKED_SPEED_MPS)
         } else {
-            let excess_rate = ((delta - own_move) / dt).max(0.0);
-            (((delta.abs() - own_move) / dt).max(0.0), (delta - own_move) > 50.0 || excess_rate >= CRAFT_PARKED_SPEED_MPS)
+            // The ship's own way can hide how they move, so this is the least speed they have.
+            let least_mps = ((delta.abs() - own_move) / dt).max(0.0);
+            let is_closing = (delta - own_move) > 50.0 || (delta - own_move) / dt >= CRAFT_PARKED_SPEED_MPS;
+            if least_mps < CRAFT_PARKED_SPEED_MPS && !is_closing {
+                // A place seen before stays, so that the next direction can be compared with it.
+                if prev.pos.is_none() {
+                    samples.insert(
+                        p.ball_id.clone(),
+                        ObservedShipSample {
+                            pos: cur_pos,
+                            own_pos: snap.position,
+                            pos_err_m: cur_err_m,
+                            distance_m: p.distance_m,
+                            at: now1,
+                            ..prev
+                        },
+                    );
+                }
+                continue;
+            }
+            (least_mps, is_closing)
         };
         p.speed_mps = speed_mps;
         p.speed_known = true;

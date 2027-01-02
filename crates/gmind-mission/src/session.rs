@@ -974,7 +974,6 @@ struct Session<'a, G: GhostClient> {
     lease_draining_since: Option<Instant>,
     lease_draining_last_alert: Option<Instant>,
     lease_draining_last_probe: Option<Instant>,
-    observed_ship_samples: HashMap<String, crate::safety::ObservedShipSample>,
 
     state: ArbiterState,
     stack: StackWatch,
@@ -2218,7 +2217,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
             lease_draining_since: None,
             lease_draining_last_alert: None,
             lease_draining_last_probe: None,
-            observed_ship_samples: HashMap::new(),
             state,
             stack,
             failures: HashMap::new(),
@@ -6187,23 +6185,27 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     !p.speed_known && crate::safety::may_qualify_for_parked_odds(p, &limits, snap.hull_hp)
                 });
             if needs_active_verify {
+                let mut samples = self.options.known_ship_speeds();
                 Box::pin(crate::safety::verify_unknown_player_speeds(
                     self.client,
                     &mut snap,
-                    &mut self.observed_ship_samples,
+                    &mut samples,
                     Duration::from_secs(1),
                 ))
                 .await;
+                self.options.keep_ship_speeds(samples);
                 crate::safety::rejudge_company(&mut snap, &limits);
             } else if needs_passive_observe {
+                let mut samples = self.options.known_ship_speeds();
                 let updated = Box::pin(crate::safety::observe_unknown_player_speeds(
                     self.client,
                     &mut snap,
-                    &mut self.observed_ship_samples,
+                    &mut samples,
                     &limits,
                     leap_active,
                 ))
                 .await;
+                self.options.keep_ship_speeds(samples);
                 if updated || beside_parked || (snap.thermal_model.is_some() && !snap.all_players.is_empty()) {
                     crate::safety::rejudge_company(&mut snap, &limits);
                 }
