@@ -1568,7 +1568,7 @@ async fn a_ship_that_lands_beside_a_group_is_off_the_moment_the_game_gives_it_ba
 #[tokio::test(start_paused = true)]
 async fn a_ship_the_sun_would_kill_stays_in_shade_beside_a_group_until_it_has_cooled_down_or_is_hit() {
     for (tag, injuries, hits, in_shade, leaves_s) in [
-        ("few_injuries", 2.0, vec![], true, 0.0..1.5),
+        ("few_injuries", 2.0, vec![], true, 10.0..12.0),
         ("cools_down", 97.0, vec![], true, 10.0..12.0),
         ("is_hit", 97.0, vec![(5.0, 26.0)], true, 5.0..6.5),
         ("in_the_sun", 97.0, vec![], false, 0.0..1.5),

@@ -871,6 +871,16 @@ impl LeapLeg {
         self.met.is_some()
     }
 
+    /// Where the ship was when this Leap was ordered, if started.
+    pub fn start_pos(&self) -> Option<Vec3> {
+        self.start.map(|(_, pos, _)| pos)
+    }
+
+    /// The destination this Leap leg aims at.
+    pub fn target_pos(&self) -> Vec3 {
+        self.target
+    }
+
     /// Whether a leg that was to end at its target ends short of it, because something stands close behind that.
     pub fn stops_before_rear_wall(&self) -> bool {
         self.guard_rear_wall && self.stop_short_m > 0.0 && self.stop_short_m <= SHORTEST_STOP_M

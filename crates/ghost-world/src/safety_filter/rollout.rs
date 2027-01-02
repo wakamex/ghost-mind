@@ -367,8 +367,10 @@ pub(super) fn simulate_backup(
                 && !state.threats.known_hostile_evade
                 && !state.strain_active()
                 && !state.corruption_active();
-            // Never model a Leap while indoors inside an enclosing structure; match `escape_shade_uses_leap`.
+            // Never model a Leap while indoors inside an enclosing structure or when the shade
+            // Leap line at this place was found blocked; match `escape_shade_uses_leap`.
             let can_leap = *use_leap
+                && !state.shade_leap_blocked
                 && super::escape_shade_uses_leap(
                     state,
                     d,
@@ -527,7 +529,7 @@ pub(super) fn simulate_backup(
             let d1 = dist(state.pos, *escape_point).max(10_000.0);
             let d2 = dist(*escape_point, *shade_point);
             let total_d = d1 + d2;
-            if state.ship_params.has_online_leap {
+            if state.ship_params.has_online_leap && !state.shade_leap_blocked {
                 let leg = simulate_leap_leg(&state.ship_params, total_d, 1_500.0, 0.8, false);
                 // Turn onto escape heading (scaled by nose angle & ship inertia) + first 3 s of
                 // Leap take incoming fire before Leap clears weapon range.

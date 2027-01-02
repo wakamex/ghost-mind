@@ -1402,6 +1402,9 @@ pub struct EscapeMode {
     /// Until when a pure non-combat shade escape stays sublight instead of retrying a Leap that
     /// hit an obstacle (`leap_ends_elsewhere`).
     pub shade_leap_backoff_until_ms: u64,
+    /// Origin and target of the last blocked shade Leap so the backoff only holds for that line
+    /// and place.
+    pub shade_leap_blocked_line: Option<(Vec3, Vec3)>,
     /// Whether the ship Leaps on, because a player could have it in reach before a cast has taken it away.
     pub leaps_on: bool,
     /// Whether a player has attacked the ship. They can come after it when they have let go of it, so this escape goes on
@@ -1481,6 +1484,10 @@ pub struct EscapeMode {
 
 /// The goal id of an escape's order to give the ship its power back.
 pub(crate) const ESCAPE_POWER: &str = "P0:power";
+/// How far the ship must move before a blocked shade Leap backoff is lifted.
+pub(crate) const SHADE_LEAP_BACKOFF_MOVE_M: f64 = 10_000.0;
+/// How far another shade target must lie before a blocked shade Leap backoff is lifted.
+pub(crate) const SHADE_LEAP_BACKOFF_TARGET_M: f64 = 2_000.0;
 
 impl EscapeMode {
     /// Records an `EscapeCast` failure so subsequent ticks fall back to Leap escape for 15 s.
@@ -1519,11 +1526,70 @@ impl EscapeMode {
         self.leap_backoff_until_ms = 0;
     }
 
-    /// Records that a shade escape Leap ended early because an obstacle stood in its path, so for
-    /// 60 s pure non-combat shade escapes steer around the obstacle at sublight instead of
-    /// repeatedly firing blocked Leaps.
-    pub(crate) fn note_shade_leap_blocked(&mut self, now_ms: u64) {
+    /// Records that a shade escape Leap ended early because an obstacle stood in its path,
+    /// together with its `(from, to)` line when known, so for 60 s pure non-combat shade escapes
+    /// steer around the obstacle at sublight on that line and place instead of repeatedly firing
+    /// blocked Leaps.
+    pub(crate) fn note_shade_leap_blocked_at(&mut self, now_ms: u64, line: Option<(Vec3, Vec3)>) {
         self.shade_leap_backoff_until_ms = now_ms.saturating_add(60_000);
+        self.shade_leap_blocked_line = line;
+    }
+
+    /// True when a shade Leap was blocked at the current place within the backoff window.
+    pub(crate) fn shade_leap_blocked_here(&self, now_ms: u64, here: Vec3) -> bool {
+        if now_ms >= self.shade_leap_backoff_until_ms {
+            return false;
+        }
+        match self.shade_leap_blocked_line {
+            Some((blocked_from, _)) => norm(sub(here, blocked_from)) < SHADE_LEAP_BACKOFF_MOVE_M,
+            None => true,
+        }
+    }
+
+    /// True when the shade Leap backoff still bars retrying this line from `here` to `target`.
+    /// Lifts the bar once the ship has moved on or aims at another shade, and ignores it when a
+    /// sublight flight takes longer than the time left before Shell heat injury.
+    pub(crate) fn shade_leap_backoff_active(
+        &mut self,
+        world: &ArbiterWorld,
+        here: Vec3,
+        target: Vec3,
+    ) -> bool {
+        if world.now_ms >= self.shade_leap_backoff_until_ms {
+            return false;
+        }
+        if let Some((blocked_from, blocked_to)) = self.shade_leap_blocked_line
+            && (norm(sub(here, blocked_from)) >= SHADE_LEAP_BACKOFF_MOVE_M
+                || norm(sub(target, blocked_to)) >= SHADE_LEAP_BACKOFF_TARGET_M)
+        {
+            self.shade_leap_backoff_until_ms = 0;
+            self.shade_leap_blocked_line = None;
+            return false;
+        }
+        let dist_m = norm(sub(target, world.ws.rests()));
+        let sublight_s = dist_m / world.ws.ship_params.cruise_speed_mps.max(25.0);
+        let cal = ghost_world::safety_filter::SafetyCalibration::default();
+        let injury_s = ghost_world::thermal::forecast_heat_loss(
+            world.snap.internal_k,
+            world.snap.external_k,
+            world.snap.overheat_at_k,
+            world.ws.heat_grace,
+            world.ws.heat_triggered,
+            world.ws.salve_immune_s,
+            world.ws.shell_points,
+            world.ws.shell_points_cap,
+            world.ws.tau_heat_s,
+            world.ws.effective_sublight_offset_k(&cal),
+            0.0,
+            0.0,
+            world.has_cast_gear,
+            &cal,
+        )
+        .map(|f| f.injury_s);
+        if injury_s.is_some_and(|t| sublight_s > t) {
+            return false;
+        }
+        true
     }
 
     /// Whether the ship has to get away, or has not yet got away from a player who attacked it.
@@ -2119,6 +2185,7 @@ impl EscapeMode {
             }
             // The estimate for raiders counts on the whole Leap. The cast can charge as soon as the ship only coasts.
             let want_cast = !stand_and_fight
+                && !(stays_in_shade && world.ws.threats.estimate_only)
                 && !self.leaps_on
                 && !(raiders_only && self.is_driven)
                 && world.now_ms >= self.cast_backoff_until_ms
@@ -2552,10 +2619,12 @@ impl EscapeMode {
                         && !self.leaps_on
                         && !self.from_a_player
                         && world.snap.aggressors.is_empty();
+                    let shade_backed_off =
+                        pure_shade && self.shade_leap_backoff_active(world, here, point);
                     let leap_backed_off = self.indoors
                         || self.leap_permanently_refused
                         || world.now_ms < self.leap_backoff_until_ms
-                        || (pure_shade && world.now_ms < self.shade_leap_backoff_until_ms);
+                        || shade_backed_off;
                     let emergency_leap = !leap_backed_off
                         && world.fitted_leap_id.is_some()
                         && ghost_world::safety_filter::escape_shade_uses_leap(
@@ -9418,5 +9487,44 @@ pub(crate) mod tests {
         let tick = state.goals[0].tick(&world);
         assert!(matches!(tick, GoalTick::Blocked(ref why) if why.contains("coordinator switch")), "{tick:?}");
         assert_eq!(state.goals[0].completed_steps_count(), 1);
+    }
+
+    #[test]
+    fn shade_leap_backoff_lifts_when_moved_on_or_when_sublight_exceeds_injury_time() {
+        let from = [0.0, 0.0, 0.0];
+        let to = [70_000.0, 0.0, 0.0];
+        let other_shade = [0.0, 70_000.0, 0.0];
+        let mut world = hot_world();
+        world.now_ms = 1_000;
+        world.ws.ship_params.cruise_speed_mps = 143.0;
+        world.ws.ship_params.has_online_leap = true;
+        world.ws.ship_params.leap_speed_mps = 6_000.0;
+        world.snap.external_k = 200.0;
+        world.snap.internal_k = 300.0;
+        world.snap.overheat_at_k = 500.0;
+        world.ws.heat_grace = 0.0;
+        world.ws.heat_triggered = false;
+
+        let mut esc = EscapeMode::default();
+        esc.note_shade_leap_blocked_at(world.now_ms, Some((from, to)));
+        world.now_ms = 10_000;
+        // Same place, same line, plenty of time before injury: backoff holds.
+        assert!(esc.shade_leap_backoff_active(&world, from, to));
+
+        // Moved 50 km further on: backoff lifts immediately.
+        assert!(!esc.shade_leap_backoff_active(&world, [50_000.0, 0.0, 0.0], to));
+        assert_eq!(esc.shade_leap_backoff_until_ms, 0);
+
+        // Aiming at another shade lifts the backoff immediately.
+        esc.note_shade_leap_blocked_at(world.now_ms, Some((from, to)));
+        assert!(!esc.shade_leap_backoff_active(&world, from, other_shade));
+        assert_eq!(esc.shade_leap_backoff_until_ms, 0);
+
+        // Same place and line, but sublight takes longer than time left before injury: ignored.
+        esc.note_shade_leap_blocked_at(world.now_ms, Some((from, to)));
+        world.snap.external_k = 666.0;
+        world.snap.internal_k = 505.0;
+        world.ws.heat_grace = 0.5;
+        assert!(!esc.shade_leap_backoff_active(&world, from, to));
     }
 }
