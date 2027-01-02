@@ -1238,6 +1238,24 @@ async fn execute_cast_depth(
     }
 
     let short_m = on_heap(|| commit_and_land_cast(client, &args, &label, &plot, options)).await?;
+    let landed_cool = dest_k + ghost_world::safety_filter::SafetyCalibration::default().idle_heat_offset_k
+        < pre_commit.overheat_at_k;
+    let (after, cap) = if options.is_flight_shell_managed_by_session() {
+        (pre_commit.shell_points, pre_commit.shell_points_cap)
+    } else {
+        crate::exec::nav::read_shell_points_quick(client)
+            .await
+            .unwrap_or((pre_commit.shell_points, pre_commit.shell_points_cap))
+    };
+    options.record_landed_cast_shell(
+        "cast",
+        pre_commit.shell_points,
+        cap,
+        commit_forecast.new_shell_injuries,
+        after,
+        landed_cool,
+        pre_commit.heat_triggered,
+    );
     if do_refuel && options.reserved_cargo_fuel_kg <= 0.0 {
         // The game holds the ship for some 5 s after a landing, but it takes fuel meanwhile, and a load takes some 3 s.
         let one_load = FuelWanted { amount: Some(0), ..FuelWanted::default() };

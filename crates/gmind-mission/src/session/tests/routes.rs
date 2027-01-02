@@ -640,9 +640,14 @@ async fn shell_injury_budget_reports_before_leaving_flies_10_refuses_0_and_check
     }
 
     // 1. Mission accepting 0 injuries refuses a ~8-10 injury route before leaving and reports
-    //    expected_shell_injuries in flight_plan.
-    let (reached_0, _, stayed_0, plan_0, _) = run_case(start, goal, "limit0", vec![], 0.0, Some(0.0)).await;
+    //    expected_shell_injuries in flight_plan without writing a flight_shell_injuries row.
+    let (reached_0, _, stayed_0, plan_0, log_0) = run_case(start, goal, "limit0", vec![], 0.0, Some(0.0)).await;
     assert!(!reached_0 && stayed_0, "max_shell_injuries=0 must refuse before moving");
+    assert!(
+        named(&log_0, "flight_shell_injuries").is_empty(),
+        "refused flight that never departed must not log flight_shell_injuries: {:?}",
+        named(&log_0, "flight_shell_injuries")
+    );
     let forecast_0 = plan_0
         .as_ref()
         .and_then(|p| p["expected_shell_injuries"].as_f64())
@@ -652,7 +657,8 @@ async fn shell_injury_budget_reports_before_leaving_flies_10_refuses_0_and_check
         "flight_plan must report ~8-10 expected_shell_injuries before leaving: {plan_0:?}"
     );
 
-    // 2. Mission accepting 10 injuries flies the same ~8-10 injury route and reaches goal alive.
+    // 2. Mission accepting 10 injuries flies the same ~8-10 injury route, reaches goal alive, and
+    //    logs one flight_shell_injuries row comparing forecast, real (incl. cooling tail), and shell_before.
     let (reached_10, inj_10, _, plan_10, log_10) =
         run_case(start, goal, "limit10", vec![], 0.0, Some(10.0)).await;
     assert!(
@@ -660,26 +666,44 @@ async fn shell_injury_budget_reports_before_leaving_flies_10_refuses_0_and_check
         "max_shell_injuries=10 must fly and reach destination (plan={plan_10:?}, errors={:?})",
         named(&log_10, "goal_error")
     );
+    let expected_10 = plan_10
+        .as_ref()
+        .and_then(|p| p["expected_shell_injuries"].as_f64())
+        .unwrap_or(0.0);
     assert!(
-        plan_10
-            .as_ref()
-            .and_then(|p| p["expected_shell_injuries"].as_f64())
-            .is_some_and(|v| v > 0.0 && v <= 10.0),
+        expected_10 > 0.0 && expected_10 <= 10.0,
         "flight_plan must report expected_shell_injuries <= 10 before leaving: {plan_10:?}"
     );
     assert!(inj_10 < 20.0, "actual injuries stayed survivable: {inj_10:.1}");
+    let rows_10 = named(&log_10, "flight_shell_injuries");
+    assert_eq!(rows_10.len(), 1, "expected one flight_shell_injuries row: {rows_10:?}");
+    assert_eq!(rows_10[0]["forecast"].as_f64(), Some(expected_10));
+    assert_eq!(rows_10[0]["shell_before"].as_f64(), Some(0.0));
+    assert_eq!(rows_10[0]["real"].as_f64(), Some(inj_10.floor()));
+    assert_eq!(rows_10[0]["completed"], true);
 
-    // 3. Mission naming no injury limit is NOT refused when forecast > 0.
-    let (reached_none, _, _, plan_none, log_none) =
-        run_case(start, goal, "unbounded", vec![], 0.0, None).await;
+    // 3. Mission naming no injury limit is NOT refused when forecast > 0; starting with 12
+    //    existing Shell points logs shell_before=12 and real=(final - 12).
+    let (reached_none, inj_none, _, plan_none, log_none) =
+        run_case(start, goal, "unbounded", vec![], 12.0, None).await;
     assert!(
         reached_none,
         "mission without max_shell_injuries must fly survivable route (plan={plan_none:?}, errors={:?})",
         named(&log_none, "goal_error")
     );
+    let rows_none = named(&log_none, "flight_shell_injuries");
+    assert_eq!(rows_none.len(), 1, "expected one flight_shell_injuries row with prior injuries: {rows_none:?}");
+    assert_eq!(rows_none[0]["shell_before"].as_f64(), Some(12.0));
+    assert_eq!(rows_none[0]["real"].as_f64(), Some((inj_none.floor() - 12.0).max(0.0)));
+    assert_eq!(rows_none[0]["completed"], true);
+    assert_eq!(
+        rows_none[0]["forecast"].as_f64(),
+        plan_none.as_ref().and_then(|p| p["expected_shell_injuries"].as_f64())
+    );
 
-    // 4. Mission naming no injury limit still prefers a cheaper 0-injury intermediate shade detour.
-    let (reached_detour, inj_detour, _, plan_detour, _) =
+    // 4. Mission naming no injury limit still prefers a cheaper 0-injury intermediate shade detour
+    //    and writes no flight_shell_injuries row when both forecast and real are 0.
+    let (reached_detour, inj_detour, _, plan_detour, log_detour) =
         run_case(start, goal, "prefers_shade", vec![mid_shade], 0.0, None).await;
     assert!(reached_detour, "shade detour route must succeed: {plan_detour:?}");
     assert!(
@@ -695,6 +719,11 @@ async fn shell_injury_budget_reports_before_leaving_flies_10_refuses_0_and_check
         "planner must prefer cheaper 0-injury shade detour even without injury limit: {plan_detour:?}"
     );
     assert!(inj_detour < 1.0, "0-injury shade detour should take 0 injuries, got {inj_detour:.1}");
+    assert!(
+        named(&log_detour, "flight_shell_injuries").is_empty(),
+        "zero-forecast zero-injury flight must not log flight_shell_injuries: {:?}",
+        named(&log_detour, "flight_shell_injuries")
+    );
 
     // 5. Mission naming no injury limit counts expected injuries on top of existing shell_points
     //    and refuses when the Shell would not survive (94 existing + ~8-10 forecast >= 100 cap).
@@ -710,6 +739,483 @@ async fn shell_injury_budget_reports_before_leaving_flies_10_refuses_0_and_check
             .and_then(|p| p["survives"].as_bool())
             == Some(false),
         "flight_plan must report survives=false when existing + forecast exceeds cap: {plan_fatal:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn hot_cast_then_leap_to_shade_logs_one_combined_flight_shell_injuries_row() {
+    let start = [STAR_AWAY_M, 0.0, 0.0];
+    let hot_dest = [STAR_AWAY_M * (470.0_f64 / 760.0).powi(2), 0.0, 0.0];
+    let shade_pt = add(hot_dest, [0.0, 220_000.0, 0.0]);
+
+    let dir = temp_dir("cast_then_leap_one_row");
+    let mut sunlight = Sunlight::of(470.0, start, 450.0);
+    sunlight.shades = vec![(shade_pt, SHADE_REACHES_M)];
+    let mut atlas = ghost_world::Atlas::default();
+    let sys = atlas.system_mut(SYS_A);
+    sys.record_stars(&[[0.0; 3]], 1_000);
+    sys.frostline_m = Some(sunlight.frostline_m);
+    sys.shades.push(AtlasShade {
+        point: shade_pt,
+        occluder_ball_id: "rock-shade".into(),
+        occluder_type_name: "Asteroid".into(),
+        external_k: 2.7,
+        verified_ms: 1_000,
+        notes: String::new(),
+    });
+    atlas.save(&dir.join("atlas.json")).unwrap();
+
+    let mut game = LeapGame::new(start, hot_dest, 0.0);
+    game.fit_cast_gear();
+    game.set_leap_speed(2_110.0);
+    game.capacitor_capacity_mj = 8_000.0;
+    game.capacitor_mj = 8_000.0;
+    game.fuel_kg = 900.0;
+    (game.ship.internal_k, game.sunlight) = (450.0, Some(sunlight));
+    game.may_wait_s = f64::INFINITY;
+
+    let mission = json!({
+        "format": 1,
+        "return_casts": 0,
+        "fuel_reserve_kg": 0,
+        "steps": [{"do": "cast", "point": hot_dest, "refuel": false}]
+    });
+    put_on_stack(&dir, &mission.to_string());
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 400, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let sun = game.sunlight.unwrap();
+    assert!(sun.shaded(game.position), "ship must escape to shade after hot cast: {:?}", game.position);
+    assert!(!sun.injures && sun.injuries >= 1.0, "expected real post-cast escape injuries after cooling: {}", sun.injuries);
+    let rows = named(&log, "flight_shell_injuries");
+    assert_eq!(
+        rows.len(),
+        1,
+        "hot cast + post-landing Leap to shade must produce ONE combined row: {rows:?}"
+    );
+    assert_eq!(rows[0]["source"], "cast");
+    assert_eq!(rows[0]["completed"], true);
+    assert_eq!(rows[0]["shell_before"].as_f64(), Some(0.0));
+    assert!(rows[0]["forecast"].as_f64().is_some_and(|f| f > 0.0), "{rows:?}");
+    assert_eq!(rows[0]["real"].as_f64(), Some(sun.injuries.floor()), "{rows:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn hot_cast_then_far_flight_logs_separate_cast_and_travel_rows() {
+    let start = [STAR_AWAY_M, 0.0, 0.0];
+    let hot_dest = [STAR_AWAY_M * (470.0_f64 / 760.0).powi(2), 0.0, 0.0];
+    let shade_pt = add(hot_dest, [0.0, 220_000.0, 0.0]);
+    let far_goal = add(hot_dest, [0.0, 620_000.0, 0.0]);
+
+    let dir = temp_dir("cast_then_far_flight_two_rows");
+    let mut sunlight = Sunlight::of(470.0, start, 450.0);
+    sunlight.shades = vec![(shade_pt, SHADE_REACHES_M), (far_goal, SHADE_REACHES_M)];
+    let mut atlas = ghost_world::Atlas::default();
+    let sys = atlas.system_mut(SYS_A);
+    sys.record_stars(&[[0.0; 3]], 1_000);
+    sys.frostline_m = Some(sunlight.frostline_m);
+    sys.shades.push(AtlasShade {
+        point: shade_pt,
+        occluder_ball_id: "rock-shade".into(),
+        occluder_type_name: "Asteroid".into(),
+        external_k: 2.7,
+        verified_ms: 1_000,
+        notes: String::new(),
+    });
+    sys.shades.push(AtlasShade {
+        point: far_goal,
+        occluder_ball_id: "rock-far".into(),
+        occluder_type_name: "Asteroid".into(),
+        external_k: 2.7,
+        verified_ms: 1_000,
+        notes: String::new(),
+    });
+    atlas.save(&dir.join("atlas.json")).unwrap();
+
+    let mut game = LeapGame::new(start, hot_dest, 0.0);
+    game.fit_cast_gear();
+    game.set_leap_speed(2_110.0);
+    game.capacitor_capacity_mj = 8_000.0;
+    game.capacitor_mj = 8_000.0;
+    game.fuel_kg = 900.0;
+    (game.ship.internal_k, game.sunlight) = (450.0, Some(sunlight));
+    game.may_wait_s = f64::INFINITY;
+
+    let mission = json!({
+        "format": 1,
+        "return_casts": 0,
+        "fuel_reserve_kg": 0,
+        "steps": [
+            {"do": "cast", "point": hot_dest, "refuel": false},
+            {"do": "flight", "to": "point", "point": far_goal}
+        ]
+    });
+    put_on_stack(&dir, &mission.to_string());
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 900, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let sun = game.sunlight.unwrap();
+    assert!(
+        norm(sub(game.position, far_goal)) <= 2_000.0,
+        "ship must reach far_goal, ended at {:?} (plans={:?}, errors={:?}, rows={:?})",
+        game.position,
+        named(&log, "flight_plan"),
+        named(&log, "goal_error"),
+        named(&log, "flight_shell_injuries"),
+    );
+    assert!(!sun.injures, "ship should finish cooling in shade at far_goal");
+    let rows = named(&log, "flight_shell_injuries");
+    assert_eq!(
+        rows.len(),
+        2,
+        "hot cast then far flight must produce separate cast and travel rows: {rows:?}"
+    );
+    assert_eq!(rows[0]["source"], "cast");
+    assert_eq!(rows[0]["completed"], true);
+    assert_eq!(rows[0]["shell_before"].as_f64(), Some(0.0));
+    let cast_forecast = rows[0]["forecast"].as_f64().unwrap_or(0.0);
+    let cast_real = rows[0]["real"].as_f64().unwrap_or(0.0);
+    let cast_after = rows[0]["shell_after"].as_f64().unwrap_or(0.0);
+    assert!(
+        cast_forecast > 5.0 && cast_forecast < 20.0 && cast_real > 5.0 && cast_real < 20.0,
+        "cast row should compare cast forecast (~11) against shade recovery (~13): {rows:?}"
+    );
+
+    assert_eq!(rows[1]["source"], "travel");
+    assert_eq!(rows[1]["completed"], true);
+    assert_eq!(rows[1]["shell_before"].as_f64(), Some(cast_after), "{rows:?}");
+    let travel_forecast = rows[1]["forecast"].as_f64().unwrap_or(0.0);
+    let travel_real = rows[1]["real"].as_f64().unwrap_or(0.0);
+    assert!(
+        travel_forecast > 15.0 && travel_real > 10.0,
+        "travel row should record the 400 km trip's own forecast (~29) and injuries (~21): {rows:?}"
+    );
+    assert_eq!(
+        (cast_real + travel_real).round(),
+        sun.injuries.floor().round(),
+        "combined real injuries should account for the whole trip: {rows:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn flight_to_shade_then_cast_marks_travel_incomplete() {
+    let start = [STAR_AWAY_M * (470.0_f64 / 673.0).powi(2), 0.0, 0.0];
+    let shade_goal = add(start, [0.0, 300_000.0, 0.0]);
+    let cool_dest = [STAR_AWAY_M, 0.0, 0.0];
+
+    let dir = temp_dir("flight_to_shade_then_cast_incomplete");
+    let mut sunlight = Sunlight::of(470.0, cool_dest, 20.0);
+    sunlight.shades = vec![(start, SHADE_REACHES_M), (shade_goal, SHADE_REACHES_M)];
+    let mut atlas = ghost_world::Atlas::default();
+    let sys = atlas.system_mut(SYS_A);
+    sys.record_stars(&[[0.0; 3]], 1_000);
+    sys.frostline_m = Some(sunlight.frostline_m);
+    for (pt, id) in [(start, "rock-start"), (shade_goal, "rock-goal")] {
+        sys.shades.push(AtlasShade {
+            point: pt,
+            occluder_ball_id: id.into(),
+            occluder_type_name: "Asteroid".into(),
+            external_k: 2.7,
+            verified_ms: 1_000,
+            notes: String::new(),
+        });
+    }
+    atlas.save(&dir.join("atlas.json")).unwrap();
+
+    let mut game = LeapGame::new(start, cool_dest, 0.0);
+    game.fit_cast_gear();
+    game.set_leap_speed(2_110.0);
+    game.capacitor_capacity_mj = 8_000.0;
+    game.capacitor_mj = 8_000.0;
+    game.fuel_kg = 900.0;
+    (game.ship.internal_k, game.sunlight) = (20.0, Some(sunlight));
+    game.may_wait_s = f64::INFINITY;
+
+    let mission = json!({
+        "format": 1,
+        "return_casts": 0,
+        "fuel_reserve_kg": 0,
+        "steps": [
+            {"do": "flight", "to": "point", "point": shade_goal},
+            {"do": "cast", "point": cool_dest, "refuel": false}
+        ]
+    });
+    put_on_stack(&dir, &mission.to_string());
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 900, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let sun = game.sunlight.unwrap();
+    assert!(!sun.injures, "ship should finish cooling at cool_dest");
+    let rows = named(&log, "flight_shell_injuries");
+    assert_eq!(
+        rows.len(),
+        2,
+        "flight to shade followed by immediate cast must produce travel + cast rows: {rows:?}"
+    );
+    assert_eq!(rows[0]["source"], "travel");
+    assert_eq!(rows[0]["completed"], false, "travel replaced while heat_triggered must be incomplete: {rows:?}");
+    assert_eq!(rows[1]["source"], "cast");
+    assert_eq!(rows[1]["completed"], true, "{rows:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn flight_to_shade_then_cooled_flight_marks_first_completed() {
+    let start = [STAR_AWAY_M * (470.0_f64 / 673.0).powi(2), 0.0, 0.0];
+    let shade_goal = add(start, [0.0, 300_000.0, 0.0]);
+    let second_shade = add(shade_goal, [0.0, 40_000.0, 0.0]);
+    let cool_ref = [STAR_AWAY_M, 0.0, 0.0];
+
+    let dir = temp_dir("flight_to_shade_then_cooled_flight_completed");
+    let mut sunlight = Sunlight::of(470.0, cool_ref, 20.0);
+    sunlight.shades = vec![
+        (start, SHADE_REACHES_M),
+        (shade_goal, SHADE_REACHES_M),
+        (second_shade, SHADE_REACHES_M),
+    ];
+    let mut atlas = ghost_world::Atlas::default();
+    let sys = atlas.system_mut(SYS_A);
+    sys.record_stars(&[[0.0; 3]], 1_000);
+    sys.frostline_m = Some(sunlight.frostline_m);
+    for (pt, id) in [
+        (start, "rock-start"),
+        (shade_goal, "rock-goal"),
+        (second_shade, "rock-second"),
+    ] {
+        sys.shades.push(AtlasShade {
+            point: pt,
+            occluder_ball_id: id.into(),
+            occluder_type_name: "Asteroid".into(),
+            external_k: 2.7,
+            verified_ms: 1_000,
+            notes: String::new(),
+        });
+    }
+    atlas.save(&dir.join("atlas.json")).unwrap();
+
+    let mut game = LeapGame::new(start, second_shade, 0.0);
+    game.set_leap_speed(2_110.0);
+    game.capacitor_capacity_mj = 8_000.0;
+    game.capacitor_mj = 8_000.0;
+    (game.ship.internal_k, game.sunlight) = (20.0, Some(sunlight));
+    game.may_wait_s = f64::INFINITY;
+
+    let mission = json!({
+        "format": 1,
+        "return_casts": 0,
+        "fuel_reserve_kg": 0,
+        "steps": [
+            {"do": "flight", "to": "point", "point": shade_goal},
+            {"do": "flight", "to": "point", "point": second_shade}
+        ]
+    });
+    put_on_stack(&dir, &mission.to_string());
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 900, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let sun = game.sunlight.unwrap();
+    assert!(
+        norm(sub(game.position, second_shade)) <= 2_000.0,
+        "ship must reach second_shade, ended at {:?}",
+        game.position
+    );
+    assert!(!sun.injures && sun.injuries >= 1.0, "expected full cooling-tail injuries: {}", sun.injuries);
+    let rows = named(&log, "flight_shell_injuries");
+    assert!(!rows.is_empty(), "expected at least one flight_shell_injuries row: {rows:?}");
+    assert_eq!(rows[0]["source"], "travel");
+    assert_eq!(
+        rows[0]["completed"],
+        true,
+        "first flight whose cooling tail finished during next flight's pre-departure cool must be completed: {rows:?}"
+    );
+    assert!(rows[0]["forecast"].as_f64().is_some_and(|f| f > 5.0), "{rows:?}");
+    assert_eq!(
+        rows[0]["real"].as_f64(),
+        Some(sun.injuries.floor()),
+        "first flight row must include its full cooling-tail injuries: {rows:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_cast_commit_logs_no_flight_shell_injuries_row() {
+    struct FailCastCommit(LeapGame);
+    impl GhostClient for FailCastCommit {
+        type Beside = <LeapGame as GhostClient>::Beside;
+        async fn call(&mut self, command: &str, args: Value) -> Result<Value> {
+            if command == "cast_commit" {
+                anyhow::bail!("game_error (-32000): RefuseCastFailed");
+            }
+            self.0.call(command, args).await
+        }
+        async fn beside(&self) -> Result<Self::Beside> {
+            self.0.beside().await
+        }
+        fn holds_lease(&self) -> bool {
+            self.0.holds_lease()
+        }
+        async fn try_claim(&mut self, owner: &str, ttl_seconds: u32) -> Result<Value> {
+            self.0.try_claim(owner, ttl_seconds).await
+        }
+        async fn release(&mut self) -> Result<()> {
+            self.0.release().await
+        }
+        async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {
+            self.0.wait_event(names, timeout).await
+        }
+        fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+            self.0.kept()
+        }
+        fn since_landing(&self) -> Option<Duration> {
+            self.0.since_landing()
+        }
+        fn recent_events(&self, name: &str, within: Duration) -> Option<Vec<Value>> {
+            self.0.recent_events(name, within)
+        }
+        fn set_harmless(&self, ids: std::collections::HashSet<String>) {
+            self.0.set_harmless(ids);
+        }
+        fn is_in_front(&self) -> Option<bool> {
+            self.0.is_in_front()
+        }
+    }
+
+    let start = [STAR_AWAY_M, 0.0, 0.0];
+    let warm_dest = [STAR_AWAY_M * (470.0_f64 / 520.0).powi(2), 0.0, 0.0];
+    let dir = temp_dir("refused_cast_commit_no_row");
+    let sunlight = Sunlight::of(470.0, start, 450.0);
+    let mut atlas = ghost_world::Atlas::default();
+    let sys = atlas.system_mut(SYS_A);
+    sys.record_stars(&[[0.0; 3]], 1_000);
+    sys.frostline_m = Some(sunlight.frostline_m);
+    atlas.save(&dir.join("atlas.json")).unwrap();
+
+    let mut game = LeapGame::new(start, warm_dest, 0.0);
+    game.fit_cast_gear();
+    game.set_leap_speed(2_110.0);
+    game.spread_per_gm_m = Some(60_000.0);
+    game.fuel_kg = 900.0;
+    (game.ship.internal_k, game.sunlight) = (450.0, Some(sunlight));
+    game.may_wait_s = f64::INFINITY;
+
+    let log_path = dir.join("watch.ndjson");
+    let sink = gmind_spec::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+    let mut options = RunOptions::by(LocalOverlay::default());
+    options.atlas = Some(atlas);
+    options.log = Some(sink.clone());
+    options.return_casts = Some(0);
+    options.fuel_reserve_kg = Some(0.0);
+    options.poll_interval = Duration::from_millis(200);
+    let steps: Vec<crate::step::MissionStep> =
+        serde_json::from_value(json!([{"do": "cast", "point": warm_dest, "refuel": false}])).unwrap();
+    let mut wrapped = FailCastCommit(game);
+    let err = Box::pin(crate::runner::run_mission(&mut wrapped, &steps, &options)).await;
+    sink.flush();
+    let log = decisions(&log_path);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(err.is_err(), "refused cast_commit must fail the mission");
+    assert!(
+        named(&log, "flight_plan")
+            .iter()
+            .any(|p| p["expected_shell_injuries"].as_f64().is_some_and(|v| v > 0.0)),
+        "expected positive cast_commit forecast before refusal: {:?}",
+        named(&log, "flight_plan")
+    );
+    assert!(
+        named(&log, "flight_shell_injuries").is_empty(),
+        "refused cast_commit that never left must log no flight_shell_injuries row: {:?}",
+        named(&log, "flight_shell_injuries")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn policy_stop_cancel_ends_flight_row_incomplete_without_counting_later_standing_injuries() {
+    let start = [STAR_AWAY_M, 0.0, 0.0];
+    let goal = add(start, [0.0, 260_000.0, 0.0]);
+    let (dir, mut config) = in_folder("policy_stop_cancel_no_tail");
+    let mut sunlight = Sunlight::of(673.0, start, 20.0);
+    sunlight.shades = vec![(start, SHADE_REACHES_M), (goal, SHADE_REACHES_M)];
+    let mut atlas = ghost_world::Atlas::default();
+    let sys = atlas.system_mut(SYS_A);
+    sys.record_stars(&[[0.0; 3]], 1_000);
+    sys.frostline_m = Some(sunlight.frostline_m);
+    sys.shades = vec![
+        AtlasShade {
+            point: start,
+            occluder_ball_id: "rock-start".into(),
+            occluder_type_name: "Asteroid".into(),
+            external_k: 2.7,
+            verified_ms: 1_000,
+            notes: String::new(),
+        },
+        AtlasShade {
+            point: goal,
+            occluder_ball_id: "rock-goal".into(),
+            occluder_type_name: "Asteroid".into(),
+            external_k: 2.7,
+            verified_ms: 1_000,
+            notes: String::new(),
+        },
+    ];
+    atlas.save(&dir.join("atlas.json")).unwrap();
+
+    let mut game = LeapGame::new(start, goal, 0.0);
+    game.set_leap_speed(2_110.0);
+    (game.ship.internal_k, game.sunlight) = (20.0, Some(sunlight));
+    game.may_wait_s = f64::INFINITY;
+
+    let mission = json!({
+        "format": 1,
+        "max_shell_injuries": 20.0,
+        "on_escape": "def on_escape(ctx):\n    if ctx['heat']['internal_k'] > 250.0:\n        return 'stop'\n    return 'stay'\n",
+        "steps": [{"do": "flight", "to": "point", "point": goal}]
+    });
+    put_on_stack(&dir, &mission.to_string());
+
+    let log_path = dir.join("watch.ndjson");
+    let sink = gmind_spec::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+    config.max_ticks = 260;
+    config.atlas_path = Some(dir.join("atlas.json"));
+    let mut options = RunOptions::by(LocalOverlay::default());
+    options.auto_escape = false;
+    options.atlas = Some(atlas);
+    options.log = Some(sink.clone());
+    options.poll_interval = Duration::from_millis(200);
+    let signals = Arc::clone(&game.signals);
+    let stack = StackWatch::new(config.stack_file.clone());
+    let mut session = Session::begin(
+        &mut game,
+        Some(&config),
+        stack,
+        &options,
+        0,
+        signals,
+        LeaseHeartbeat::new(),
+    )
+    .await;
+    let _ = Box::pin(session.run()).await;
+    sink.flush();
+    let log = decisions(&log_path);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let sun = game.sunlight.unwrap();
+    assert!(
+        !named(&log, "mission_policy_stop").is_empty(),
+        "expected stop_goal_by_policy to cancel the running flight: {:?}",
+        named(&log, "goal_error")
+    );
+    assert!(
+        sun.injuries >= 5.0,
+        "ship should take >= 5 standing injuries in sun after cancel, got {}",
+        sun.injuries
+    );
+    let rows = named(&log, "flight_shell_injuries");
+    assert_eq!(rows.len(), 1, "expected one incomplete row for cancelled flight: {rows:?}");
+    assert_eq!(rows[0]["completed"], false, "cancelled flight must mark completed=false: {rows:?}");
+    assert_eq!(
+        rows[0]["real"].as_f64(),
+        Some(0.0),
+        "post-cancel standing injuries ({:.1}) must not be counted in cancelled flight row: {rows:?}",
+        sun.injuries
     );
 }
 

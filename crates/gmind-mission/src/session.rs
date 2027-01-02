@@ -1107,6 +1107,10 @@ struct Session<'a, G: GhostClient> {
     fit_changed: Option<Instant>,
     /// What the game said when it stopped the Displacement Shield by itself, until a step has raised or lowered it since.
     shield_stopped: Option<String>,
+    /// Last observed `(shell_points, shell_points_cap, in_shade_or_cool, heat_triggered)` used as
+    /// fallback when flushing a pending `flight_shell_injuries` comparison row on disconnect or
+    /// shutdown.
+    last_shell_status: (f64, f64, bool, bool),
 }
 
 /// Non-blocking waypoint route followed across daemon ticks during a sublight shade escape inside
@@ -2282,7 +2286,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
             last_policy_log: None,
             fit_changed: None,
             shield_stopped: None,
+            last_shell_status: (0.0, 100.0, true, false),
         };
+        session.options.enable_session_flight_shell_watch();
         if session.limits.self_character_id.is_none()
             && let Some(sheet) = session.read_character_sheet().await
         {
@@ -2383,6 +2389,28 @@ impl<'a, G: GhostClient> Session<'a, G> {
             }
             let reason = if ended.is_err() { Wait::Disconnection } else { Wait::ManualOperatorHold };
             self.operations.pause(&self.state.goals, reason);
+        }
+        if self.options.has_pending_flight_shell() {
+            let (shell_now, shell_cap) = if ended.is_ok() {
+                self.client
+                    .call("get_shell_status", json!({}))
+                    .await
+                    .ok()
+                    .and_then(|reply| {
+                        let pts = reply["shell_points"].as_f64()?;
+                        let cap = reply["shell_points_cap"].as_f64().unwrap_or(100.0).max(1.0);
+                        Some((pts, cap))
+                    })
+                    .unwrap_or((self.last_shell_status.0, self.last_shell_status.1))
+            } else {
+                (self.last_shell_status.0, self.last_shell_status.1)
+            };
+            self.options.flush_flight_shell(
+                shell_now,
+                shell_cap,
+                self.last_shell_status.2,
+                ended.is_err() || self.last_shell_status.3,
+            );
         }
         self.signals.flush_pending_loss(self.options.log.as_ref());
         ended
@@ -6441,6 +6469,22 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.ship.feral_fight.killed = 0;
             (None, false)
         };
+        let in_shade_or_cool = snap.is_shaded(self.options.limits.sunlit_k)
+            || snap.overheat_at_k <= 0.0
+            || snap.external_k + SafetyCalibration::default().idle_heat_offset_k
+                < snap.overheat_at_k;
+        self.last_shell_status = (
+            snap.shell_points,
+            snap.shell_points_cap.max(1.0),
+            in_shade_or_cool,
+            snap.heat_triggered,
+        );
+        self.options.poll_flight_shell(
+            snap.shell_points,
+            snap.shell_points_cap,
+            snap.heat_triggered,
+            in_shade_or_cool,
+        );
         let fitted = &self.ship.fitted;
         let world = ArbiterWorld {
             tick: self.ticks,
@@ -7471,6 +7515,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
         {
             if self.escape.active {
                 self.escape.active = false;
+                self.options.finish_flight_shell(
+                    false,
+                    tick.world.snap.shell_points,
+                    tick.world.snap.shell_points_cap,
+                );
                 self.escape.clear_escape_fly();
                 self.escape.from_heat = false;
                 self.escape.from_someone = false;
@@ -7649,6 +7698,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     if world.snap.is_shaded(self.options.limits.sunlit_k) {
                         self.heat_checked.clear();
                     }
+                    self.options.finish_flight_shell(
+                        true,
+                        world.snap.shell_points,
+                        world.snap.shell_points_cap,
+                    );
                 }
                 if ends_as_told {
                     let contact = self.escape.last_contact.take().unwrap_or_else(|| "Safety".into());
@@ -7669,7 +7723,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     self.ordered_flight = None;
                 }
                 if !was_escaping {
-                    self.begin_escape(&contact_label, &reason, backup_injuries(&tick.world.chain_state)).await;
+                    self.begin_escape(
+                        &contact_label,
+                        &reason,
+                        backup_injuries(&tick.world.chain_state),
+                        tick.world.snap.shell_points,
+                        tick.world.snap.shell_points_cap,
+                        tick.world.snap.heat_triggered,
+                    )
+                    .await;
                 }
                 self.follow_escape(&tick.world);
                 self.drop_step_in_the_way(&blocked_slots);
@@ -8603,7 +8665,26 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.under_way.borrow_mut().take_if(|out| in_the_way(&out.order.win));
     }
 
-    async fn begin_escape(&mut self, contact: &str, reason: &str, expected_injuries: Option<f64>) {
+    async fn begin_escape(
+        &mut self,
+        contact: &str,
+        reason: &str,
+        expected_injuries: Option<f64>,
+        shell_before: f64,
+        shell_cap: f64,
+        heat_triggered: bool,
+    ) {
+        if self.options.auto_escape {
+            self.options.begin_escape_flight_shell(
+                shell_before,
+                shell_cap,
+                expected_injuries.unwrap_or(0.0),
+                heat_triggered,
+            );
+        } else {
+            self.options
+                .flush_flight_shell(shell_before, shell_cap, self.last_shell_status.2, true);
+        }
         self.options.log_decision(
             "escape_start",
             json!({
@@ -8661,6 +8742,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// Goes back to the goals once the ship is safe. After an attack those that fly are dropped, but a wreck round goes on
     /// with its next lookout.
     fn end_escape(&mut self, world: &ArbiterWorld, drop_foreground: bool, contact: &str) {
+        self.options.finish_flight_shell(
+            true,
+            world.snap.shell_points,
+            world.snap.shell_points_cap,
+        );
         self.escape_route = None;
         self.ordered_flight = None;
         self.script_fly_target = None;
@@ -11841,6 +11927,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.state.breaks_off_from = None;
         let released_script = self.state.script_claim.take().map(|c| c.script_id);
         self.escape.active = false;
+        self.options.flush_flight_shell(
+            self.last_shell_status.0,
+            self.last_shell_status.1,
+            self.last_shell_status.2,
+            true,
+        );
         self.escape.forget_orders();
         self.escape_route = None;
         self.ordered_flight = None;

@@ -167,12 +167,42 @@ pub async fn execute_laid_cast(
             crate::exec::shield::execute_shield(client, false, ctx).await?;
         }
         from = come_to_rest(client, ctx).await?;
-        let (laid_from, all_berthed, laid_at) = lay(client, &goal, from, along, one_way, min_chance, ctx).await?;
+        let (laid_from, all_berthed, laid_at, laid_forecast) =
+            lay(client, &goal, from, along, one_way, min_chance, ctx).await?;
         from = laid_from;
         let check_payload = !along.is_empty() && !all_berthed;
-        if !comes_down(client, &goal, &from, last, LOOKS, along, check_payload, Some(laid_at), ctx).await? {
+        if !comes_down(
+            client,
+            &goal,
+            &from,
+            last,
+            LOOKS,
+            along,
+            check_payload,
+            Some(laid_at),
+            ctx,
+        )
+        .await?
+        {
             bail!("laid cast to {} failed: the ship did not get there", goal.label);
         }
+        let landed_cool = laid_forecast <= 0.01;
+        let (after, cap) = if options.is_flight_shell_managed_by_session() {
+            (from.shell_points, from.shell_points_cap)
+        } else {
+            crate::exec::nav::read_shell_points_quick(client)
+                .await
+                .unwrap_or((from.shell_points, from.shell_points_cap))
+        };
+        options.record_landed_cast_shell(
+            "laid_cast",
+            from.shell_points,
+            cap,
+            laid_forecast,
+            after,
+            landed_cool,
+            from.heat_triggered,
+        );
     }
     surroundings_listed(client, options).await;
     let status = client.call("get_cast_status", json!({})).await?;
@@ -566,11 +596,11 @@ async fn lay(
     one_way: bool,
     min_chance: Option<f64>,
     ctx: &mut ExecContext<'_>,
-) -> Result<(SafetySnapshot, bool, Instant)> {
+) -> Result<(SafetySnapshot, bool, Instant, f64)> {
     let label = &goal.label;
     let mut left: Vec<Vec3> = Vec::new();
     let mut torch_budget: Option<(usize, f64)> = None;
-    let (order, all_berthed) = loop {
+    let (order, all_berthed, forecast) = loop {
         let ready =
             ready_to_lay(client, goal, &from, along, one_way, min_chance, &mut torch_budget, ctx)
                 .await;
@@ -583,9 +613,9 @@ async fn lay(
             from = come_to_rest(client, ctx).await?;
             continue;
         }
-        let (order, is_clear, all_berthed) = ready?;
+        let (order, is_clear, all_berthed, forecast) = ready?;
         if is_clear {
-            break (order, all_berthed);
+            break (order, all_berthed, forecast);
         }
         if !along.is_empty() {
             bail!(
@@ -624,7 +654,7 @@ async fn lay(
         let _ = client.call("cast_abort", json!({})).await;
         bail!("laid cast to {label} aborted: the game laid {count} of {TORCHES} Torches");
     }
-    Ok((from, all_berthed, laid_at))
+    Ok((from, all_berthed, laid_at, forecast))
 }
 
 /// Parses `(deployable_count, total_capacity_mj)` from a live `charge_torches` response.
@@ -734,7 +764,7 @@ async fn ready_to_lay(
     min_chance: Option<f64>,
     torch_budget: &mut Option<(usize, f64)>,
     ctx: &mut ExecContext<'_>,
-) -> Result<(Value, bool, bool)> {
+) -> Result<(Value, bool, bool, f64)> {
     let label = &goal.label;
     let floor = min_chance.unwrap_or(LAID_CAST_SURE);
     let torches = count_cargo_qty(client, TORCH).await?;
@@ -799,6 +829,7 @@ async fn ready_to_lay(
         }
         Place::System { .. } => quoted_dest_k,
     };
+    let mut cast_shell_forecast = 0.0_f64;
     if let Some(dest_k) = predicted_dest_k {
         if dest_k > ghost_world::safety_filter::EXTREME_HEAT_EXTERNAL_K {
             bail!(
@@ -830,6 +861,7 @@ async fn ready_to_lay(
                 quote_fuel_kg,
                 ctx.options.effective_max_shell_injuries(),
             );
+            cast_shell_forecast = forecast.new_shell_injuries;
             if forecast.new_shell_injuries > 0.01 {
                 ctx.options.log_decision(
                     "flight_plan",
@@ -949,7 +981,7 @@ async fn ready_to_lay(
             "chance": chance, "min_chance": floor, "torches_left": left, "along": along});
         sink.write("decision", "laid_cast", plan);
     }
-    Ok((order, is_clear, all_berthed))
+    Ok((order, is_clear, all_berthed, cast_shell_forecast))
 }
 
 /// The scatter the game quotes for a laid cast, and whether nothing is in its line. Waits until a cast with a clear

@@ -690,6 +690,75 @@ pub struct EscapePlace {
     pub may_reveal: bool,
 }
 
+/// Active or cooling-tail flight tracked so one `flight_shell_injuries` decision row compares
+/// forecast Shell injuries against real injuries once the flight and its post-arrival heat tail end.
+#[derive(Debug, Clone)]
+pub struct PendingFlightShell {
+    pub source: &'static str,
+    pub shell_before: f64,
+    pub shell_cap: f64,
+    pub forecast: f64,
+    /// True once the flight actually left (e.g. `fly_to` succeeded, cast landed, or escape started).
+    /// Unarmed/refused flights (`departed == false`) are dropped silently with zero rows logged.
+    pub departed: bool,
+    pub ended: bool,
+    /// True when the flight completed normally rather than being aborted, interrupted, or cancelled.
+    pub completed: bool,
+    /// True for a landed cast whose `forecast_cast_commit` includes the post-landing flight to
+    /// shade: stays open until the ship reaches shade/cool space and absorbs the recovery travel
+    /// or escape into the same row.
+    pub await_shade: bool,
+}
+
+/// Shared tracker bridging flight executors (`travel`, `cast`, `laid_cast`) and `Session` so
+/// post-arrival cooling-tail injuries and post-cast escapes to shade are included in one row.
+#[derive(Debug, Default)]
+pub struct FlightShellWatch {
+    /// True when `Session` owns post-flight polling and flushes once `!heat_triggered`.
+    pub managed_by_session: bool,
+    pub pending: Option<PendingFlightShell>,
+}
+
+/// RAII guard for a running flight future (`travel_styled`). Guarantees that dropping the future
+/// through any cancellation path marks an already-departed flight ended with `completed: false`
+/// (and clears an un-departed flight with no row logged).
+pub struct FlightShellGuard {
+    options: RunOptions,
+    /// True when this guard attached to an already-open `await_shade` cast row rather than
+    /// creating a new travel row.
+    attached_to_cast: bool,
+    finished: bool,
+}
+
+impl FlightShellGuard {
+    /// Whether this guard attached to an already-open `await_shade` cast row.
+    pub fn is_attached_to_cast(&self) -> bool {
+        self.attached_to_cast
+    }
+
+    /// Disarms this guard without touching `RunOptions::flight_shell` (used when an attached
+    /// `await_shade` cast row already settled at a shade stop and a fresh travel guard replaces it).
+    pub fn disarm(&mut self) {
+        self.finished = true;
+    }
+
+    /// Finishes the guarded flight explicitly on normal return (`completed = true`) or post-departure
+    /// error (`completed = false`). If the flight never departed, clears the unarmed slot silently.
+    pub fn finish(mut self, completed: bool, shell_after: f64, shell_cap: f64) {
+        self.finished = true;
+        self.options
+            .finish_guarded_flight_shell(completed, self.attached_to_cast, shell_after, shell_cap);
+    }
+}
+
+impl Drop for FlightShellGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.options.drop_guarded_flight_shell(self.attached_to_cast);
+        }
+    }
+}
+
 /// Options controlling mission execution.
 #[derive(Debug, Clone)]
 pub struct RunOptions {
@@ -798,6 +867,9 @@ pub struct RunOptions {
     /// Active planned flight path currently under way, shared between flight execution and the
     /// safety filter so PSF compares continuing on path against turning back to shade.
     pub planned_flight: Arc<std::sync::Mutex<Option<ghost_world::PlannedFlightPath>>>,
+    /// Shared flight Shell-injury tracker emitting one `flight_shell_injuries` row after each
+    /// flight that had a forecast or took real Shell injuries.
+    pub flight_shell: Arc<std::sync::Mutex<FlightShellWatch>>,
     /// Whether the ship has online cast gear (updated by the daemon loop when fitted modules are
     /// read) so in-step and out-of-step `loss_forecast` compute identical `left_s`.
     pub has_cast_gear: Arc<std::sync::atomic::AtomicBool>,
@@ -921,6 +993,7 @@ impl Default for RunOptions {
             policy_defers_combat_signal: false,
             loss_forecast: Arc::default(),
             planned_flight: Arc::default(),
+            flight_shell: Arc::default(),
             has_cast_gear: Arc::default(),
             allowed_scopes: Vec::new(),
             loot_kills_override: None,
@@ -982,6 +1055,357 @@ impl RunOptions {
     pub fn stranger_escape_suppressed(&self) -> bool {
         self.policy_suppress_stranger_escape
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Marks `flight_shell` as owned by `Session`, which flushes ended flights once post-arrival
+    /// heat-injury cooling tails finish (or on next flight / shutdown).
+    pub fn enable_session_flight_shell_watch(&self) {
+        if let Ok(mut watch) = self.flight_shell.lock() {
+            watch.managed_by_session = true;
+        }
+    }
+
+    /// True when `Session` owns post-flight `flight_shell_injuries` flushing.
+    pub fn is_flight_shell_managed_by_session(&self) -> bool {
+        self.flight_shell.lock().is_ok_and(|w| w.managed_by_session)
+    }
+
+    /// True when a flight is currently tracked in `flight_shell`.
+    pub fn has_pending_flight_shell(&self) -> bool {
+        self.flight_shell.lock().is_ok_and(|w| w.pending.is_some())
+    }
+
+    /// Arms tracking for a top-level travel flight before `fly_to` is sent (`departed: false`) and
+    /// returns an RAII [`FlightShellGuard`] that ends the row on any future drop. If an `await_shade`
+    /// cast row is already open and the ship is still in hot sunlight (`!in_shade_or_cool`),
+    /// attaches to that cast row so the post-landing flight to shade is measured together with the
+    /// cast's forecast. When the ship is already in shade or cool space (`in_shade_or_cool`),
+    /// closes any open `await_shade` cast row and arms a fresh row for the new travel. A replaced
+    /// row is marked `completed: false` when `heat_triggered` is still `true`.
+    pub fn arm_flight_shell(
+        &self,
+        source: &'static str,
+        shell_before: f64,
+        shell_cap: f64,
+        forecast: f64,
+        in_shade_or_cool: bool,
+        heat_triggered: bool,
+    ) -> FlightShellGuard {
+        let cap = shell_cap.max(1.0);
+        let mut attached_to_cast = false;
+        let prev = self.flight_shell.lock().ok().and_then(|mut w| {
+            if !in_shade_or_cool
+                && let Some(existing) = w.pending.as_mut()
+                && existing.departed
+                && existing.await_shade
+                && existing.ended
+            {
+                existing.ended = false;
+                attached_to_cast = true;
+                return None;
+            }
+            w.pending.replace(PendingFlightShell {
+                source,
+                shell_before,
+                shell_cap: cap,
+                forecast: if forecast.is_finite() { forecast.max(0.0) } else { 0.0 },
+                departed: false,
+                ended: false,
+                completed: false,
+                await_shade: false,
+            })
+        });
+        if let Some(prev) = prev
+            && prev.departed
+        {
+            let completed = !heat_triggered
+                && ((prev.ended && prev.completed && !prev.await_shade)
+                    || (prev.await_shade && in_shade_or_cool));
+            self.emit_flight_shell_row(&prev, shell_before, cap, completed);
+        }
+        FlightShellGuard {
+            options: self.clone(),
+            attached_to_cast,
+            finished: false,
+        }
+    }
+
+    /// Closes an open `await_shade` cast row as soon as the ship is in shade or cool space and no
+    /// longer `heat_triggered` (or hit Shell cap), even while an attached travel/escape is still
+    /// running. Returns `true` when an awaiting cast row was flushed.
+    pub fn settle_awaiting_cast_shell(
+        &self,
+        shell_now: f64,
+        shell_cap: f64,
+        heat_triggered: bool,
+        in_shade_or_cool: bool,
+    ) -> bool {
+        let cap = shell_cap.max(1.0);
+        let ready = self.flight_shell.lock().ok().and_then(|mut w| {
+            let should_flush = w.pending.as_ref().is_some_and(|p| {
+                p.departed
+                    && p.await_shade
+                    && (shell_now >= cap || (!heat_triggered && in_shade_or_cool))
+            });
+            if should_flush { w.pending.take() } else { None }
+        });
+        if let Some(done) = ready {
+            self.emit_flight_shell_row(&done, shell_now, cap, in_shade_or_cool);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Marks the currently armed flight as having actually left (after `fly_to` succeeds).
+    pub fn mark_flight_shell_departed(&self) {
+        if let Ok(mut w) = self.flight_shell.lock()
+            && let Some(pending) = w.pending.as_mut()
+        {
+            pending.departed = true;
+        }
+    }
+
+    /// Records a cast that actually landed. Inside a daemon session (`managed_by_session`), keeps
+    /// the row open with `await_shade: true` so the post-landing Leap/escape to shade and its
+    /// cooling tail are measured in the same row as `forecast_cast_commit`. `heat_triggered` is
+    /// the ship's state before the commit; any previous pending row replaced while it is `true`
+    /// is emitted as `completed: false`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_landed_cast_shell(
+        &self,
+        source: &'static str,
+        shell_before: f64,
+        shell_cap: f64,
+        forecast: f64,
+        shell_after: f64,
+        in_shade_or_cool: bool,
+        heat_triggered: bool,
+    ) {
+        let cap = shell_cap.max(1.0);
+        let row = PendingFlightShell {
+            source,
+            shell_before,
+            shell_cap: cap,
+            forecast: if forecast.is_finite() { forecast.max(0.0) } else { 0.0 },
+            departed: true,
+            ended: true,
+            completed: true,
+            await_shade: !in_shade_or_cool,
+        };
+        let mut immediate = None;
+        let prev = self.flight_shell.lock().ok().and_then(|mut w| {
+            let prev = w.pending.take();
+            if w.managed_by_session {
+                w.pending = Some(row);
+            } else {
+                immediate = Some(row);
+            }
+            prev
+        });
+        if let Some(prev) = prev
+            && prev.departed
+        {
+            let completed = !heat_triggered && prev.ended && prev.completed && !prev.await_shade;
+            self.emit_flight_shell_row(&prev, shell_before, cap, completed);
+        }
+        if let Some(done) = immediate {
+            self.emit_flight_shell_row(&done, shell_after, cap, in_shade_or_cool);
+        }
+    }
+
+    /// Starts tracking an escape flight. When an `await_shade` cast row is already open (the ship
+    /// just landed from a hot cast and `EscapeMode` is flying the post-landing Leap to shade),
+    /// merges into that cast row instead of splitting the cast forecast and recovery injuries.
+    /// Any previous pending row replaced while `heat_triggered` is `true` is emitted as
+    /// `completed: false`.
+    pub fn begin_escape_flight_shell(
+        &self,
+        shell_before: f64,
+        shell_cap: f64,
+        forecast: f64,
+        heat_triggered: bool,
+    ) {
+        let cap = shell_cap.max(1.0);
+        let prev = self.flight_shell.lock().ok().and_then(|mut w| {
+            if let Some(existing) = w.pending.as_mut()
+                && existing.departed
+                && existing.await_shade
+            {
+                existing.ended = false;
+                return None;
+            }
+            w.pending.replace(PendingFlightShell {
+                source: "escape",
+                shell_before,
+                shell_cap: cap,
+                forecast: if forecast.is_finite() { forecast.max(0.0) } else { 0.0 },
+                departed: true,
+                ended: false,
+                completed: false,
+                await_shade: false,
+            })
+        });
+        if let Some(prev) = prev
+            && prev.departed
+        {
+            let completed = !heat_triggered && prev.ended && prev.completed && !prev.await_shade;
+            self.emit_flight_shell_row(&prev, shell_before, cap, completed);
+        }
+    }
+
+    /// Marks the active tracked flight (e.g. escape) as ended. Standalone runs log immediately;
+    /// daemon sessions keep waiting until `!heat_triggered` (and shade if `await_shade`).
+    pub fn finish_flight_shell(&self, completed: bool, shell_after: f64, shell_cap: f64) {
+        let immediate = self.flight_shell.lock().ok().and_then(|mut w| {
+            let pending = w.pending.as_mut()?;
+            if !pending.departed {
+                w.pending = None;
+                return None;
+            }
+            pending.ended = true;
+            pending.completed = completed;
+            if !completed {
+                pending.await_shade = false;
+            }
+            if w.managed_by_session {
+                None
+            } else {
+                w.pending.take()
+            }
+        });
+        if let Some(done) = immediate {
+            self.emit_flight_shell_row(&done, shell_after, shell_cap.max(1.0), done.completed);
+        }
+    }
+
+    fn finish_guarded_flight_shell(
+        &self,
+        completed: bool,
+        attached_to_cast: bool,
+        shell_after: f64,
+        shell_cap: f64,
+    ) {
+        let immediate = self.flight_shell.lock().ok().and_then(|mut w| {
+            let pending = w.pending.as_mut()?;
+            if attached_to_cast && !pending.await_shade {
+                return None;
+            }
+            if !pending.departed {
+                w.pending = None;
+                return None;
+            }
+            pending.ended = true;
+            pending.completed = completed;
+            if !completed {
+                pending.await_shade = false;
+            }
+            if w.managed_by_session {
+                None
+            } else {
+                w.pending.take()
+            }
+        });
+        if let Some(done) = immediate {
+            self.emit_flight_shell_row(&done, shell_after, shell_cap.max(1.0), done.completed);
+        }
+    }
+
+    fn drop_guarded_flight_shell(&self, attached_to_cast: bool) {
+        if let Ok(mut w) = self.flight_shell.lock() {
+            if attached_to_cast
+                && w.pending.as_ref().is_none_or(|p| !p.await_shade)
+            {
+                return;
+            }
+            let clear = w
+                .pending
+                .as_ref()
+                .is_some_and(|p| !p.departed && !attached_to_cast);
+            if clear {
+                w.pending = None;
+            } else if let Some(pending) = w.pending.as_mut() {
+                // If an escape already superseded this travel, do not clobber the escape row.
+                if pending.source != "escape" && !pending.ended {
+                    pending.ended = true;
+                    pending.completed = false;
+                    pending.await_shade = false;
+                }
+            }
+        }
+    }
+
+    /// Called on each `Session` observe tick; flushes an ended flight (or an `await_shade` cast
+    /// row that has reached shade/cool space even while an attached flight runs on) once heat
+    /// injuries are no longer accruing (`!heat_triggered`) or the Shell hit its cap.
+    pub fn poll_flight_shell(
+        &self,
+        shell_now: f64,
+        shell_cap: f64,
+        heat_triggered: bool,
+        in_shade_or_cool: bool,
+    ) {
+        let cap = shell_cap.max(1.0);
+        let ready = self.flight_shell.lock().ok().and_then(|mut w| {
+            let should_flush = w.pending.as_ref().is_some_and(|p| {
+                p.departed
+                    && (p.ended || p.await_shade)
+                    && (shell_now >= cap
+                        || (!heat_triggered && (!p.await_shade || in_shade_or_cool)))
+            });
+            if should_flush { w.pending.take() } else { None }
+        });
+        if let Some(done) = ready {
+            let completed =
+                (done.completed || done.await_shade) && (!done.await_shade || in_shade_or_cool);
+            self.emit_flight_shell_row(&done, shell_now, cap, completed);
+        }
+    }
+
+    /// Flushes any tracked departed flight unconditionally (used on session shutdown or ship loss).
+    pub fn flush_flight_shell(
+        &self,
+        shell_now: f64,
+        shell_cap: f64,
+        in_shade_or_cool: bool,
+        force_incomplete: bool,
+    ) {
+        let pending = self.flight_shell.lock().ok().and_then(|mut w| w.pending.take());
+        if let Some(done) = pending
+            && done.departed
+        {
+            let completed = !force_incomplete
+                && done.ended
+                && done.completed
+                && (!done.await_shade || in_shade_or_cool);
+            self.emit_flight_shell_row(&done, shell_now, shell_cap.max(1.0), completed);
+        }
+    }
+
+    fn emit_flight_shell_row(
+        &self,
+        flight: &PendingFlightShell,
+        shell_after: f64,
+        shell_cap: f64,
+        completed: bool,
+    ) {
+        let real = (shell_after - flight.shell_before).max(0.0);
+        if flight.forecast <= 0.01 && real <= 0.01 {
+            return;
+        }
+        let r1 = |v: f64| (v * 10.0).round() / 10.0;
+        self.log_decision(
+            "flight_shell_injuries",
+            json!({
+                "source": flight.source,
+                "forecast": r1(flight.forecast),
+                "real": r1(real),
+                "shell_before": r1(flight.shell_before),
+                "shell_after": r1(shell_after),
+                "shell_cap": r1(shell_cap.max(flight.shell_cap)),
+                "completed": completed,
+            }),
+        );
     }
 
     /// Queues lit mining laser IDs to be stopped after the escape's first order has gone out (or
@@ -1331,5 +1755,180 @@ pub fn default_drill_reach_m(weapon: Option<&ModuleTarget>) -> f64 {
     name.and_then(drill_weapon_range_m)
         .map(|reach| reach.min(DRILL_MAX_RANGE_M))
         .unwrap_or(DRILL_MAX_RANGE_M)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn test_log_path(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("gmind_run_options_{tag}_{}_{n}.ndjson", std::process::id()))
+    }
+
+    fn read_decisions(path: &std::path::Path) -> Vec<Value> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|row| row["kind"] == "decision" && row["name"] == "flight_shell_injuries")
+            .map(|row| row["payload"].clone())
+            .collect()
+    }
+
+    #[test]
+    fn flight_shell_watch_logs_standalone_waits_for_cooling_tail_in_session_and_skips_zero() {
+        let path = test_log_path("flight_shell");
+        let _ = std::fs::remove_file(&path);
+        let sink = LogSink::spawn(&path, "test").unwrap();
+
+        // 1. Standalone: unarmed (refused before departure) and zero-forecast zero-real emit nothing.
+        let opts = RunOptions { log: Some(sink.clone()), ..RunOptions::default() };
+        {
+            let _refused = opts.arm_flight_shell("travel", 5.0, 100.0, 9.0, true, false);
+        }
+        {
+            let zero = opts.arm_flight_shell("travel", 5.0, 100.0, 0.0, true, false);
+            opts.mark_flight_shell_departed();
+            zero.finish(true, 5.0, 100.0);
+        }
+        {
+            let flown = opts.arm_flight_shell("travel", 5.0, 100.0, 8.4, true, false);
+            opts.mark_flight_shell_departed();
+            flown.finish(true, 11.0, 100.0);
+        }
+        sink.flush();
+        let rows = read_decisions(&path);
+        assert_eq!(rows.len(), 1, "expected 1 standalone row: {rows:?}");
+        assert_eq!(rows[0]["source"], "travel");
+        assert_eq!(rows[0]["forecast"], 8.4);
+        assert_eq!(rows[0]["real"], 6.0);
+        assert_eq!(rows[0]["shell_before"], 5.0);
+        assert_eq!(rows[0]["completed"], true);
+
+        // 2. Session-managed: waits while heat_triggered is true, then logs full cooling-tail cost.
+        opts.enable_session_flight_shell_watch();
+        {
+            let g = opts.arm_flight_shell("travel", 11.0, 100.0, 12.5, true, false);
+            opts.mark_flight_shell_departed();
+            g.finish(true, 16.0, 100.0);
+        }
+        opts.poll_flight_shell(18.0, 100.0, true, true);
+        sink.flush();
+        assert_eq!(read_decisions(&path).len(), 1, "must wait while heat_triggered is still true");
+        opts.poll_flight_shell(21.0, 100.0, false, true);
+        sink.flush();
+        let rows = read_decisions(&path);
+        assert_eq!(rows.len(), 2, "expected cooling-tail row once !heat_triggered: {rows:?}");
+        assert_eq!(rows[1]["forecast"], 12.5);
+        assert_eq!(rows[1]["real"], 10.0);
+        assert_eq!(rows[1]["shell_before"], 11.0);
+        assert_eq!(rows[1]["shell_after"], 21.0);
+        assert_eq!(rows[1]["completed"], true);
+
+        // 3. Hot cast landing in sun stays open across cold poll + follow-up travel to shade -> ONE row.
+        opts.record_landed_cast_shell("cast", 21.0, 100.0, 20.0, 21.0, false, false);
+        opts.poll_flight_shell(21.0, 100.0, false, false);
+        sink.flush();
+        assert_eq!(read_decisions(&path).len(), 2, "hot cast must wait until ship reaches shade");
+        {
+            let g = opts.arm_flight_shell("travel", 21.0, 100.0, 0.0, false, false);
+            opts.mark_flight_shell_departed();
+            g.finish(true, 35.0, 100.0);
+        }
+        opts.poll_flight_shell(39.0, 100.0, false, true);
+        sink.flush();
+        let rows = read_decisions(&path);
+        assert_eq!(rows.len(), 3, "hot cast + recovery travel must produce ONE merged row: {rows:?}");
+        assert_eq!(
+            (&rows[2]["source"], &rows[2]["forecast"], &rows[2]["real"], &rows[2]["shell_before"], &rows[2]["completed"]),
+            (&json!("cast"), &json!(20.0), &json!(18.0), &json!(21.0), &json!(true))
+        );
+
+        // 4. Dropped guard (cancellation) closes row incomplete immediately so later standing injuries are not counted.
+        {
+            let _cancelled = opts.arm_flight_shell("travel", 39.0, 100.0, 5.0, true, false);
+            opts.mark_flight_shell_departed();
+        }
+        opts.poll_flight_shell(39.0, 100.0, false, false);
+        opts.poll_flight_shell(61.0, 100.0, false, true);
+        sink.flush();
+        let rows = read_decisions(&path);
+        assert_eq!(rows.len(), 4, "cancelled flight must flush before later standing injuries: {rows:?}");
+        assert_eq!(
+            (&rows[3]["source"], &rows[3]["forecast"], &rows[3]["real"], &rows[3]["completed"]),
+            (&json!("travel"), &json!(5.0), &json!(0.0), &json!(false))
+        );
+
+        // 5. Escape interrupting an in-flight travel closes travel as completed=false and tracks escape.
+        let _interrupted = opts.arm_flight_shell("travel", 61.0, 100.0, 4.0, true, false);
+        opts.mark_flight_shell_departed();
+        opts.begin_escape_flight_shell(64.0, 100.0, 6.2, false);
+        drop(_interrupted);
+        opts.finish_flight_shell(true, 68.0, 100.0);
+        opts.flush_flight_shell(69.0, 100.0, true, false);
+        sink.flush();
+        let rows = read_decisions(&path);
+        assert_eq!(rows.len(), 6, "expected interrupted travel + escape rows: {rows:?}");
+        assert_eq!(
+            (&rows[4]["source"], &rows[4]["forecast"], &rows[4]["real"], &rows[4]["completed"]),
+            (&json!("travel"), &json!(4.0), &json!(3.0), &json!(false))
+        );
+        assert_eq!(
+            (&rows[5]["source"], &rows[5]["forecast"], &rows[5]["real"], &rows[5]["completed"]),
+            (&json!("escape"), &json!(6.2), &json!(5.0), &json!(true))
+        );
+
+        // 6. Hot cast settles at shade stop even while an attached travel runs, and a subsequent
+        //    travel departing from shade gets its own separate row with its own forecast.
+        opts.record_landed_cast_shell("cast", 0.0, 100.0, 11.1, 0.0, false, false);
+        let mut attached = opts.arm_flight_shell("travel", 0.0, 100.0, 29.0, false, false);
+        assert!(attached.is_attached_to_cast());
+        opts.mark_flight_shell_departed();
+        assert!(!opts.settle_awaiting_cast_shell(10.0, 100.0, true, true));
+        assert!(opts.settle_awaiting_cast_shell(13.0, 100.0, false, true));
+        attached.disarm();
+        {
+            let next = opts.arm_flight_shell("travel", 13.0, 100.0, 29.0, true, false);
+            assert!(!next.is_attached_to_cast());
+            opts.mark_flight_shell_departed();
+            next.finish(true, 34.0, 100.0);
+        }
+        opts.poll_flight_shell(34.0, 100.0, false, true);
+        sink.flush();
+        let rows = read_decisions(&path);
+        assert_eq!(rows.len(), 8, "expected separate cast + travel rows: {rows:?}");
+        assert_eq!(
+            (&rows[6]["source"], &rows[6]["forecast"], &rows[6]["real"], &rows[6]["completed"]),
+            (&json!("cast"), &json!(11.1), &json!(13.0), &json!(true))
+        );
+        assert_eq!(
+            (&rows[7]["source"], &rows[7]["forecast"], &rows[7]["real"], &rows[7]["shell_before"], &rows[7]["completed"]),
+            (&json!("travel"), &json!(29.0), &json!(21.0), &json!(13.0), &json!(true))
+        );
+
+        // 7. A finished row replaced while heat_triggered is still true is emitted incomplete.
+        {
+            let g = opts.arm_flight_shell("travel", 34.0, 100.0, 11.5, true, false);
+            opts.mark_flight_shell_departed();
+            g.finish(true, 34.0, 100.0);
+        }
+        opts.record_landed_cast_shell("cast", 34.0, 100.0, 5.4, 34.0, true, true);
+        opts.poll_flight_shell(39.0, 100.0, false, true);
+        sink.flush();
+        let rows = read_decisions(&path);
+        assert_eq!(rows.len(), 10, "expected incomplete travel + cast rows: {rows:?}");
+        assert_eq!(
+            (&rows[8]["source"], &rows[8]["forecast"], &rows[8]["real"], &rows[8]["completed"]),
+            (&json!("travel"), &json!(11.5), &json!(0.0), &json!(false))
+        );
+        assert_eq!(
+            (&rows[9]["source"], &rows[9]["forecast"], &rows[9]["real"], &rows[9]["completed"]),
+            (&json!("cast"), &json!(5.4), &json!(5.0), &json!(true))
+        );
+        let _ = std::fs::remove_file(&path);
+    }
 }
 

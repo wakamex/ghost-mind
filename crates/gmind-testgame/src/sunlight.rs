@@ -2,8 +2,9 @@
 //!
 //! Outside shade it is `150 K * sqrt(frostline / distance to the star)` hot. The ship follows with a time constant of
 //! 48 s. Above 500 K a grace of 90 s runs out, and comes back within 45 s below it. From the moment it is gone until all
-//! of it is back, the pilot's Shell takes an injury every 7.5 s.
+//! of it is back, the pilot's Shell takes injuries at [`SafetyCalibration::injury_rate_pts_per_s`].
 
+use ghost_world::safety_filter::SafetyCalibration;
 use ghost_world::shadow::ShadowScene;
 use ghost_world::shapes::{Vec3, norm, sub};
 use std::path::PathBuf;
@@ -14,7 +15,6 @@ const FOLLOWS_IN_S: f64 = 48.0;
 const OVERHEATS_AT_K: f64 = 500.0;
 const GRACE_S: f64 = 90.0;
 const GRACE_BACK_S: f64 = 45.0;
-const INJURY_EVERY_S: f64 = 7.5;
 const DEADLY_INJURIES: f64 = 100.0;
 
 /// The star is at the origin.
@@ -84,7 +84,8 @@ impl Sunlight {
         self.grace = (self.grace + change * seconds).clamp(0.0, 1.0);
         self.injures = self.grace >= 1.0 || self.injures && self.grace > 0.0;
         if self.injures {
-            self.injuries += seconds / INJURY_EVERY_S;
+            let rate = SafetyCalibration::default().injury_rate_pts_per_s(self.internal_k, OVERHEATS_AT_K);
+            self.injuries += seconds * rate;
         }
     }
 }
@@ -98,26 +99,56 @@ mod tests {
     #[test]
     fn a_cold_ship_in_the_sun_heats_up_as_the_live_one_did() {
         let mut sunlight = Sunlight::of(681.0, PLACE, 2.7);
+        let cal = SafetyCalibration::default();
         assert!((sunlight.external_k(PLACE) - 681.0).abs() < 1e-6);
         let mut reached_s = [None; 2];
+        let mut expected_injuries = 0.0;
         for second in 1..=250 {
             sunlight.heat(PLACE, 1.0);
+            if sunlight.injures {
+                expected_injuries += cal.injury_rate_pts_per_s(sunlight.internal_k, OVERHEATS_AT_K);
+            }
             for (at, limit) in [(0, sunlight.internal_k >= OVERHEATS_AT_K), (1, sunlight.injures)] {
                 reached_s[at] = reached_s[at].or(limit.then_some(second));
             }
         }
         assert_eq!(reached_s, [Some(64), Some(154)]);
-        assert!((sunlight.injuries - 97.0 / INJURY_EVERY_S).abs() < 0.2, "{}", sunlight.injuries);
+        assert!((sunlight.injuries - expected_injuries).abs() < 1e-9, "{} vs {}", sunlight.injuries, expected_injuries);
+        assert!(sunlight.injuries > 18.0 && sunlight.injuries < 21.0, "{}", sunlight.injuries);
     }
 
     #[test]
     fn injuries_go_on_in_shade_until_the_grace_is_back() {
         let mut sunlight = Sunlight::of(681.0, PLACE, 600.0);
+        let cal = SafetyCalibration::default();
         sunlight.shades.push((PLACE, 100.0));
         (sunlight.grace, sunlight.injures) = (1.0, true);
-        (0..200).for_each(|_| sunlight.heat(PLACE, 1.0));
-        assert!((6.0..8.0).contains(&sunlight.injuries), "{}", sunlight.injuries);
+        let mut expected_injuries = 0.0;
+        for _ in 0..200 {
+            sunlight.heat(PLACE, 1.0);
+            if sunlight.injures {
+                expected_injuries += cal.injury_rate_pts_per_s(sunlight.internal_k, OVERHEATS_AT_K);
+            }
+        }
+        assert!((sunlight.injuries - expected_injuries).abs() < 1e-9, "{} vs {}", sunlight.injuries, expected_injuries);
+        assert!((5.0..6.5).contains(&sunlight.injuries), "{}", sunlight.injuries);
         assert!(!sunlight.injures && sunlight.internal_k < 20.0);
+    }
+
+    #[test]
+    fn injury_rate_equals_safety_calibration_across_temperatures() {
+        let cal = SafetyCalibration::default();
+        for temp_k in [500.0, 672.8, 725.0, 1_250.0] {
+            let mut sunlight = Sunlight::of(temp_k, PLACE, temp_k);
+            (sunlight.grace, sunlight.injures) = (1.0, true);
+            sunlight.heat(PLACE, 1.0);
+            let expected = cal.injury_rate_pts_per_s(temp_k, OVERHEATS_AT_K);
+            assert!(
+                (sunlight.injuries - expected).abs() < 1e-9,
+                "at {temp_k} K: got {} expected {expected}",
+                sunlight.injuries
+            );
+        }
     }
 
     #[test]

@@ -169,7 +169,7 @@ async fn an_escape_from_company_ends_in_shade_unless_a_goal_flies_on() {
         game.players = vec![beside("First", 0.0), beside("Second", 500.0), beside("Third", 1_000.0)];
         // It leaves in a direction of its own each time, and the longest way back into shade takes 130 s
         // plus Escape->Rest settle ticks.
-        let (_, log) = Box::pin(watch_session(&mut game, &dir, 165, None)).await.unwrap();
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 200, None)).await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         let modes = named(&log, "mode");
         let modes: Vec<_> = modes.iter().map(|mode| mode["to"].as_str().unwrap()).collect();

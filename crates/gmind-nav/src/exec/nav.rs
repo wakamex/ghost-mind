@@ -1744,6 +1744,12 @@ pub async fn cool_at_transit_stop(
             );
         }
         let snap = ctx.read(client).await?;
+        options.settle_awaiting_cast_shell(
+            snap.shell_points,
+            snap.shell_points_cap,
+            snap.heat_triggered,
+            is_snap_shaded_or_cool(&snap, sunlit_k),
+        );
         verify_snapshot(
             client,
             &snap,
@@ -1941,6 +1947,19 @@ impl Drop for PlannedFlightGuard {
     }
 }
 
+/// Whether `snap` is currently in shade or cool space (below overheat threshold).
+fn is_snap_shaded_or_cool(snap: &SafetySnapshot, sunlit_k: f64) -> bool {
+    snap.is_shaded(sunlit_k) || (snap.overheat_at_k > 0.0 && snap.external_k < snap.overheat_at_k)
+}
+
+/// Reads `(shell_points, shell_points_cap)` with one lightweight `get_shell_status` call.
+pub(crate) async fn read_shell_points_quick(client: &mut impl GhostClient) -> Option<(f64, f64)> {
+    let reply = client.call("get_shell_status", json!({})).await.ok()?;
+    let points = reply["shell_points"].as_f64()?;
+    let cap = reply["shell_points_cap"].as_f64().unwrap_or(100.0).max(1.0);
+    Some((points, cap))
+}
+
 async fn travel_styled(
     client: &mut impl GhostClient,
     to: &Sphere,
@@ -1950,12 +1969,39 @@ async fn travel_styled(
     style: TravelStyle,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
-    let _planned_guard = PlannedFlightGuard::new(std::sync::Arc::clone(&ctx.options.planned_flight));
-    let out = Box::pin(travel_styled_inner(client, to, gap_m, pass, around, style, ctx)).await;
+    let planned_guard = PlannedFlightGuard::new(std::sync::Arc::clone(&ctx.options.planned_flight));
+    let is_top_level = planned_guard.previous.is_none();
+    let mut flight_shell_guard: Option<gmind_spec::run_options::FlightShellGuard> = None;
+    let mut last_shell = (0.0_f64, 100.0_f64);
+    let out = Box::pin(travel_styled_inner(
+        client,
+        to,
+        gap_m,
+        pass,
+        around,
+        style,
+        is_top_level,
+        &mut flight_shell_guard,
+        &mut last_shell,
+        ctx,
+    ))
+    .await;
+    if let Some(guard) = flight_shell_guard.take() {
+        let (shell_after, shell_cap) = if !ctx.options.is_flight_shell_managed_by_session()
+            && out.is_err()
+        {
+            read_shell_points_quick(client).await.unwrap_or(last_shell)
+        } else {
+            last_shell
+        };
+        guard.finish(out.is_ok(), shell_after, shell_cap);
+    }
     ctx.shaded_leap_plan = None;
+    drop(planned_guard);
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn travel_styled_inner(
     client: &mut impl GhostClient,
     to: &Sphere,
@@ -1963,6 +2009,9 @@ async fn travel_styled_inner(
     pass: Option<Pass<'_>>,
     around: Option<&Sphere>,
     style: TravelStyle,
+    is_top_level: bool,
+    flight_shell_guard: &mut Option<gmind_spec::run_options::FlightShellGuard>,
+    last_shell: &mut (f64, f64),
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
     let sunlit_k = ctx.limits.sunlit_k;
@@ -1995,9 +2044,17 @@ async fn travel_styled_inner(
     let mut leap_permanently_refused = false;
     // Whether a Leap has found something close behind the destination, so that none can end at it.
     let mut has_rear_wall = false;
+    let mut planned_shell_forecast: Option<(f64, f64, f64)> = None;
 
     loop {
-        let mut snap =gmind_spec::run_options::on_heap(|| ctx.read(client)).await?;
+        let mut snap = gmind_spec::run_options::on_heap(|| ctx.read(client)).await?;
+        *last_shell = (snap.shell_points, snap.shell_points_cap.max(1.0));
+        ctx.options.settle_awaiting_cast_shell(
+            snap.shell_points,
+            snap.shell_points_cap,
+            snap.heat_triggered,
+            is_snap_shaded_or_cool(&snap, sunlit_k),
+        );
         if gmind_spec::run_options::on_heap(|| wrap_salve(client, &snap, &ctx.limits, ctx.options))
             .await
         {
@@ -2317,6 +2374,20 @@ async fn travel_styled_inner(
             .await?
             {
                 crate::exec::route::Flight::Flown(flown) => {
+                    if is_top_level && flight_shell_guard.is_none() {
+                        *flight_shell_guard = Some(ctx.options.arm_flight_shell(
+                            "travel",
+                            snap.shell_points,
+                            snap.shell_points_cap,
+                            0.0,
+                            is_snap_shaded_or_cool(&snap, sunlit_k),
+                            snap.heat_triggered,
+                        ));
+                        ctx.options.mark_flight_shell_departed();
+                        if let Some(after) = read_shell_points_quick(client).await {
+                            *last_shell = after;
+                        }
+                    }
                     let mut done = report(&snap, hops, leaps_used, 0.0);
                     done["planned_approach"] = flown;
                     return Ok(done);
@@ -2468,6 +2539,13 @@ async fn travel_styled_inner(
                         if !plan.reachable {
                             return Err(NoWay(plan.reason).into());
                         }
+                        if is_top_level && planned_shell_forecast.is_none() {
+                            planned_shell_forecast = Some((
+                                snap.shell_points,
+                                snap.shell_points_cap.max(1.0),
+                                plan.expected_shell_injuries,
+                            ));
+                        }
                         active_plan_safe = plan.survives
                             && plan.expected_shell_injuries <= accepted_injuries + 1e-4
                             && (accepted_injuries > 0.0
@@ -2587,9 +2665,37 @@ async fn travel_styled_inner(
                                     )
                                 })
                                 .await?;
+                                if let Ok(cooled) =
+                                    gmind_spec::run_options::on_heap(|| ctx.read(client)).await
+                                {
+                                    let cap = cooled.shell_points_cap.max(1.0);
+                                    snap.shell_points = cooled.shell_points;
+                                    snap.shell_points_cap = cap;
+                                    snap.heat_triggered = cooled.heat_triggered;
+                                    *last_shell = (cooled.shell_points, cap);
+                                    if let Some(f) = planned_shell_forecast.as_mut() {
+                                        f.0 = cooled.shell_points;
+                                        f.1 = cap;
+                                    }
+                                }
                             }
                         }
                         if plan.hops.len() > 1 {
+                            if is_top_level && flight_shell_guard.is_none() {
+                                let (before, cap, forecast) = planned_shell_forecast.unwrap_or((
+                                    snap.shell_points,
+                                    snap.shell_points_cap.max(1.0),
+                                    plan.expected_shell_injuries,
+                                ));
+                                *flight_shell_guard = Some(ctx.options.arm_flight_shell(
+                                    "travel",
+                                    before,
+                                    cap,
+                                    forecast,
+                                    is_snap_shaded_or_cool(&snap, sunlit_k),
+                                    snap.heat_triggered,
+                                ));
+                            }
                             let stops = plan.hops.iter().filter(|l| l.is_cooling_stop).count();
                             let mut total_hops = 0usize;
                             let mut total_leaps = 0usize;
@@ -2601,7 +2707,7 @@ async fn travel_styled_inner(
                                 ),
                             )
                             .await;
-                            for leg in &plan.hops {
+                            for (hop_idx, leg) in plan.hops.iter().enumerate() {
                                 if let Ok(mut pf) = ctx.options.planned_flight.lock() {
                                     *pf = Some(ghost_world::PlannedFlightPath {
                                         goal: leg.to,
@@ -2657,6 +2763,44 @@ async fn travel_styled_inner(
                                         })
                                         .await?;
                                     }
+                                    if is_top_level
+                                        && flight_shell_guard
+                                            .as_ref()
+                                            .is_some_and(|g| g.is_attached_to_cast())
+                                        && let Ok(stop_snap) =
+                                            gmind_spec::run_options::on_heap(|| ctx.read(client))
+                                                .await
+                                    {
+                                        *last_shell = (
+                                            stop_snap.shell_points,
+                                            stop_snap.shell_points_cap.max(1.0),
+                                        );
+                                        ctx.options.settle_awaiting_cast_shell(
+                                            stop_snap.shell_points,
+                                            stop_snap.shell_points_cap,
+                                            stop_snap.heat_triggered,
+                                            is_snap_shaded_or_cool(&stop_snap, sunlit_k),
+                                        );
+                                        if !ctx.options.has_pending_flight_shell() {
+                                            let rem_forecast: f64 = plan.hops[hop_idx + 1..]
+                                                .iter()
+                                                .map(|h| h.expected_shell_injuries)
+                                                .sum();
+                                            if let Some(mut old) = flight_shell_guard.take() {
+                                                old.disarm();
+                                            }
+                                            *flight_shell_guard = Some(
+                                                ctx.options.arm_flight_shell(
+                                                    "travel",
+                                                    stop_snap.shell_points,
+                                                    stop_snap.shell_points_cap,
+                                                    rem_forecast,
+                                                    true,
+                                                    stop_snap.heat_triggered,
+                                                ),
+                                            );
+                                        }
+                                    }
                                 } else {
                                     let dest_spot = spot(destination);
                                     let mut done = gmind_spec::run_options::on_heap(|| {
@@ -2670,6 +2814,11 @@ async fn travel_styled_inner(
                                         )
                                     })
                                     .await?;
+                                    if is_top_level && !ctx.options.is_flight_shell_managed_by_session()
+                                        && let Some(after) = read_shell_points_quick(client).await
+                                    {
+                                        *last_shell = after;
+                                    }
                                     total_hops += done["hops"].as_u64().unwrap_or(0) as usize;
                                     total_leaps +=
                                         done["leaps_used"].as_u64().unwrap_or(0) as usize;
@@ -2822,7 +2971,23 @@ async fn travel_styled_inner(
         });
         ctx.darken_early_beams(client).await;
         let sent = tokio::time::Instant::now();
+        if is_top_level && flight_shell_guard.is_none() {
+            let (before, cap, forecast) = planned_shell_forecast.unwrap_or((
+                snap.shell_points,
+                snap.shell_points_cap.max(1.0),
+                0.0,
+            ));
+            *flight_shell_guard = Some(ctx.options.arm_flight_shell(
+                "travel",
+                before,
+                cap,
+                forecast,
+                is_snap_shaded_or_cool(&snap, sunlit_k),
+                snap.heat_triggered,
+            ));
+        }
         order_flight(client, flight).await.context("fly_to multi-hop leg failed")?;
+        ctx.options.mark_flight_shell_departed();
         if !use_leap {
             ctx.allow_early_beams();
         }
