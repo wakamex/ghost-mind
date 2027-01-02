@@ -1570,11 +1570,12 @@ async fn a_ship_that_lands_beside_a_group_is_off_the_moment_the_game_gives_it_ba
 
 #[tokio::test(start_paused = true)]
 async fn a_ship_the_sun_would_kill_stays_in_shade_beside_a_group_until_it_has_cooled_down_or_is_hit() {
+    // How fast the strangers fly is known after a second look, at 4.3 s. Turning takes up to 2 s more.
     for (tag, injuries, hits, in_shade, leaves_s) in [
-        ("few_injuries", 2.0, vec![], true, 0.0..4.0),
+        ("few_injuries", 2.0, vec![], true, 0.0..6.5),
         ("cools_down", 97.0, vec![], true, 10.0..14.0),
         ("is_hit", 97.0, vec![(5.0, 26.0)], true, 5.0..8.0),
-        ("in_the_sun", 97.0, vec![], false, 0.0..4.0),
+        ("in_the_sun", 97.0, vec![], false, 0.0..6.5),
     ] {
         let (mut game, _) = if in_shade { game_at_rest() } else { (game_in_sunlight(77.7), [0.0; 3]) };
         game.players = [("First", 3_000.0), ("Second", 4_000.0), ("Third", 5_000.0)]
