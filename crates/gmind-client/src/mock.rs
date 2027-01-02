@@ -24,6 +24,7 @@ pub struct MockClient {
     catalog: Option<Arc<CatalogSchema>>,
     queued: HashMap<String, VecDeque<std::result::Result<Value, GameError>>>,
     defaults: HashMap<String, Value>,
+    of_balls: HashMap<(String, String), Value>,
     history: Vec<MockCallRecord>,
     wait_calls: Vec<Duration>,
     waits: HashMap<String, VecDeque<Option<Value>>>,
@@ -37,6 +38,7 @@ impl MockClient {
             catalog: None,
             queued: HashMap::new(),
             defaults: HashMap::new(),
+            of_balls: HashMap::new(),
             history: Vec::new(),
             wait_calls: Vec::new(),
             waits: HashMap::new(),
@@ -76,6 +78,12 @@ impl MockClient {
 
     pub fn set_default(&mut self, command: impl Into<String>, reply: Value) -> &mut Self {
         self.defaults.insert(command.into(), reply);
+        self
+    }
+
+    /// What `command` answers about the object `ball_id`, however often and in whatever order it is asked.
+    pub fn set_of_ball(&mut self, command: &str, ball_id: &str, reply: Value) -> &mut Self {
+        self.of_balls.insert((command.to_owned(), ball_id.to_owned()), reply);
         self
     }
 
@@ -124,6 +132,11 @@ impl MockClient {
             && let Some(item) = queue.pop_front()
         {
             return item.map_err(|e| anyhow!(e));
+        }
+        if let Some(ball_id) = arguments["ball_id"].as_str()
+            && let Some(reply) = self.of_balls.get(&(command.to_owned(), ball_id.to_owned()))
+        {
+            return Ok(reply.clone());
         }
         if let Some(default) = self.defaults.get(command) {
             return Ok(default.clone());

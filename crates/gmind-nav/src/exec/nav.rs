@@ -1456,10 +1456,10 @@ pub(crate) async fn check_far_point(
     place: Vec3,
     ctx: &mut ExecContext<'_>,
 ) -> Result<()> {
-    let snap = ctx.read(client).await?;
+    let mut snap = ctx.read(client).await?;
     ctx.options.check_destination(snap.solar_system_id, place)?;
     keep_off_star(client, &snap, place, ctx).await?;
-    let company = Box::pin(see_company(client, &snap, &ctx.limits)).await;
+    let company = ctx.company_for(client, &mut snap, place).await;
     if let Some(danger) = company.map(|c| c.danger_at(place)).filter(Exposure::must_leave) {
         return Err(NoWay::too_close(&danger).into());
     }
@@ -2205,7 +2205,7 @@ async fn travel_styled_inner(
         if hops == 0 {
             keep_off_star(client, &snap, destination, ctx).await?;
         }
-        let company = Box::pin(see_company(client, &snap, &ctx.limits)).await;
+        let company = ctx.company_for(client, &mut snap, destination).await;
         let danger_at = |place: Vec3| company.as_ref().map(|c| c.danger_at(place)).filter(Exposure::must_leave);
         if let Some(danger) = danger_at(destination) {
             return Err(NoWay::too_close(&danger).into());

@@ -2109,7 +2109,9 @@ pub async fn observe_unknown_player_speeds(
                 .map_or(snap.speed * dt, |(oa, ob)| norm(sub(ob, oa)));
             let radial_moving = ((delta.abs() - own_move) / dt).max(0.0) >= CRAFT_PARKED_SPEED_MPS;
             if !prev.verified {
-                if !radial_moving && elapsed >= Duration::from_millis(500) {
+                // (sooner, the error of the two places could hide that they move)
+                let clear_s = (2.0 * prev.pos_err_m / CRAFT_PARKED_SPEED_MPS).max(0.5);
+                if !radial_moving && elapsed.as_secs_f64() >= clear_s {
                     probe_ids.push(p.ball_id.clone());
                 }
             } else if !radial_moving && prev.speed_mps < CRAFT_PARKED_SPEED_MPS {
@@ -4539,6 +4541,20 @@ pub async fn see_company(
     place_ships(client, here, &mut players).await;
     let fire_chances = fire_chances_for(&players, limits, snap.hull_hp);
     Some(Company::new(here, players, limits.arms.clone(), danger).with_fire_chances(fire_chances))
+}
+
+/// Whether the ship may not go to `place` only as long as nobody knows that some players, whose speed the game does not
+/// tell, are parked.
+pub fn is_free_if_parked(company: &Company, snap: &SafetySnapshot, limits: &SafetyLimits, place: Vec3) -> bool {
+    let mut players = players_for_limits(&snap.all_players, limits);
+    if players.iter().any(|p| p.attacking_me || p.targeting_me) || !company.danger_at(place).must_leave() {
+        return false;
+    }
+    for p in players.iter_mut().filter(|p| !p.speed_known && may_qualify_for_parked_odds(p, limits, snap.hull_hp)) {
+        (p.speed_known, p.speed_mps) = (true, 0.0);
+    }
+    let fire_chances = fire_chances_for(&players, limits, snap.hull_hp);
+    !company.clone().with_fire_chances(fire_chances).danger_at(place).must_leave()
 }
 
 /// The players around the ship where `world` has them, like [`see_company`] without asking the game.

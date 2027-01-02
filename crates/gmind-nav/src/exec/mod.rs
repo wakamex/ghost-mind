@@ -52,6 +52,7 @@ use crate::exec::dock::{DropGoods, Keep};
 use crate::exec::gate::{check_signals, check_stop_only, verify_snapshot};
 use crate::exec::gun_power::power_gun;
 use crate::exec::shell::look_after;
+use crate::group_fire::Company;
 use crate::runner::RunOptions;
 use crate::safety::{
     NearbyShipSummary, SafetyLimits, SafetySnapshot, read_safety_snapshot,
@@ -275,6 +276,29 @@ impl<'a> ExecContext<'a> {
             power_gun(client, snap, options, self.drills).await;
         }
         Ok(())
+    }
+
+    /// The players around the ship, to tell how dangerous `place` is. Where only ships whose speed the game does not tell
+    /// speak against it, a ship at rest looks at them a second time, as they may be parked.
+    pub async fn company_for(
+        &mut self,
+        client: &mut impl GhostClient,
+        snap: &mut SafetySnapshot,
+        place: Vec3,
+    ) -> Option<Company> {
+        let company = Box::pin(crate::safety::see_company(client, snap, &self.limits)).await?;
+        if snap.speed >= crate::safety::CRAFT_PARKED_SPEED_MPS
+            || !crate::safety::is_free_if_parked(&company, snap, &self.limits, place)
+        {
+            return Some(company);
+        }
+        // (a first look of just now is too near to this one to tell anything)
+        let mut samples = self.options.known_ship_speeds();
+        samples.retain(|_, sample| sample.verified);
+        Box::pin(crate::safety::verify_unknown_player_speeds(client, snap, &mut samples, Duration::from_secs(1))).await;
+        self.options.keep_ship_speeds(samples);
+        crate::safety::rejudge_company(snap, &self.limits);
+        Box::pin(crate::safety::see_company(client, snap, &self.limits)).await
     }
 
     /// Reads how the ship and its company are.

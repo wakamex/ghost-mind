@@ -5699,7 +5699,9 @@ mod pickup_tests {
         let mut game = among(&[("near", 5.0, 700.0), ("far", 40.0, 3_600.0)]);
         // Close enough to be too much danger at the far piece only.
         let place = |side: f64| add(HERE, [0.0, side, 16_000.0]);
-        game.players = vec![("First", place(200.0), [0.0; 3]), ("Second", place(-200.0), [0.0; 3])];
+        // (they move, as somebody who is seen to stay in place hardly counts)
+        let moves = [10.0, 0.0, 0.0];
+        game.players = vec![("First", place(200.0), moves), ("Second", place(-200.0), moves)];
         let (picked, missed) = pick(&mut game).await;
         assert_eq!((picked.pieces, &game.taken), (1, &vec!["near".to_owned()]));
         assert!(missed["far"].contains("other players are too close to it"), "{missed:?}");
