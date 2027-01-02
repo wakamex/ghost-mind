@@ -103,9 +103,11 @@ impl Goal {
 
 /// Casts to another system or to a point from Torches in the hold, and ends when the ship is there. The point
 /// may be beyond the edge of the system. Flies aside first when something is in the line of the cast. Refuses
-/// before it lays the Torches when the cast would scatter too far, when there is no way back, or when a ship
-/// beside this one is not named in `along`, by its name or its pilot's. The star map knows the size of the systems the
-/// pilot has been to; for the others `size_ls` has to give it. Fails when a ship that is named did not come along.
+/// before it lays the Torches when `min_chance` is set and the hit chance falls below it, when there is no way
+/// back, or when a ship beside this one is not named in `along`, by its name or its pilot's. Without `min_chance`
+/// or a spare set of three Torches, it still casts, logs the chance, records it in the step result, and emits an
+/// alert when no spare set is aboard. The star map knows the size of the systems the pilot has been to; for the
+/// others `size_ls` has to give it. Fails when a ship that is named did not come along.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_laid_cast(
     client: &mut impl GhostClient,
@@ -157,53 +159,57 @@ pub async fn execute_laid_cast(
         _ if to_system.is_some_and(|id| last["solar_system_id"] == id) => JUMP_LOOKS,
         _ => 0,
     };
-    if looks == 0 || !comes_down(client, &goal, &from, last, looks, along, !along.is_empty(), None, ctx).await? {
-        if client
-            .call("list_abilities", json!({}))
-            .await
-            .as_ref()
-            .is_ok_and(crate::exec::shield::is_up)
-        {
-            crate::exec::shield::execute_shield(client, false, ctx).await?;
-        }
-        from = come_to_rest(client, ctx).await?;
-        let (laid_from, all_berthed, laid_at, laid_forecast) =
-            lay(client, &goal, from, along, one_way, min_chance, ctx).await?;
-        from = laid_from;
-        let check_payload = !along.is_empty() && !all_berthed;
-        if !comes_down(
-            client,
-            &goal,
-            &from,
-            last,
-            LOOKS,
-            along,
-            check_payload,
-            Some(laid_at),
-            ctx,
-        )
-        .await?
-        {
-            bail!("laid cast to {} failed: the ship did not get there", goal.label);
-        }
-        let landed_cool = laid_forecast <= 0.01;
-        let (after, cap) = if options.is_flight_shell_managed_by_session() {
-            (from.shell_points, from.shell_points_cap)
-        } else {
-            crate::exec::nav::read_shell_points_quick(client)
+    let (laid_chance, laid_spare_torches) =
+        if looks == 0 || !comes_down(client, &goal, &from, last, looks, along, !along.is_empty(), None, ctx).await? {
+            if client
+                .call("list_abilities", json!({}))
                 .await
-                .unwrap_or((from.shell_points, from.shell_points_cap))
+                .as_ref()
+                .is_ok_and(crate::exec::shield::is_up)
+            {
+                crate::exec::shield::execute_shield(client, false, ctx).await?;
+            }
+            from = come_to_rest(client, ctx).await?;
+            let (laid_from, all_berthed, laid_at, laid_forecast, chance, spare_torches) =
+                lay(client, &goal, from, along, one_way, min_chance, ctx).await?;
+            from = laid_from;
+            let check_payload = !along.is_empty() && !all_berthed;
+            if !comes_down(
+                client,
+                &goal,
+                &from,
+                last,
+                LOOKS,
+                along,
+                check_payload,
+                Some(laid_at),
+                ctx,
+            )
+            .await?
+            {
+                bail!("laid cast to {} failed: the ship did not get there", goal.label);
+            }
+            let landed_cool = laid_forecast <= 0.01;
+            let (after, cap) = if options.is_flight_shell_managed_by_session() {
+                (from.shell_points, from.shell_points_cap)
+            } else {
+                crate::exec::nav::read_shell_points_quick(client)
+                    .await
+                    .unwrap_or((from.shell_points, from.shell_points_cap))
+            };
+            options.record_landed_cast_shell(
+                "laid_cast",
+                from.shell_points,
+                cap,
+                laid_forecast,
+                after,
+                landed_cool,
+                from.heat_triggered,
+            );
+            (Some(chance), Some(spare_torches))
+        } else {
+            (None, None)
         };
-        options.record_landed_cast_shell(
-            "laid_cast",
-            from.shell_points,
-            cap,
-            laid_forecast,
-            after,
-            landed_cool,
-            from.heat_triggered,
-        );
-    }
     surroundings_listed(client, options).await;
     let status = client.call("get_cast_status", json!({})).await?;
     let landed = parse_cast_status(&status).context("malformed get_cast_status reply")?;
@@ -222,7 +228,14 @@ pub async fn execute_laid_cast(
     }
     has_come_along(client, along, &goal.label, options).await?;
     let torches_left = count_cargo_qty(client, TORCH).await?;
-    Ok(json!({"destination": goal.label, "along": along, "torches_left": torches_left, "legs": 1}))
+    let mut result = json!({"destination": goal.label, "along": along, "torches_left": torches_left, "legs": 1});
+    if let Some(chance) = laid_chance {
+        result["chance"] = json!(chance);
+    }
+    if let Some(spare_torches) = laid_spare_torches {
+        result["spare_torches"] = json!(spare_torches);
+    }
+    Ok(result)
 }
 
 /// The system that a mission names. Where the star map cannot be read, as it may be beyond a system's edge, the
@@ -596,11 +609,11 @@ async fn lay(
     one_way: bool,
     min_chance: Option<f64>,
     ctx: &mut ExecContext<'_>,
-) -> Result<(SafetySnapshot, bool, Instant, f64)> {
+) -> Result<(SafetySnapshot, bool, Instant, f64, f64, bool)> {
     let label = &goal.label;
     let mut left: Vec<Vec3> = Vec::new();
     let mut torch_budget: Option<(usize, f64)> = None;
-    let (order, all_berthed, forecast) = loop {
+    let (order, all_berthed, forecast, chance, spare_torches) = loop {
         let ready =
             ready_to_lay(client, goal, &from, along, one_way, min_chance, &mut torch_budget, ctx)
                 .await;
@@ -613,9 +626,9 @@ async fn lay(
             from = come_to_rest(client, ctx).await?;
             continue;
         }
-        let (order, is_clear, all_berthed, forecast) = ready?;
+        let (order, is_clear, all_berthed, forecast, chance, spare_torches) = ready?;
         if is_clear {
-            break (order, all_berthed, forecast);
+            break (order, all_berthed, forecast, chance, spare_torches);
         }
         if !along.is_empty() {
             bail!(
@@ -654,7 +667,7 @@ async fn lay(
         let _ = client.call("cast_abort", json!({})).await;
         bail!("laid cast to {label} aborted: the game laid {count} of {TORCHES} Torches");
     }
-    Ok((from, all_berthed, laid_at, forecast))
+    Ok((from, all_berthed, laid_at, forecast, chance, spare_torches))
 }
 
 /// Parses `(deployable_count, total_capacity_mj)` from a live `charge_torches` response.
@@ -764,9 +777,8 @@ async fn ready_to_lay(
     min_chance: Option<f64>,
     torch_budget: &mut Option<(usize, f64)>,
     ctx: &mut ExecContext<'_>,
-) -> Result<(Value, bool, bool, f64)> {
+) -> Result<(Value, bool, bool, f64, f64, bool)> {
     let label = &goal.label;
-    let floor = min_chance.unwrap_or(LAID_CAST_SURE);
     let torches = count_cargo_qty(client, TORCH).await?;
     if torches < TORCHES as f64 {
         bail!("laid cast to {label} refused: it takes {TORCHES} Cast Torches, and the hold has {torches:.0}");
@@ -924,30 +936,18 @@ async fn ready_to_lay(
         }
     }
     let chance = laid_cast_chance(room_m, quoted_m);
-    if chance < floor {
-        if min_chance.is_some() {
-            bail!(
-                "laid cast to {label} refused: at a quoted landing spread of {quoted_m:.1e} m, the chance to come \
-                 down within the {room_m:.1e} m it has is {:.0}% (below min_chance {:.0}%)",
-                chance * 100.0,
-                floor * 100.0
-            );
-        }
+    if let Some(floor) = min_chance
+        && chance < floor
+    {
         bail!(
             "laid cast to {label} refused: at a quoted landing spread of {quoted_m:.1e} m, the chance to come \
-             down within the {room_m:.1e} m it has is {:.0}%",
-            chance * 100.0
+             down within the {room_m:.1e} m it has is {:.0}% (below min_chance {:.0}%)",
+            chance * 100.0,
+            floor * 100.0
         );
     }
     let left = torches - TORCHES as f64;
-    if chance < LAID_CAST_SURE && left < TORCHES as f64 {
-        bail!(
-            "laid cast to {label} refused: hit chance is {:.0}% (below default {:.0}%), which requires \
-             {TORCHES} spare Cast Torches aboard for a follow-up cast on a miss, and only {left:.0} would be left",
-            chance * 100.0,
-            LAID_CAST_SURE * 100.0
-        );
-    }
+    let spare_torches = left >= TORCHES as f64;
     let stays = match goal.to {
         Place::Point { at, edge_m } => {
             laid_cast_chance((edge_m - norm(at)).max(0.0), quoted_m) >= LAID_CAST_SURE
@@ -976,12 +976,33 @@ async fn ready_to_lay(
     }
     let all_berthed = check_company(client, label, along, &ctx.limits).await?;
     check_laid_torch_reach(client, label, &quote, torch_budget).await?;
-    if is_clear && let Some(ref sink) = ctx.options.log {
-        let plan = json!({"destination": label, "landing_spread_m": quoted_m, "room_m": room_m,
-            "chance": chance, "min_chance": floor, "torches_left": left, "along": along});
-        sink.write("decision", "laid_cast", plan);
+    if is_clear {
+        if let Some(ref sink) = ctx.options.log {
+            let plan = json!({"destination": label, "landing_spread_m": quoted_m, "room_m": room_m,
+                "chance": chance, "min_chance": min_chance, "torches_left": left,
+                "spare_torches": spare_torches, "along": along});
+            sink.write("decision", "laid_cast", plan);
+        }
+        if !spare_torches {
+            let msg = format!(
+                "laid_cast to {label}: casting at {:.0}% chance with no spare set of {TORCHES} Cast Torches aboard ({left:.0} left after lay)",
+                chance * 100.0
+            );
+            ctx.options.say(&msg);
+            ctx.options.log_decision(
+                "laid_cast_alert",
+                json!({
+                    "destination": label,
+                    "chance": chance,
+                    "min_chance": min_chance,
+                    "torches_left": left,
+                    "spare_torches": false,
+                    "message": msg,
+                }),
+            );
+        }
     }
-    Ok((order, is_clear, all_berthed, cast_shell_forecast))
+    Ok((order, is_clear, all_berthed, cast_shell_forecast, chance, spare_torches))
 }
 
 /// The scatter the game quotes for a laid cast, and whether nothing is in its line. Waits until a cast with a clear

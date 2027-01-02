@@ -2812,29 +2812,40 @@ mod laid_cast_tests {
             let fuel = &mut Arc::make_mut(&mut options.overlay).fuel;
             (fuel.home_system_id, fuel.per_cast_fuel_kg) = (Some(30_000_001), Some(170.0));
         };
-        let refused: [(&str, Change); 8] = [
-            ("takes 3 Cast Torches, and the hold has 2", |game, _| game.laid.torches = 2),
+        let refused: [(&str, Option<f64>, Change); 8] = [
+            ("takes 3 Cast Torches, and the hold has 2", None, |game, _| game.laid.torches = 2),
             // A size that the quoted scatter alone would hit with a chance of 97%.
-            ("is 19%", |game, _| game.laid.sizes[1] = "8,000 LS"),
-            ("is 0%", |game, _| game.laid.scatter_m = 4.4e17),
-            ("neither by Stargates nor with the 0 Torches left", |game, _| {
+            ("is 19%", Some(0.95), |game, _| game.laid.sizes[1] = "8,000 LS"),
+            ("is 0%", Some(0.95), |game, _| game.laid.scatter_m = 4.4e17),
+            ("neither by Stargates nor with the 0 Torches left", None, |game, _| {
                 (game.laid.torches, game.laid.by_gates, game.laid.sizes[0]) = (3, false, "50,000 LS");
             }),
-            ("nor with the 3 Torches left, which take 3 and hit this system with a chance of 19%", |game, _| {
+            ("nor with the 3 Torches left, which take 3 and hit this system with a chance of 19%", None, |game, _| {
                 game.laid.by_gates = false;
             }),
-            ("below bingo floor 880 kg", from_home),
-            ("Barge is 44 m away and might come along", |game, _| game.laid.hulls = vec![("Barge", 44.0)]),
-            ("cast quote refused", |game, _| game.laid.settled_s = 1.0e6),
+            ("below bingo floor 880 kg", None, from_home),
+            ("Barge is 44 m away and might come along", None, |game, _| game.laid.hulls = vec![("Barge", 44.0)]),
+            ("cast quote refused", None, |game, _| game.laid.settled_s = 1.0e6),
         ];
-        for (why, change) in refused {
+        for (why, min_chance, change) in refused {
             let (mut game, mut options) = (ship(), options());
             change(&mut game, &mut options);
             if why.starts_with("below") {
                 game.fuel_kg = 800.0;
             }
             let torches = game.laid.torches;
-            let err = cast(&mut game, NEXT, &[], &options).await.unwrap_err();
+            let err = execute_laid_cast(
+                &mut game,
+                NEXT.0,
+                NEXT.1,
+                None,
+                &[],
+                false,
+                min_chance,
+                &mut ExecContext::new(0.0, &options),
+            )
+            .await
+            .unwrap_err();
             assert!(format!("{err:#}").contains(why), "{why}: {err:#}");
             assert_eq!((game.laid.laid.len(), game.laid.torches), (0, torches), "{why}");
         }
@@ -2869,7 +2880,7 @@ mod laid_cast_tests {
             let (mut game, options) = (ship(), options());
             (game.laid.visited, game.laid.sizes[1]) = (visited, on_the_map);
             let mut ctx = ExecContext::new(0.0, &options);
-            let done = execute_laid_cast(&mut game, NEXT.0, NEXT.1, size_ls, &[], false, None, &mut ctx).await;
+            let done = execute_laid_cast(&mut game, NEXT.0, NEXT.1, size_ls, &[], false, Some(0.95), &mut ctx).await;
             assert_eq!(game.laid.laid.len(), usize::from(why.is_none()), "{on_the_map} {size_ls:?}: {done:?}");
             if let Some(why) = why {
                 assert!(done.unwrap_err().to_string().contains(why));
@@ -3024,7 +3035,18 @@ mod laid_cast_tests {
         // A scatter quoted as a quarter of the way is the whole way in fact.
         let mut game = ship();
         game.laid.scatter_m = 0.25e12;
-        let err = cast(&mut game, to, &[], &options).await.unwrap_err();
+        let err = execute_laid_cast(
+            &mut game,
+            to.0,
+            to.1,
+            None,
+            &[],
+            false,
+            Some(0.95),
+            &mut ExecContext::new(0.0, &options),
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("refused"), "{err}");
 
         let mut game = ship();
@@ -3510,43 +3532,85 @@ mod laid_cast_tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn laid_cast_min_chance_requires_spare_torches_and_recovers_after_miss_from_beyond() {
-        // SYS-B default size in LeapGame is 50,000 LS (~1.499e13 m). Pick scatter giving ~75% chance.
-        let size_m = 50_000.0 * LIGHT_SECOND_M;
-        let scatter_75 = size_m * 0.212;
-        let c = laid_cast_chance(size_m, scatter_75);
-        assert!(c > 0.70 && c < 0.80, "expected ~75% chance, got {c:.3}");
+    async fn laid_cast_min_chance_and_spare_torches_behavior() {
+        // SYS-B default size in LeapGame is 50,000.5 LS (~1.499e13 m). Pick scatter giving ~67% chance.
+        let size_m = 50_000.5 * LIGHT_SECOND_M;
+        let scatter_67 = size_m * 0.237;
+        let c = laid_cast_chance(size_m, scatter_67);
+        assert!(c > 0.65 && c < 0.69, "expected ~67% chance, got {c:.3}");
 
-        // 1. Default (min_chance = None) still refuses a ~75% throw before laying Torches.
-        let opts = options();
-        let mut default_game = ship();
-        default_game.laid.scatter_m = scatter_75;
-        let mut ctx = ExecContext::new(0.0, &opts);
-        let err = execute_laid_cast(&mut default_game, NEXT.0, None, None, &[], true, None, &mut ctx)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("quoted landing spread"), "{err}");
-        assert_eq!(default_game.laid.torches, 6);
-
-        // 2. Lowered min_chance=0.65 with only 3 Torches (0 spare) refuses before laying Torches.
+        // 1. Without min_chance and without spare Torches (3 total), a 67% throw casts and reports
+        //    the chance and lack of spare Torches in the step result, decision log, and alert.
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("laid.ndjson");
+        let sink = gmind_mission::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+        let mut opts_logged = options();
+        opts_logged.log = Some(sink.clone());
         let mut no_spare = ship();
         no_spare.laid.torches = 3;
-        no_spare.laid.scatter_m = scatter_75;
+        no_spare.laid.scatter_m = scatter_67;
+        let mut ctx = ExecContext::new(0.0, &opts_logged);
+        let done = execute_laid_cast(&mut no_spare, NEXT.0, None, None, &[], true, None, &mut ctx)
+            .await
+            .expect("laid_cast without min_chance or spare Torches must cast");
+        assert_eq!(no_spare.system_id(), SYS_B);
+        assert_eq!(no_spare.laid.torches, 0);
+        assert_eq!(done["torches_left"], json!(0.0));
+        assert_eq!(done["spare_torches"], json!(false));
+        let reported_chance = done["chance"].as_f64().expect("step result must report chance");
+        assert!((reported_chance - c).abs() < 1e-6, "reported {reported_chance}, expected {c}");
+        sink.flush();
+        let rows: Vec<Value> = std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect();
+        let decision = rows
+            .iter()
+            .find(|v| v["kind"] == "decision" && v["name"] == "laid_cast")
+            .expect("laid_cast decision must be logged");
+        assert!((decision["payload"]["chance"].as_f64().unwrap() - c).abs() < 1e-6);
+        assert_eq!(decision["payload"]["spare_torches"], json!(false));
+        assert!(decision["payload"]["min_chance"].is_null());
+        let alert = rows
+            .iter()
+            .find(|v| v["kind"] == "decision" && v["name"] == "laid_cast_alert")
+            .expect("laid_cast_alert must be logged when no spare set is aboard");
+        assert!((alert["payload"]["chance"].as_f64().unwrap() - c).abs() < 1e-6);
+        assert_eq!(alert["payload"]["spare_torches"], json!(false));
+
+        // 1b. With explicit min_chance = 0.65 and still no spare Torches (3 total), a 67% throw also casts.
+        let mut explicit_no_spare = ship();
+        explicit_no_spare.laid.torches = 3;
+        explicit_no_spare.laid.scatter_m = scatter_67;
+        let mut ctx = ExecContext::new(0.0, &opts_logged);
+        let done_explicit =
+            execute_laid_cast(&mut explicit_no_spare, NEXT.0, None, None, &[], true, Some(0.65), &mut ctx)
+                .await
+                .expect("laid_cast meeting min_chance without spare Torches must cast");
+        assert_eq!(explicit_no_spare.system_id(), SYS_B);
+        assert_eq!(explicit_no_spare.laid.torches, 0);
+        assert_eq!(done_explicit["spare_torches"], json!(false));
+
+        // 2. With min_chance = 0.95, the same 67% cast is refused before laying Torches.
+        let opts = options();
+        let mut refused_floor = ship();
+        refused_floor.laid.torches = 6;
+        refused_floor.laid.scatter_m = scatter_67;
         let mut ctx = ExecContext::new(0.0, &opts);
-        let err_spare = execute_laid_cast(&mut no_spare, NEXT.0, None, None, &[], true, Some(0.65), &mut ctx)
+        let err = execute_laid_cast(&mut refused_floor, NEXT.0, None, None, &[], true, Some(0.95), &mut ctx)
             .await
             .unwrap_err()
             .to_string();
-        assert!(err_spare.contains("3 spare Cast Torches"), "{err_spare}");
-        assert_eq!(no_spare.laid.torches, 3);
+        assert!(err.contains("below min_chance 95%"), "{err}");
+        assert_eq!(refused_floor.laid.torches, 6);
 
         // 2b. Non-one_way without a gate route back cannot double-count the 3 miss-recovery Torches
         //     as return Torches (6 total leaves 0 for way back after reserving 3 spare for a miss).
         let mut two_way = ship();
         two_way.laid.torches = 6;
         two_way.laid.by_gates = false;
-        two_way.laid.scatter_m = scatter_75;
+        two_way.laid.scatter_m = scatter_67;
         let mut ctx = ExecContext::new(0.0, &opts);
         let err_back = execute_laid_cast(&mut two_way, NEXT.0, None, None, &[], false, Some(0.65), &mut ctx)
             .await
@@ -3567,7 +3631,7 @@ mod laid_cast_tests {
         miss_then_hit.laid.torches = 6;
         miss_then_hit.laid.by_gates = false;
         miss_then_hit.laid.out_there = OUT_THERE[0].1;
-        miss_then_hit.laid.scatter_m = scatter_75;
+        miss_then_hit.laid.scatter_m = scatter_67;
         miss_then_hit.laid.misses = 1;
         let mut ctx = ExecContext::new(0.0, &opts_with_atlas);
         let err_miss = execute_laid_cast(

@@ -791,9 +791,10 @@ pub enum Step {
         /// without requiring a Stargate or Torch return path back to the departure system.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         one_way: Option<bool>,
-        /// Optional minimum hit-chance floor `(0.0, 1.0]` below the default `0.95` (`LAID_CAST_SURE`).
-        /// When the quoted hit chance is below `0.95`, at least 3 spare Cast Torches must remain aboard
-        /// for a follow-up cast on a miss.
+        /// Optional minimum hit-chance floor `(0.0, 1.0]`. Without it, `laid_cast` casts regardless
+        /// of hit chance or spare Cast Torches (recording the chance in the log and step result, and
+        /// emitting an alert when no spare set of 3 Torches is aboard). When set, the cast is
+        /// refused before laying Torches if the quoted hit chance is below it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(extend("exclusiveMinimum" = 0, "maximum" = 1))]
         min_chance: Option<f64>,

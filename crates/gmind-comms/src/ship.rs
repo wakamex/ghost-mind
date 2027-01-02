@@ -106,7 +106,7 @@ const OPERATIONS: [&str; 12] = [
 /// displacing event/decision `NEWS`.
 const LATEST_DECISIONS: [&str; 2] = ["power_off", "trip_heat_ship"];
 /// What happens to the ship, and what gmind decides. Messages of the game's chat are not among it.
-const NEWS: [&str; 148] = [
+const NEWS: [&str; 149] = [
     "arbiter",
     "cast_quote",
     "client_recovery",
@@ -205,6 +205,7 @@ const NEWS: [&str; 148] = [
     "inspect",
     "jump_cargo_rebalanced",
     "jumped",
+    "laid_cast_alert",
     "laid_cast_missed",
     "leap_ends_elsewhere",
     "locked_by",
@@ -1078,6 +1079,7 @@ fn is_urgent_news_record(name: &str) -> bool {
             | "mission_done"
             | "mission_paused"
             | "goal_failed"
+            | "laid_cast_alert"
             | "loss_forecast"
             | "ship_immobile"
             | "target_opportunity"
@@ -1839,6 +1841,7 @@ mod tests {
             "drill_moves_up",
             "drill_cannot_move_up",
             "escape_cast",
+            "laid_cast_alert",
             "loss_forecast",
             "order_failed",
             "target_opportunity",
@@ -1847,6 +1850,7 @@ mod tests {
             let line = record(500, "decision", name, "ok");
             assert!(Record::of(&line).is_some(), "{name} must be forwarded in NEWS");
         }
+        assert!(is_urgent_news_record("laid_cast_alert"));
         let activity_line = record(501, "operation", "activity_changed", "ok");
         assert!(
             Record::of(&activity_line).is_some(),
