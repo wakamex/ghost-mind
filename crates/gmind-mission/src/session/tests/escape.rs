@@ -6769,7 +6769,7 @@ async fn travel_past_resting_unarmed_player_completes_without_phantom_speed_esca
         ("fly_12km_unarmed_3000m_behind", unarmed, [501_505.0, 3_000.0, -3_000.0], [0.0; 3], &fly_12km, true),
         ("fly_300m_unarmed_5000m_aside", unarmed, [501_505.0, 5_000.0, 0.0], [0.0; 3], &fly_300m, true),
         ("fly_1200m_unarmed_5000m_aside", unarmed, [501_505.0, 5_000.0, 0.0], [0.0; 3], &fly_1200m, true),
-        ("fly_12km_unknown_5000m_beside_aborts", unknown, [501_505.0, 5_000.0, 6_000.0], [0.0; 3], &fly_12km, false),
+        ("fly_12km_unknown_5000m_beside", unknown, [501_505.0, 5_000.0, 6_000.0], [0.0; 3], &fly_12km, true),
         ("fly_1200m_unarmed_moving_6mps_aborts", unarmed, [501_505.0, 5_000.0, 0.0], [0.0, -6.0, 0.0], &fly_1200m, false),
     ] {
         let beside = temp_dir(&format!("{tag}_overlay"));
@@ -6795,12 +6795,14 @@ async fn travel_past_resting_unarmed_player_completes_without_phantom_speed_esca
         if expect_done {
             assert_eq!(
                 done, 1,
-                "{tag}: travel past resting unarmed player must complete cleanly; events={events:#?}"
+                "{tag}: travel past a resting player must complete; events={events:#?}"
             );
+            // The ship leaves somebody who may be armed until it has seen them stay in place.
+            assert_eq!(named(&log, "escape_start").is_empty(), weapons == unarmed, "{tag}: events={events:#?}");
         } else {
             assert_eq!(
                 done, 0,
-                "{tag}: unknown or moving player must still abort/escape travel; events={events:#?}"
+                "{tag}: a moving player must still abort/escape travel; events={events:#?}"
             );
         }
     }

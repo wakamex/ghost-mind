@@ -2061,8 +2061,8 @@ async fn sample_positions_batched(
 /// ordinary looks: no sleep, no extra second batch, and no `get_direction` RPCs while a Leap is
 /// ordered or under way. On the first look, only records a sample (`speed_known` stays `false`);
 /// on the next look, compares against that sample to set `speed_mps`, `speed_known = true`, and
-/// `closing`. While the ship itself moves, a distance without a direction only ever shows that they move, never that
-/// they are parked. Returns `true` when any player's speed or closing flag was updated.
+/// `closing`. A distance without a direction only ever shows that they move, never that they are parked, and two places
+/// show that only when they are further apart in time than their error could hide. Returns `true` when any player's speed or closing flag was updated.
 pub async fn observe_unknown_player_speeds(
     client: &mut impl GhostClient,
     snap: &mut SafetySnapshot,
@@ -2214,11 +2214,20 @@ pub async fn observe_unknown_player_speeds(
                 .position
                 .and_then(|here| normalize(sub(here, a)))
                 .map_or(0.0, |dir| (ghost_world::shapes::dot(moved_vec, dir) - err_tol).max(0.0));
+            if eff_mps < CRAFT_PARKED_SPEED_MPS && (norm(moved_vec) + err_tol) / dt >= CRAFT_PARKED_SPEED_MPS {
+                // Too little time for the error of the two places: what was known stays, and so does the first place.
+                if prev.verified {
+                    p.speed_mps = prev.speed_mps;
+                    p.speed_known = true;
+                    p.closing |= prev.closing;
+                    p.position = prev.pos;
+                    updated.insert(p.ball_id.clone(), (prev.speed_mps, prev.pos, p.closing));
+                }
+                continue;
+            }
             (eff_mps, (eff_mps >= CRAFT_PARKED_SPEED_MPS && toward_us > 0.0) || toward_us > 50.0)
-        } else if snap.speed < CRAFT_PARKED_SPEED_MPS && own_move < CRAFT_PARKED_SPEED_MPS * dt {
-            (delta.abs() / dt, delta > 50.0 || (delta / dt).max(0.0) >= CRAFT_PARKED_SPEED_MPS)
         } else {
-            // The ship's own way can hide how they move, so this is the least speed they have.
+            // A way sideways or the ship's own can hide how they move, so this is the least speed they have.
             let least_mps = ((delta.abs() - own_move) / dt).max(0.0);
             let is_closing = (delta - own_move) > 50.0 || (delta - own_move) / dt >= CRAFT_PARKED_SPEED_MPS;
             if least_mps < CRAFT_PARKED_SPEED_MPS && !is_closing {
