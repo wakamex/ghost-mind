@@ -41,7 +41,8 @@ const COASTS_THERE_M: f64 = 1_500.0;
 /// How near to its line the nose of a ship that only opens range may swing: 10 degrees. In full turn it does so
 /// from 70 degrees off.
 const AWAY_RAD: f64 = 0.175;
-/// Looks to give the turn before giving up. A turn from 150 degrees off takes about 4 s.
+/// Looks to give the turn before giving up, counted anew whenever the nose has come nearer to its line. A turn from 150
+/// degrees off takes about 4 s, and a ship of many Sections takes several times as long.
 const TURN_LOOKS: usize = 12;
 const TURN_LOOK: Duration = Duration::from_millis(500);
 /// Looks, one every `SOON`, to give the game until it lets go of the ship. After a landing it has held a
@@ -80,6 +81,9 @@ pub const RELEASE_DELAY_S: f64 = ghost_world::leap::DEFAULT_LEAP_RELEASE_DELAY_S
 pub const EXTRA_LEAP_RELEASE_S: f64 = ghost_world::leap::EXTRA_LEAP_RELEASE_S;
 /// Upper sanity bound (s) on a measured Leap release delay stored in `Kept`.
 const MAX_MEASURED_RELEASE_S: f64 = 10.0;
+/// So long after a release was due to take effect, a Leap that still takes the ship away from its target is let go of
+/// again: the order was lost. The slowest release so far took 2.5 s.
+const RELEASE_LOST_S: f64 = 3.0;
 /// A push shorter than this is timed from that answer. For up to a second the ship still reports its sublight limit, so
 /// looks would end it too late.
 const SHORT_PUSH_S: f64 = 1.5;
@@ -675,6 +679,8 @@ pub struct LeapLeg {
     /// When `release()` was called for this leg, and the last elapsed time (s) `max_speed` was still
     /// at leaping speed so `Phase::Coast` can measure the real release delay.
     release_ordered_at: Option<Instant>,
+    /// When the Leap was last told to end, whether or not that is being measured.
+    last_release: Option<Instant>,
     release_last_leaping_s: Option<f64>,
     /// Elapsed time (s) of the `deactivate_module` RPC itself inside `release()`.
     release_reply_s: Option<f64>,
@@ -690,6 +696,8 @@ pub struct LeapLeg {
     held: Patience,
     patience: Patience,
     turn: Trend,
+    /// How near to its line the nose has come, when the turn was last given more time for it.
+    nearest_rad: f64,
     /// The heading at the last look.
     nose: Option<(Instant, Vec3)>,
     /// The flight that turns the ship was ordered a second time.
@@ -740,6 +748,7 @@ impl LeapLeg {
             release_delay_s: RELEASE_DELAY_S,
             sublight_max_mps: 0.0,
             release_ordered_at: None,
+            last_release: None,
             release_last_leaping_s: None,
             release_reply_s: None,
             leap_mps_measured: false,
@@ -750,6 +759,7 @@ impl LeapLeg {
             held: Patience::new(HELD_LOOKS, SOON),
             patience: Patience::new(TURN_LOOKS, TURN_LOOK),
             turn: Trend::default(),
+            nearest_rad: f64::INFINITY,
             nose: None,
             sent_again: false,
             engaged: None,
@@ -1027,7 +1037,7 @@ impl LeapLeg {
                             self.ends_elsewhere("flies aside of what is in the way", left_m, met);
                             (self.flies_aside, self.swings_in) = (true, false);
                         }
-                        self.patience = Patience::new(TURN_LOOKS, TURN_LOOK);
+                        (self.patience, self.nearest_rad) = (Patience::new(TURN_LOOKS, TURN_LOOK), f64::INFINITY);
                         self.order_turn(client, false).await?;
                         return Ok(if self.patience.lasts(SOON) { LegState::Flying(SOON) } else { LegState::Over });
                     }
@@ -1037,6 +1047,9 @@ impl LeapLeg {
                     if input["guided"]["flight"].is_null() && !self.sent_again {
                         self.order_turn(client, false).await?;
                         self.sent_again = true;
+                    }
+                    if self.brake.is_none() && off < self.nearest_rad - ON_LINE_RAD {
+                        (self.patience, self.nearest_rad) = (Patience::new(TURN_LOOKS, TURN_LOOK), off);
                     }
                     let wait = if self.swings_in {
                         self.turn.due(swings_off - AWAY_RAD, TURN_LOOK)
@@ -1185,6 +1198,16 @@ impl LeapLeg {
             Phase::Coast => {
                 let leaping_threshold_mps = (self.sublight_max_mps * 1.5).max(LEAPING_MPS);
                 let max_speed = ship["max_speed"].as_f64().unwrap_or(0.0);
+                let velocity = parse_vec3(&ship["velocity"]).unwrap_or_default();
+                let is_lost = |at: Instant| at.elapsed().as_secs_f64() >= self.release_delay_s + RELEASE_LOST_S;
+                if max_speed >= leaping_threshold_mps
+                    && dot(velocity, to_target) < 0.0
+                    && self.last_release.is_some_and(is_lost)
+                {
+                    // (how long this one took tells nothing of how long a release takes)
+                    (self.release_ordered_at, self.release_last_leaping_s, self.release_reply_s) = (None, None, None);
+                    self.order_release(client).await;
+                }
                 if let Some(ordered_at) = self.release_ordered_at {
                     let elapsed_s = ordered_at.elapsed().as_secs_f64();
                     if max_speed >= leaping_threshold_mps
@@ -1523,18 +1546,26 @@ impl LeapLeg {
             self.let_go.get_or_insert(ordered_at);
             self.release_ordered_at = Some(ordered_at);
             self.release_last_leaping_s = None;
-            let _ = client
-                .call("deactivate_module", json!({"module_id": self.module_id}))
-                .await;
-            let reply_s = ordered_at.elapsed().as_secs_f64();
+            let reply_s = self.order_release(client).await;
             self.release_reply_s = Some(reply_s);
-            if let Some((push_started, _, _)) = self.push_start {
-                self.push_reply_s = Some((push_started.elapsed().as_secs_f64(), reply_s));
-            }
-            let _ = client.call("stop", json!({})).await;
             self.enter(Phase::Coast);
         }
         held
+    }
+
+    /// Tells the game to end the Leap, and returns how long the answer to `deactivate_module` took.
+    async fn order_release(&mut self, client: &mut impl GhostClient) -> f64 {
+        let ordered_at = Instant::now();
+        self.last_release = Some(ordered_at);
+        let _ = client
+            .call("deactivate_module", json!({"module_id": self.module_id}))
+            .await;
+        let reply_s = ordered_at.elapsed().as_secs_f64();
+        if let Some((push_started, _, _)) = self.push_start {
+            self.push_reply_s = Some((push_started.elapsed().as_secs_f64(), reply_s));
+        }
+        let _ = client.call("stop", json!({})).await;
+        reply_s
     }
 
     /// Flies the leg with nothing else to watch, until it is over or, with `until_released`, until
@@ -1725,6 +1756,32 @@ mod tests {
                 assert!(leaped && off_m < aside_m && (shortest_m..60_000.0).contains(&along_m), "{case}");
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_leap_waits_for_a_ship_that_turns_slowly() {
+        let (start, target) = ([500_000.0, 0.0, 0.0], [500_000.0, 70_000.0, 0.0]);
+        let mut game = LeapGame::new(start, target, 180.0);
+        game.turn_share = 0.25;
+        assert!(fly_leg(&mut game, target, false).await, "the ship still turned when the leg gave up");
+        let (engaged_s, left_m) = (game.engaged[0].0, norm(sub(target, game.position)));
+        assert!(engaged_s > 8.0, "engaged after {engaged_s:.1} s, before the nose was round");
+        assert!(game.engaged.len() == 1 && left_m < 5_000.0, "{} Leaps, {left_m:.0} m left", game.engaged.len());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_leap_whose_release_was_lost_is_let_go_of_again_once_it_leads_away_from_its_target() {
+        let (start, target) = ([500_000.0, 0.0, 0.0], [500_000.0, 12_800.0, 0.0]);
+        let mut game = LeapGame::new(start, target, 0.0);
+        // Both orders of the first release.
+        game.lost_releases = 2;
+        let flight = json!({"ball_id": 0, "x": target[0], "y": target[1], "z": target[2], "distance": 50.0, "go_around": false});
+        order_flight(&mut game, flight).await.unwrap();
+        assert!(into(&mut game, target).await.fly(&mut game, false).await);
+        assert_eq!(game.released.len(), 1, "the Leap goes on for good");
+        // At 7 km/s that is less than two ticks.
+        let past_m = game.released[0].1[1] - target[1];
+        assert!((0.0..14_000.0).contains(&past_m), "released {past_m:.0} m past the target");
     }
 
     #[tokio::test(start_paused = true)]

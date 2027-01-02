@@ -7607,6 +7607,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             is_safe_but_hurt(&ws, &tick.envelope, &SafetyCalibration::default())
         };
         let leap = self.ship.leap.as_ref().filter(|leap| leap.flees());
+        self.escape.note_engine_limit(world.snap.speed, world.snap.max_speed);
         (self.escape.is_leaping, self.escape.is_driven) = (leap.is_some(), leap.is_some_and(|leap| !leap.coasts));
         if !world.snap.is_shaded(self.options.limits.sunlit_k) {
             self.options.note_sunlit_temp(
