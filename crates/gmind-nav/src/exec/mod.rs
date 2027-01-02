@@ -18,6 +18,7 @@ pub mod jump;
 pub mod laid_cast;
 pub mod leap;
 pub mod nav;
+pub mod outside;
 pub mod pickup;
 pub mod repair;
 pub mod route;

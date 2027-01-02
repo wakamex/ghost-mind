@@ -15,6 +15,7 @@ use crate::exec::leap::{COASTED_MPS, LONGEST_LOOK_M, tau_s};
 use crate::exec::nav::{
     ASIDE_GAP_M, FLIGHTS_ASIDE, NoWay, fly_aside, fly_away, square_to, travel_point_multihop,
 };
+use crate::exec::outside::leave_structure_for_cast;
 use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, Trend, due_in, up_to, wait_for};
 use crate::exec::shell::look_after;
 use crate::exec::route::coast_down;
@@ -183,6 +184,7 @@ pub async fn cast_near(
     let mut ctx = ExecContext::new(baseline_hull_damage, options);
     // The places from which the ship flew aside, and the one in open space to which it cast.
     let mut left = Vec::new();
+    let mut left_structure = false;
     let mut via = None;
     let mut outbound_legs = 0u64;
     if !options.goes_straight
@@ -239,7 +241,7 @@ pub async fn cast_near(
             if is_blocked_here {
                 let snap = read_safety_snapshot(client, &options.limits).await?;
                 let (world, chain) = evaluate_guard_chain(client, &snap, baseline_hull_damage, None, options).await;
-                via = on_heap(|| go_round(client, point, &snap, &world, &chain, &mut left, &mut ctx)).await?;
+                via = on_heap(|| go_round(client, point, &snap, &world, &chain, &mut left, &mut left_structure, &mut ctx)).await?;
                 continue;
             }
             return Err(err);
@@ -271,7 +273,7 @@ pub async fn cast_near(
         if !is_blocked_here {
             return Err(err);
         }
-        via = on_heap(|| go_round(client, point, &snap, &world, &chain, &mut left, &mut ctx)).await?;
+        via = on_heap(|| go_round(client, point, &snap, &world, &chain, &mut left, &mut left_structure, &mut ctx)).await?;
     }
 }
 
@@ -2541,6 +2543,7 @@ pub async fn leave_behind(
 /// Goes to where nothing may be in the way of a cast to `to`. Which ways are clear is known only from quotes: the
 /// game does not list everything that can block one. The ship flies aside by Leap, or it casts to open space, which
 /// takes the fuel of one more cast. Returns where such a cast went.
+#[allow(clippy::too_many_arguments)]
 async fn go_round(
     client: &mut impl GhostClient,
     to: Option<Vec3>,
@@ -2548,8 +2551,15 @@ async fn go_round(
     world: &WorldState,
     chain: &ChainState,
     left: &mut Vec<Vec3>,
+    left_structure: &mut bool,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Option<Vec3>> {
+    if !*left_structure {
+        *left_structure = true;
+        if on_heap(|| leave_structure_for_cast(client, ctx)).await? {
+            return Ok(None);
+        }
+    }
     let options = ctx.options;
     if options.along.is_empty()
         && left.len() < FLIGHTS_ASIDE
@@ -3108,7 +3118,7 @@ pub async fn execute_cast_escape_sequence(
 ) -> Result<()> {
     let snap = read_safety_snapshot(client, &options.limits).await.ok();
     let sys_id = snap.as_ref().map_or(0, |s| s.solar_system_id);
-    let here = snap.as_ref().and_then(|s| s.position);
+    let mut here = snap.as_ref().and_then(|s| s.position);
     let ext_k = snap.as_ref().map_or(0.0, |s| s.external_k);
     let thermal = resolve_system_star_thermal(
         client,
@@ -3146,32 +3156,49 @@ pub async fn execute_cast_escape_sequence(
             &format!("cast ({label})"),
         )?;
     }
-    match align_cast_plot(client, &args, label, false, 0.0, options).await? {
-        CastAlignOutcome::Aligned(plot) => {
-            if let (Some(h), Some(dir), Some(dist)) = (
-                here,
-                plot.way.and_then(normalize),
-                plot.distance_m.filter(|d| d.is_finite() && *d > 0.0),
-            ) {
-                let spread = plot.landing_spread_m.unwrap_or(0.0);
-                let dest = add(h, scale(dir, dist));
-                if let Err(err) = check_destination_star_and_heat(
-                    &thermal,
+    let mut left_structure = false;
+    let mut ctx = ExecContext::new(0.0, options);
+    loop {
+        match align_cast_plot(client, &args, label, false, 0.0, options).await? {
+            CastAlignOutcome::Aligned(plot) => {
+                if let (Some(h), Some(dir), Some(dist)) = (
                     here,
-                    dest,
-                    spread,
-                    options.is_fleeing,
-                    &format!("cast_commit ({label})"),
+                    plot.way.and_then(normalize),
+                    plot.distance_m.filter(|d| d.is_finite() && *d > 0.0),
                 ) {
-                    let _ = client.call("cast_abort", json!({})).await;
-                    return Err(err);
+                    let spread = plot.landing_spread_m.unwrap_or(0.0);
+                    let dest = add(h, scale(dir, dist));
+                    if let Err(err) = check_destination_star_and_heat(
+                        &thermal,
+                        here,
+                        dest,
+                        spread,
+                        options.is_fleeing,
+                        &format!("cast_commit ({label})"),
+                    ) {
+                        let _ = client.call("cast_abort", json!({})).await;
+                        return Err(err);
+                    }
                 }
+                return commit_and_land_cast(client, &args, label, &plot, options).await.map(drop);
             }
-            commit_and_land_cast(client, &args, label, &plot, options).await.map(drop)
+            CastAlignOutcome::Refused(why, _) => {
+                if !left_structure && why.to_string().contains(CAST_WAY_BLOCKED) {
+                    left_structure = true;
+                    if on_heap(|| leave_structure_for_cast(client, &mut ctx)).await? {
+                        here = client
+                            .call("get_ship_state", json!({}))
+                            .await
+                            .ok()
+                            .and_then(|s| parse_vec3(&s["position"]));
+                        continue;
+                    }
+                }
+                return Err(why);
+            }
+            CastAlignOutcome::Stopped(reason) => bail!("escape cast stopped: {reason}"),
+            CastAlignOutcome::Preempted { context, .. } => bail!("{context}"),
         }
-        CastAlignOutcome::Refused(why, _) => Err(why),
-        CastAlignOutcome::Stopped(reason) => bail!("escape cast stopped: {reason}"),
-        CastAlignOutcome::Preempted { context, .. } => bail!("{context}"),
     }
 }
 
