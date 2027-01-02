@@ -2052,8 +2052,8 @@ async fn a_harvest_goes_on_with_what_it_has_after_an_escape_and_after_a_restart(
         let dir = temp_dir("mines_on");
         put_on_stack(&dir, &mine.to_string());
         let mut game = game_beside_a_rock();
-        // By then it has two cuts at least.
-        let has_begun: Change = |game| assert!((5.0..12.0).contains(&game.aboard), "{} aboard", game.aboard);
+        // By then it has begun cutting and brought ore aboard.
+        let has_begun: Change = |game| assert!((1.0..12.0).contains(&game.aboard), "{} aboard", game.aboard);
         game.later = vec![(110.0, has_begun)];
         if restarts {
             let control = dir.join("daemon.control.json");

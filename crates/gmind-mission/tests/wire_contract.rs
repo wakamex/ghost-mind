@@ -1660,7 +1660,7 @@ async fn harvest_parked_ok_verifies_null_speed_ships_and_blocks_movers_or_excess
         "list_nearby",
         json!({
             "objects": [
-                {"ball_id": "9000000000000000710", "type_name": "Ingot", "category_name": "Asteroid", "distance": 1200.0}
+                {"ball_id": "9000000000000000710", "type_name": "Ingot", "category_name": "Asteroid", "distance": 900.0}
             ]
         }),
     );
@@ -1670,7 +1670,7 @@ async fn harvest_parked_ok_verifies_null_speed_ships_and_blocks_movers_or_excess
     // - execute_harvest target_pos: 1 Ingot (+X)
     // - Tick 2 build_live_world_state: 2 players (-X)
     let behind = json!({"direction": [-1.0, 0.0, 0.0], "distance": 1000.0, "centre_distance": 1000.0});
-    let in_front = json!({"direction": [1.0, 0.0, 0.0], "distance": 1200.0, "centre_distance": 1200.0});
+    let in_front = json!({"direction": [1.0, 0.0, 0.0], "distance": 900.0, "centre_distance": 900.0});
     client.push_reply("get_direction", behind.clone());
     client.push_reply("get_direction", behind.clone());
     client.push_reply("get_direction", in_front.clone());

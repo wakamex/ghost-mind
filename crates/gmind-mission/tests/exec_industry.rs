@@ -60,6 +60,8 @@ mod beam_tests {
             search_range_m: None,
             require_clear_exit: None,
             light_early: true,
+            pickup_beat: false,
+            stand_m: None,
         };
         // Each is a step of its own.
         let opts = RunOptions { progress: Arc::default(), ..opts.clone() };
@@ -69,7 +71,7 @@ mod beam_tests {
     #[tokio::test(start_paused = true)]
     async fn a_beam_that_is_through_moves_to_rock_and_later_cuts_start_there() {
         let opts = RunOptions::default();
-        let mut game = asteroid(1_505.0);
+        let mut game = asteroid(1_225.0);
         game.gone = vec![([0.0; 3], 12.0)];
         let out = harvest(&mut game, &opts, 2, 35).await.unwrap();
         assert_eq!(out["cuts"], 2);
@@ -91,7 +93,7 @@ mod beam_tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_cut_lasts_until_the_beam_was_on_rock_long_enough() {
-        let mut game = asteroid(1_505.0);
+        let mut game = asteroid(1_225.0);
         game.bore_s = 10.0;
         harvest(&mut game, &RunOptions::default(), 1, 35).await.unwrap();
         assert_eq!(game.aims.len(), 3, "through every 10 s");
@@ -101,7 +103,7 @@ mod beam_tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_cut_among_crumbs_ends_when_the_search_takes_longer() {
-        let mut game = asteroid(1_505.0);
+        let mut game = asteroid(1_225.0);
         game.bore_s = 0.8;
         harvest(&mut game, &RunOptions::default(), 1, 35).await.unwrap();
         assert!(game.aims.len() > 15, "{} aims", game.aims.len());
@@ -112,7 +114,7 @@ mod beam_tests {
     async fn a_hit_turns_the_beam_off_before_the_ship_gets_away() {
         // On rock, and while the beam looks for some. `LeapGame` takes no cast with the beam on.
         for gone in [vec![], vec![([0.0; 3], 1_000.0)]] {
-            let mut game = asteroid(1_505.0);
+            let mut game = asteroid(1_225.0);
             game.fit_cast_gear();
             (game.gone, game.hits) = (gone, vec![(5.0, 30.0)]);
             let signals = Some(game.signals.clone());
@@ -265,7 +267,7 @@ mod beam_tests {
             fn is_in_front(&self) -> Option<bool> { self.inner.is_in_front() }
         }
 
-        let mut inner = asteroid(1_505.0);
+        let mut inner = asteroid(1_225.0);
         inner.fit_lasers(&[106, 201]);
         let mut game = ManualTurretBusyGame {
             inner,
@@ -325,7 +327,7 @@ mod beam_tests {
     async fn five_online_lasers_light_together_on_solid_block_and_stop_on_finish() {
         let lasers = [106, 201, 202, 203, 204];
         let opts = RunOptions::default();
-        let mut game = asteroid(1_505.0);
+        let mut game = asteroid(1_225.0);
         game.fit_lasers(&lasers);
         // Hollow centre forces all five beams to swing together onto one solid exposed block;
         // the second cut then lights all five directly on that solid block.
@@ -372,7 +374,7 @@ mod beam_tests {
         let lasers = [106, 201, 202, 203, 204];
 
         // 1. Escape on hull hit: LeapGame panics if any beam is still on when cast_plot runs.
-        let mut esc = asteroid(1_505.0);
+        let mut esc = asteroid(1_225.0);
         esc.fit_cast_gear();
         esc.fit_lasers(&lasers);
         esc.hits = vec![(5.0, 30.0)];
@@ -391,7 +393,7 @@ mod beam_tests {
         assert_eq!(esc.casts.len(), 1);
 
         // 2. Failure without escape (no cast drive, hull hit aborts step via Pipe 1 combat signal).
-        let mut fail = asteroid(1_505.0);
+        let mut fail = asteroid(1_225.0);
         fail.fit_lasers(&lasers);
         fail.no_cast_drive = true;
         fail.hits = vec![(5.0, 30.0)];
@@ -438,7 +440,7 @@ mod beam_tests {
     #[tokio::test(start_paused = true)]
     async fn lensless_hot_or_refused_laser_does_not_stop_the_others() {
         let lasers = [106, 201, 202, 203, 204];
-        let mut game = asteroid(1_505.0);
+        let mut game = asteroid(1_225.0);
         game.fit_lasers(&lasers);
         // 201 has no lens (skipped at selection), 202 is too hot until t=10 s (relights mid-cut),
         // 203 is refused on start_mining, while 106 and 204 are healthy from t=0.
@@ -474,7 +476,7 @@ mod beam_tests {
 
         // 0. LeapGame models Bridge.pump_one's single command worker: five stop_mining calls sent
         //    concurrently across five beside() links serialize to >= 15 s (5 x 3 s), not 3 s.
-        let mut serialized = asteroid(1_505.0);
+        let mut serialized = asteroid(1_225.0);
         serialized.fit_lasers(&lasers);
         serialized.mining_order_s = Some(3.0);
         let serialized_s = serialized
@@ -508,7 +510,7 @@ mod beam_tests {
         // 1. With 3 s per start_mining and stop_mining and single-worker serialization, five lit
         //    lasers send the escape's cast_plot BEFORE stopping the beams (strictly faster than
         //    one laser waiting on its stop), then drain all five deferred stops once escaped.
-        let mut one = asteroid(1_505.0);
+        let mut one = asteroid(1_225.0);
         one.fit_cast_gear();
         one.mining_order_s = Some(3.0);
         one.hits = vec![(20.0, 30.0)];
@@ -520,7 +522,7 @@ mod beam_tests {
         assert!(format!("{one_err:#}").contains("displaced by escape Hit"), "{one_err:#}");
         let one_escape_s = one.cast_plot_times_s[0];
 
-        let mut five = asteroid(1_505.0);
+        let mut five = asteroid(1_225.0);
         five.fit_cast_gear();
         five.fit_lasers(&lasers);
         five.mining_order_s = Some(3.0);
@@ -544,7 +546,7 @@ mod beam_tests {
 
         // 1b. If the server refuses cast_plot while beams are lit, escape falls back to stopping
         //     all deferred beams and retries cast_plot so the ship still escapes cleanly.
-        let mut refused = asteroid(1_505.0);
+        let mut refused = asteroid(1_225.0);
         refused.fit_cast_gear();
         refused.fit_lasers(&lasers);
         refused.mining_order_s = Some(3.0);
@@ -561,7 +563,7 @@ mod beam_tests {
         assert_eq!(refused.beams_stopped.len(), 5);
 
         // 2. A hit arriving during the second of five 3 s starts is acted on before the third start.
-        let mut mid_start = asteroid(1_505.0);
+        let mut mid_start = asteroid(1_225.0);
         mid_start.fit_cast_gear();
         mid_start.fit_lasers(&lasers);
         mid_start.mining_order_s = Some(3.0);
@@ -583,7 +585,7 @@ mod beam_tests {
         assert_eq!(mid_start.casts.len(), 1);
 
         // 3. Normal finish checks signals between sequential stops and stops all five.
-        let mut seq_stop = asteroid(1_505.0);
+        let mut seq_stop = asteroid(1_225.0);
         seq_stop.fit_lasers(&lasers);
         seq_stop.mining_order_s = Some(3.0);
         // 5 starts (~15 s) + 2 s cut (~17 s), hit arrives during the 2nd sequential stop (~21 s).
@@ -602,7 +604,7 @@ mod beam_tests {
         // 1. Five lasers cutting while hold has room for 4 pieces: pieces are taken and arrive
         //    aboard while all five beams stay lit, and hold_full stops the cut early with all five
         //    beams turned off.
-        let mut live = asteroid(1_505.0);
+        let mut live = asteroid(1_225.0);
         live.fit_lasers(&lasers);
         live.ore_room = 3.0;
         let out = harvest(&mut live, &RunOptions::default(), 1, 60).await.unwrap();
@@ -635,7 +637,7 @@ mod beam_tests {
 
         // 2. Two 35 s cuts at a rock (matching eris spar dxvb 1550): beams stay lit for most of
         //    the time at the rock (> 65%, compared to 70/157 = 44.6% without live pickups).
-        let mut spar = asteroid(1_505.0);
+        let mut spar = asteroid(1_225.0);
         let out = harvest(&mut spar, &RunOptions::default(), 2, 35).await.unwrap();
         assert_eq!(out["cuts"], 2);
         let lit_s: f64 = spar.cuts_s.iter().sum();
@@ -653,7 +655,7 @@ mod beam_tests {
 
         // 3. Ship crossing the beam line still interrupts all five lasers even with live pickups on
         //    (five sequential 0.2 s stops add 0.8 s = 40 m of travel at 50 m/s vs one laser).
-        let mut crossing = asteroid(1_505.0);
+        let mut crossing = asteroid(1_225.0);
         crossing.fit_lasers(&lasers);
         crossing.ore_room = 2.0;
         crossing.raiders.push(("Silphid", [500_900.0, 900.0, 0.0], [0.0, -50.0, 0.0]));
@@ -670,7 +672,7 @@ mod beam_tests {
         //    plus ErisPrime's real NotEnoughCargoSpaceFor1Unit for Cargo Blister on a 12.3 m3 hold)
         //    never cut a harvest short or drop an in-flight reel.
         for at_s in [6.0, 12.0, 20.0, 30.0] {
-            let mut foreign = asteroid(1_505.0);
+            let mut foreign = asteroid(1_225.0);
             foreign.later = vec![(at_s, |game| {
                 game.open_foreign_prompt(
                     "message:NotEnoughCargoSpace",
@@ -687,7 +689,7 @@ mod beam_tests {
             );
         }
 
-        let mut blister = asteroid(1_505.0);
+        let mut blister = asteroid(1_225.0);
         blister.ore_room = 12.3;
         blister.later = vec![(12.0, |game| {
             game.open_foreign_prompt(
@@ -703,7 +705,7 @@ mod beam_tests {
 
     #[tokio::test(start_paused = true)]
     async fn loose_pieces_come_in_during_a_cut_as_fast_as_the_game_reels() {
-        let mut game = asteroid(1_505.0);
+        let mut game = asteroid(1_225.0);
         game.fit_lasers(&[106, 201, 202, 203, 204]);
         // The median of 1,155 pieces that our ships took aboard.
         game.reel_s = 2.25;
@@ -718,9 +720,211 @@ mod beam_tests {
         assert!(per_min > 18.0, "{per_min:.1} pieces a minute in {lit_s:.0} s of light");
     }
 
+    async fn harvest_with_beat(
+        game: &mut LeapGame,
+        pickup_beat: bool,
+        max_cuts: usize,
+        cut_s: u64,
+    ) -> (Result<Value>, Vec<Value>) {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("harvest.ndjson");
+        let sink = gmind_mission::telemetry::LogSink::spawn(&log_path, "gmind-test").unwrap();
+        let opts = RunOptions { log: Some(sink.clone()), ..RunOptions::default() };
+        let yields = BTreeMap::from([("Silicate Ore".to_owned(), 1.0)]);
+        let params = HarvestParams {
+            target: None,
+            kind: "Silicate",
+            stock: Some(1_000.0),
+            yields: &yields,
+            max_cuts: Some(max_cuts),
+            cut_s: Some(cut_s),
+            max_rock_s: None,
+            min_pieces_per_min: None,
+            min_fuel_kg: None,
+            search_range_m: None,
+            require_clear_exit: None,
+            light_early: true,
+            pickup_beat,
+            stand_m: None,
+        };
+        let out = execute_harvest(game, &params, &mut ExecContext::new(0.0, &opts)).await;
+        sink.flush();
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        let cycles = log
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|v| v["name"] == "mining_cycle")
+            .collect();
+        (out, cycles)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pickup_beat_outperforms_one_at_a_time_when_reels_do_not_cancel() {
+        let setup = || {
+            let mut game = asteroid(1_225.0);
+            game.fit_lasers(&[106, 201, 202, 203, 204]);
+            game.reel_s = 2.25;
+            game.concurrent_reels = true;
+            game.later = vec![(10.0, |game| {
+                let place = add(game.position, [0.0, 800.0, 0.0]);
+                game.loose.extend((0..60).map(|n| (format!("loose-{n}"), 1.0, place)));
+            })];
+            game
+        };
+
+        let mut single_game = setup();
+        let (single_out, single_cycles) = harvest_with_beat(&mut single_game, false, 1, 60).await;
+        single_out.unwrap();
+        let single_lit_s = single_game.cuts_s.iter().copied().fold(0.0, f64::max);
+        let single_rate = single_game.reeled_while_lit.len() as f64 * 60.0 / (single_lit_s - 10.0);
+
+        let mut beat_game = setup();
+        let (beat_out, beat_cycles) = harvest_with_beat(&mut beat_game, true, 1, 60).await;
+        beat_out.unwrap();
+        let beat_lit_s = beat_game.cuts_s.iter().copied().fold(0.0, f64::max);
+        let beat_rate = beat_game.reeled_while_lit.len() as f64 * 60.0 / (beat_lit_s - 10.0);
+
+        assert!(
+            beat_rate > single_rate,
+            "expected beat ({beat_rate:.1}/min) > one_at_a_time ({single_rate:.1}/min)"
+        );
+
+        let s = &single_cycles[0]["payload"];
+        assert_eq!(s["pickup_mode"], "one_at_a_time", "{s}");
+        assert!(s["pickup_beat_s"].is_null(), "{s}");
+        assert!(s["pickup_orders"].as_u64().unwrap() > 0, "{s}");
+        assert!(s["pieces_taken"].as_u64().unwrap() > 0, "{s}");
+        assert!(s["total_units"].as_f64().unwrap() > 0.0, "{s}");
+
+        let b = &beat_cycles[0]["payload"];
+        assert_eq!(b["pickup_mode"], "beat", "{b}");
+        assert!(b["pickup_beat_s"].as_f64().is_some_and(|v| v > 0.0), "{b}");
+        assert!(b["pickup_orders"].as_u64().unwrap() > 0, "{b}");
+        assert!(b["pieces_taken"].as_u64().unwrap() > 0, "{b}");
+        assert!(b["total_units"].as_f64().unwrap() > 0.0, "{b}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pickup_beat_settles_without_loss_when_later_take_cancels() {
+        let mut game = asteroid(1_225.0);
+        game.fit_lasers(&[106, 201, 202, 203, 204]);
+        game.reel_s = 2.25;
+        game.concurrent_reels = false;
+        game.later = vec![(10.0, |game| {
+            let place = add(game.position, [0.0, 800.0, 0.0]);
+            game.loose.extend((0..12).map(|n| (format!("loose-{n}"), 1.0, place)));
+        })];
+        let (out, cycles) = harvest_with_beat(&mut game, true, 1, 60).await;
+        out.unwrap();
+        let left_spawned: Vec<_> = game
+            .loose
+            .iter()
+            .filter(|(id, _, _)| id.starts_with("loose-"))
+            .collect();
+        assert!(left_spawned.is_empty(), "lost spawned pieces: {left_spawned:?}");
+        assert!(game.aboard >= 12.0, "expected >= 12 units aboard, got {}", game.aboard);
+
+        let c = &cycles[0]["payload"];
+        assert_eq!(c["pickup_mode"], "beat", "{c}");
+        assert!(c["pickup_beat_s"].is_null(), "expected fallback to sequential waiting: {c}");
+        assert!(c["pickup_orders"].as_u64().unwrap() >= 12, "{c}");
+        assert!(c["pieces_taken"].as_u64().unwrap() >= 12, "{c}");
+        assert!(c["total_units"].as_f64().unwrap() >= 12.0, "{c}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn object_removed_orders_next_nearest_piece_immediately_and_logs_timings() {
+        let mut game = asteroid(1_225.0);
+        game.fit_lasers(&[106, 201, 202, 203, 204]);
+        game.reel_s = 2.25;
+        game.emit_object_removed = true;
+        game.later = vec![(10.0, |game| {
+            let p_far = add(game.position, [0.0, 1_500.0, 0.0]);
+            let p_mid = add(game.position, [0.0, 900.0, 0.0]);
+            let p_near = add(game.position, [0.0, 400.0, 0.0]);
+            game.loose.push(("far-1".to_owned(), 3.0, p_far));
+            game.loose.push(("mid-1".to_owned(), 2.0, p_mid));
+            game.loose.push(("near-1".to_owned(), 1.0, p_near));
+        })];
+        let (out, cycles) = harvest_with_beat(&mut game, false, 1, 30).await;
+        out.unwrap();
+
+        let spawned_order: Vec<&str> = game
+            .taken
+            .iter()
+            .map(String::as_str)
+            .filter(|id| matches!(*id, "near-1" | "mid-1" | "far-1"))
+            .collect();
+        assert_eq!(spawned_order, ["near-1", "mid-1", "far-1"], "expected nearest-first: {spawned_order:?}");
+
+        let near_done = game.reeled_times_s.iter().find(|(id, _)| id == "near-1").unwrap().1;
+        let next_take_after_near = game
+            .taken_times_s
+            .iter()
+            .find(|(id, t)| id != "near-1" && *t >= near_done)
+            .expect("next take after near-1")
+            .1;
+        assert!(
+            next_take_after_near - near_done < 0.40,
+            "expected immediate re-order on object_removed, got {:.3} s gap",
+            next_take_after_near - near_done
+        );
+
+        let pieces = cycles[0]["payload"]["pickup_pieces"].as_array().expect("pickup_pieces array");
+        assert!(pieces.len() >= 3, "{pieces:?}");
+        let near_log = pieces.iter().find(|p| p["ball_id"] == "near-1").expect("near-1 logged");
+        assert!(
+            near_log["distance_m"].as_f64().is_some_and(|d| (350.0..450.0).contains(&d)),
+            "{near_log}"
+        );
+        assert!(
+            near_log["gone_s"].as_f64().is_some_and(|s| (2.1..2.6).contains(&s)),
+            "{near_log}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pickup_falls_back_to_polling_when_object_removed_is_absent() {
+        let mut game = asteroid(1_225.0);
+        game.fit_lasers(&[106, 201, 202, 203, 204]);
+        game.reel_s = 2.25;
+        game.emit_object_removed = false;
+        game.later = vec![(10.0, |game| {
+            let p_near = add(game.position, [0.0, 400.0, 0.0]);
+            let p_mid = add(game.position, [0.0, 900.0, 0.0]);
+            game.loose.push(("mid-1".to_owned(), 2.0, p_mid));
+            game.loose.push(("near-1".to_owned(), 1.0, p_near));
+        })];
+        let (out, cycles) = harvest_with_beat(&mut game, false, 1, 30).await;
+        out.unwrap();
+
+        let spawned_order: Vec<&str> = game
+            .taken
+            .iter()
+            .map(String::as_str)
+            .filter(|id| matches!(*id, "near-1" | "mid-1"))
+            .collect();
+        assert_eq!(spawned_order, ["near-1", "mid-1"], "{spawned_order:?}");
+        let pieces = cycles[0]["payload"]["pickup_pieces"].as_array().expect("pickup_pieces array");
+        assert!(pieces.iter().any(|p| p["ball_id"] == "near-1"), "{pieces:?}");
+        assert!(pieces.iter().any(|p| p["ball_id"] == "mid-1"), "{pieces:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn default_harvest_stands_within_about_1_km_when_safe() {
+        for mut game in [far_asteroid(), asteroid(2_325.0), asteroid(1_775.0)] {
+            harvest(&mut game, &RunOptions::default(), 1, 20).await.unwrap();
+            let surface_dist_m = norm(sub(CENTRE, game.position)) - RADIUS_M;
+            assert!(
+                surface_dist_m <= 1_100.0,
+                "expected ship to stand within ~1 km of rock surface, got {surface_dist_m:.0} m"
+            );
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn foreign_full_hold_box_at_every_half_second_never_ends_harvest_early() {
-        let mut baseline = asteroid(1_505.0);
+        let mut baseline = asteroid(1_225.0);
         baseline.ore_room = 50.0;
         let base_out = harvest(&mut baseline, &RunOptions::default(), 2, 35).await.unwrap();
         assert_eq!(base_out["cuts"], 2);
@@ -743,7 +947,7 @@ mod beam_tests {
         //    on even steps and unbounded room on odd steps.
         for step in 1..=half_secs {
             let at_s = step as f64 * 0.5;
-            let mut game = asteroid(1_505.0);
+            let mut game = asteroid(1_225.0);
             if step % 2 == 0 {
                 game.ore_room = 50.0;
             }
@@ -772,7 +976,7 @@ mod beam_tests {
         // 2. Repeated foreign full-hold boxes firing every 0.5 s inside a single 2-cut harvest
         //    (both finite roomy hold with NotEnoughCargoSpace and 12.3 m3 hold with type-mismatched
         //    NotEnoughCargoSpaceFor1Unit for Cargo Blister) complete both cuts with all ore aboard.
-        let mut storm = asteroid(1_505.0);
+        let mut storm = asteroid(1_225.0);
         storm.ore_room = 50.0;
         storm.later = (1..=half_secs)
             .map(|step| {
@@ -790,7 +994,7 @@ mod beam_tests {
         assert_eq!(out["pieces_taken"], json!(storm.aboard as usize), "{out}");
         assert_eq!(storm.aboard, baseline.aboard, "{out}");
 
-        let mut blister_storm = asteroid(1_505.0);
+        let mut blister_storm = asteroid(1_225.0);
         blister_storm.ore_room = 12.3;
         blister_storm.later = (1..=half_secs)
             .map(|step| {
@@ -814,7 +1018,7 @@ mod beam_tests {
             (3.0, 3.0, "NotEnoughCargoSpace"),
             (5.0, 4.0, "no hold has room"),
         ] {
-            let mut full = asteroid(1_505.0);
+            let mut full = asteroid(1_225.0);
             full.ore_room = room;
             let out = harvest(&mut full, &RunOptions::default(), 2, 35).await.unwrap();
             assert!(
@@ -833,7 +1037,7 @@ mod beam_tests {
 
         // 1. A beam that reports hitting on a leftover with 0 solid blocks is counted as a miss
         //    and moved onto solid rock even though hitting == true and reach matches rock distance.
-        let mut leftover = asteroid(1_505.0);
+        let mut leftover = asteroid(1_225.0);
         leftover.fit_lasers(&lasers);
         leftover.rock_solid.insert("rock-1".into(), 500);
         leftover.rock_solid.insert("leftover-0".into(), 0);
@@ -855,7 +1059,7 @@ mod beam_tests {
         // 2. 20 s without a new block breaking in get_rock_analysis.solid lets go (stop_mining),
         //    waits out a 12 s server stopping window (longer than turn_on's 6 s retry patience)
         //    until get_beam_state reads !firing && !stopping, and relights on fresh solid points.
-        let mut stalled = asteroid(1_505.0);
+        let mut stalled = asteroid(1_225.0);
         stalled.fit_lasers(&lasers);
         stalled.rock_solid.insert("rock-1".into(), 500);
         stalled.stall_aims.push([0.0; 3]);
@@ -885,7 +1089,7 @@ mod beam_tests {
 
         // 3. A beam that is breaking blocks on a composite rock holds its aim for at least 10 s
         //    before re-aiming (even if a transient beam miss occurs before 10 s).
-        let mut hold_aim = asteroid(1_505.0);
+        let mut hold_aim = asteroid(1_225.0);
         hold_aim.rock_solid.insert("rock-1".into(), 500);
         hold_aim.block_s = 2.0;
         // Beam breaks blocks for 0..4 s, then suffers a brief miss at 4..7 s (< 10 s aim hold).
@@ -906,7 +1110,7 @@ mod beam_tests {
         // 4. Struck-rock solid tracking (sweep.py line 15 case): when target ball_id ("rock-1")
         //    is a 0-block leftover beside a real composite fragment ("rock-2", solid 500), moving
         //    onto "rock-2" tracks "rock-2"'s solid, breaks blocks, and enforces the 10 s aim hold.
-        let mut zero_target = asteroid(1_505.0);
+        let mut zero_target = asteroid(1_225.0);
         zero_target.rock_solid.insert("rock-1".into(), 0);
         zero_target.rock_solid.insert("rock-2".into(), 500);
         zero_target.leftover_zones.push(([0.0; 3], 15.0, "rock-1".into()));
@@ -932,7 +1136,7 @@ mod beam_tests {
         // 5. Conversely, when target ball_id ("rock-1") stays constant at solid 500 while beams
         //    actively cut an adjacent composite fragment ("rock-2"), rock-2's decreasing solid
         //    resets the stall clock so 20 s stall relight does NOT pull beams off a working rock.
-        let mut working_neighbor = asteroid(1_505.0);
+        let mut working_neighbor = asteroid(1_225.0);
         working_neighbor.fit_lasers(&lasers);
         working_neighbor.rock_solid.insert("rock-1".into(), 500);
         working_neighbor.rock_solid.insert("rock-2".into(), 500);
@@ -980,6 +1184,8 @@ mod beam_tests {
             search_range_m: None,
             require_clear_exit: None,
             light_early: true,
+            pickup_beat: false,
+            stand_m: None,
         };
         let out = game
             .share(async |mut link| {
@@ -1015,7 +1221,7 @@ mod beam_tests {
 
     /// A rock beside the ship, and a second one beside it that is 2 km farther off.
     fn two_rocks() -> LeapGame {
-        let mut game = asteroid(1_505.0);
+        let mut game = asteroid(1_225.0);
         game.parts = vec![];
         game.others = vec![("rock-2", [501_505.0, 2_300.0, 0.0], 300.0)];
         game
@@ -1115,7 +1321,7 @@ mod beam_tests {
         let run_case = |piece_s: Option<f64>, min_rate: Option<f64>| {
             let yields = yields.clone();
             async move {
-                let mut game = asteroid(1_505.0);
+                let mut game = asteroid(1_225.0);
                 game.parts = vec![];
                 game.others = vec![("rock-2", [501_505.0, 2_300.0, 0.0], 300.0)];
                 game.piece_s = piece_s;
@@ -1133,6 +1339,8 @@ mod beam_tests {
                     search_range_m: None,
                     require_clear_exit: None,
                     light_early: true,
+                    pickup_beat: false,
+            stand_m: None,
                 };
                 let out = execute_harvest(&mut game, &params, &mut ExecContext::new(0.0, &opts))
                     .await
@@ -1202,14 +1410,14 @@ mod beam_tests {
             (([0.0, 130.0, 0.0], 260.0), "a piece below"),
             (([0.0, 0.0, -130.0], 260.0), "a piece on one side"),
         ] {
-            let mut game = asteroid(1_505.0);
+            let mut game = asteroid(1_225.0);
             game.gone = vec![gone];
             let out = harvest(&mut game, &RunOptions::default(), 1, 35).await.unwrap();
             assert_eq!(out["cuts"], 1, "{left}");
             assert!((34.0..36.0).contains(&game.on_rock_s), "{left}: {} s", game.on_rock_s);
         }
 
-        let mut game = asteroid(1_505.0);
+        let mut game = asteroid(1_225.0);
         game.gone = vec![([0.0; 3], 1_000.0)];
         let opts = RunOptions::default();
         let err = harvest(&mut game, &opts, 5, 35).await.unwrap_err();
@@ -1245,7 +1453,7 @@ mod beam_tests {
             let dir = tempfile::tempdir().unwrap();
             let log_path = dir.path().join("already_empty.ndjson");
             let sink = gmind_mission::telemetry::LogSink::spawn(&log_path, "gmind-test").unwrap();
-            let mut game = asteroid(1_505.0);
+            let mut game = asteroid(1_225.0);
             game.rock_solid.insert("rock-1".into(), 0);
             let opts = RunOptions { log: Some(sink.clone()), ..RunOptions::default() };
             let err = harvest(&mut game, &opts, 2, 35).await.unwrap_err();
@@ -1272,7 +1480,7 @@ mod beam_tests {
             let dir = tempfile::tempdir().unwrap();
             let log_path = dir.path().join("never_hit.ndjson");
             let sink = gmind_mission::telemetry::LogSink::spawn(&log_path, "gmind-test").unwrap();
-            let mut game = asteroid(1_505.0);
+            let mut game = asteroid(1_225.0);
             game.gone = vec![([0.0; 3], 1_000.0)];
             let opts = RunOptions { log: Some(sink.clone()), ..RunOptions::default() };
             let err = harvest(&mut game, &opts, 2, 35).await.unwrap_err();
@@ -1298,7 +1506,7 @@ mod beam_tests {
             let dir = tempfile::tempdir().unwrap();
             let log_path = dir.path().join("cut_empty.ndjson");
             let sink = gmind_mission::telemetry::LogSink::spawn(&log_path, "gmind-test").unwrap();
-            let mut game = asteroid(1_505.0);
+            let mut game = asteroid(1_225.0);
             game.later = vec![(15.0, |g| {
                 g.gone = vec![([0.0; 3], 1_000.0)];
             })];
@@ -1328,7 +1536,7 @@ mod beam_tests {
             let dir = tempfile::tempdir().unwrap();
             let log_path = dir.path().join("stray_piece.ndjson");
             let sink = gmind_mission::telemetry::LogSink::spawn(&log_path, "gmind-test").unwrap();
-            let mut game = asteroid(1_505.0);
+            let mut game = asteroid(1_225.0);
             game.gone = vec![([0.0; 3], 1_000.0)];
             game.loose.push(("stray-1".to_owned(), 1.0, add(game.position, [0.0, 400.0, 0.0])));
             let opts = RunOptions { log: Some(sink.clone()), ..RunOptions::default() };
@@ -1352,7 +1560,7 @@ mod beam_tests {
             let dir = tempfile::tempdir().unwrap();
             let log_path = dir.path().join("fragment_active.ndjson");
             let sink = gmind_mission::telemetry::LogSink::spawn(&log_path, "gmind-test").unwrap();
-            let mut game = asteroid(1_505.0);
+            let mut game = asteroid(1_225.0);
             game.rock_solid.insert("rock-1".into(), 0);
             game.rock_solid.insert("frag-1".into(), 500);
             game.fragment_zones.push(([0.0; 3], 600.0, "frag-1".into()));
@@ -1380,7 +1588,7 @@ mod beam_tests {
             let dir = tempfile::tempdir().unwrap();
             let log_path = dir.path().join("unanalyzed_rock.ndjson");
             let sink = gmind_mission::telemetry::LogSink::spawn(&log_path, "gmind-test").unwrap();
-            let mut game = asteroid(1_505.0);
+            let mut game = asteroid(1_225.0);
             game.unanalyzed_rocks.insert("rock-1".into());
             let opts = RunOptions { log: Some(sink.clone()), ..RunOptions::default() };
             let out = harvest(&mut game, &opts, 1, 20).await.unwrap();
@@ -1406,7 +1614,7 @@ mod beam_tests {
             let dir = tempfile::tempdir().unwrap();
             let log_path = dir.path().join("blocked_no_beam.ndjson");
             let sink = gmind_mission::telemetry::LogSink::spawn(&log_path, "gmind-test").unwrap();
-            let mut game = asteroid(1_505.0);
+            let mut game = asteroid(1_225.0);
             // Ship parked directly on the beam line between [500_000, 0, 0] and rock [502_000, 0, 0].
             game.players = vec![("Blocker", [501_000.0, 0.0, 0.0], [0.0; 3])];
             let opts = RunOptions { log: Some(sink.clone()), ..RunOptions::default() };
@@ -1472,7 +1680,7 @@ mod beam_tests {
             ((10.0, 13.1), 38.1..39.0),
             ((10.0, f64::INFINITY), 13.5..15.0),
         ] {
-            let mut game = asteroid(1_505.0);
+            let mut game = asteroid(920.0);
             (game.rock, game.parts) = (Some((CENTRE, 20.0)), Vec::new());
             game.beam_misses_s = beam_misses_s;
             let out = harvest(&mut game, &RunOptions::default(), 1, 35).await;
@@ -1485,8 +1693,8 @@ mod beam_tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_beam_that_ends_on_something_else_is_not_on_the_rock() {
-        for wall_m in [400.0, 4_000.0] {
-            let mut game = asteroid(1_505.0);
+        for wall_m in [200.0, 4_000.0] {
+            let mut game = asteroid(1_225.0);
             (game.gone, game.wall_m) = (vec![([0.0; 3], 12.0)], Some(wall_m));
             harvest(&mut game, &RunOptions::default(), 1, 35).await.unwrap();
             assert_eq!(game.aims.len(), 1, "wall at {wall_m} m");
@@ -1496,7 +1704,7 @@ mod beam_tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_laser_fires_again_once_it_has_cooled() {
-        let mut game = asteroid(1_505.0);
+        let mut game = asteroid(1_225.0);
         // Too short for a piece to break off, so nothing happens between the cuts.
         let _ = harvest(&mut game, &RunOptions::default(), 2, 3).await;
         assert_eq!((game.cuts_s.len(), game.fired_hot), (2, 0));
@@ -1539,7 +1747,7 @@ mod beam_tests {
 
     /// How long a harvest of one cut takes with nobody around.
     async fn alone_s() -> f64 {
-        let mut game = asteroid(1_505.0);
+        let mut game = asteroid(1_225.0);
         harvest(&mut game, &RunOptions::default(), 1, 35).await.unwrap();
         game.time_s
     }
@@ -1550,7 +1758,7 @@ mod beam_tests {
         let crossing = ([500_900.0, 900.0, 0.0], [0.0, -50.0, 0.0]);
         let alone_s = alone_s().await;
         for name in ["Silphid", "Mate"] {
-            let mut game = asteroid(1_505.0);
+            let mut game = asteroid(1_225.0);
             let ships = if name == "Silphid" { &mut game.raiders } else { &mut game.players };
             ships.push((name, crossing.0, crossing.1));
             game.tribe = Some(vec!["Mate"]);
@@ -1569,9 +1777,9 @@ mod beam_tests {
     #[tokio::test(start_paused = true)]
     async fn the_beam_looks_on_for_rock_once_a_ship_has_crossed_its_line() {
         // A ring is left of the rock, which the beam finds after some 11 s. The ship crosses from 5 to 16 s.
-        let mut game = asteroid(1_505.0);
+        let mut game = asteroid(1_225.0);
         game.gone = vec![([0.0; 3], 200.0)];
-        game.raiders = vec![("Silphid", [500_900.0, 530.0, 0.0], [0.0, -50.0, 0.0])];
+        game.raiders = vec![("Silphid", [500_750.0, 530.0, 0.0], [0.0, -50.0, 0.0])];
         let out = harvest(&mut game, &RunOptions::default(), 1, 35).await.unwrap();
         assert_eq!((&out["cuts"], game.cut_at.len()), (&json!(1), 2));
         assert!(game.beam_spared_m > 130.0, "{:.0} m from the beam", game.beam_spared_m);
@@ -1590,7 +1798,7 @@ mod beam_tests {
             ([501_800.0, 0.0, 0.0], false),
         ] {
             let field = |others: Vec<(&'static str, Vec3, f64)>| {
-                let mut game = asteroid(1_505.0);
+                let mut game = asteroid(1_225.0);
                 (game.parts, game.others, game.raiders) = (vec![], others, vec![("Silphid", place, [0.0; 3])]);
                 game
             };
@@ -1610,7 +1818,7 @@ mod beam_tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_ship_gets_away_from_an_attack_while_the_beam_waits_for_a_ship() {
-        let mut game = asteroid(1_505.0);
+        let mut game = asteroid(1_225.0);
         game.fit_cast_gear();
         (game.raiders, game.hits) = (vec![("Silphid", [500_900.0, 200.0, 0.0], [0.0; 3])], vec![(5.0, 30.0)]);
         game.later = vec![(5.0, |game| {
@@ -1630,7 +1838,7 @@ mod beam_tests {
     async fn without_the_place_of_the_rock_every_ship_nearby_is_in_the_way() {
         let near = Some("the game does not say where the rock is, and Silphid is near");
         for (away_m, near) in [(4_900.0, near), (5_100.0, None)] {
-            let mut game = asteroid(1_505.0);
+            let mut game = asteroid(1_225.0);
             game.raiders = vec![("Silphid", add(game.position, [away_m, 0.0, 0.0]), [0.0; 3])];
             let snap = read_safety_snapshot(&mut game, &SafetyLimits::default()).await.unwrap();
             assert_eq!(near_the_beam(&mut game, &snap, None).await.as_deref(), near);
@@ -6607,6 +6815,8 @@ mod harvest_tests {
                 search_range_m: None,
                 require_clear_exit: None,
                 light_early: true,
+                pickup_beat: false,
+            stand_m: None,
             },
             &mut ctx,
         )
@@ -6658,6 +6868,8 @@ mod harvest_tests {
                 search_range_m: None,
                 require_clear_exit: None,
                 light_early: true,
+                pickup_beat: false,
+            stand_m: None,
             },
             &mut ctx2,
         )
@@ -6703,6 +6915,8 @@ mod harvest_tests {
             search_range_m: None,
             require_clear_exit: None,
             light_early: true,
+            pickup_beat: false,
+            stand_m: None,
         };
         game.rock = Some(([502_000.0, 0.0, 0.0], 500.0));
         execute_harvest(game, &params, &mut ExecContext::new(0.0, &opts)).await
@@ -6716,7 +6930,7 @@ mod harvest_tests {
             (50.0, 3.0, 1, 3.0, Some("message:NotEnoughCargoSpace: 21.00 cargo units would be required")),
             (50.0, 4.0, 1, 4.0, Some("no hold has room for another unit of ore")),
         ] {
-            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [502_000.0, 0.0, 0.0], 0.0);
+            let mut game = LeapGame::new([500_600.0, 0.0, 0.0], [502_000.0, 0.0, 0.0], 0.0);
             game.ore_room = room;
             let out = cut_for(&mut game, stock, 5).await.unwrap();
             assert_eq!((game.cuts_s.len(), game.aboard), (cuts, aboard), "{out}");
@@ -6757,6 +6971,8 @@ mod harvest_tests {
             search_range_m: None,
             require_clear_exit: None,
             light_early: true,
+            pickup_beat: false,
+            stand_m: None,
         };
         for (at_order, settles_s) in [(false, 20.0), (true, 20.0), (false, f64::INFINITY), (true, f64::INFINITY)] {
             let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [502_000.0, 0.0, 0.0], 0.0);
@@ -6826,6 +7042,8 @@ mod harvest_tests {
                 search_range_m: Some(500.0),
                 require_clear_exit: None,
                 light_early: true,
+                pickup_beat: false,
+            stand_m: None,
             },
             &mut ctx,
         )
@@ -6876,6 +7094,8 @@ mod harvest_tests {
                 search_range_m: None,
                 require_clear_exit: None,
                 light_early: true,
+                pickup_beat: false,
+            stand_m: None,
             };
             let opts = RunOptions { progress: Arc::new(Progress::from(json!(so_far))), ..RunOptions::default() };
             let out = execute_harvest(&mut game, &params, &mut ExecContext::new(0.0, &opts)).await.unwrap();
@@ -6931,6 +7151,8 @@ mod harvest_tests {
                 search_range_m: Some(range_m),
                 require_clear_exit: None,
                 light_early: true,
+                pickup_beat: false,
+            stand_m: None,
             };
             let opts = RunOptions { progress: Arc::new(Progress::from(json!(so_far))), ..RunOptions::default() };
             let ended = execute_harvest(&mut game, &params, &mut ExecContext::new(0.0, &opts)).await;
@@ -7011,6 +7233,8 @@ mod harvest_tests {
             search_range_m: None,
             require_clear_exit: None,
             light_early: true,
+            pickup_beat: false,
+            stand_m: None,
         };
         // Each is a step of its own.
         let opts = RunOptions { progress: Arc::default(), ..opts.clone() };
@@ -7082,7 +7306,7 @@ mod harvest_tests {
         assert_eq!((game.time_s, game.cuts_s.len()), (unhindered.time_s, 1));
         for (from_x, sun_k, wall, why, within_s) in [
             (440_000.0, 560.0, behind_it, "travel ended 1.2 km short", 300.0),
-            (440_000.0, 22.7, before_it, "travel ended 4.0 km short", 300.0),
+            (440_000.0, 22.7, before_it, "travel ended 4.6 km short", 300.0),
             (491_000.0, 22.7, before_it, "the approach did not end in time", 400.0),
         ] {
             let mut game = wandering(from_x, sun_k, wall);
@@ -7267,7 +7491,7 @@ mod harvest_tests {
         let drifter = ("Drifter", [500_000.0, 22_900.0, 0.0], [0.0, -14.2, 0.0]);
         let mut alone_s = 0.0;
         for (players, usable) in [(vec![], true), (vec![drifter], true), (vec![drifter], false)] {
-            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [502_000.0, 0.0, 0.0], 0.0);
+            let mut game = LeapGame::new([500_600.0, 0.0, 0.0], [502_000.0, 0.0, 0.0], 0.0);
             let company = !players.is_empty();
             game.players = players;
             if !usable {
@@ -7337,6 +7561,8 @@ mod harvest_tests {
                 search_range_m: None,
                 require_clear_exit: None,
                 light_early: true,
+                pickup_beat: false,
+            stand_m: None,
             },
             &mut ctx,
         )
@@ -7436,6 +7662,8 @@ mod harvest_tests {
                 search_range_m: None,
                 require_clear_exit: None,
                 light_early: true,
+                pickup_beat: false,
+            stand_m: None,
             },
             &mut ctx,
         )
@@ -7525,6 +7753,8 @@ mod harvest_tests {
                 search_range_m: Some(150_000.0),
                 require_clear_exit: None,
                 light_early: true,
+                pickup_beat: false,
+            stand_m: None,
             },
             &mut ctx,
         )
@@ -7593,6 +7823,8 @@ mod harvest_tests {
                 search_range_m: Some(150_000.0),
                 require_clear_exit: None,
                 light_early: true,
+                pickup_beat: false,
+            stand_m: None,
             },
             &mut ctx,
         )
@@ -7664,6 +7896,8 @@ mod harvest_tests {
                 search_range_m: None,
                 require_clear_exit: None,
                 light_early: true,
+                pickup_beat: false,
+            stand_m: None,
             },
             &mut ctx,
         )
@@ -7723,6 +7957,8 @@ mod harvest_tests {
                 search_range_m: None,
                 require_clear_exit: None,
                 light_early: true,
+                pickup_beat: false,
+            stand_m: None,
             },
             &mut ctx2,
         )
@@ -8045,6 +8281,8 @@ mod harvest_tests {
                 search_range_m: Some(5_000.0),
                 require_clear_exit: None,
                 light_early: true,
+                pickup_beat: false,
+            stand_m: None,
                 min_pieces_per_min: None,
                 min_fuel_kg: None,
             },
@@ -8162,6 +8400,8 @@ mod harvest_tests {
                 search_range_m: Some(5_000.0),
                 require_clear_exit: None,
                 light_early: true,
+                pickup_beat: false,
+            stand_m: None,
                 min_pieces_per_min: None,
                 min_fuel_kg: None,
             },
@@ -8260,6 +8500,8 @@ mod harvest_tests {
                 search_range_m: Some(5_000.0),
                 require_clear_exit: None,
                 light_early: true,
+                pickup_beat: false,
+            stand_m: None,
                 min_pieces_per_min: None,
                 min_fuel_kg: None,
             },
@@ -8436,6 +8678,8 @@ mod harvest_tests {
                 search_range_m: Some(5_000.0),
                 require_clear_exit: None,
                 light_early: true,
+                pickup_beat: false,
+            stand_m: None,
                 min_pieces_per_min: None,
                 min_fuel_kg: None,
             },

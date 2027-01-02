@@ -1110,6 +1110,16 @@ pub enum Step {
         /// the ship has stopped (default true).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         light_early: Option<bool>,
+        /// Whether loose pieces are ordered on an adaptive beat chosen by observed hold gain (cycling candidates
+        /// between cuts and while cutting) for comparison against the default event-driven nearest-first pickup
+        /// (default false).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pickup_beat: Option<bool>,
+        /// Target distance (m) from the rock's surface to stand while cutting so freed loose pieces lie within
+        /// reach without a pull (default 900 m).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("exclusiveMinimum" = 0))]
+        stand_m: Option<f64>,
         /// When `true`, enables onboard `P1:refine` of mined ore and `P1:drop` of by-products
         /// (respecting `keep` floors). Requires `Right::Jettison`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2491,7 +2501,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "harvest",
         executable: true,
-        fields: "kind, stock?, yields?, target?, max_cuts?, cut_s?, max_rock_s?, min_pieces_per_min?, min_fuel_kg?, search_range_m?, require_clear_exit?, light_early?, drop?",
+        fields: "kind, stock?, yields?, target?, max_cuts?, cut_s?, max_rock_s?, min_pieces_per_min?, min_fuel_kg?, search_range_m?, require_clear_exit?, light_early?, pickup_beat?, stand_m?, drop?",
         summary: "Mine matching asteroids with lens + ghost-world beam-corridor checks until stock or cut limit",
     },
     StepDoc {

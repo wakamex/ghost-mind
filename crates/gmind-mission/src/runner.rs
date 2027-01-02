@@ -1387,6 +1387,8 @@ async fn run_step(
             search_range_m,
             require_clear_exit,
             light_early,
+            pickup_beat,
+            stand_m,
             ..
         } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
@@ -1403,6 +1405,8 @@ async fn run_step(
                 search_range_m: *search_range_m,
                 require_clear_exit: require_clear_exit.as_deref(),
                 light_early: light_early.unwrap_or(true),
+                pickup_beat: pickup_beat.unwrap_or(false),
+                stand_m: *stand_m,
             };
             on_heap(|| crate::exec::harvest::execute_harvest(client, &params, &mut ctx)).await?
         }
