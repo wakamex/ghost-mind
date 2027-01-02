@@ -16,6 +16,7 @@ use crate::raid::{self, Raid, Target};
 use crate::resolve::{
     add, centre_told, norm, normalize, object_ball_id, parse_vec3, reach_told, scale, shades_behind, sub,
 };
+use crate::run_options::{RunOptions, on_heap};
 use crate::shields::{ShieldFeed, TargetShieldReading};
 use crate::sightings::Sightings;
 use anyhow::{Context, Result};
@@ -4115,6 +4116,48 @@ pub async fn read_safety_snapshot_with(
     Ok((snap, told, replies.collect()))
 }
 
+/// [`read_safety_snapshot`] for a step that breaks off by what it tells of the players around the ship.
+pub async fn look(client: &mut impl GhostClient, limits: &SafetyLimits, options: &RunOptions) -> Result<SafetySnapshot> {
+    let mut snap = read_safety_snapshot(client, limits).await?;
+    on_heap(|| judge_players(client, &mut snap, limits, options, false, false)).await;
+    Ok(snap)
+}
+
+/// Judges the players around the ship by what earlier looks told of how fast they fly, and looks at them once more where
+/// that is open. `is_leaping` while the connection has no room for it, and `has_changed` when `snap` has since it was judged.
+pub async fn judge_players(
+    client: &mut impl GhostClient,
+    snap: &mut SafetySnapshot,
+    limits: &SafetyLimits,
+    options: &RunOptions,
+    is_leaping: bool,
+    mut has_changed: bool,
+) {
+    let is_attacked = !snap.aggressors.is_empty()
+        || !snap.stronger.is_empty()
+        || snap.all_players.iter().any(|p| p.attacking_me || p.targeting_me);
+    let verifies = limits.beside_parked && snap.all_players.iter().any(|p| !p.speed_known);
+    let observes = !verifies
+        && !is_attacked
+        && snap.all_players.iter().any(|p| !p.speed_known && may_qualify_for_parked_odds(p, limits, snap.hull_hp));
+    let mut samples = options.known_ship_speeds();
+    if verifies {
+        on_heap(|| verify_unknown_player_speeds(client, snap, &mut samples, Duration::from_secs(1))).await;
+        has_changed = true;
+    } else if observes {
+        has_changed |= on_heap(|| observe_unknown_player_speeds(client, snap, &mut samples, limits, is_leaping)).await;
+    }
+    if has_changed {
+        rejudge_company(snap, limits);
+    }
+    if observes && !is_leaping {
+        wait_for_speeds(snap, limits, &samples);
+    }
+    if verifies || observes {
+        options.keep_ship_speeds(samples);
+    }
+}
+
 /// How fast a Leap started now would carry the ship away from others, in m/s on average, for a ship with
 /// these abilities, dock and charge. `None` while the Leap cannot start.
 #[doc(hidden)]
@@ -4205,7 +4248,7 @@ fn clear_after_s(first: &ObservedShipSample) -> f64 {
 /// Puts a decision to leave off to a next look where it rests only on players who may be parked and were first seen so
 /// lately that nobody can tell yet. Whoever attacks, locks, closes in or is known to be hostile counts at once, and so does
 /// somebody whose place the game did not tell.
-pub fn wait_for_speeds(snap: &mut SafetySnapshot, limits: &SafetyLimits, samples: &HashMap<String, ObservedShipSample>) {
+fn wait_for_speeds(snap: &mut SafetySnapshot, limits: &SafetyLimits, samples: &HashMap<String, ObservedShipSample>) {
     if !snap.danger.as_ref().is_some_and(Exposure::must_leave) {
         return;
     }

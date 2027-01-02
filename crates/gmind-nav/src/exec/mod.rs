@@ -53,9 +53,9 @@ use crate::exec::gate::{check_signals, check_stop_only, verify_snapshot};
 use crate::exec::gun_power::power_gun;
 use crate::exec::shell::look_after;
 use crate::group_fire::Company;
-use crate::runner::RunOptions;
+use crate::runner::{RunOptions, on_heap};
 use crate::safety::{
-    NearbyShipSummary, SafetyLimits, SafetySnapshot, read_safety_snapshot,
+    NearbyShipSummary, SafetyLimits, SafetySnapshot, judge_players, read_safety_snapshot,
 };
 use anyhow::Result;
 use ghost_world::shapes::{Vec3, norm, sub};
@@ -304,39 +304,7 @@ impl<'a> ExecContext<'a> {
     /// Reads how the ship and its company are.
     pub async fn read(&mut self, client: &mut impl GhostClient) -> Result<SafetySnapshot> {
         let mut snap = read_safety_snapshot(client, &self.limits).await?;
-        let active_threat = !snap.aggressors.is_empty()
-            || !snap.stronger.is_empty()
-            || snap.all_players.iter().any(|p| p.attacking_me || p.targeting_me);
-        let needs_active_verify =
-            self.limits.beside_parked && snap.all_players.iter().any(|p| !p.speed_known);
-        let needs_passive_observe = !active_threat
-            && snap.all_players.iter().any(|p| {
-                !p.speed_known && crate::safety::may_qualify_for_parked_odds(p, &self.limits, snap.hull_hp)
-            });
-        let mut rejudge = false;
-        if needs_active_verify {
-            let mut samples = self.options.known_ship_speeds();
-            Box::pin(crate::safety::verify_unknown_player_speeds(
-                client,
-                &mut snap,
-                &mut samples,
-                Duration::from_secs(1),
-            ))
-            .await;
-            self.options.keep_ship_speeds(samples);
-            rejudge = true;
-        } else if needs_passive_observe {
-            let mut samples = self.options.known_ship_speeds();
-            rejudge = Box::pin(crate::safety::observe_unknown_player_speeds(
-                client,
-                &mut snap,
-                &mut samples,
-                &self.limits,
-                self.shaded_leap_plan.is_some(),
-            ))
-            .await;
-            self.options.keep_ship_speeds(samples);
-        }
+        let mut has_changed = false;
         if !snap.is_shaded(self.limits.sunlit_k) {
             self.options
                 .note_sunlit_temp(snap.solar_system_id, snap.position, snap.external_k);
@@ -344,14 +312,10 @@ impl<'a> ExecContext<'a> {
             && let Some(sunlit_k) = crate::exec::route::estimate_sunlit_external_k(&snap, here, self.options)
         {
             snap.thermal_model = Some(snap.thermal_model_for(sunlit_k));
-            rejudge |= !snap.all_players.is_empty();
+            has_changed = !snap.all_players.is_empty();
         }
-        if rejudge {
-            crate::safety::rejudge_company(&mut snap, &self.limits);
-        }
-        if needs_passive_observe && self.shaded_leap_plan.is_none() {
-            crate::safety::wait_for_speeds(&mut snap, &self.limits, &self.options.known_ship_speeds());
-        }
+        let is_leaping = self.shaded_leap_plan.is_some();
+        on_heap(|| judge_players(client, &mut snap, &self.limits, self.options, is_leaping, has_changed)).await;
         if let Ok(mut lf) = self.options.loss_forecast.lock() {
             let mut dest_is_verified_shade = false;
             let mut fallback_shade = None;

@@ -6174,47 +6174,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
             limits.beside_parked = true;
         }
         if !snap.stranded {
-            let active_threat = !snap.aggressors.is_empty()
-                || !snap.stronger.is_empty()
-                || snap.all_players.iter().any(|p| p.attacking_me || p.targeting_me);
-            let leap_active = self.ship.leap.is_some() || ws.leaping || self.escape.active;
-            let needs_active_verify =
-                beside_parked && snap.all_players.iter().any(|p| !p.speed_known);
-            let needs_passive_observe = !active_threat
-                && snap.all_players.iter().any(|p| {
-                    !p.speed_known && crate::safety::may_qualify_for_parked_odds(p, &limits, snap.hull_hp)
-                });
-            if needs_active_verify {
-                let mut samples = self.options.known_ship_speeds();
-                Box::pin(crate::safety::verify_unknown_player_speeds(
-                    self.client,
-                    &mut snap,
-                    &mut samples,
-                    Duration::from_secs(1),
-                ))
-                .await;
-                self.options.keep_ship_speeds(samples);
-                crate::safety::rejudge_company(&mut snap, &limits);
-            } else if needs_passive_observe {
-                let mut samples = self.options.known_ship_speeds();
-                let updated = Box::pin(crate::safety::observe_unknown_player_speeds(
-                    self.client,
-                    &mut snap,
-                    &mut samples,
-                    &limits,
-                    leap_active,
-                ))
-                .await;
-                if updated || beside_parked || (snap.thermal_model.is_some() && !snap.all_players.is_empty()) {
-                    crate::safety::rejudge_company(&mut snap, &limits);
-                }
-                if !leap_active {
-                    crate::safety::wait_for_speeds(&mut snap, &limits, &samples);
-                }
-                self.options.keep_ship_speeds(samples);
-            } else if beside_parked || (snap.thermal_model.is_some() && !snap.all_players.is_empty()) {
-                crate::safety::rejudge_company(&mut snap, &limits);
-            }
+            let is_leaping = self.ship.leap.is_some() || ws.leaping || self.escape.active;
+            let has_changed = beside_parked || (snap.thermal_model.is_some() && !snap.all_players.is_empty());
+            Box::pin(crate::safety::judge_players(self.client, &mut snap, &limits, &self.options, is_leaping, has_changed)).await;
         }
         // Tick-1 defensive duel promotion: when a calm ship with defend/fight policy is attacked by an
         // opponent we would fight (not itself stronger than peacetime leave_on_sight_above) while a

@@ -27,7 +27,7 @@ use crate::stack::{StackFileEntry, load_stack_file, stack_entry_flies};
 use crate::raid::Raid;
 use crate::safety::{
     NearbyShipSummary, SafetyLimits, SafetySnapshot, character_id, fire_back_refusal,
-    list_ships, read_safety_snapshot_with, recall,
+    judge_players, list_ships, read_safety_snapshot_with, recall,
 };
 use crate::step::ModuleTarget;
 use crate::telemetry::LogSink;

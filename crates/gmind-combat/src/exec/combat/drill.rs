@@ -4173,7 +4173,8 @@ impl Drill<'_> {
         let sighted = self.target.as_ref().map(|target| target["ball_id"].clone());
         let also: Vec<(&str, Value)> = sighted.iter().map(|ball_id| ("get_direction", json!({"ball_id": ball_id}))).collect();
         let asked = Instant::now();
-        let (snap, [state, mut ships], mut way) = read_safety_snapshot_with(client, &ctx.limits, &also).await?;
+        let (mut snap, [state, mut ships], mut way) = read_safety_snapshot_with(client, &ctx.limits, &also).await?;
+        on_heap(|| judge_players(client, &mut snap, &ctx.limits, options, false, false)).await;
         let mut without_targets = snap.clone();
         if !self.params.break_on_lock && self.params.ship.is_none() {
             let is_target = |ship: &NearbyShipSummary| {

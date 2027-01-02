@@ -29,7 +29,7 @@ use crate::resolve::{
 };
 use crate::runner::{POINT_GAP_M, RunOptions};
 use crate::safety::{
-    NearbyShipSummary, SafetySnapshot, list_ships, npcs_in, place_ships,
+    NearbyShipSummary, SafetySnapshot, list_ships, look, npcs_in, place_ships,
     read_leap_ship_params, read_safety_snapshot, recall, see_company,
 };
 use crate::step::Target;
@@ -3855,7 +3855,7 @@ pub async fn execute_backtrack(
             if !patience.wait(client, &["came_to_rest", "collision"], wait).await {
                 break;
             }
-            let snap = read_safety_snapshot(client, &ctx.limits).await?;
+            let snap = look(client, &ctx.limits, ctx.options).await?;
             verify_snapshot(client, &snap, ctx.baseline_hull_damage, &ctx.limits, ctx.options, "aborted during backtrack").await?;
             let to_go_m = snap.position.map_or(0.0, |p| norm(sub(wp, p)) - dist_m);
             if snap.position.is_some() && to_go_m <= 25.0 {
@@ -4042,7 +4042,7 @@ pub async fn execute_static_cast(
     let mut flying = false;
     let mut ready = false;
     loop {
-        let poll_snap = read_safety_snapshot(client, &ctx.limits).await?;
+        let poll_snap = look(client, &ctx.limits, ctx.options).await?;
         if let Err(reasons) = check_step_snapshot(
             client,
             &poll_snap,

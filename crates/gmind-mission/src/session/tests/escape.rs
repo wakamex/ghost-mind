@@ -1597,6 +1597,18 @@ async fn a_ship_the_sun_would_kill_stays_in_shade_beside_a_group_until_it_has_co
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_hot_ship_stays_in_shade_beside_two_idle_strangers() {
+    let (mut game, _) = game_at_rest();
+    game.players = [("First", 1_600.0), ("Second", 6_900.0)].map(|(name, y)| (name, add(game.position, [0.0, y, 0.0]), [0.0; 3])).into();
+    // So the sun injures the Shell on any way out.
+    game.ship.internal_k = 495.0;
+    let wait = r#"[{"do": "wait", "seconds": 40, "reason": "hold_on_site", "until": "timer_elapsed"}]"#;
+    let (_, log) = watch_game(&mut game, "two_idle_strangers", 60, Some(wait)).await;
+    assert!(game.engaged.is_empty() && named(&log, "escape_start").is_empty(), "{:?}", named(&log, "escape_start"));
+    assert_eq!(named(&log, "mission_done").len(), 1, "{:?}", named(&log, "goal_error"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn what_is_known_of_one_ship_does_not_hold_for_another_but_a_hit_on_it_counts() {
     // The last case is that of a pilot who has died and wakes up in a new ship somewhere else.
     for (hit, elsewhere) in [(false, false), (true, false), (false, true)] {
