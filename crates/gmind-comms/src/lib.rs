@@ -45,7 +45,7 @@ pub use relay_health::{
     set_auto_relays,
 };
 pub use copilot::{
-    Answer, Cockpit, CommsScriptTransport, Order, OverlayCache, ShieldSender, StepResult, order_ship,
+    Answer, Cockpit, CommsScriptTransport, Order, OrderSender, OverlayCache, ShieldSender, StepResult, order_ship,
     order_ship_waiting, order_step, send_shields, stream_shields_stdin,
     validate_remote_script_request, watch_shields_file,
 };
@@ -443,7 +443,7 @@ pub async fn publish_profile_to_relays(keys: &Keys, relays: &[String], name: &st
 
     let event = build_profile_event(keys, &clean, time)?;
     let delivery = reached.publish("your profile", &event, listed.iter()).await?;
-    reached.client.disconnect().await;
+    reached.close().await;
     if delivery.taken_by.is_empty() {
         bail!("none of your relays took {delivery}");
     }
@@ -471,7 +471,7 @@ pub async fn publish_dm_relay_list(keys: &Keys, relays: &[String], former: &[Str
     let tags = listed.iter().map(|relay| Tag::parse(["relay", relay.as_str()])).collect::<Result<Vec<_>, _>>()?;
     let list = EventBuilder::new(Kind::InboxRelays, "").tags(tags).custom_created_at(time).finalize(keys)?;
     let published = reached.publish("your relay list", &list, all.iter()).await?;
-    reached.client.disconnect().await;
+    reached.close().await;
     if published.taken_by.is_disjoint(&listed.into_iter().collect()) {
         bail!("none of the relays on it took {published}");
     }
@@ -484,17 +484,20 @@ fn parse_relays(relays: &[String]) -> Result<Vec<RelayUrl>> {
 }
 
 /// How long a relay may take to answer.
-const RELAY_ANSWERS_WITHIN: Duration = Duration::from_secs(10);
+const RELAY_ANSWERS_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// How many relays of somebody's list count. NIP-17 asks for one to three on a list.
 const MAX_LISTED_RELAYS: usize = 10;
 
 /// The relays of one command: the client has those it reached, and `down` tells why it did not reach the others.
 struct Relays {
-    client: Client,
+    client: ClientGuard,
     down: BTreeMap<RelayUrl, String>,
 }
 
 impl Relays {
+    async fn close(self) {
+        self.client.shutdown().await;
+    }
     /// Tries each of these relays, skipping any currently in active cooldown backoff in `relay_health.json`,
     /// and persists refusal backoff for any newly rejecting relays.
     async fn reach_for_cfg(cfg: &CommsConfig, keys: &Keys, relays: &[RelayUrl]) -> Result<Self> {
@@ -761,7 +764,7 @@ struct Told {
 async fn ask_for_untold(keys: &Keys, relays: &[RelayUrl], seen: &SeenRumors) -> Result<Told> {
     let relays = Relays::reach(keys, relays).await?;
     let told = relays.untold(keys, seen).await;
-    relays.client.disconnect().await;
+    relays.close().await;
     Ok(told)
 }
 
@@ -1246,7 +1249,7 @@ impl Writer {
                 if way.ours.iter().filter(|r| !way.relays.down.contains_key(*r)).count() < 2
                     && auto_maintain_if_due(config_path, true).await =>
             {
-                way.relays.client.disconnect().await;
+                way.relays.close().await;
                 live_cfg = CommsConfig::load(config_path)?;
                 way_to(&live_cfg, keys, &receivers).await?
             }
@@ -1330,7 +1333,7 @@ impl Writer {
         }
         missed::note(cfg, &rumor, &got, Vec::new(), via_ours)?;
         if reached.is_empty() {
-            relays.client.disconnect().await;
+            relays.close().await;
             bail!("the message does not reach {}", lost.join("; nor "));
         }
 
@@ -1343,7 +1346,7 @@ impl Writer {
         relay_health::record_delivery_outcomes(cfg, std::slice::from_ref(&self_delivery));
         let self_copy_published = !self_delivery.taken_by.is_empty();
         let wraps_published = reached.len() + usize::from(self_copy_published);
-        relays.client.disconnect().await;
+        relays.close().await;
 
         rl.save(&cfg.rate_limit_path)?;
 
@@ -1386,7 +1389,7 @@ pub async fn sync_inbox(config_path: &Path, roster_path: &Path) -> Result<SyncRe
     let keys = load_nostr_keys(&cfg.key_path)?;
     let relays = match Relays::reach_for_cfg(&cfg, &keys, &parse_relays(&cfg.relays)?).await {
         Ok(relays) if relays.client.relays().await.len() < 2 && auto_maintain_if_due(config_path, true).await => {
-            relays.client.disconnect().await;
+            relays.close().await;
             cfg = CommsConfig::load(config_path)?;
             Relays::reach_for_cfg(&cfg, &keys, &parse_relays(&cfg.relays)?).await?
         }
@@ -1402,7 +1405,7 @@ pub async fn sync_inbox(config_path: &Path, roster_path: &Path) -> Result<SyncRe
     let people = tribe::people(&cfg, roster_path)?;
     let seen = SeenRumors::load(&cfg.dedup_path, DEFAULT_MAX_SEEN_RUMORS)?;
     let told = relays.untold(&keys, &seen).await;
-    relays.client.disconnect().await;
+    relays.close().await;
     relay_health::record_relay_errors(&cfg, &told.not_synced, false);
     let added = record(&cfg, &cfg.inbox_path, &people, &keys.public_key(), told.rumors, told.synced)?.len();
     let tribe_not_told = tribe.err().map(|why| format!("{why:#}"));
@@ -1560,15 +1563,15 @@ pub async fn watch_inbox(opts: WatchOptions) -> Result<()> {
                 () = somebody_new.notified() => Some(None),
                 _ = relay_tick.tick() => None,
                 () = &mut tribe => {
-                    client.disconnect().await;
+                    client.shutdown().await;
                     break 'reconnect;
                 }
                 () = &mut over => {
-                    client.disconnect().await;
+                    client.shutdown().await;
                     break 'reconnect;
                 }
                 else => {
-                    client.disconnect().await;
+                    client.shutdown().await;
                     break 'reconnect;
                 }
             };
@@ -1600,7 +1603,7 @@ pub async fn watch_inbox(opts: WatchOptions) -> Result<()> {
                     && !now_cfg.relays.is_empty()
                     && now_cfg.relays != active_relays
                 {
-                    client.disconnect().await;
+                    client.shutdown().await;
                     continue 'reconnect;
                 }
                 continue;
@@ -1650,7 +1653,7 @@ pub async fn watch_inbox(opts: WatchOptions) -> Result<()> {
                     continue;
                 }
                 Some(ClientNotification::Shutdown) => {
-                    client.disconnect().await;
+                    client.shutdown().await;
                     break 'reconnect;
                 }
                 Some(_) => continue,
@@ -1707,7 +1710,80 @@ pub async fn watch_inbox(opts: WatchOptions) -> Result<()> {
     Ok(())
 }
 
-async fn connect_client(keys: &Keys, relays: &[String]) -> Result<Client> {
+const SHUTDOWN_POLL_EVERY: Duration = Duration::from_millis(25);
+const SHUTDOWN_SETTLE_MAX: Duration = Duration::from_secs(2);
+const SHUTDOWN_QUIET_CHECKS: usize = 3;
+
+/// Owns a `nostr_sdk::Client` and shuts it down on every exit path, including `?` and dropped futures.
+pub(crate) struct ClientGuard(Option<Client>);
+
+impl ClientGuard {
+    pub(crate) fn new(client: Client) -> Self {
+        Self(Some(client))
+    }
+
+    pub(crate) async fn shutdown(mut self) {
+        if let Some(client) = self.0.take() {
+            shutdown_client(client).await;
+        }
+    }
+}
+
+impl std::ops::Deref for ClientGuard {
+    type Target = Client;
+
+    fn deref(&self) -> &Client {
+        self.0.as_ref().expect("ClientGuard used after shutdown")
+    }
+}
+
+impl Drop for ClientGuard {
+    fn drop(&mut self) {
+        if let Some(client) = self.0.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(shutdown_client(client));
+        }
+    }
+}
+
+/// Shuts down `client` immediately. If any relay was not yet `Connected`, watches the snapshotted
+/// relays across a short settle window and re-calls `relay.shutdown()` whenever a relay leaves
+/// `RelayStatus::Shutdown` (for example after an in-flight `_try_connect` consumes the first
+/// shutdown notification and transitions back to `Connected` or retrying).
+pub(crate) async fn shutdown_client(client: Client) {
+    let relays: Vec<Relay> = client.relays().await.into_values().collect();
+    let had_unconnected = relays.iter().any(|r| r.status() != RelayStatus::Connected);
+    client.shutdown().await;
+    if !had_unconnected {
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_SETTLE_MAX;
+    let mut quiet = 0usize;
+    loop {
+        tokio::time::sleep(SHUTDOWN_POLL_EVERY).await;
+        let mut all_shutdown = true;
+        for relay in &relays {
+            if relay.status() != RelayStatus::Shutdown {
+                all_shutdown = false;
+                relay.shutdown();
+            }
+        }
+        if all_shutdown {
+            quiet += 1;
+            if quiet >= SHUTDOWN_QUIET_CHECKS {
+                break;
+            }
+        } else {
+            quiet = 0;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+    }
+}
+
+async fn connect_client(keys: &Keys, relays: &[String]) -> Result<ClientGuard> {
     let client = client_for(keys);
     for url in relays {
         let relay = client.add_relay(url.as_str());
@@ -1720,10 +1796,12 @@ async fn connect_client(keys: &Keys, relays: &[String]) -> Result<Client> {
     Ok(client)
 }
 
-fn client_for(keys: &Keys) -> Client {
-    ClientBuilder::new()
-        .authenticator(SignerAuthenticator::new(keys.clone()))
-        .build()
+fn client_for(keys: &Keys) -> ClientGuard {
+    ClientGuard::new(
+        ClientBuilder::new()
+            .authenticator(SignerAuthenticator::new(keys.clone()))
+            .build(),
+    )
 }
 
 #[cfg(test)]
@@ -2756,7 +2834,7 @@ pub(crate) mod tests {
             let reached = Relays::reach(&keys, &[RelayUrl::parse(&up).unwrap()]).await.unwrap();
             let wanted = Filter::new().kind(Kind::Metadata).authors([keys.public_key()]);
             let (found, _) = reached.all(wanted, 1).await;
-            reached.client.disconnect().await;
+            reached.close().await;
             found
         };
         let stored1 = read_back().await;
@@ -2932,7 +3010,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(self_on_alice.len(), 1, "sender self-copy must still land on sender's relay");
-        inspector.disconnect().await;
+        inspector.shutdown().await;
 
         // Bob syncs from his own relay and receives the message cleanly.
         assert_eq!(bob.syncs().await, 1);
