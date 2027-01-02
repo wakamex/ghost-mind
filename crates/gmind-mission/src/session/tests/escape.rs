@@ -3298,6 +3298,7 @@ async fn orphaned_cast_on_reconnect_is_aborted_and_holds_steps_until_gone() {
         check_in_every_s: None,
         stuck_after_check_ins: None,
         switch_wait_s: None,
+        max_online_leaps: None,
         pending_switch: None,
         allow_attack_player: false,
         cancelling: false,
@@ -5564,7 +5565,7 @@ async fn escape_after_trim_and_after_detached_leap_uses_online_leap_immediately(
         game.mock
             .set_default("list_modules", json!({"modules": modules}));
         game.kept().unwrap().leaps_trimmed =
-            Some(("self-1".to_owned(), vec![901], Some(901)));
+            Some(("self-1".to_owned(), vec![901], Some(901), 1));
         let signals = Arc::clone(&game.signals);
         let mut client = SpareLeapsClient {
             inner: game,
@@ -6911,6 +6912,69 @@ async fn unarmed_players_do_not_delay_crowd_escape_or_rate_limit_leaps() {
         let (_, done) = run_scene(&format!("fly_12km_{n}_unarmed"), six_unarmed, players, &fly_12km, false).await;
         assert_eq!(done, 1, "12 km travel past {n} resting unarmed players must finish cleanly");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn active_escape_label_and_loss_forecast_report_escape_failed_until_accepted_and_closing() {
+    let (dir, config) = in_folder("escape_failed_label");
+    let log_path = dir.join("watch.ndjson");
+    let sink = gmind_spec::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+    let mut game = LeapGame::new([10_000.0, 0.0, 0.0], [50_000.0, 0.0, 0.0], 0.0);
+    let mut session = begin(&mut game, &config, &LocalOverlay::default()).await;
+    session.options.log = Some(sink.clone());
+
+    let mut tick = session.observe().await.unwrap().unwrap();
+    tick.world.ws.pos = [10_000.0, 0.0, 0.0];
+    tick.world.ws.vel = [0.0, 0.0, 0.0];
+    tick.world.ws.external_k = 640.0;
+    tick.world.ws.internal_k = 510.0;
+    tick.world.ws.overheat_at_k = 500.0;
+    tick.world.snap.position = Some([10_000.0, 0.0, 0.0]);
+    tick.orders.clear();
+
+    // After a FlyToPoint failure, even if EscapeMode proposes a fresh FlyToPoint on the next tick,
+    // active_escape_label and loss_forecast must report "escape_failed" with escape_error.
+    session.escape.active = true;
+    session.escape.from_heat = true;
+    session.escape.last_escape_fly = Some(([50_000.0, 0.0, 0.0], 1_000));
+    session.escape.escape_fly_accepted = false;
+    session.escape.last_escape_error = Some("fly_to_refused".into());
+    tick.orders.push(CommandProposal {
+        priority: 0,
+        goal_id: "P0:safety".into(),
+        resource: ResourceSlot::HullMotion,
+        command: ShipCommand::FlyToPoint {
+            point: [50_000.0, 0.0, 0.0],
+            distance: 50.0,
+            go_around: true,
+            activate_leap: false,
+            into_shade: true,
+        },
+        reason: "retry shade escape".into(),
+    });
+
+    assert_eq!(session.active_escape_label(&tick), Some("escape_failed"));
+    session.watch_loss_forecast(&tick);
+    sink.flush();
+    let rows: Vec<Value> = std::fs::read_to_string(&log_path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|row| row["kind"] == "decision" && row["name"] == "loss_forecast")
+        .map(|row| row["payload"].clone())
+        .collect();
+    assert_eq!(rows.len(), 1, "expected 1 loss_forecast row: {rows:?}");
+    assert_eq!(rows[0]["escape"], json!("escape_failed"));
+    assert_eq!(rows[0]["escape_error"], json!("fly_to_refused"));
+
+    // Once accepted and closing toward the target, active_escape_label reports "escape".
+    tick.orders.clear();
+    session.escape.escape_fly_accepted = true;
+    session.escape.last_escape_error = None;
+    tick.world.ws.vel = [50.0, 0.0, 0.0];
+    assert_eq!(session.active_escape_label(&tick), Some("escape"));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 

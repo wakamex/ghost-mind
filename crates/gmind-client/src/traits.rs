@@ -202,10 +202,10 @@ pub struct Kept {
     /// delay). Written only from fresh `list_modules` fetches and `trim_extra_online_leaps`, never
     /// from stale cached module lists.
     pub online_leaps: Option<(String, Vec<u64>)>,
-    /// Last `trim_extra_online_leaps` result `(ship_ball_id, online_leap_ids, preferred_leap_id)`
-    /// so untrimmable multi-Leap ships (no links reported or refused switch) are not re-queried on
-    /// every leg until their set of online Leap module ids changes.
-    pub leaps_trimmed: Option<(String, Vec<u64>, Option<u64>)>,
+    /// Last `trim_extra_online_leaps` result `(ship_ball_id, online_leap_ids, preferred_leap_id, want_keep)`
+    /// so untrimmable or booster-linked multi-Leap ships are not re-queried on every leg or tick
+    /// until their set of online Leap module ids changes or a mission asks for fewer Leaps.
+    pub leaps_trimmed: Option<(String, Vec<u64>, Option<u64>, usize)>,
     /// Latest observed `(ship_ball_id, LeapFitSig)` from `list_modules`, used to detect when the
     /// ship's Leap/Booster fit changes.
     pub leap_fit_sig: Option<(String, LeapFitSig)>,

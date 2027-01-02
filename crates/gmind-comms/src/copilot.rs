@@ -1155,6 +1155,7 @@ pub fn validate_remote_script_request(req: &ScriptRequest) -> Result<()> {
             check_in_every_s,
             stuck_after_check_ins,
             switch_wait_s,
+            max_online_leaps,
             raider_outlook_s,
             max_gear_loss_chance,
             ..
@@ -1164,6 +1165,7 @@ pub fn validate_remote_script_request(req: &ScriptRequest) -> Result<()> {
                 *stuck_after_check_ins,
             )?;
             gmind_mission::script_ipc::validate_switch_wait_s(*switch_wait_s)?;
+            gmind_mission::script_ipc::validate_max_online_leaps(*max_online_leaps)?;
             gmind_mission::script_ipc::validate_raider_outlook_s(*raider_outlook_s)?;
             gmind_mission::script_ipc::validate_max_gear_loss_chance(*max_gear_loss_chance)?;
             lint_live_order_steps(steps.clone()).refuse_errors()?;
@@ -1420,6 +1422,7 @@ impl ScriptTransport for CommsScriptTransport {
                 check_in_every_s: opts.check_in_every_s,
                 stuck_after_check_ins: opts.stuck_after_check_ins,
                 switch_wait_s: opts.switch_wait_s,
+                max_online_leaps: opts.max_online_leaps,
                 allow_rights: self.allow_rights.clone(),
                 mode: self.mode,
             };
@@ -2320,6 +2323,7 @@ mod tests {
             check_in_every_s: None,
             stuck_after_check_ins: None,
             switch_wait_s: None,
+            max_online_leaps: None,
             // Even if caller claims AttackPlayer, owner Cockpit refuses because [[shares]] lacks it.
             allow_rights: vec![Right::AttackPlayer],
             mode: ClaimMode::Normal,
@@ -2351,6 +2355,7 @@ mod tests {
             check_in_every_s: None,
             stuck_after_check_ins: None,
             switch_wait_s: None,
+            max_online_leaps: None,
             allow_rights: Vec::new(),
             mode: ClaimMode::Normal,
         };
@@ -2500,6 +2505,7 @@ mod tests {
             check_in_every_s: None,
             stuck_after_check_ins: None,
             switch_wait_s: None,
+            max_online_leaps: None,
             allow_rights: Vec::new(),
             mode: ClaimMode::Normal,
         };
@@ -2733,6 +2739,7 @@ mod tests {
             check_in_every_s: None,
             stuck_after_check_ins: None,
             switch_wait_s: None,
+            max_online_leaps: None,
             allow_rights: Vec::new(),
             mode: ClaimMode::Normal,
         };
@@ -3000,6 +3007,7 @@ mod tests {
             check_in_every_s: None,
             stuck_after_check_ins: None,
             switch_wait_s: None,
+            max_online_leaps: None,
         };
         let ans = crew.gets(Order::Script(req), now_unix_ms()).await.unwrap();
         let ScriptResponse::Outcome { outcome, .. } = ans.script_response.as_ref().unwrap() else {
@@ -3055,6 +3063,7 @@ mod tests {
             check_in_every_s: None,
             stuck_after_check_ins: None,
             switch_wait_s: None,
+            max_online_leaps: None,
         };
         let mut ts = now_unix_ms();
         let mut next_ts = || {

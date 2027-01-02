@@ -277,10 +277,10 @@ pub fn kept_online_leap_id<C: GhostClient>(
     else {
         return fallback;
     };
-    if let Some((_, _, Some(pref))) = kept
+    if let Some((_, _, Some(pref), _)) = kept
         .leaps_trimmed
         .as_ref()
-        .filter(|(id, _, _)| id == ship_id)
+        .filter(|(id, _, _, _)| id == ship_id)
         && online_ids.contains(pref)
     {
         return Some(Value::from(*pref));
@@ -318,7 +318,7 @@ pub async fn trim_extra_online_leaps<C: GhostClient>(
             let trimmed = kept
                 .leaps_trimmed
                 .as_ref()
-                .filter(|(id, _, _)| matches_ship(id))
+                .filter(|(id, _, _, _)| matches_ship(id))
                 .cloned();
             (
                 online.as_ref().map(|(id, _)| id.clone()),
@@ -328,17 +328,19 @@ pub async fn trim_extra_online_leaps<C: GhostClient>(
         }
         None => (None, None, None),
     };
+    let want_keep = options.max_online_leaps.unwrap_or(1).max(1);
     let cached_count = cached_ids.as_ref().map(Vec::len);
     if let Some(ref ids) = cached_ids {
-        if ids.len() <= 1 {
+        if ids.len() <= want_keep {
             return TrimmedLeaps {
                 remaining: ids.len(),
                 leap_id: ids.first().copied().map(Value::from),
                 offlined: 0,
             };
         }
-        if let Some((_, ref trimmed_ids, keep_id)) = cached_trim
+        if let Some((_, ref trimmed_ids, keep_id, trimmed_want)) = cached_trim
             && trimmed_ids == ids
+            && trimmed_want <= want_keep
         {
             return TrimmedLeaps {
                 remaining: ids.len(),
@@ -400,14 +402,14 @@ pub async fn trim_extra_online_leaps<C: GhostClient>(
         if let Some(mut kept) = client.kept() {
             if let Some(ref id) = effective_ship_id {
                 kept.online_leaps = Some((id.clone(), remaining_ids.clone()));
-                kept.leaps_trimmed = Some((id.clone(), remaining_ids, keep_id));
+                kept.leaps_trimmed = Some((id.clone(), remaining_ids, keep_id, want_keep));
             }
             if cleared_release {
                 kept.leap_release_s = None;
             }
         }
     };
-    if online_leaps.len() <= 1 {
+    if online_leaps.len() <= want_keep {
         let keep_id = online_leaps.first().copied();
         let remaining = online_leaps.len();
         record_trim(client, online_leaps, keep_id, false);
@@ -416,8 +418,8 @@ pub async fn trim_extra_online_leaps<C: GhostClient>(
     let mut keep_leaps: Vec<u64> = Vec::new();
     if online_boosters.is_empty() {
         // Without any online Leap Boosters, every online Leap is equivalent; keep only the first
-        // so spare Leaps do not add release delay or extra capacitor drain.
-        keep_leaps.push(online_leaps[0]);
+        // `want_keep` so spare Leaps do not add release delay or extra capacitor drain.
+        keep_leaps.extend(online_leaps.iter().copied().take(want_keep));
     } else {
         for &leap_id in &online_leaps {
             if let Ok(links_val) = client
@@ -446,6 +448,16 @@ pub async fn trim_extra_online_leaps<C: GhostClient>(
                 leap_id: None,
                 offlined: 0,
             };
+        }
+        if keep_leaps.len() < want_keep {
+            for &leap_id in &online_leaps {
+                if keep_leaps.len() >= want_keep {
+                    break;
+                }
+                if !keep_leaps.contains(&leap_id) {
+                    keep_leaps.push(leap_id);
+                }
+            }
         }
     }
     let mut offlined: Vec<u64> = Vec::new();
@@ -2556,7 +2568,7 @@ mod tests {
             Some(json!(11))
         );
         cached_game.kept().unwrap().leaps_trimmed =
-            Some(("self-1".to_owned(), vec![10, 11], Some(10)));
+            Some(("self-1".to_owned(), vec![10, 11], Some(10), 1));
         assert_eq!(
             kept_online_leap_id(&mut cached_game, Some("self-1"), Some(json!(11))),
             Some(json!(10))
@@ -2753,6 +2765,91 @@ mod tests {
         assert!(
             err1 < 800.0,
             "Leap 1 on a 14 km/s ship with 0.25 s server reply must land within 800 m (not overshoot by ~2 km), got {err1:.0} m"
+        );
+    }
+
+    #[tokio::test]
+    async fn trim_extra_online_leaps_keeps_multiple_requested_leaps() {
+        let ten_leaps = json!({"modules": (100..110).map(|id| json!({
+            "module_id": id,
+            "type_name": "Leap",
+            "online": true,
+        })).collect::<Vec<_>>()});
+        let mut mock = gmind_client::MockClient::new();
+        mock.set_default("list_modules", ten_leaps);
+        mock.set_default("set_module_online", json!({"ok": true}));
+
+        let opts = RunOptions {
+            max_online_leaps: Some(3),
+            ..RunOptions::default()
+        };
+        let trimmed = trim_extra_online_leaps(&mut mock, Some("ship-heavy"), &opts).await;
+        assert_eq!(trimmed.remaining, 3, "heavy ship requesting 3 Leaps must keep 3 online");
+        assert_eq!(trimmed.offlined, 7, "must switch off the 7 spare Leaps");
+        let offlined: Vec<u64> = mock
+            .history()
+            .iter()
+            .filter(|c| c.command == "set_module_online" && c.arguments["online"] == false)
+            .filter_map(|c| c.arguments["module_id"].as_u64())
+            .collect();
+        assert_eq!(offlined, (103..110).collect::<Vec<_>>());
+
+        // With an online booster linked only to Leap 105, keep 105 plus 2 more to satisfy 3.
+        let mut boosted = gmind_client::MockClient::new();
+        let mut mods: Vec<Value> = (100..110)
+            .map(|id| json!({"module_id": id, "type_name": "Leap", "online": true}))
+            .collect();
+        mods.push(json!({"module_id": 200, "type_name": "Leap Booster", "online": true}));
+        boosted.set_default("list_modules", json!({"modules": mods}));
+        for id in 100..110 {
+            let reply = if id == 105 {
+                json!({"modules": [{"module_id": 200, "role": "linked"}]})
+            } else {
+                json!({"modules": []})
+            };
+            boosted.push_reply("list_module_links", reply);
+        }
+        boosted.set_default("set_module_online", json!({"ok": true}));
+
+        let trimmed_b = trim_extra_online_leaps(&mut boosted, Some("ship-heavy-b"), &opts).await;
+        assert_eq!(trimmed_b.remaining, 3);
+        assert_eq!(trimmed_b.leap_id, Some(json!(105)), "preferred Leap must be the linked one");
+        assert_eq!(trimmed_b.offlined, 7);
+        let offlined_b: Vec<u64> = boosted
+            .history()
+            .iter()
+            .filter(|c| c.command == "set_module_online" && c.arguments["online"] == false)
+            .filter_map(|c| c.arguments["module_id"].as_u64())
+            .collect();
+        assert!(
+            !offlined_b.contains(&105) && !offlined_b.contains(&100) && !offlined_b.contains(&101),
+            "must keep linked Leap 105 and top up with 100 and 101: offlined={offlined_b:?}"
+        );
+
+        // When 2 booster-linked Leaps exceed want_keep (default 1), a second trim call with
+        // unchanged online_leaps must hit the Kept::leaps_trimmed cache and make zero RPCs.
+        let mut two_linked = LeapGame::new([500_000.0, 0.0, 0.0], [500_000.0, 0.0, 20_000.0], 0.0);
+        two_linked.mock.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 10, "type_name": "Leap", "online": true},
+                {"module_id": 11, "type_name": "Leap", "online": true},
+                {"module_id": 20, "type_name": "Leap Booster", "online": true},
+            ]}),
+        );
+        two_linked
+            .mock
+            .set_default("list_module_links", json!({"modules": [{"module_id": 20, "role": "linked"}]}));
+        let default_opts = RunOptions::default();
+        let first = trim_extra_online_leaps(&mut two_linked, Some("self-1"), &default_opts).await;
+        assert_eq!(first.remaining, 2);
+        let calls_after_first = two_linked.mock.history().len();
+        let second = trim_extra_online_leaps(&mut two_linked, Some("self-1"), &default_opts).await;
+        assert_eq!(second.remaining, 2);
+        assert_eq!(
+            two_linked.mock.history().len(),
+            calls_after_first,
+            "booster-linked Leaps exceeding want_keep must not re-query RPCs on subsequent ticks"
         );
     }
 }

@@ -650,6 +650,7 @@ fn step_mismatch_tracker_alerts_once_per_parked_episode_and_checks_mining_beam()
         check_in_every_s: None,
         stuck_after_check_ins: None,
         switch_wait_s: None,
+        max_online_leaps: None,
         pending_switch: None,
         allow_attack_player: false,
         cancelling: false,

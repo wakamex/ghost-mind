@@ -643,6 +643,10 @@ pub struct ActiveGoal {
     /// request (default 300 s = 5 minutes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub switch_wait_s: Option<f64>,
+    /// Optional number of online Leap engines to keep when trimming spare Leaps (`None` = keep 1
+    /// when unboosted, or all booster-linked Leaps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_online_leaps: Option<usize>,
     /// Active coordinator switch request waiting for a safe stopping point or switch-wait limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_switch: Option<PendingSwitch>,
@@ -1419,6 +1423,10 @@ pub struct EscapeMode {
     pub last_escape_fly: Option<(Vec3, u64)>,
     /// Closing-distance progress for `last_escape_fly`.
     pub escape_fly_progress: Option<EscapeFlyProgress>,
+    /// Whether the last `P0:safety` `FlyToPoint` order was accepted by the game.
+    pub escape_fly_accepted: bool,
+    /// Last error recorded when a `P0:safety` escape order failed or was refused.
+    pub last_escape_error: Option<String>,
     /// How much of a planned way to the shade is left to fly. Such a way can lead away from the shade at first.
     pub route_left_m: Option<f64>,
     /// One-shot shade destination that made < 50 m closing progress over 30 s while sunlit so the
@@ -1585,6 +1593,39 @@ impl EscapeMode {
     pub(crate) fn clear_escape_fly(&mut self) {
         self.last_escape_fly = None;
         self.escape_fly_progress = None;
+        self.escape_fly_accepted = false;
+    }
+
+    /// Whether the latched escape flight was accepted by the game and the ship is getting nearer
+    /// to its target (or actively leaping / already within 150 m).
+    pub(crate) fn escape_fly_closing(&self, world: &ArbiterWorld) -> bool {
+        let Some((latched_pt, _)) = self.last_escape_fly else {
+            return false;
+        };
+        if !self.escape_fly_accepted {
+            return false;
+        }
+        let Some(here) = world.snap.position else {
+            return false;
+        };
+        let to_target = sub(latched_pt, here);
+        let dist_now = norm(to_target);
+        if dist_now <= 150.0 {
+            return true;
+        }
+        if world.ws.leaping {
+            return norm(world.ws.vel) < 1.0 || dot(world.ws.vel, to_target) > 0.0;
+        }
+        if dot(world.ws.vel, to_target) > 0.0 {
+            return true;
+        }
+        if let Some(prog) = self.escape_fly_progress {
+            let current_dist = self.route_left_m.unwrap_or(dist_now);
+            if current_dist < prog.best_dist_m {
+                return true;
+            }
+        }
+        false
     }
 
     /// Counts progress from here on along a planned way of this length.
@@ -1606,6 +1647,7 @@ impl EscapeMode {
     /// Lets the next look give its orders again, because the last ones were not carried out.
     pub(crate) fn forget_orders(&mut self) {
         self.clear_escape_fly();
+        self.last_escape_error = None;
         self.salve_used_ms = 0;
     }
 }
@@ -1737,6 +1779,7 @@ impl EscapeMode {
             self.active = false;
             self.recoverable = false;
             self.clear_escape_fly();
+            self.last_escape_error = None;
             self.from_heat = false;
             self.from_someone = false;
             self.from_a_player = false;
@@ -1765,6 +1808,7 @@ impl EscapeMode {
             if !non_stranger_hot && !non_stranger_raiders {
                 self.active = false;
                 self.clear_escape_fly();
+                self.last_escape_error = None;
                 self.from_someone = false;
                 self.from_a_player = false;
                 self.from_policy_fight = false;
@@ -2051,6 +2095,7 @@ impl EscapeMode {
                 // or the mission itself handles combat: never overrule by fleeing.
                 self.active = false;
                 self.clear_escape_fly();
+                self.last_escape_error = None;
                 return EscapeTick::Nominal;
             }
             // A shot of an aimed gun takes 30 MJ, which has to leave enough for the Leap that gets the ship away. Once
@@ -2534,6 +2579,7 @@ impl EscapeMode {
                                 candidate_point
                             };
                             self.last_escape_fly = Some((chosen, world.now_ms));
+                            self.escape_fly_accepted = false;
                             self.escape_fly_progress = Some(EscapeFlyProgress {
                                 started_ms: world.now_ms,
                                 best_dist_m: norm(sub(chosen, here)).max(norm(sub(chosen, world.ws.rests()))),
@@ -2669,6 +2715,7 @@ impl EscapeMode {
                 self.active = false;
                 self.rests_here = false;
                 self.clear_escape_fly();
+                self.last_escape_error = None;
                 self.stalled_shade_point = None;
                 self.leap_refusal_streak = 0;
                 self.has_fled = false;
@@ -2804,6 +2851,7 @@ impl EscapeMode {
             if (cool && stays) || !world.chain_state.is_closed() || not_cooling_in_shade {
                 self.active = false;
                 self.clear_escape_fly();
+                self.last_escape_error = None;
                 self.stalled_shade_point = None;
                 self.leap_refusal_streak = 0;
                 self.has_fled = false;
@@ -3722,6 +3770,7 @@ pub fn mission_to_active_goal(
         check_in_every_s: None,
         stuck_after_check_ins: None,
         switch_wait_s: None,
+        max_online_leaps: None,
         pending_switch: None,
         allow_attack_player: false,
         cancelling: false,
@@ -3786,6 +3835,7 @@ pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str, overlay: &crate::over
         check_in_every_s: sm.mission.check_in_every_s,
         stuck_after_check_ins: sm.mission.stuck_after_check_ins,
         switch_wait_s: sm.mission.switch_wait_s,
+        max_online_leaps: sm.mission.max_online_leaps,
         allow_attack_player,
         ..goal
     })
@@ -4816,6 +4866,7 @@ impl StackWatch {
                 goal.fuel_reserve_kg = sm.mission.fuel_reserve_kg;
                 goal.return_casts = sm.mission.return_casts;
                 goal.max_shell_injuries = sm.mission.max_shell_injuries;
+                goal.max_online_leaps = sm.mission.max_online_leaps;
                 goal.on_stranger = sm.mission.on_stranger.clone();
                 goal.on_escape = sm.mission.on_escape.clone();
                 goal.allow_attack_player = !is_copilot_mission_source(sm.source.as_deref())
@@ -4908,6 +4959,7 @@ impl StackWatch {
                 goal.fuel_reserve_kg = sm.mission.fuel_reserve_kg;
                 goal.return_casts = sm.mission.return_casts;
                 goal.max_shell_injuries = sm.mission.max_shell_injuries;
+                goal.max_online_leaps = sm.mission.max_online_leaps;
                 goal.on_stranger = sm.mission.on_stranger.clone();
                 goal.on_escape = sm.mission.on_escape.clone();
                 goal.allow_attack_player = !is_copilot_mission_source(sm.source.as_deref())
@@ -5621,6 +5673,7 @@ pub(crate) mod tests {
             check_in_every_s: None,
             stuck_after_check_ins: None,
             switch_wait_s: None,
+            max_online_leaps: None,
             pending_switch: None,
             allow_attack_player: false,
             cancelling: false,
@@ -9418,5 +9471,45 @@ pub(crate) mod tests {
         let tick = state.goals[0].tick(&world);
         assert!(matches!(tick, GoalTick::Blocked(ref why) if why.contains("coordinator switch")), "{tick:?}");
         assert_eq!(state.goals[0].completed_steps_count(), 1);
+    }
+
+    #[test]
+    fn escape_fly_closing_requires_accepted_order_and_progress() {
+        let mut world = hot_world();
+        world.ws.pos = [10_000.0, 0.0, 0.0];
+        world.ws.vel = [0.0, 0.0, 0.0];
+        let target = [50_000.0, 0.0, 0.0];
+
+        // Unaccepted latch must NOT be reported as closing/active escape.
+        let mut esc = EscapeMode {
+            active: true,
+            last_escape_fly: Some((target, 1_000)),
+            escape_fly_accepted: false,
+            ..EscapeMode::default()
+        };
+        assert!(!esc.escape_fly_closing(&world));
+
+        // Accepted order with zero velocity and no closing progress must NOT report closing.
+        esc.escape_fly_accepted = true;
+        esc.escape_fly_progress = Some(EscapeFlyProgress {
+            started_ms: 1_000,
+            best_dist_m: 40_000.0,
+            best_dist_ms: 1_000,
+            is_away: false,
+        });
+        assert!(!esc.escape_fly_closing(&world));
+
+        // Moving away from target is not closing.
+        world.ws.vel = [-50.0, 0.0, 0.0];
+        assert!(!esc.escape_fly_closing(&world));
+
+        // Moving toward target while accepted IS closing.
+        world.ws.vel = [50.0, 0.0, 0.0];
+        assert!(esc.escape_fly_closing(&world));
+
+        // Active Leap while accepted counts as closing.
+        world.ws.vel = [0.0, 0.0, 0.0];
+        world.ws.leaping = true;
+        assert!(esc.escape_fly_closing(&world));
     }
 }

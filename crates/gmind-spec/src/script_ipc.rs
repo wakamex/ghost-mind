@@ -515,6 +515,14 @@ pub fn validate_switch_wait_s(switch_wait_s: Option<f64>) -> Result<()> {
     Ok(())
 }
 
+/// Validates mission-level `max_online_leaps` override (`>= 1`).
+pub fn validate_max_online_leaps(max_online_leaps: Option<usize>) -> Result<()> {
+    if let Some(0) = max_online_leaps {
+        bail!("max_online_leaps must be >= 1, got 0");
+    }
+    Ok(())
+}
+
 /// Validates mission-level `raider_outlook_s` override (between 0.0, which is off, and an hour).
 pub fn validate_raider_outlook_s(raider_outlook_s: Option<f64>) -> Result<()> {
     if let Some(secs) = raider_outlook_s
@@ -575,6 +583,7 @@ pub enum CheckInReply {
 }
 
 /// One request written by `gmind run` into `<daemon_dir>/script_ipc/requests/<req_id>.json`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ScriptRequest {
@@ -618,6 +627,8 @@ pub enum ScriptRequest {
         stuck_after_check_ins: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         switch_wait_s: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_online_leaps: Option<usize>,
         #[serde(default)]
         allow_rights: Vec<Right>,
         #[serde(default)]

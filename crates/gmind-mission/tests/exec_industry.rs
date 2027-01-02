@@ -2355,6 +2355,25 @@ mod creche_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn creche_exit_switches_off_spare_leaps_and_respects_max_online_leaps() {
+        let mut game = wakes_up(vec![
+            assembly("keeper-1", "Keeper", BAY, vec![(LEAP, 2)]),
+            assembly("keeper-2", "Keeper", [4_200.0, 0.0, 800.0], vec![(LEAP, 2)]),
+        ]);
+        let mut opts = options();
+        opts.max_online_leaps = Some(2);
+        let steps = parse_mission_str(r#"[{"do": "creche_exit", "take_all": true}]"#).unwrap();
+        let out = Box::pin(run_mission(&mut game, &steps, &opts)).await.unwrap();
+        assert!(is_out(&game), "ended {:?}", game.ship.position);
+        let (_, online_leaps, _) = working(&game);
+        assert_eq!(
+            online_leaps, 2,
+            "creche_exit must trim spare Leaps down to max_online_leaps=2 (fitted={:?})",
+            out.steps[0].detail["leaps"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_leap_that_the_server_refuses_once_is_fitted_in_place_and_a_further_one_can_stay_in_the_hold() {
         let steps = parse_mission_str(r#"[{"do": "creche_exit", "take_all": true}]"#).unwrap();
         // The first install is refused once; or every one after the first.

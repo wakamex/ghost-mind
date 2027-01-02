@@ -68,6 +68,7 @@ pub struct FlyOptions {
     pub check_in_every_s: Option<f64>,
     pub stuck_after_check_ins: Option<u32>,
     pub switch_wait_s: Option<f64>,
+    pub max_online_leaps: Option<usize>,
 }
 
 /// Result of a heartbeat sent by a sleeping or active script.
@@ -202,6 +203,7 @@ impl ScriptTransport for LocalDaemonTransport {
                 check_in_every_s: opts.check_in_every_s,
                 stuck_after_check_ins: opts.stuck_after_check_ins,
                 switch_wait_s: opts.switch_wait_s,
+                max_online_leaps: opts.max_online_leaps,
                 allow_rights: self.allow_rights.clone(),
                 mode: self.mode,
             };
@@ -1508,11 +1510,19 @@ fn parse_fly_payload(
                 }
                 opts.switch_wait_s = secs;
             }
+            "max_online_leaps" => {
+                let count: Option<usize> = serde_json::from_value(value.clone())
+                    .map_err(|e| ("invalid_step", format!("invalid max_online_leaps: {e}")))?;
+                if let Err(err) = gmind_spec::script_ipc::validate_max_online_leaps(count) {
+                    return Err(("invalid_step", format!("{err:#}")));
+                }
+                opts.max_online_leaps = count;
+            }
             other => {
                 return Err((
                     "invalid_step",
                     format!(
-                        "unknown fly() option `{other}`; valid options: requires, when_attacked, max_death_chance, raider_outlook_s, loot_kills, max_gear_loss_chance, avoid_zones, override_escape, shield_on_failure, fuel_reserve_kg, return_casts, max_shell_injuries, on_stranger, on_escape, check_in_every_s, stuck_after_check_ins, switch_wait_s"
+                        "unknown fly() option `{other}`; valid options: requires, when_attacked, max_death_chance, raider_outlook_s, loot_kills, max_gear_loss_chance, avoid_zones, override_escape, shield_on_failure, fuel_reserve_kg, return_casts, max_shell_injuries, on_stranger, on_escape, check_in_every_s, stuck_after_check_ins, switch_wait_s, max_online_leaps"
                     ),
                 ));
             }
@@ -1604,9 +1614,11 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
             check_in_every_s,
             stuck_after_check_ins,
             switch_wait_s,
+            max_online_leaps,
         ) = match val {
             Value::Array(steps) => (
                 Value::Array(steps),
+                Value::Null,
                 Value::Null,
                 Value::Null,
                 Value::Null,
@@ -1658,6 +1670,7 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
                 let check_in_every_s = map.remove("check_in_every_s").unwrap_or(Value::Null);
                 let stuck_after_check_ins = map.remove("stuck_after_check_ins").unwrap_or(Value::Null);
                 let switch_wait_s = map.remove("switch_wait_s").unwrap_or(Value::Null);
+                let max_online_leaps = map.remove("max_online_leaps").unwrap_or(Value::Null);
                 (
                     steps,
                     requires,
@@ -1677,6 +1690,7 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
                     check_in_every_s,
                     stuck_after_check_ins,
                     switch_wait_s,
+                    max_online_leaps,
                 )
             }
             _ => bail!("{} must be a JSON step list or object with `steps`", path.display()),
@@ -1702,6 +1716,7 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
             ("check_in_every_s", check_in_every_s),
             ("stuck_after_check_ins", stuck_after_check_ins),
             ("switch_wait_s", switch_wait_s),
+            ("max_online_leaps", max_online_leaps),
         ] {
             if !val.is_null() {
                 args.insert(key.to_owned(), val);

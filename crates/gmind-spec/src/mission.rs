@@ -123,6 +123,10 @@ pub struct Mission {
     /// switch request (default 300 s = 5 minutes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub switch_wait_s: Option<f64>,
+    /// Optional number of online Leap engines to keep when trimming spare Leaps (`None` = keep 1
+    /// when unboosted, or all booster-linked Leaps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_online_leaps: Option<usize>,
     #[serde(deserialize_with = "deserialize_steps")]
     #[schemars(with = "Vec<Step>")]
     pub steps: Vec<MissionStep>,
@@ -152,6 +156,7 @@ impl Mission {
             check_in_every_s: None,
             stuck_after_check_ins: None,
             switch_wait_s: None,
+            max_online_leaps: None,
             steps,
         }
     }
@@ -350,6 +355,8 @@ fn parse_mission_doc(input: &str, is_kept: bool) -> Result<Mission> {
             stuck_after_check_ins: Option<u32>,
             #[serde(default)]
             switch_wait_s: Option<f64>,
+            #[serde(default)]
+            max_online_leaps: Option<usize>,
             steps: Vec<Value>,
         }
 
@@ -381,6 +388,11 @@ fn parse_mission_doc(input: &str, is_kept: bool) -> Result<Mission> {
             raw.stuck_after_check_ins,
         )?;
         crate::script_ipc::validate_switch_wait_s(raw.switch_wait_s)?;
+        if let Some(n) = raw.max_online_leaps
+            && n == 0
+        {
+            bail!("mission max_online_leaps must be >= 1, got 0");
+        }
         crate::script_ipc::validate_raider_outlook_s(raw.raider_outlook_s)?;
         crate::script_ipc::validate_max_gear_loss_chance(raw.max_gear_loss_chance)?;
         let steps = parse_mission_values(&raw.steps.into_iter().map(now).collect::<Vec<_>>())?;
@@ -406,6 +418,7 @@ fn parse_mission_doc(input: &str, is_kept: bool) -> Result<Mission> {
             check_in_every_s: raw.check_in_every_s,
             stuck_after_check_ins: raw.stuck_after_check_ins,
             switch_wait_s: raw.switch_wait_s,
+            max_online_leaps: raw.max_online_leaps,
             steps,
         });
     }

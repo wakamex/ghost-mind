@@ -234,6 +234,7 @@ fn goal_of(mission: &StackedMissionSummary, steps: &[MergedStep]) -> Option<Acti
         check_in_every_s: mission.check_in_every_s,
         stuck_after_check_ins: mission.stuck_after_check_ins,
         switch_wait_s: mission.switch_wait_s,
+        max_online_leaps: mission.max_online_leaps,
         ..goal
     })
 }

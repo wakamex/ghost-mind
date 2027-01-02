@@ -258,6 +258,17 @@ pub async fn execute_creche_exit(
         }
     }
     leave(client, &ways, POINT_GAP_M, has_leap, ctx).await?;
+    let ship_ball_id = client
+        .call("get_ship_state", json!({}))
+        .await
+        .ok()
+        .and_then(|s| s["ball_id"].as_str().map(str::to_owned));
+    let _ = gmind_nav::exec::leap::trim_extra_online_leaps(
+        client,
+        ship_ball_id.as_deref(),
+        ctx.options,
+    )
+    .await;
     note(ctx, "out", json!({"sublight_exit": !has_leap}), "The ship is out of the creche.");
     if take_all {
         Ok(json!({

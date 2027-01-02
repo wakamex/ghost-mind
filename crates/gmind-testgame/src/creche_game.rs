@@ -519,7 +519,12 @@ impl Outfit {
             }
             "set_module_online" => {
                 let id = &args["module_id"];
+                let online = args["online"].as_bool().unwrap_or(true);
                 match self.modules.iter().position(|m| *id == json!(m.id)) {
+                    Some(at) if !online => {
+                        self.modules[at].works_s = f64::INFINITY;
+                        json!({"changed": true, "online": false})
+                    }
                     Some(at) if self.works(&self.modules[at], now_s) => json!({"changed": false}),
                     Some(at)
                         if self.modules[at].works_s.is_infinite()
