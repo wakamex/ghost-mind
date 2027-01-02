@@ -72,7 +72,8 @@ pub struct SafetyLimits {
     /// leave, also when they could not kill it. Only while the ship gets away, and for a mission from a drill on that
     /// breaks off at a lock.
     pub flees_locks: bool,
-    /// Maximum tolerated shell injury points before refusing flight.
+    /// Shell injuries above which the pilot wants no flight to start. None by default: each flight is judged by whether the
+    /// Shell survives it, with the injuries it has.
     pub max_shell_injuries: f64,
     /// External temperature (K) at or above which the ship is treated as sunlit.
     pub sunlit_k: f64,
@@ -186,7 +187,7 @@ impl Default for SafetyLimits {
             flee_raiders: false,
             stands_raiders: false,
             flees_locks: false,
-            max_shell_injuries: ghost_world::safety_filter::DEFAULT_MAX_SHELL_INJURIES,
+            max_shell_injuries: f64::INFINITY,
             sunlit_k: 300.0,
             self_character_id: None,
             parked_ok: false,

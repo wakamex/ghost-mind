@@ -1114,7 +1114,7 @@ pub(super) fn project_after_commit(
 /// Salves with which the ship may be in sunlight without a certified way to shade: some 11 minutes.
 const SALVES_TO_EXPLORE: u32 = 8;
 /// Default shell injuries up to which it may (AGENTS.md: heal first above 30).
-const SHELL_TO_EXPLORE: f64 = super::DEFAULT_MAX_SHELL_INJURIES;
+const SHELL_TO_EXPLORE: f64 = 30.0;
 /// Fresh-shell ceiling under which an explicit step `min_salves: 0` is honored (e.g. a cold-start
 /// HotSite sortie to fetch the first C-Salt and corpse before any salves exist).
 const ZERO_SALVE_MAX_SHELL: f64 = 10.0;
