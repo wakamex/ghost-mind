@@ -395,7 +395,7 @@ pub fn check_destination_star_and_heat(
 fn is_neutralizing_call(command: &str, arguments: &Value) -> bool {
     matches!(
         command,
-        "stop" | "stop_mining" | "cast_abort" | "cancel_docking"
+        "stop" | "stop_mining" | "stop_weapon" | "cast_abort" | "cancel_docking"
     ) || (command == "set_module_online" && arguments["online"] == false)
 }
 

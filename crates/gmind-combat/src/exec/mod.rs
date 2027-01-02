@@ -1,4 +1,5 @@
 pub mod combat;
+pub mod cut_ship;
 pub mod wreck;
 pub mod wreck_fields;
 

@@ -722,9 +722,12 @@ pub async fn cast_away(
     state: &WorldState,
     options: &RunOptions,
 ) -> Result<String> {
-    let casts_anyway = state.cap_mj < ESCAPE_LEAP_MIN_CAP_MJ;
-    let options = &RunOptions { is_fleeing: true, casts_anyway, ..options.clone() };
-    let cold_space_error = match cast_to_cold_space(client, state, options).await {
+    let mut state = state.clone();
+    let mut left_structure = false;
+    loop {
+        let casts_anyway = state.cap_mj < ESCAPE_LEAP_MIN_CAP_MJ;
+        let options = &RunOptions { is_fleeing: true, casts_anyway, ..options.clone() };
+        let cold_space_error = match cast_to_cold_space(client, &state, options).await {
         Ok(pt) => {
             let is_named = options.escape_to.is_some_and(|place| place.at == pt);
             let what = if is_named { "CastToMissionPlace" } else { "CastToColdSpace" };
@@ -928,7 +931,20 @@ pub async fn cast_away(
         execute_escape_cast(client, json!({"target_id": id}), options).await?;
         return Ok(format!("CastAway to \"{name}\" (target_id {id})"));
     }
+    if !left_structure {
+        left_structure = true;
+        let mut ctx = crate::exec::ExecContext::new(0.0, options);
+        if Box::pin(crate::exec::outside::leave_structure_for_cast(client, &mut ctx)).await? {
+            if let Ok(ship) = client.call("get_ship_state", json!({})).await
+                && let Some(pos) = crate::resolve::parse_vec3(&ship["position"])
+            {
+                state.pos = pos;
+            }
+            continue;
+        }
+    }
     bail!("no safe destination available for cast_away, and the cast to cold space failed: {cold_space_error:#}")
+    }
 }
 
 /// How near to its goal a Leap away comes to rest. It ends 2 to 4 km short, and up to 4 km beside its line because it

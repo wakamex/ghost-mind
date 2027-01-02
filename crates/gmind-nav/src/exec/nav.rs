@@ -7,7 +7,9 @@ use crate::exec::cast::{FORMS_S, surroundings_listed, watch_cast};
 use crate::exec::dock::{FuelWanted, execute_refuel, see_emptied};
 use crate::exec::escape::break_off;
 use crate::exec::gate::{check_signals, check_step_snapshot, pending_signal, verify_snapshot};
-use crate::exec::flight::{Destination, fly_object_guarded, fly_point_guarded, wait_for_flight_unsuppressed};
+use crate::exec::flight::{
+    Destination, fly_object_guarded, fly_point_guarded_with_ctx, wait_for_flight_unsuppressed,
+};
 use crate::exec::laid_cast::{keeps_away, ships_near, too_near};
 use crate::exec::leap::{
     Around, LONGEST_LOOK_M, LeapLeg, LegState, RELEASE_DELAY_S, RELEASE_SPARE_S, coast_tau_s,
@@ -59,6 +61,20 @@ pub const BACKTRACK_FLY_TO_DISTANCE_M: f64 = 40.0;
 /// Farthest point a ship flies to: about 5 minutes at 7 km/s. Another place in the system is far
 /// beyond this and needs a cast.
 pub const TRAVEL_MAX_M: f64 = 2_000_000.0;
+/// Single-order margin below `TRAVEL_MAX_M` so each leg stays safely inside the game's limit.
+pub const TRAVEL_LEG_MAX_M: f64 = TRAVEL_MAX_M - 10_000.0;
+
+/// Returns `target` when it is within `TRAVEL_MAX_M` of `here`, or a leg point `TRAVEL_LEG_MAX_M`
+/// along the line toward `target` when it is farther.
+pub fn leg_toward(here: Vec3, target: Vec3) -> (Vec3, bool) {
+    let way = sub(target, here);
+    let dist = norm(way);
+    if dist <= TRAVEL_MAX_M || dist <= 0.0 {
+        (target, true)
+    } else {
+        (add(here, scale(way, TRAVEL_LEG_MAX_M / dist)), false)
+    }
+}
 
 /// Refuses a point too far to fly to, before the ship moves. A Leap toward one would not end: it
 /// can run for an hour on its fuel.
@@ -1220,8 +1236,8 @@ async fn fly_point_direct(
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
     check_place(client, Destination::Point(point), ctx).await?;
-    let (hull_damage, options) = (ctx.baseline_hull_damage, ctx.options);
-    let arrival = fly_point_guarded(client, point, gap_m, hull_damage, options).await?;
+    let options = ctx.options;
+    let arrival = fly_point_guarded_with_ctx(client, point, gap_m, ctx).await?;
     let shaded = arrival.is_shaded(options.limits.sunlit_k);
     Ok(json!({"point": point, "external_k": arrival.external_k, "shaded": shaded}))
 }
@@ -1679,10 +1695,32 @@ pub async fn fly_into_shade(
     let body = Sphere { center: place.target_centre, radius: place.target_radius_m };
     let far_m = place.distance_from_ship_m;
     let stretch = Stretch::ends_short(far_m, gap_m, LeapLeg::stops_short_m(gap_m));
+    if far_m > TRAVEL_MAX_M {
+        let mut here = ctx.read(client).await?.position.unwrap_or_default();
+        loop {
+            let (leg, is_final) = leg_toward(here, place.shade_point);
+            if is_final {
+                break;
+            }
+            let detail = travel(client, &spot(leg), gap_m, None, None, ctx).await?;
+            if detail["stopped_short"].as_bool() == Some(true) {
+                break;
+            }
+            let next = ctx.read(client).await?.position.unwrap_or(leg);
+            if norm(sub(place.shade_point, next)) >= norm(sub(place.shade_point, here)) {
+                break;
+            }
+            here = next;
+        }
+    }
     if far_m >= gmind_spec::solids::REACH_M
         || stretch.leap_m > 0.0 && leaps_there(client, stretch, place.shade_point, ctx).await?
     {
-        travel(client, &spot(place.shade_point), gap_m, None, Some(&body), ctx).await?;
+        ctx.darken_early_beams(client).await;
+        let early_beams = ctx.early_beams.take();
+        let res = travel(client, &spot(place.shade_point), gap_m, None, Some(&body), ctx).await;
+        ctx.early_beams = early_beams;
+        res?;
         // What was read in flight is off by how far the ship had flown meanwhile.
         place = compute_anti_sun_shade_point(client, &place.target_ball_id, clearance_m).await?;
     }
@@ -2837,12 +2875,27 @@ async fn travel_styled_inner(
                     }
                 }
             }
-            if leaps && let ChainState::Open { contact, reason, .. } = chain_state {
+            if leaps && let ChainState::Open { contact, plan, reason } = chain_state {
                 let is_heat = matches!(
                     contact,
                     ghost_world::SafetyContact::Heat | ghost_world::SafetyContact::Cover
                 );
-                if !(active_plan_safe && is_heat) {
+                // Resting in full sun is no backup when sunlight heats the ship past staying put.
+                let no_shade_backup = matches!(
+                    plan,
+                    None | Some(ghost_world::safety_filter::BackupPlan {
+                        primitive: ghost_world::safety_filter::BackupPrimitive::Hold,
+                        ..
+                    })
+                );
+                let heating_in_sun = is_heat
+                    && no_shade_backup
+                    && !snap.is_shaded(ctx.limits.sunlit_k)
+                    && snap.external_k > snap.internal_k
+                    && (snap.is_sunlit_overheating(&ctx.limits)
+                        || (snap.overheat_at_k > 0.0
+                            && snap.internal_k >= snap.overheat_at_k - 20.0));
+                if !((active_plan_safe || heating_in_sun) && is_heat) {
                     // So near, the engines take the ship there as well, and it stays ready to leave.
                     let is_near = dist < gmind_spec::solids::REACH_M;
                     if is_heat || !is_near || style.require_leap || style.leap_only {
@@ -4057,6 +4110,7 @@ pub fn safe_unit_toward(from: Vec3, to: Vec3) -> Vec3 {
 mod tests {
     use super::*;
     use crate::exec::Lookout;
+    use crate::exec::flight::fly_point_guarded;
     use crate::exec::leap_game::LeapGame;
     use crate::overlay::LocalOverlay;
     use crate::safety::list_ships;
@@ -6085,6 +6139,58 @@ mod tests {
         assert!(
             matches!(clearance, CloseLeapClearance::BackedOff),
             "second close obstacle > 500 m from prior backoff must back off cleanly"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shade_beyond_travel_max_is_reached_in_legs() {
+        let here = [500_000.0, 0.0, 0.0];
+        let rock = [here[0] + 2_500_000.0, 0.0, 0.0];
+        let shade = [rock[0] + 300.0, 0.0, 0.0];
+        let mut game = LeapGame::with_small_rock();
+        (game.rock, game.rock_hull, game.sunny_k) = (Some(([here[0], 0.0, 9e9], 60.0)), None, 200.0);
+        game.sun_k = 250.0;
+        (game.leap_mps, game.capacitor_mj, game.capacitor_capacity_mj) = (7_000.0, 1_000.0, 1_000.0);
+        game.may_wait_s *= 4.0;
+        game.others.push(("hidden", rock, 200.0));
+
+        let mut atlas = ghost_world::atlas::Atlas::default();
+        atlas.system_mut(game.system_id()).record_verified_shade(
+            serde_json::from_value(json!({"point": shade, "external_k": 2.7, "verified_ms": 1})).unwrap(),
+        );
+        let opts = RunOptions { atlas: Some(atlas), ..RunOptions::default() };
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let found = crate::exec::shade::seek_shade(&mut game, None, None, &mut ctx).await.unwrap();
+        assert_eq!(found["shaded"], json!(true), "{found}");
+        assert!(game.shaded(), "ship did not reach 2,500 km shade: {:?}", game.position);
+        assert!(
+            norm(sub(game.position, shade)) < 5_000.0,
+            "did not reach 2,500 km shade: {:?}",
+            game.position
+        );
+        assert!(
+            game.flown_from.len() >= 2,
+            "expected multiple legs for 2,500 km shade, got {} flights",
+            game.flown_from.len()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ship_at_490k_in_full_sun_leaps_despite_open_heat_chain() {
+        let start = [500_000.0, 0.0, 0.0];
+        let target = [668_000.0, 0.0, 0.0];
+        let mut game = LeapGame::new(start, target, 0.0);
+        game.sun_k = 650.0;
+        game.ship.internal_k = 490.0;
+        game.capacitor_mj = 200.0;
+        let opts = RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let done = travel_point_multihop(&mut game, target, 1_500.0, &mut ctx)
+            .await
+            .unwrap_or_else(|e| panic!("ship at 490 K in full sun must leap instead of aborting: {e:#}"));
+        assert!(
+            done["leaps_used"].as_u64().unwrap_or(0) >= 1,
+            "expected at least one Leap at 490 K in full sun: {done}"
         );
     }
 }

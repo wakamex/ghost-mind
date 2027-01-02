@@ -157,6 +157,7 @@ fn works_where_it_is(step: &Step) -> Option<&'static str> {
     let works = matches!(
         step,
         Step::KiteDrill { .. }
+            | Step::CutShip { .. }
             | Step::LootNearby { .. }
             | Step::TakeNearby { .. }
             | Step::CanPut { .. }
@@ -564,6 +565,41 @@ fn lint_steps_with_system(
                             ms.step.kind()
                         ),
                     });
+                }
+            }
+            Step::CutShip { target, weapons, least_hull, .. } => {
+                if target.is_hardcoded_id() {
+                    diagnostics.push(Diagnostic {
+                        severity: strict_sev,
+                        step: Some(idx),
+                        code: "non_portable_id".into(),
+                        message: "cut_ship target uses a hardcoded ball_id (space ball_ids rotate on server restart); prefer {\"assembly\": \"...\"} or {\"ship_item_id\": ...}".into(),
+                    });
+                }
+                if let Some(hull) = least_hull
+                    && (!hull.is_finite() || !(0.0..=1.0).contains(hull))
+                {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "invalid_least_hull".into(),
+                        message: "cut_ship least_hull must be a finite fraction between 0.0 and 1.0".into(),
+                    });
+                }
+                if let Some(list) = weapons {
+                    for weapon in list {
+                        if weapon.is_hardcoded_id() {
+                            diagnostics.push(Diagnostic {
+                                severity: strict_sev,
+                                step: Some(idx),
+                                code: "non_portable_id".into(),
+                                message: format!(
+                                    "cut_ship weapon {} uses a hardcoded module_id; prefer module type name",
+                                    weapon.describe()
+                                ),
+                            });
+                        }
+                    }
                 }
             }
             Step::SetAssemblyModuleOnline { target, module, .. } => {
@@ -1238,7 +1274,7 @@ fn lint_steps_with_system(
                         .into(),
                 });
             }
-            Step::CrecheExit { outfit, require_leap, take_all, .. } => {
+            Step::CrecheExit { outfit, require_leap, take_all, collect, may_drop, .. } => {
                 if *outfit == Some(false) && *require_leap == Some(true) {
                     diagnostics.push(Diagnostic {
                         severity: Severity::Error,
@@ -1254,6 +1290,52 @@ fn lint_steps_with_system(
                         code: "conflicting_fields".into(),
                         message: "creche_exit cannot combine outfit: false with take_all: true".into(),
                     });
+                }
+                if *outfit == Some(false) && collect.is_some() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "conflicting_fields".into(),
+                        message: "creche_exit cannot combine outfit: false with collect".into(),
+                    });
+                }
+                if *outfit == Some(false) && may_drop.is_some() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "conflicting_fields".into(),
+                        message: "creche_exit cannot combine outfit: false with may_drop".into(),
+                    });
+                }
+                if let Some(targets) = collect {
+                    if targets.is_empty() {
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Error,
+                            step: Some(idx),
+                            code: "empty_collect".into(),
+                            message: "creche_exit collect must name at least one module".into(),
+                        });
+                    }
+                    for (name, target) in targets {
+                        if name.trim().is_empty() {
+                            diagnostics.push(Diagnostic {
+                                severity: Severity::Error,
+                                step: Some(idx),
+                                code: "empty_collect_name".into(),
+                                message: "creche_exit collect module name must not be empty".into(),
+                            });
+                        }
+                        if matches!(target, crate::step::CollectTarget::Count(0)) {
+                            diagnostics.push(Diagnostic {
+                                severity: Severity::Error,
+                                step: Some(idx),
+                                code: "invalid_collect_count".into(),
+                                message: format!(
+                                    "creche_exit collect count for {name} must be positive or \"all\""
+                                ),
+                            });
+                        }
+                    }
                 }
             }
             Step::Acquire { item, .. } => {

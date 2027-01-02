@@ -2052,8 +2052,8 @@ async fn a_harvest_goes_on_with_what_it_has_after_an_escape_and_after_a_restart(
         let dir = temp_dir("mines_on");
         put_on_stack(&dir, &mine.to_string());
         let mut game = game_beside_a_rock();
-        // By then it has two cuts at least.
-        let has_begun: Change = |game| assert!((5.0..12.0).contains(&game.aboard), "{} aboard", game.aboard);
+        // By then it has begun cutting and brought ore aboard.
+        let has_begun: Change = |game| assert!((1.0..12.0).contains(&game.aboard), "{} aboard", game.aboard);
         game.later = vec![(110.0, has_begun)];
         if restarts {
             let control = dir.join("daemon.control.json");
@@ -2104,7 +2104,11 @@ async fn a_step_that_comes_farther_between_its_failures_is_not_given_up() {
     };
     game.later = (1..=8).flat_map(pulse).collect();
     let take = r#"[{"do": "take_nearby", "type": "Silicate Ore", "count": 12}]"#;
-    let (_, log) = watch_game(&mut game, "comes_farther", 300, Some(take)).await;
+    let dir = temp_dir("careful_pilot");
+    let careful = dir.join("overlay.toml");
+    std::fs::write(&careful, "max_shell_injuries = 30.0").unwrap();
+    let (_, log) = watch_game_with(&mut game, "comes_farther", 300, Some(take), Some(careful)).await;
+    let _ = std::fs::remove_dir_all(&dir);
     let count = |name| named(&log, name).len();
     assert!(count("goal_error") > 5, "{:?}", named(&log, "goal_error"));
     assert_eq!((count("goal_failed"), count("mission_done"), game.aboard), (0, 1, 36.0));

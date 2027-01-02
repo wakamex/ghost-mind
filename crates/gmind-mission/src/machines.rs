@@ -132,6 +132,7 @@ pub(crate) fn accept_script_fly_state(
     check_in_every_s: Option<f64>,
     stuck_after_check_ins: Option<u32>,
     switch_wait_s: Option<f64>,
+    max_online_leaps: Option<usize>,
     allow_rights: Vec<crate::step::Right>,
     mode: crate::script_ipc::ClaimMode,
 ) -> (crate::script_ipc::ScriptResponse, bool) {
@@ -222,6 +223,7 @@ pub(crate) fn accept_script_fly_state(
     if let Err(err) =
         crate::script_ipc::validate_check_in_settings(check_in_every_s, stuck_after_check_ins)
             .and_then(|()| crate::script_ipc::validate_switch_wait_s(switch_wait_s))
+            .and_then(|()| crate::script_ipc::validate_max_online_leaps(max_online_leaps))
             .and_then(|()| crate::script_ipc::validate_raider_outlook_s(raider_outlook_s))
             .and_then(|()| crate::script_ipc::validate_max_gear_loss_chance(max_gear_loss_chance))
     {
@@ -444,6 +446,7 @@ pub(crate) fn accept_script_fly_state(
     goal.check_in_every_s = check_in_every_s;
     goal.stuck_after_check_ins = stuck_after_check_ins;
     goal.switch_wait_s = switch_wait_s;
+    goal.max_online_leaps = max_online_leaps;
     goal.allow_attack_player = allow_rights.contains(&crate::step::Right::AttackPlayer);
     if options.log.is_some() {
         goal.execution_id = Some(crate::telemetry::unique_id());
@@ -616,6 +619,7 @@ pub(crate) fn service_beside_script_ipc(
                 check_in_every_s,
                 stuck_after_check_ins,
                 switch_wait_s,
+                max_online_leaps,
                 allow_rights,
                 mode,
             } => {
@@ -649,6 +653,7 @@ pub(crate) fn service_beside_script_ipc(
                     check_in_every_s,
                     stuck_after_check_ins,
                     switch_wait_s,
+                    max_online_leaps,
                     allow_rights,
                     mode,
                 );

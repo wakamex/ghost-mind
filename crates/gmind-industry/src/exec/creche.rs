@@ -5,29 +5,27 @@
 //! what is done already, so that it can run again after a failure.
 
 use crate::exec::ExecContext;
-use crate::exec::dock::{BESIDE_M, Docking, NO_CONNECTOR_FITS, dock_at, docked, undock};
+use crate::exec::dock::{
+    BESIDE_M, Docking, NO_CONNECTOR_FITS, dock_at, docked, refuel_at_dock_until, undock,
+};
 use crate::exec::fit::{
     LEAP_BOOSTER as BOOSTER, LEAP_TWIN_BOOSTER as TWIN_BOOSTER, SectionFacing, fit_inside,
     install_exterior_aligned, is_aft_facing_refusal, is_exterior_ceiling_error, is_held_back_aft,
     is_transient_online_wait, modules,
 };
-use crate::exec::nav::ensure_arrived;
+use crate::exec::outside::{marked, nearest_first, note_step};
+pub use crate::exec::outside::{
+    POINT_GAP_M, Way, Ways, execute_route_outside, find_ways, known_way, leave,
+};
 use crate::exec::pace::{Patience, wait_out};
-use crate::exec::route::{
-    Flight, MISSED_M, derive_exit_point, fly_by, fly_near, fly_on, fly_planned, place_of,
-    surroundings_enclosing,
-};
+use crate::exec::route::{fly_near, place_of};
 use crate::fuel::tank_fuel_kg;
-use crate::overlay::{CrechePlan, HullBox};
-use crate::resolve::{find_cargo_item, parse_vec3};
+use crate::resolve::find_cargo_item;
+use crate::step::{CollectTarget, CrecheRefuel};
 use anyhow::{Context, Result, bail};
-use ghost_world::safety_filter::point_to_segment_distance;
-use ghost_world::shapes::{
-    Vec3, add, cross, dot, norm, normalize, parse_collision_shapes_world, scale, sub,
-};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -36,6 +34,10 @@ pub const LEAP: &str = "Leap";
 const BOOSTERS: usize = 2;
 /// Maximum exterior modules a ship may carry in Cycle 8 when the API omits `exterior_ceiling` / `exterior_limit`.
 const DEFAULT_EXTERIOR_MODULE_LIMIT: usize = 15;
+/// Default section ceiling when the API omits an explicit limit.
+const DEFAULT_SECTION_LIMIT: usize = 32;
+/// Default total module ceiling when the API omits an explicit limit.
+const DEFAULT_TOTAL_MODULE_LIMIT: usize = 200;
 /// Free exterior slots to keep open before docking with another Keeper Assembly by proactively
 /// trimming exterior junk (aft-held dead modules, offline non-propulsion modules and spare clamps).
 const PRE_MERGE_EXTERIOR_HEADROOM: usize = 5;
@@ -51,10 +53,6 @@ const OUTFIT_TIMEOUT: Duration = Duration::from_secs(300);
 const OUTFIT_TIMEOUT_TAKE_ALL: Duration = Duration::from_secs(1_800);
 const SIGHT_M: f64 = 30_000.0;
 const LOOT_REACH_M: f64 = 2_300.0;
-pub const POINT_GAP_M: f64 = 100.0;
-/// The distances between the boxes of a hull are the same in every copy, but the game rounds their places
-/// to whole metres.
-const SAME_HULL_M: f64 = 5.0;
 /// No event tells of a module, of cargo or of a marker.
 const LOOK: Duration = Duration::from_secs(1);
 /// How long a module takes to come online once it is switched on.
@@ -67,33 +65,6 @@ const INSTALL_RETRIES: usize = 2;
 /// What to do about something that the ship did not find.
 pub const BY_HAND: &str = "Get it by hand, from a merge with another Assembly or out of a Cargo Container, and fly this step \
     again: it goes on from there";
-
-/// The ways through the creches that ships have flown. One in the overlay goes before it.
-pub fn known_way(creche: &str) -> Option<CrechePlan> {
-    let (hull, way_in, way_out): (_, &[Vec3], &[Vec3]) = match creche {
-        "Creche 01" => (
-            [
-                (58, [732.636, 469.672, 1_136.161]),
-                (120, [-513.364, -1_319.328, 198.161]),
-                (356, [-62.364, 370.672, -1_302.839]),
-            ],
-            // Out of the pocket where a new ship stands, and along the corridor to the bay with the Assemblies.
-            &[[-497.0, -534.0, 89.0], [-1_503.0, -252.0, 144.0], [-2_553.0, -20.0, 234.0], [-5_547.0, -46.0, 319.0]],
-            // Down from the bay, through the exit shaft, and straight out into the open.
-            &[
-                [-5_300.0, 80.0, 248.0],
-                [-6_020.0, -2_257.0, 241.0],
-                [-6_380.0, -2_330.0, 438.0],
-                [-7_540.0, -2_271.0, 637.0],
-                [-8_950.0, -2_300.0, 990.0],
-                [-18_285.0, -2_161.0, 3_072.0],
-            ],
-        ),
-        _ => return None,
-    };
-    let hull = hull.map(|(number, centre)| HullBox { number, centre });
-    Some(CrechePlan { hull, way_in: way_in.to_vec(), way_out: way_out.to_vec() })
-}
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct CrecheProgress {
@@ -117,6 +88,9 @@ pub struct CrecheProgress {
     /// this exit and must stay offline through subsequent merges, post-outfit switch-on, and restarts.
     #[serde(default)]
     pub leave_off: Option<Vec<String>>,
+    /// Report produced by `collect` mode so resumed exits still return what came aboard and what was left.
+    #[serde(default)]
+    pub collect_report: Option<Value>,
 }
 
 /// Executes `Step::CrecheExit`.
@@ -128,10 +102,65 @@ pub async fn execute_creche_exit(
     fills_up: bool,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
+    execute_creche_exit_with_refuel(
+        client,
+        outfit_enabled,
+        require_leap,
+        take_all,
+        CrecheRefuel::Enabled(fills_up),
+        ctx,
+    )
+    .await
+}
+
+/// Executes `Step::CrecheExit` with an explicit [`CrecheRefuel`] setting (`Enabled(true)` fills
+/// the tank to full, `Enabled(false)` skips refueling, `ToKg(kg)` fills up to `kg`).
+pub async fn execute_creche_exit_with_refuel(
+    client: &mut impl GhostClient,
+    outfit_enabled: bool,
+    require_leap: bool,
+    take_all: bool,
+    refuel_mode: CrecheRefuel,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    execute_creche_exit_with_collect(
+        client,
+        outfit_enabled,
+        require_leap,
+        take_all,
+        None,
+        None,
+        refuel_mode,
+        ctx,
+    )
+    .await
+}
+
+/// Executes `Step::CrecheExit` with optional `collect` targets and `may_drop` allowlist.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_creche_exit_with_collect(
+    client: &mut impl GhostClient,
+    outfit_enabled: bool,
+    require_leap: bool,
+    take_all: bool,
+    collect: Option<&BTreeMap<String, CollectTarget>>,
+    may_drop: Option<&[String]>,
+    refuel_mode: CrecheRefuel,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    let effective_take_all = take_all || collect.is_some();
+    let allowed_drop: Option<&[String]> = collect.map(|_| may_drop.unwrap_or(&[]));
     note(
         ctx,
         "enter",
-        json!({"outfit": outfit_enabled, "require_leap": require_leap, "take_all": take_all, "refuel": fills_up}),
+        json!({
+            "outfit": outfit_enabled,
+            "require_leap": require_leap,
+            "take_all": take_all,
+            "collect": collect,
+            "may_drop": may_drop,
+            "refuel": refuel_mode,
+        }),
         "Starting creche exit.",
     );
     ensure_ship_powered(client, ctx).await?;
@@ -167,7 +196,7 @@ pub async fn execute_creche_exit(
 
     let saved: CrecheProgress = ctx.options.progress.get();
     let mut leave_off: Option<HashSet<String>> = saved.leave_off.as_ref().map(|ids| ids.iter().cloned().collect());
-    let (has_leap, leaps_fitted, leaps_in_cargo, boosters, boosters_in_cargo, fuel, outfit_note) = if saved.outfitted {
+    let (has_leap, leaps_fitted, leaps_in_cargo, boosters, boosters_in_cargo, fuel, outfit_note, collect_report) = if saved.outfitted {
         note(
             ctx,
             "resume_leave",
@@ -186,12 +215,13 @@ pub async fn execute_creche_exit(
             saved.boosters_in_cargo,
             saved.fuel,
             saved.outfit_note,
+            saved.collect_report,
         )
     } else {
         let mut outfit_note = None;
-        if let OutfitOutcome::Incomplete { lacking, reason } =
-            outfit(client, &ways, take_all, &mut leave_off, &saved, ctx).await?
-        {
+        let (outcome, collect_report) =
+            outfit(client, &ways, take_all, collect, allowed_drop, &mut leave_off, &saved, ctx).await?;
+        if let OutfitOutcome::Incomplete { lacking, reason } = outcome {
             if require_leap {
                 bail!("{reason}. {BY_HAND}");
             }
@@ -206,23 +236,23 @@ pub async fn execute_creche_exit(
 
         let kit_before_fit = Kit::of(client).await?;
         let leaps_fitted = if kit_before_fit.leap {
-            fit_leaps(client, take_all, ctx).await?
+            fit_leaps(client, effective_take_all, ctx).await?
         } else {
             0
         };
         let has_leap = leaps_fitted > 0;
         let boosters = if kit_before_fit.boosters > 0 || kit_before_fit.twin_boosters > 0 {
-            fit_boosters(client, require_leap, take_all, ctx).await?
+            fit_boosters_with_drop(client, require_leap, effective_take_all, allowed_drop, ctx).await?
         } else {
             let mut excluded: Vec<SectionFacing> = Vec::new();
-            let _ = ensure_aft_thrusters(client, take_all, &mut excluded, ctx).await?;
+            let _ = ensure_aft_thrusters_with_drop(client, effective_take_all, allowed_drop, &mut excluded, ctx).await?;
             if require_leap {
                 bail!("no Leap Booster works on any side of the ship");
             }
             0
         };
         let kit_after = Kit::of(client).await?;
-        if take_all {
+        if effective_take_all {
             note(
                 ctx,
                 "fitted",
@@ -253,8 +283,8 @@ pub async fn execute_creche_exit(
             );
         }
 
-        let fuel = if has_leap && fills_up {
-            let fuel = refuel(client, &ways, ctx).await?;
+        let fuel = if has_leap && refuel_mode.enabled() {
+            let fuel = refuel(client, &ways, refuel_mode.target_kg(), ctx).await?;
             let [held_kg, room_kg] = ["fuel", "fuel_capacity"].map(|part| fuel[part].as_f64().unwrap_or_default());
             note(ctx, "fuel", fuel.clone(), &format!("The tank holds {held_kg:.0} of {room_kg:.0} kg."));
             fuel
@@ -273,6 +303,7 @@ pub async fn execute_creche_exit(
             fuel: fuel.clone(),
             outfit_note: outfit_note.clone(),
             leave_off: Some(persisted_leave_off),
+            collect_report: collect_report.clone(),
         });
         (
             has_leap,
@@ -282,6 +313,7 @@ pub async fn execute_creche_exit(
             kit_after.boosters_in_cargo,
             fuel,
             outfit_note,
+            collect_report,
         )
     };
     let leave_off = leave_off.unwrap_or_default();
@@ -294,8 +326,35 @@ pub async fn execute_creche_exit(
         }
     }
     leave(client, &ways, POINT_GAP_M, has_leap, ctx).await?;
+    let ship_ball_id = client
+        .call("get_ship_state", json!({}))
+        .await
+        .ok()
+        .and_then(|s| s["ball_id"].as_str().map(str::to_owned));
+    let _ = gmind_nav::exec::leap::trim_extra_online_leaps(
+        client,
+        ship_ball_id.as_deref(),
+        ctx.options,
+    )
+    .await;
     note(ctx, "out", json!({"sublight_exit": !has_leap}), "The ship is out of the creche.");
-    if take_all {
+    if let Some(report) = collect_report {
+        let mut out = json!({
+            "leaps": leaps_fitted,
+            "leaps_in_cargo": leaps_in_cargo,
+            "boosters": boosters,
+            "boosters_in_cargo": boosters_in_cargo,
+            "fuel": fuel,
+            "sublight_exit": !has_leap,
+            "outfit_note": outfit_note,
+        });
+        if let (Some(dst), Some(src)) = (out.as_object_mut(), report.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        Ok(out)
+    } else if take_all {
         Ok(json!({
             "leaps": leaps_fitted,
             "leaps_in_cargo": leaps_in_cargo,
@@ -494,312 +553,8 @@ pub async fn ensure_ship_powered(client: &mut impl GhostClient, ctx: &mut ExecCo
     )
 }
 
-/// Executes `Step::Flight(FlightTo::Outside { .. })`: powers on / undocks if needed, finds or derives an
-/// exit point outside the enclosing structure, and flies out under sublight without outfitting.
-pub async fn execute_route_outside(
-    client: &mut impl GhostClient,
-    gap_m: f64,
-    ctx: &mut ExecContext<'_>,
-) -> Result<Value> {
-    note(
-        ctx,
-        "route_outside",
-        json!({"gap_m": gap_m}),
-        "Routing outside the enclosing structure.",
-    );
-    client.call("set_ship_power", json!({"on": true})).await?;
-    if docked(client).await {
-        note(ctx, "undock", Value::Null, "Undocking from the berth.");
-        undock(client, ctx.options).await?;
-    }
-    let ways = find_ways(client, ctx).await?;
-    if ways.out.is_empty() && ways.unknown.is_none() {
-        note(
-            ctx,
-            "out",
-            json!({"already_outside": true}),
-            "No enclosing structure stands around the ship.",
-        );
-        return Ok(json!({"already_outside": true}));
-    }
-    let known = match &ways.unknown {
-        Some(why) if ways.derived_out.is_some() => {
-            format!("Derived an exit point outside the structure from its collision hull, because {why}.")
-        }
-        Some(why) => format!("The ship goes by what the tutorial marks, because {why}."),
-        None => "The way out of this structure is known.".into(),
-    };
-    note(
-        ctx,
-        "start",
-        json!({
-            "way_out": ways.out,
-            "unknown": ways.unknown,
-            "derived_exit": ways.derived_out,
-        }),
-        &known,
-    );
-    let has_leap = modules(client)
-        .await
-        .is_ok_and(|mods| mods.iter().any(|m| m["type_name"] == LEAP && m["online"] == true));
-    leave(client, &ways, gap_m, has_leap, ctx).await?;
-    let exit_point = ways.out.last().copied();
-    note(
-        ctx,
-        "out",
-        json!({"exit_point": exit_point, "sublight_exit": !has_leap}),
-        "The ship is out of the structure.",
-    );
-    Ok(json!({
-        "exit_point": exit_point,
-        "derived": ways.derived_out.is_some(),
-        "sublight_exit": !has_leap,
-    }))
-}
-
-/// Tells how far the step has come: the log in full, because the loop keeps no result of a step that fails, and whoever
-/// watches in a `line`.
-fn note_step(ctx: &ExecContext<'_>, step: &str, stage: &str, detail: Value, line: &str) {
-    ctx.options.log_decision(step, json!({"stage": stage, "detail": detail}));
-    ctx.options.say(line);
-}
-
 fn note(ctx: &ExecContext<'_>, stage: &str, detail: Value, line: &str) {
     note_step(ctx, "creche_exit", stage, detail, line);
-}
-
-/// The points of a [`CrechePlan`] in the creche around the ship.
-#[derive(Default)]
-pub struct Ways {
-    pub into: Vec<Vec3>,
-    pub out: Vec<Vec3>,
-    /// Why a structure stands around the ship and there are no points.
-    pub unknown: Option<String>,
-    /// Fallback exit point derived from the enclosing hull's bounding geometry.
-    pub derived_out: Option<Vec3>,
-}
-
-pub async fn find_ways(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<Ways> {
-    let Some((ship, around)) = surroundings_enclosing(client, ctx).await? else {
-        return Ok(Ways::default());
-    };
-    let here = parse_vec3(&ship["position"]).context("ship position unavailable")?;
-    let mut names = Vec::new();
-    let mut enclosing_hulls = Vec::new();
-    for sample in &around.samples {
-        let Some(hull) = sample["objects"].get(0) else {
-            continue;
-        };
-        // Ignore nearby large objects (e.g. Salvageable Wreckage in open space) whose bounding
-        // sphere does not enclose the ship (`gap > 0`).
-        let hull_id = ball_id(hull);
-        let outside = hull_id.as_deref().is_some_and(|id| {
-            around.objects.iter().any(|o| {
-                ball_id(o).as_deref() == Some(id) && o["gap"].as_f64().is_some_and(|g| g > 0.0)
-            })
-        });
-        if outside {
-            continue;
-        }
-        let name = hull["type_name"].as_str().unwrap_or_default();
-        // Enclosing Dungeon Decor is sampled for external detour hooks; keep its giant bounding
-        // box out of creche plan matching and derived exit bounds.
-        if name == "Dungeon Decor" {
-            continue;
-        }
-        if let Ok(parsed) = parse_collision_shapes_world(sample, here) {
-            enclosing_hulls.extend(parsed);
-        }
-        names.push(name);
-        let Some(plan) = ctx.options.overlay.creches.get(name).cloned().or_else(|| known_way(name)) else { continue };
-        let centre = |number: usize| parse_vec3(&hull["boxes"][number][0]).map(|c| add(here, c));
-        return match place(&plan, centre) {
-            Some(ways) => Ok(ways),
-            None => {
-                let derived = derive_exit_point(&enclosing_hulls, here);
-                unknown_ways(
-                    client,
-                    format!("the hull of {name} is not the one that the known way is for"),
-                    derived,
-                )
-                .await
-            }
-        };
-    }
-    if names.is_empty() {
-        return Ok(Ways::default());
-    }
-    let derived = derive_exit_point(&enclosing_hulls, here);
-    let why = format!("no way through {} is known", names.join(", "));
-    unknown_ways(client, why, derived).await
-}
-
-/// Without a plan the tutorial's first marker is the best guess at where an Assembly might be in sight,
-/// and `derived_out` (when the enclosing hull has collision geometry) gives a concrete point outside.
-async fn unknown_ways(
-    client: &mut impl GhostClient,
-    why: String,
-    derived_out: Option<Vec3>,
-) -> Result<Ways> {
-    let listed = client.call("list_markers", json!({})).await?;
-    let marker = listed["markers"].as_array().into_iter().flatten().find_map(ball_id);
-    let into = match marker {
-        Some(id) => place_of(client, &id).await?.into_iter().collect(),
-        None => Vec::new(),
-    };
-    Ok(Ways {
-        into,
-        out: derived_out.into_iter().collect(),
-        unknown: Some(why),
-        derived_out,
-    })
-}
-
-/// Carries the points of a plan over to a hull whose boxes lie at `centre`. `None` when the boxes of the
-/// plan lie another way in it.
-fn place(plan: &CrechePlan, centre: impl Fn(usize) -> Option<Vec3>) -> Option<Ways> {
-    let [a, b, c] = &plan.hull;
-    let planned = [a.centre, b.centre, c.centre];
-    let found = [centre(a.number)?, centre(b.number)?, centre(c.number)?];
-    for (i, k) in [(0, 1), (0, 2), (1, 2)] {
-        let apart = |at: [Vec3; 3]| norm(sub(at[i], at[k]));
-        if (apart(planned) - apart(found)).abs() > SAME_HULL_M {
-            return None;
-        }
-    }
-    let axes = |[a, b, c]: [Vec3; 3]| {
-        let along = normalize(sub(b, a))?;
-        let up = normalize(cross(along, sub(c, a)))?;
-        Some([along, cross(up, along), up])
-    };
-    let (from, to) = (axes(planned)?, axes(found)?);
-    let carry = |points: &[Vec3]| {
-        let carried = points.iter().map(|&point| {
-            let off = sub(point, planned[0]);
-            (0..3).fold(found[0], |at, i| add(at, scale(to[i], dot(off, from[i]))))
-        });
-        carried.collect()
-    };
-    Some(Ways {
-        into: carry(&plan.way_in),
-        out: carry(&plan.way_out),
-        unknown: None,
-        derived_out: None,
-    })
-}
-
-/// The numbers of the points in the order of their distances from a place.
-fn nearest_first(points: &[Vec3], place: Vec3) -> Vec<usize> {
-    let away_m = |&point: &usize| norm(sub(points[point], place));
-    let mut order: Vec<usize> = (0..points.len()).collect();
-    order.sort_by(|a, b| away_m(a).total_cmp(&away_m(b)));
-    order
-}
-
-/// A way that the ship goes by, point after point.
-pub struct Way<'a> {
-    points: &'a [Vec3],
-    /// Ships have flown straight from each point to the next. The game does not find its way between walls.
-    is_flown: bool,
-    gap_m: f64,
-    next: Option<usize>,
-    /// Whether a single direct detour-hook plan to the final point has already been attempted.
-    direct_end_tried: bool,
-}
-
-impl<'a> Way<'a> {
-    pub fn new(points: &'a [Vec3], ways: &Ways) -> Self {
-        Self::with_gap(points, ways, POINT_GAP_M)
-    }
-
-    fn with_gap(points: &'a [Vec3], ways: &Ways, gap_m: f64) -> Self {
-        Self {
-            points,
-            is_flown: ways.unknown.is_none(),
-            gap_m,
-            next: None,
-            direct_end_tried: false,
-        }
-    }
-
-    /// Checkpoint-by-checkpoint traversal when the caller already tried planning directly to the end.
-    fn by_points(points: &'a [Vec3], ways: &Ways, gap_m: f64) -> Self {
-        Self { direct_end_tried: true, ..Self::with_gap(points, ways, gap_m) }
-    }
-
-    /// Flies to the next point, and returns false when there is none. When a detour hook is
-    /// configured and more than one point remains, plans once directly to the end of the way so
-    /// the ship flies through in one continuous planned flight without stopping at intermediate
-    /// checkpoints, falling back to the known points only if the planner finds no way. Without a
-    /// detour hook, a ship that starts in the middle goes to the end of the leg that it is on, or
-    /// tries one known point after another, the nearest first.
-    pub async fn go_on(&mut self, client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<bool> {
-        let mut tries = match self.next {
-            Some(next) => (next..self.points.len()).take(1).collect(),
-            None => self.starts(client).await?,
-        };
-        let Some(mut first) = tries.first().copied() else {
-            return Ok(false);
-        };
-        let end_idx = self.points.len() - 1;
-        if ctx.options.detour_hook.is_some() && !self.direct_end_tried && first < end_idx {
-            self.direct_end_tried = true;
-            match fly_planned(client, self.points[end_idx], self.gap_m, ctx).await? {
-                Flight::Flown(_) => {
-                    self.next = Some(self.points.len());
-                    return Ok(true);
-                }
-                Flight::NoWay(why) => {
-                    // Recompute candidate checkpoints from the ship's current position:
-                    // NoWay can occur after the ship has already flown partway along the way.
-                    tries = self.starts(client).await?;
-                    let Some(&next_first) = tries.first() else {
-                        return Ok(false);
-                    };
-                    first = next_first;
-                    ctx.options.log_decision(
-                        "way_plan_fallback",
-                        json!({
-                            "reason": why,
-                            "end_index": end_idx,
-                            "fallback_index": first,
-                        }),
-                    );
-                }
-                Flight::Unplanned => {
-                    // Unplanned can also arrive after the ship has already moved partway along the
-                    // way (e.g. a missed leg followed by UnknownSite, Clear, LeapVia, or no walls).
-                    tries = self.starts(client).await?;
-                    let Some(&next_first) = tries.first() else {
-                        return Ok(false);
-                    };
-                    first = next_first;
-                }
-            }
-        }
-        let mut reached = None;
-        if ctx.options.detour_hook.is_none() {
-            for point in tries.into_iter().filter(|_| self.is_flown) {
-                if fly_on(client, self.points[point], ctx).await? {
-                    reached = Some(point);
-                    break;
-                }
-            }
-        }
-        if reached.is_none() {
-            fly_by(client, self.points[first], self.gap_m, ctx).await?;
-        }
-        self.next = Some(reached.unwrap_or(first) + 1);
-        Ok(true)
-    }
-
-    async fn starts(&self, client: &mut impl GhostClient) -> Result<Vec<usize>> {
-        let ship = client.call("get_ship_state", json!({})).await?;
-        let here = parse_vec3(&ship["position"]).context("ship position unavailable")?;
-        let is_on = |leg: &[Vec3]| point_to_segment_distance(here, leg[0], leg[1]) <= MISSED_M;
-        let on_leg = self.points.windows(2).rposition(is_on);
-        Ok(on_leg.map_or_else(|| nearest_first(self.points, here), |leg| vec![leg + 1]))
-    }
 }
 
 /// What the ship has, fitted or in its hold, of what it takes to fly on.
@@ -864,26 +619,159 @@ enum OutfitOutcome {
     Incomplete { lacking: &'static str, reason: String },
 }
 
+async fn count_aboard(
+    client: &mut impl GhostClient,
+    targets: &BTreeMap<String, CollectTarget>,
+) -> Result<BTreeMap<String, usize>> {
+    let listed = client.call("list_modules", json!({})).await?;
+    let fitted = listed["modules"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let hold = client.call("list_cargo", json!({})).await?;
+    let items = hold["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let mut counts = BTreeMap::new();
+    for name in targets.keys() {
+        let on_ship = fitted.iter().filter(|m| m["type_name"] == name.as_str()).count();
+        let in_hold: usize = items
+            .iter()
+            .filter(|item| item["type_name"] == name.as_str())
+            .map(|item| item["quantity"].as_u64().unwrap_or(1) as usize)
+            .sum();
+        counts.insert(name.clone(), on_ship + in_hold);
+    }
+    Ok(counts)
+}
+
+fn collect_satisfied(
+    targets: &BTreeMap<String, CollectTarget>,
+    aboard: &BTreeMap<String, usize>,
+) -> bool {
+    targets
+        .iter()
+        .all(|(name, target)| target.satisfied(aboard.get(name).copied().unwrap_or(0)))
+}
+
+async fn ship_limit_reached(client: &mut impl GhostClient) -> Result<Option<(&'static str, String)>> {
+    if let Ok(listed) = client.call("list_sections", json!({})).await {
+        let sections_now = listed["sections"].as_array().map(Vec::len).unwrap_or(0);
+        let section_limit = listed["section_ceiling"]
+            .as_u64()
+            .or_else(|| listed["section_limit"].as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(DEFAULT_SECTION_LIMIT);
+        if sections_now >= section_limit {
+            return Ok(Some((
+                "section_limit",
+                format!("section_limit ({sections_now}/{section_limit})"),
+            )));
+        }
+    }
+    let listed = client.call("list_modules", json!({})).await?;
+    let modules_now = listed["modules"].as_array().map(Vec::len).unwrap_or(0);
+    let module_limit = listed["module_ceiling"]
+        .as_u64()
+        .or_else(|| listed["module_limit"].as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(DEFAULT_TOTAL_MODULE_LIMIT);
+    if modules_now >= module_limit {
+        return Ok(Some((
+            "module_limit",
+            format!("module_limit ({modules_now}/{module_limit})"),
+        )));
+    }
+    Ok(None)
+}
+
+fn limit_kind_for_refusal(why: &str) -> &'static str {
+    if is_exterior_ceiling_error(why) {
+        "exterior_limit"
+    } else if why.contains("MergeModuleCeiling") {
+        "module_limit"
+    } else if why.contains("MergeOverSizeCeiling") {
+        "section_limit"
+    } else {
+        "merge_refused"
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_collect_report(
+    client: &mut impl GhostClient,
+    targets: &BTreeMap<String, CollectTarget>,
+    initial_aboard: &BTreeMap<String, usize>,
+    merged_ids: &HashSet<String>,
+    refused_by_id: &BTreeMap<String, String>,
+    stop_reason: Option<&str>,
+    limit_kind: Option<&str>,
+    would_drop: &[Value],
+) -> Result<Value> {
+    let final_aboard = count_aboard(client, targets).await?;
+    let mut collected = serde_json::Map::new();
+    let mut aboard = serde_json::Map::new();
+    for (name, after) in &final_aboard {
+        let before = initial_aboard.get(name).copied().unwrap_or(0);
+        collected.insert(name.clone(), json!(after.saturating_sub(before)));
+        aboard.insert(name.clone(), json!(*after));
+    }
+    let mut left: Vec<Value> = Vec::new();
+    for id in keeper_assemblies_in_sight(client).await? {
+        if merged_ids.contains(&id) {
+            continue;
+        }
+        let reason = refused_by_id
+            .get(&id)
+            .map(String::as_str)
+            .or(stop_reason)
+            .unwrap_or("not_reached");
+        left.push(json!({"id": id, "kind": "Assembly", "reason": reason}));
+    }
+    for (id, reason) in refused_by_id {
+        if !merged_ids.contains(id) && !left.iter().any(|entry| entry["id"] == *id) {
+            left.push(json!({"id": id, "kind": "Assembly", "reason": reason}));
+        }
+    }
+    Ok(json!({
+        "collected": collected,
+        "aboard": aboard,
+        "left": left,
+        "would_drop": would_drop,
+        "limit_reached": limit_kind,
+    }))
+}
+
 /// Merges with Assemblies of the Keeper and empties containers until the ship has what it needs
-/// (or until all reachable Assemblies and containers are collected when `take_all` is true).
+/// (or until all reachable Assemblies and containers are collected when `take_all` is true, or
+/// until `collect` targets are met or a game limit is reached).
+#[allow(clippy::too_many_arguments)]
 async fn outfit(
     client: &mut impl GhostClient,
     ways: &Ways,
     take_all: bool,
+    collect: Option<&BTreeMap<String, CollectTarget>>,
+    allowed_drop: Option<&[String]>,
     leave_off: &mut Option<HashSet<String>>,
     saved: &CrecheProgress,
     ctx: &mut ExecContext<'_>,
-) -> Result<OutfitOutcome> {
+) -> Result<(OutfitOutcome, Option<Value>)> {
+    let effective_take_all = take_all || collect.is_some();
     let poll = ctx.options.poll_interval;
     let started = Instant::now();
-    let deadline = if take_all { OUTFIT_TIMEOUT_TAKE_ALL } else { OUTFIT_TIMEOUT };
+    let deadline = if effective_take_all { OUTFIT_TIMEOUT_TAKE_ALL } else { OUTFIT_TIMEOUT };
     let mut way_in = Way::new(&ways.into, ways);
     let mut tried = HashSet::new();
     let mut attempts = 0usize;
-    let most = if take_all { usize::MAX } else { ASSEMBLIES };
-    let of_most = if take_all { String::new() } else { format!(" of {ASSEMBLIES}") };
+    let most = if effective_take_all { usize::MAX } else { ASSEMBLIES };
+    let of_most = if effective_take_all { String::new() } else { format!(" of {ASSEMBLIES}") };
     let mut refused = String::new();
     let mut is_full = false;
+    let mut merged_ids: HashSet<String> = HashSet::new();
+    let mut refused_by_id: BTreeMap<String, String> = BTreeMap::new();
+    let mut stop_reason: Option<String> = None;
+    let mut limit_kind: Option<String> = None;
+    let mut would_drop: Vec<Value> = Vec::new();
+    let initial_aboard = if let Some(targets) = collect {
+        count_aboard(client, targets).await?
+    } else {
+        BTreeMap::new()
+    };
     let initial = Kit::of(client).await?;
     let leave_off: &HashSet<String> = leave_off.get_or_insert_with(|| {
         let mut persisted: Vec<String> = initial.off_without_reason.iter().cloned().collect();
@@ -894,7 +782,9 @@ async fn outfit(
         });
         initial.off_without_reason.clone()
     });
-    let outfit_line = if take_all {
+    let outfit_line = if collect.is_some() {
+        "Collecting requested modules from Keeper Assemblies and Cargo Containers."
+    } else if take_all {
         "Outfitting from all reachable Keeper Assemblies and Cargo Containers."
     } else if initial.is_full() {
         "The ship already has its drive kit."
@@ -909,51 +799,106 @@ async fn outfit(
             "leap": initial.leap,
             "boosters": initial.boosters + initial.twin_boosters,
             "take_all": take_all,
+            "collect": collect,
+            "may_drop": allowed_drop,
         }),
         outfit_line,
     );
     loop {
         let mut kit = Kit::of(client).await?;
-        if (kit.thruster || take_all) && (take_all || !kit.is_full()) {
+        if (kit.thruster || effective_take_all) && (effective_take_all || !kit.is_full()) {
             let before_cargo = kit.leaps_in_cargo + kit.boosters_in_cargo;
             let looted_any = empty_containers(client, ctx).await?;
             // New cargo shows some seconds late.
-            if looted_any || !take_all {
+            if looted_any || !effective_take_all {
                 let mut patience = Patience::new(5, poll);
                 let mut settle_polls = 0usize;
-                while ((!take_all && !kit.is_full()) || (take_all && looted_any && settle_polls < 3))
+                while ((!effective_take_all && !kit.is_full())
+                    || (effective_take_all && looted_any && settle_polls < 3))
                     && patience.wait(client, &[], LOOK.min(poll)).await
                 {
                     ctx.look(client, "waiting for new cargo").await?;
                     kit = Kit::of(client).await?;
                     settle_polls += 1;
-                    if take_all && kit.leaps_in_cargo + kit.boosters_in_cargo > before_cargo {
+                    if effective_take_all && kit.leaps_in_cargo + kit.boosters_in_cargo > before_cargo {
                         break;
                     }
                 }
             }
         }
-        if take_all && kit.leap && kit.leaps_in_cargo > 0 {
+        if effective_take_all && kit.leap && kit.leaps_in_cargo > 0 {
             let fitted_now = modules(client).await.unwrap_or_default();
             let already_fitted = fitted_now.iter().any(|m| m["type_name"] == LEAP);
             if !already_fitted {
                 let _ = fit_leaps(client, false, ctx).await;
                 if kit.boosters > 0 || kit.twin_boosters > 0 {
-                    let _ = fit_boosters(client, false, false, ctx).await;
+                    let _ = fit_boosters_with_drop(client, false, false, allowed_drop, ctx).await;
                 }
                 kit = Kit::of(client).await?;
             }
         }
         let lacking = kit.lacks();
-        if !take_all && lacking.is_none() {
-            return Ok(OutfitOutcome::Complete);
+        if let Some(targets) = collect {
+            let aboard = count_aboard(client, targets).await?;
+            if collect_satisfied(targets, &aboard) {
+                stop_reason = Some("target_met".into());
+                limit_kind = Some("target_met".into());
+                let report = build_collect_report(
+                    client,
+                    targets,
+                    &initial_aboard,
+                    &merged_ids,
+                    &refused_by_id,
+                    stop_reason.as_deref(),
+                    limit_kind.as_deref(),
+                    &would_drop,
+                )
+                .await?;
+                note(ctx, "collect", report.clone(), "Collected all requested modules.");
+                return Ok((OutfitOutcome::Complete, Some(report)));
+            }
+            if let Some((kind, reason)) = ship_limit_reached(client).await? {
+                if kind == "module_limit" {
+                    if let Some(allowed) = allowed_drop.filter(|a| !a.is_empty()) {
+                        let removed = free_any_modules_for_merge(client, 1, allowed, ctx).await?;
+                        if removed > 0 {
+                            continue;
+                        }
+                    }
+                    let all_now = modules(client).await?;
+                    would_drop = would_have_to_go_any(&all_now, 1);
+                }
+                stop_reason = Some(reason.clone());
+                limit_kind = Some(kind.into());
+                let report = build_collect_report(
+                    client,
+                    targets,
+                    &initial_aboard,
+                    &merged_ids,
+                    &refused_by_id,
+                    stop_reason.as_deref(),
+                    limit_kind.as_deref(),
+                    &would_drop,
+                )
+                .await?;
+                note(ctx, "collect", report.clone(), &format!("Stopped collecting at {reason}."));
+                return Ok((OutfitOutcome::Complete, Some(report)));
+            }
+        } else if !take_all && lacking.is_none() {
+            return Ok((OutfitOutcome::Complete, None));
         }
         let mut budget = kit.exterior;
-        if budget.max_free_after_trim() > 0 && budget.free_now() < PRE_MERGE_EXTERIOR_HEADROOM {
+        let can_pre_trim = match allowed_drop {
+            None => budget.max_free_after_trim() > 0,
+            Some(allowed) => {
+                !allowed.is_empty() && !droppable_exterior(&modules(client).await?, allowed).is_empty()
+            }
+        };
+        if can_pre_trim && budget.free_now() < PRE_MERGE_EXTERIOR_HEADROOM {
             let allow_propulsion = budget.free_now() == 0;
             let wanted = PRE_MERGE_EXTERIOR_HEADROOM.saturating_sub(budget.free_now());
             let removed =
-                free_exterior_modules_for_merge_opts(client, wanted, allow_propulsion, ctx).await?;
+                free_exterior_modules_for_merge_opts(client, wanted, allow_propulsion, allowed_drop, ctx).await?;
             if removed > 0 {
                 note(
                     ctx,
@@ -973,7 +918,7 @@ async fn outfit(
                 budget = exterior_budget(client).await?;
             }
         }
-        if take_all && lacking.is_none() && budget.free_now() < PRE_MERGE_EXTERIOR_HEADROOM {
+        if collect.is_none() && take_all && lacking.is_none() && budget.free_now() < PRE_MERGE_EXTERIOR_HEADROOM {
             let removed = stow_spares(client, PRE_MERGE_EXTERIOR_HEADROOM - budget.free_now(), ctx).await?;
             if removed > 0 {
                 note(
@@ -987,6 +932,12 @@ async fn outfit(
         }
         let at_exterior_limit = budget.free_now() == 0;
         if at_exterior_limit {
+            if collect.is_some() {
+                let all_now = modules(client).await?;
+                would_drop = would_have_to_go(&all_now, 1);
+                stop_reason = Some(format!("exterior_limit ({}/{})", budget.current, budget.limit));
+                limit_kind = Some("exterior_limit".into());
+            }
             note(
                 ctx,
                 "exterior_limit",
@@ -994,6 +945,7 @@ async fn outfit(
                     "exterior": budget.current,
                     "limit": budget.limit,
                     "trimmable": budget.trimmable,
+                    "would_drop": (!would_drop.is_empty()).then_some(&would_drop),
                 }),
                 &format!(
                     "The ship is at its exterior module limit ({}/{}), so it skips further Keeper Assemblies and flies on.",
@@ -1020,16 +972,36 @@ async fn outfit(
                     "assembly",
                     json!({
                         "attempt": attempt,
-                        "max_attempts": (!take_all).then_some(ASSEMBLIES),
+                        "max_attempts": (!effective_take_all).then_some(ASSEMBLIES),
                         "lacking": lacking,
                         "elapsed_s": started.elapsed().as_secs(),
                         "take_all": take_all,
+                        "collect": collect.is_some(),
                     }),
                     &line,
                 );
                 next_assembly(client, &mut way_in, &tried, started, deadline, ctx).await?
             };
         let Some(assembly) = assembly else {
+            if let Some(targets) = collect {
+                if stop_reason.is_none() && timed_out {
+                    stop_reason = Some(format!("outfit_timeout ({} s)", deadline.as_secs()));
+                    limit_kind = Some("timeout".into());
+                }
+                let report = build_collect_report(
+                    client,
+                    targets,
+                    &initial_aboard,
+                    &merged_ids,
+                    &refused_by_id,
+                    stop_reason.as_deref(),
+                    limit_kind.as_deref(),
+                    &would_drop,
+                )
+                .await?;
+                note(ctx, "collect", report.clone(), "Finished collecting from Creche.");
+                return Ok((OutfitOutcome::Complete, Some(report)));
+            }
             if let Some(missing) = lacking {
                 let unknown: String = ways.unknown.iter().map(|why| format!("; {why}")).collect();
                 let timeout_note = if timed_out {
@@ -1040,9 +1012,9 @@ async fn outfit(
                 let reason = format!(
                     "no {missing} for the way out: tried {attempts} of the Keeper's Assemblies{refused}{unknown}{timeout_note}",
                 );
-                return Ok(OutfitOutcome::Incomplete { lacking: missing, reason });
+                return Ok((OutfitOutcome::Incomplete { lacking: missing, reason }, None));
             }
-            return Ok(OutfitOutcome::Complete);
+            return Ok((OutfitOutcome::Complete, None));
         };
         ctx.options.log_decision(
             "creche_exit",
@@ -1050,12 +1022,21 @@ async fn outfit(
                 "stage": "assembly_found",
                 "detail": {
                     "attempt": attempts + 1,
-                    "max_attempts": (!take_all).then_some(ASSEMBLIES),
+                    "max_attempts": (!effective_take_all).then_some(ASSEMBLIES),
                     "assembly": assembly,
                 }
             }),
         );
-        let merged = merge_with_leave_off(client, &assembly, Some(leave_off), ctx).await?;
+        let mut merge_excess: Option<(bool, usize)> = None;
+        let merged = merge_with_leave_off(
+            client,
+            &assembly,
+            Some(leave_off),
+            allowed_drop,
+            Some(&mut merge_excess),
+            ctx,
+        )
+        .await?;
         let after = if merged.is_ok() { Kit::of(client).await.ok() } else { None };
         let non_countable = merged.as_ref().err().is_some_and(|why| {
             why.to_ascii_lowercase().contains("docking module") || is_exterior_ceiling_error(why)
@@ -1079,9 +1060,25 @@ async fn outfit(
             &line,
         );
         let ceiling_refused = merged.as_ref().err().is_some_and(|why| is_exterior_ceiling_error(why));
-        if let Err(why) = merged {
-            is_full = take_all && SHIP_IS_FULL.iter().any(|code| why.contains(code));
-            refused = format!("; {why}");
+        match &merged {
+            Ok(()) => {
+                merged_ids.insert(assembly.clone());
+            }
+            Err(why) => {
+                refused_by_id.insert(assembly.clone(), why.clone());
+                is_full = effective_take_all && SHIP_IS_FULL.iter().any(|code| why.contains(code));
+                if collect.is_some() && is_full {
+                    let kind = limit_kind_for_refusal(why);
+                    limit_kind = Some(kind.into());
+                    stop_reason = Some(why.clone());
+                    if kind == "module_limit" {
+                        let needed = merge_excess.map(|(_, n)| n).unwrap_or(1).max(1);
+                        let all_now = modules(client).await?;
+                        would_drop = would_have_to_go_any(&all_now, needed);
+                    }
+                }
+                refused = format!("; {why}");
+            }
         }
         if !non_countable {
             attempts += 1;
@@ -1089,11 +1086,32 @@ async fn outfit(
         tried.insert(assembly);
         if ceiling_refused {
             let after_budget = exterior_budget(client).await?;
+            let allowed_trimmable = match allowed_drop {
+                None => after_budget.trimmable,
+                Some(allowed) => {
+                    let all_now = modules(client).await?;
+                    droppable_exterior(&all_now, allowed).len()
+                }
+            };
+            let blocked_by_drop_policy = allowed_drop.is_some()
+                && allowed_trimmable == 0
+                && after_budget.free_now() < PRE_MERGE_EXTERIOR_HEADROOM;
             if after_budget.max_free_after_trim() == 0
+                || blocked_by_drop_policy
                 || (lacking.is_none()
                     && after_budget.trimmable == 0
                     && after_budget.free_now() < PRE_MERGE_EXTERIOR_HEADROOM)
             {
+                if collect.is_some() {
+                    let needed = merge_excess.map(|(_, n)| n).unwrap_or(1).max(1);
+                    let all_now = modules(client).await?;
+                    would_drop = would_have_to_go(&all_now, needed);
+                    limit_kind = Some("exterior_limit".into());
+                    stop_reason = Some(format!(
+                        "exterior_limit ({}/{})",
+                        after_budget.current, after_budget.limit
+                    ));
+                }
                 note(
                     ctx,
                     "exterior_limit",
@@ -1102,20 +1120,36 @@ async fn outfit(
                         "limit": after_budget.limit,
                         "trimmable": after_budget.trimmable,
                         "after_refusal": true,
+                        "would_drop": (!would_drop.is_empty()).then_some(&would_drop),
                     }),
                     &format!(
                         "No exterior slots remain to trim ({}/{} exterior modules), so skipping further Keeper Assemblies.",
                         after_budget.current, after_budget.limit
                     ),
                 );
+                if let Some(targets) = collect {
+                    let report = build_collect_report(
+                        client,
+                        targets,
+                        &initial_aboard,
+                        &merged_ids,
+                        &refused_by_id,
+                        stop_reason.as_deref(),
+                        limit_kind.as_deref(),
+                        &would_drop,
+                    )
+                    .await?;
+                    note(ctx, "collect", report.clone(), "Stopped collecting at exterior module limit.");
+                    return Ok((OutfitOutcome::Complete, Some(report)));
+                }
                 if let Some(missing) = lacking {
                     let unknown: String = ways.unknown.iter().map(|why| format!("; {why}")).collect();
                     let reason = format!(
                         "no {missing} for the way out: tried {attempts} of the Keeper's Assemblies{refused}{unknown}",
                     );
-                    return Ok(OutfitOutcome::Incomplete { lacking: missing, reason });
+                    return Ok((OutfitOutcome::Incomplete { lacking: missing, reason }, None));
                 }
-                return Ok(OutfitOutcome::Complete);
+                return Ok((OutfitOutcome::Complete, None));
             }
         }
     }
@@ -1215,6 +1249,16 @@ fn is_exterior_ceiling_preview(preview: &Value) -> bool {
         })
 }
 
+fn is_module_ceiling_preview(preview: &Value) -> bool {
+    preview["refusal_code"]
+        .as_str()
+        .is_some_and(|c| c.contains("MergeModuleCeiling"))
+        || preview["refusal_text"].as_str().is_some_and(|t| {
+            let low = t.to_ascii_lowercase();
+            low.contains("module") && low.contains("limit") && !low.contains("exterior")
+        })
+}
+
 /// The exterior modules that may make way for others: those that are offline, and all online Docking Clamps but one,
 /// since every Assembly that the ship merges with brings one.
 fn trimmable(modules: &[Value]) -> Vec<&Value> {
@@ -1227,6 +1271,151 @@ fn trimmable(modules: &[Value]) -> Vec<&Value> {
     exterior.filter(|m| m["online"] != true || is_spare_clamp(m)).collect()
 }
 
+fn module_type_allowed(module: &Value, allowed: &[String]) -> bool {
+    module["type_name"]
+        .as_str()
+        .is_some_and(|name| allowed.iter().any(|entry| entry == name))
+}
+
+fn droppable_exterior<'a>(modules: &'a [Value], allowed: &[String]) -> Vec<&'a Value> {
+    let mut clamps = 0;
+    modules
+        .iter()
+        .filter(|m| is_exterior_module(m))
+        .filter(|m| {
+            if m["type_name"] == "Docking Clamp" {
+                clamps += 1;
+                if clamps == 1 {
+                    return false;
+                }
+            }
+            module_type_allowed(m, allowed)
+        })
+        .collect()
+}
+
+fn droppable_any<'a>(modules: &'a [Value], allowed: &[String]) -> Vec<&'a Value> {
+    let mut clamps = 0;
+    modules
+        .iter()
+        .filter(|m| {
+            if m["type_name"] == "Docking Clamp" {
+                clamps += 1;
+                if clamps == 1 {
+                    return false;
+                }
+            }
+            module_type_allowed(m, allowed)
+        })
+        .collect()
+}
+
+fn drop_rank(m: &Value) -> u8 {
+    if is_held_back_aft(m) {
+        0
+    } else if m["online"] != true
+        && !matches!(
+            m["type_name"].as_str(),
+            Some("Thruster" | LEAP | BOOSTER | TWIN_BOOSTER)
+        )
+    {
+        1
+    } else if m["online"] != true {
+        2
+    } else if m["type_name"] == "Docking Clamp" {
+        3
+    } else {
+        4
+    }
+}
+
+fn would_have_to_go_from(pool: &[&Value], needed: usize) -> Vec<Value> {
+    if needed == 0 {
+        return Vec::new();
+    }
+    let mut candidates: Vec<(u8, &Value)> = pool.iter().map(|m| (drop_rank(m), *m)).collect();
+    let mut seen = HashSet::new();
+    candidates.sort_by_key(|(rank, _)| *rank);
+    candidates
+        .into_iter()
+        .filter(|(_, m)| module_id_key(m).is_none_or(|id| seen.insert(id)))
+        .take(needed)
+        .map(|(_, m)| {
+            json!({
+                "module_id": &m["module_id"],
+                "type_name": &m["type_name"],
+                "online": m["online"] == true,
+            })
+        })
+        .collect()
+}
+
+fn would_have_to_go(all: &[Value], needed: usize) -> Vec<Value> {
+    let pool: Vec<&Value> = trimmable(all)
+        .into_iter()
+        .chain(
+            all.iter()
+                .filter(|m| is_exterior_module(m))
+                .filter(|m| m["online"] == true && m["type_name"] != "Docking Clamp"),
+        )
+        .collect();
+    would_have_to_go_from(&pool, needed)
+}
+
+fn would_have_to_go_any(all: &[Value], needed: usize) -> Vec<Value> {
+    let mut clamps = 0;
+    let pool: Vec<&Value> = all
+        .iter()
+        .filter(|m| {
+            if m["type_name"] == "Docking Clamp" {
+                clamps += 1;
+                if clamps == 1 {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+    would_have_to_go_from(&pool, needed)
+}
+
+async fn free_any_modules_for_merge(
+    client: &mut impl GhostClient,
+    needed: usize,
+    allowed: &[String],
+    ctx: &mut ExecContext<'_>,
+) -> Result<usize> {
+    if needed == 0 || allowed.is_empty() {
+        return Ok(0);
+    }
+    let all = modules(client).await?;
+    let mut candidates: Vec<(u8, &Value)> = droppable_any(&all, allowed)
+        .into_iter()
+        .map(|m| (drop_rank(m), m))
+        .collect();
+    candidates.sort_by_key(|(rank, _)| *rank);
+    let planned: Vec<&Value> = candidates.into_iter().take(needed).map(|(_, m)| m).collect();
+    if let Ok(cargo) = client.call("list_cargo", json!({})).await {
+        crate::exec::fit::ensure_uninstall_room(client, &cargo, &planned).await?;
+    }
+    let mut removed = 0usize;
+    for module in planned {
+        let type_name = module["type_name"].as_str().unwrap_or("");
+        match take_off(client, &module["module_id"], type_name, ctx).await {
+            Ok(()) => removed += 1,
+            Err(err)
+                if crate::exec::fit::is_unconfirmed_uninstall(&err)
+                    || err.is::<crate::exec::escape::Interrupted>()
+                    || crate::exec::escape::stop_asked(ctx.options).is_some() =>
+            {
+                return Err(err);
+            }
+            Err(_) => break,
+        }
+    }
+    Ok(removed)
+}
+
 /// Uninstalls up to `needed` of the [`trimmable`] exterior modules to make room below the exterior ceiling:
 /// 1. Permanently misaligned `"must face backward"` modules first,
 /// 2. Other non-propulsion modules (spare clamps, headlights, etc.),
@@ -1236,46 +1425,59 @@ pub async fn free_exterior_modules_for_merge(
     needed: usize,
     ctx: &mut ExecContext<'_>,
 ) -> Result<usize> {
-    free_exterior_modules_for_merge_opts(client, needed, true, ctx).await
+    free_exterior_modules_for_merge_opts(client, needed, true, None, ctx).await
 }
 
 async fn free_exterior_modules_for_merge_opts(
     client: &mut impl GhostClient,
     needed: usize,
     include_offline_propulsion: bool,
+    allowed_drop: Option<&[String]>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<usize> {
-    if needed == 0 {
+    if needed == 0 || allowed_drop.is_some_and(|allowed| allowed.is_empty()) {
         return Ok(0);
     }
     let all = modules(client).await?;
-    let mut candidates: Vec<(u8, Value)> = trimmable(&all)
-        .into_iter()
-        .filter_map(|m| {
-            let rank = if is_held_back_aft(m) {
-                0
-            } else if matches!(
-                m["type_name"].as_str(),
-                Some("Thruster" | LEAP | BOOSTER | TWIN_BOOSTER)
-            ) {
-                if !include_offline_propulsion {
-                    return None;
-                }
-                2
-            } else {
-                1
-            };
-            Some((rank, m["module_id"].clone()))
-        })
-        .collect();
+    let mut candidates: Vec<(u8, &Value)> = match allowed_drop {
+        Some(allowed) => droppable_exterior(&all, allowed)
+            .into_iter()
+            .map(|m| (drop_rank(m), m))
+            .collect(),
+        None => trimmable(&all)
+            .into_iter()
+            .filter_map(|m| {
+                let rank = if is_held_back_aft(m) {
+                    0
+                } else if matches!(
+                    m["type_name"].as_str(),
+                    Some("Thruster" | LEAP | BOOSTER | TWIN_BOOSTER)
+                ) {
+                    if !include_offline_propulsion {
+                        return None;
+                    }
+                    2
+                } else {
+                    1
+                };
+                Some((rank, m))
+            })
+            .collect(),
+    };
     candidates.sort_by_key(|(rank, _)| *rank);
 
+    let planned: Vec<&Value> = candidates.into_iter().take(needed).map(|(_, m)| m).collect();
+    if let Ok(cargo) = client.call("list_cargo", json!({})).await {
+        crate::exec::fit::ensure_uninstall_room(client, &cargo, &planned).await?;
+    }
     let mut removed = 0usize;
-    for (_, id) in candidates.into_iter().take(needed) {
-        match take_off(client, &id, ctx).await {
+    for module in planned {
+        let type_name = module["type_name"].as_str().unwrap_or("");
+        match take_off(client, &module["module_id"], type_name, ctx).await {
             Ok(()) => removed += 1,
             Err(err)
-                if err.is::<crate::exec::escape::Interrupted>()
+                if crate::exec::fit::is_unconfirmed_uninstall(&err)
+                    || err.is::<crate::exec::escape::Interrupted>()
                     || crate::exec::escape::stop_asked(ctx.options).is_some() =>
             {
                 return Err(err);
@@ -1296,10 +1498,16 @@ async fn stow_spares(client: &mut impl GhostClient, wanted: usize, ctx: &mut Exe
         return Ok(0);
     }
     spares.sort_by_key(|module| is_booster_type(&module["type_name"]));
-    for (removed, spare) in spares[..wanted].iter().enumerate() {
-        match take_off(client, &spare["module_id"], ctx).await {
+    let planned: Vec<&Value> = spares[..wanted].iter().collect();
+    if let Ok(cargo) = client.call("list_cargo", json!({})).await {
+        crate::exec::fit::ensure_uninstall_room(client, &cargo, &planned).await?;
+    }
+    for (removed, spare) in planned.into_iter().enumerate() {
+        let type_name = spare["type_name"].as_str().unwrap_or("");
+        match take_off(client, &spare["module_id"], type_name, ctx).await {
             Err(err)
-                if err.is::<crate::exec::escape::Interrupted>()
+                if crate::exec::fit::is_unconfirmed_uninstall(&err)
+                    || err.is::<crate::exec::escape::Interrupted>()
                     || crate::exec::escape::stop_asked(ctx.options).is_some() =>
             {
                 return Err(err);
@@ -1317,13 +1525,15 @@ pub async fn merge(
     assembly: &str,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Docking> {
-    merge_with_leave_off(client, assembly, None, ctx).await
+    merge_with_leave_off(client, assembly, None, None, None, ctx).await
 }
 
 async fn merge_with_leave_off(
     client: &mut impl GhostClient,
     assembly: &str,
     pre_exit_leave_off: Option<&HashSet<String>>,
+    allowed_drop: Option<&[String]>,
+    excess_out: Option<&mut Option<(bool, usize)>>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Docking> {
     ctx.options.say("Flying to one of them.");
@@ -1344,6 +1554,7 @@ async fn merge_with_leave_off(
     ctx.options.say("Docked with it.");
     let mut preview = client.call("get_merge_preview", json!({})).await?;
     let mut ceiling_excess = 0usize;
+    let mut module_excess = 0usize;
     if preview["mergeable"] != true && is_exterior_ceiling_preview(&preview) {
         ceiling_excess = preview["exterior_modules"]["after"]
             .as_u64()
@@ -1351,7 +1562,8 @@ async fn merge_with_leave_off(
             .map(|(after, limit)| after.saturating_sub(limit) as usize)
             .unwrap_or(0);
         if ceiling_excess > 0 {
-            let removed = free_exterior_modules_for_merge(client, ceiling_excess, ctx).await?;
+            let removed =
+                free_exterior_modules_for_merge_opts(client, ceiling_excess, true, allowed_drop, ctx).await?;
             if removed > 0 {
                 note(
                     ctx,
@@ -1363,11 +1575,31 @@ async fn merge_with_leave_off(
                 preview = client.call("get_merge_preview", json!({})).await?;
             }
         }
+    } else if preview["mergeable"] != true && is_module_ceiling_preview(&preview) {
+        module_excess = preview["module_count"]
+            .as_u64()
+            .map(|after| after.saturating_sub(DEFAULT_TOTAL_MODULE_LIMIT as u64) as usize)
+            .unwrap_or(1)
+            .max(1);
+        if let Some(allowed) = allowed_drop.filter(|a| !a.is_empty()) {
+            let removed = free_any_modules_for_merge(client, module_excess, allowed, ctx).await?;
+            if removed > 0 {
+                note(
+                    ctx,
+                    "trim_modules",
+                    json!({"assembly": assembly, "excess": module_excess, "removed": removed}),
+                    &format!("Uninstalled {removed} module(s) to clear the merge module limit."),
+                );
+                module_excess = module_excess.saturating_sub(removed);
+                preview = client.call("get_merge_preview", json!({})).await?;
+            }
+        }
     }
     if preview["mergeable"] != true {
         undock(client, ctx.options).await?;
         if ceiling_excess > 0 {
-            let removed = free_exterior_modules_for_merge(client, ceiling_excess, ctx).await?;
+            let removed =
+                free_exterior_modules_for_merge_opts(client, ceiling_excess, true, allowed_drop, ctx).await?;
             if removed > 0 {
                 note(
                     ctx,
@@ -1375,6 +1607,14 @@ async fn merge_with_leave_off(
                     json!({"assembly": assembly, "excess": ceiling_excess, "removed": removed, "after_undock": true}),
                     &format!("Uninstalled {removed} spare exterior module(s) after undocking for the next merge."),
                 );
+                ceiling_excess = ceiling_excess.saturating_sub(removed);
+            }
+        }
+        if let Some(out) = excess_out {
+            if is_exterior_ceiling_preview(&preview) {
+                *out = Some((true, ceiling_excess.max(1)));
+            } else if is_module_ceiling_preview(&preview) {
+                *out = Some((false, module_excess.max(1)));
             }
         }
         let text = preview["refusal_text"]
@@ -1597,10 +1837,28 @@ pub async fn ensure_aft_thrusters(
     excluded: &mut Vec<SectionFacing>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<usize> {
+    ensure_aft_thrusters_with_drop(client, take_all, None, excluded, ctx).await
+}
+
+async fn ensure_aft_thrusters_with_drop(
+    client: &mut impl GhostClient,
+    take_all: bool,
+    allowed_drop: Option<&[String]>,
+    excluded: &mut Vec<SectionFacing>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<usize> {
     for module in modules(client).await? {
         if is_held_back_aft(&module) {
-            if let Err(err) = take_off(client, &module["module_id"], ctx).await
-                && (err.is::<crate::exec::escape::Interrupted>()
+            if allowed_drop.is_some_and(|allowed| !module_type_allowed(&module, allowed)) {
+                continue;
+            }
+            if let Ok(cargo) = client.call("list_cargo", json!({})).await {
+                crate::exec::fit::ensure_uninstall_room(client, &cargo, &[&module]).await?;
+            }
+            let type_name = module["type_name"].as_str().unwrap_or("");
+            if let Err(err) = take_off(client, &module["module_id"], type_name, ctx).await
+                && (crate::exec::fit::is_unconfirmed_uninstall(&err)
+                    || err.is::<crate::exec::escape::Interrupted>()
                     || crate::exec::escape::stop_asked(ctx.options).is_some())
             {
                 return Err(err);
@@ -1633,7 +1891,8 @@ pub async fn ensure_aft_thrusters(
                 }
                 let msg = format!("{err:#}");
                 if is_exterior_ceiling_error(&msg) {
-                    let freed = free_exterior_modules_for_merge(client, 1, ctx).await?;
+                    let freed =
+                        free_exterior_modules_for_merge_opts(client, 1, true, allowed_drop, ctx).await?;
                     if freed > 0 {
                         continue;
                     }
@@ -1654,8 +1913,18 @@ pub async fn fit_boosters(
     take_all: bool,
     ctx: &mut ExecContext<'_>,
 ) -> Result<usize> {
+    fit_boosters_with_drop(client, require_leap, take_all, None, ctx).await
+}
+
+async fn fit_boosters_with_drop(
+    client: &mut impl GhostClient,
+    require_leap: bool,
+    take_all: bool,
+    allowed_drop: Option<&[String]>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<usize> {
     let mut excluded: Vec<SectionFacing> = Vec::new();
-    let _ = ensure_aft_thrusters(client, take_all, &mut excluded, ctx).await?;
+    let _ = ensure_aft_thrusters_with_drop(client, take_all, allowed_drop, &mut excluded, ctx).await?;
     let fitted = modules(client).await?;
     let mut working = fitted
         .iter()
@@ -1680,7 +1949,8 @@ pub async fn fit_boosters(
                 }
                 let msg = format!("{err:#}");
                 if is_exterior_ceiling_error(&msg) {
-                    let freed = free_exterior_modules_for_merge(client, 1, ctx).await?;
+                    let freed =
+                        free_exterior_modules_for_merge_opts(client, 1, true, allowed_drop, ctx).await?;
                     if freed > 0 {
                         continue;
                     }
@@ -1700,7 +1970,12 @@ pub async fn fit_boosters(
 }
 
 /// Takes a module off the ship into its hold. Right after a merge the game refuses that until it has saved the merge.
-pub(crate) async fn take_off(client: &mut impl GhostClient, id: &Value, ctx: &mut ExecContext<'_>) -> Result<()> {
+pub(crate) async fn take_off(
+    client: &mut impl GhostClient,
+    id: &Value,
+    type_name: &str,
+    ctx: &mut ExecContext<'_>,
+) -> Result<()> {
     let mut patience = Patience::new(MERGE_SAVED_IN.as_secs() as usize, LOOK);
     while let Err(err) = client.call("uninstall_module", json!({"module_id": id})).await {
         if !err.to_string().contains("Still syncing the last split or merge") || !patience.wait(client, &[], LOOK).await {
@@ -1709,7 +1984,9 @@ pub(crate) async fn take_off(client: &mut impl GhostClient, id: &Value, ctx: &mu
         ctx.look(client, "waiting for the game to save the last merge").await?;
     }
     let gone = |all: &[Value]| all.iter().all(|module| module["module_id"] != *id);
-    modules_when(client, 15, gone, ctx).await?.context("a module did not come off the ship")?;
+    if modules_when(client, 15, gone, ctx).await?.is_none() {
+        return Err(crate::exec::fit::unconfirmed_uninstall_err(type_name, id));
+    }
     Ok(())
 }
 
@@ -1734,14 +2011,25 @@ async fn modules_when(
     }
 }
 
-/// Fills up at a Fueling Dock when more than half of the fuel is missing. Decks stand between the docks and
-/// the Assemblies, so the ship goes by the way out as far as its point nearest to the dock. A structure can
-/// block the way in to one, so the ship tries all that are marked, or all in sight when none is. When one
-/// has the ship in its berth and gives nothing, the others are not tried: they refuse for the same reason.
-async fn refuel(client: &mut impl GhostClient, ways: &Ways, ctx: &mut ExecContext<'_>) -> Result<Value> {
+/// Fills up at a Fueling Dock when more than half of the fuel is missing (or below `to_kg` when
+/// given). Decks stand between the docks and the Assemblies, so the ship goes by the way out as far
+/// as its point nearest to the dock. A structure can block the way in to one, so the ship tries all
+/// that are marked, or all in sight when none is. When one has the ship in its berth and gives
+/// nothing, the others are not tried: they refuse for the same reason.
+async fn refuel(
+    client: &mut impl GhostClient,
+    ways: &Ways,
+    to_kg: Option<f64>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
     let vitals = client.call("get_vitals", json!({})).await?;
     let (fuel, room) = (tank_fuel_kg(&vitals), vitals["fuel_capacity"].as_f64());
-    if fuel.zip(room).is_some_and(|(fuel, room)| room <= 0.0 || fuel > room / 2.0) {
+    let already_enough = match (fuel, room, to_kg) {
+        (Some(fuel), _, Some(goal)) => fuel >= goal,
+        (Some(fuel), Some(room), None) => room <= 0.0 || fuel > room / 2.0,
+        _ => false,
+    };
+    if already_enough {
         return Ok(json!({"fuel": fuel, "fuel_capacity": room}));
     }
     let mut docks = marked(client, "Fueling Dock").await?;
@@ -1765,15 +2053,21 @@ async fn refuel(client: &mut impl GhostClient, ways: &Ways, ctx: &mut ExecContex
         let is_docked;
         (is_docked, refused) = match dock_at(client, &dock, false, ctx).await? {
             Ok(()) => {
-                // This waits up to 25 s for the ship to settle in the berth.
-                let mut filled = client.call("refuel_at_dock", json!({})).await;
-                if filled.as_ref().is_err_and(|why| why.to_string().contains("not_settled")) {
-                    filled = client.call("refuel_at_dock", json!({})).await;
-                }
+                let poll = ctx.options.poll_interval;
+                let vitals = client.call("get_vitals", json!({})).await.unwrap_or_default();
+                let filled = refuel_at_dock_until(client, vitals, to_kg, None, poll, Some(ctx)).await?;
                 undock(client, ctx.options).await?;
                 match filled {
-                    Ok(fuel) => return Ok(fuel),
-                    Err(why) => (true, why.to_string()),
+                    Ok((_, fuel, fresh)) => {
+                        if fuel.is_null() {
+                            return Ok(json!({
+                                "fuel": tank_fuel_kg(&fresh),
+                                "fuel_capacity": fresh["fuel_capacity"],
+                            }));
+                        }
+                        return Ok(fuel);
+                    }
+                    Err(why) => (true, why),
                 }
             }
             Err(why) => (false, why),
@@ -1784,198 +2078,6 @@ async fn refuel(client: &mut impl GhostClient, ways: &Ways, ctx: &mut ExecContex
         }
     }
     Ok(json!({"fuel": fuel, "fuel_capacity": room, "refused": refused}))
-}
-
-/// Flies out by the hook's single-shot plan to the final exit point when a detour hook is set,
-/// otherwise by the points of the plan, or by tutorial beacons / geometry-derived exit point.
-pub async fn leave(
-    client: &mut impl GhostClient,
-    ways: &Ways,
-    gap_m: f64,
-    has_leap: bool,
-    ctx: &mut ExecContext<'_>,
-) -> Result<()> {
-    note(
-        ctx,
-        "leave",
-        json!({
-            "waypoints": ways.out.len(),
-            "derived_exit": ways.derived_out,
-            "sublight_exit": !has_leap,
-        }),
-        "Flying out.",
-    );
-    // Before leaving the Creche shade, judge the final sunlit stretch past the exit mouth.
-    // With a Leap online, clear the interior to the mouth sublight and Leap across the hot leg;
-    // without a Leap (and without enough salves), refuse before leaving shade with an actionable
-    // explanation of max safe sunlit distance, salves needed, or fitting a Leap.
-    if ways.unknown.is_none()
-        && ways.out.len() >= 2
-        && !ctx.options.escape_overridden()
-        && !ctx.options.is_fleeing
-    {
-        let mouth = ways.out[ways.out.len() - 2];
-        let final_exit = ways.out[ways.out.len() - 1];
-        let exit_leg_m = norm(sub(final_exit, mouth));
-        if let Ok(snap) = ctx.read(client).await
-            && let Some(sunlit_k_env) =
-                crate::exec::route::estimate_sunlit_external_k(&snap, final_exit, ctx.options)
-        {
-            let cruise_mps = snap.max_speed.unwrap_or(50.0).max(snap.speed).max(25.0);
-            let salves = crate::safety::count_salves_quick(client).await;
-            let start_k = if snap.is_shaded(ctx.limits.sunlit_k) {
-                snap.internal_k
-            } else {
-                snap.internal_k.max(2.7)
-            };
-            let thermal = crate::safety::read_ship_thermal_model(client, &snap, sunlit_k_env).await;
-            if let Some(refusal) = crate::exec::route::evaluate_sublight_heat_exposure_with_model(
-                exit_leg_m,
-                start_k,
-                &thermal,
-                snap.overheat_at_k,
-                snap.heat_grace,
-                snap.heat_triggered,
-                snap.heat_immune,
-                cruise_mps,
-                salves,
-            ) {
-                if has_leap {
-                    let interior = &ways.out[..ways.out.len() - 1];
-                    note(
-                        ctx,
-                        "leave_leap_exit",
-                        json!({
-                            "interior_waypoints": interior.len(),
-                            "exit_leg_m": exit_leg_m.round(),
-                            "sunlit_k": sunlit_k_env.round(),
-                        }),
-                        "Clearing Creche exit mouth sublight, then Leaping across overheating sunlight.",
-                    );
-                    // One planned route to the mouth, because a fixed point on the way can lie too near to a wall
-                    // for a wide ship.
-                    let planned = match ctx.options.detour_hook {
-                        Some(_) => fly_planned(client, mouth, gap_m, ctx).await?,
-                        None => Flight::Unplanned,
-                    };
-                    let why = match planned {
-                        Flight::Flown(_) => None,
-                        Flight::Unplanned => Some("no plan".to_owned()),
-                        Flight::NoWay(why) => Some(why),
-                    };
-                    if let Some(why) = why {
-                        note(
-                            ctx,
-                            "leave_plan",
-                            json!({"outcome": "no_way", "reason": &why}),
-                            &format!("No planned route to the exit mouth ({why}); flying by the known points."),
-                        );
-                        let mut way = Way::by_points(interior, ways, gap_m);
-                        while way.go_on(client, ctx).await? {}
-                    }
-                    crate::exec::nav::travel_point_multihop(client, final_exit, gap_m, ctx).await?;
-                    return Ok(());
-                }
-                return Err(crate::exec::nav::NoWay(
-                    refusal.format_error("creche exit sunlit leg"),
-                )
-                .into());
-            }
-        }
-    }
-    let mut derived_no_way: Option<String> = None;
-    if ctx.options.detour_hook.is_some()
-        && let Some(&final_exit) = ways.out.last()
-    {
-        match fly_planned(client, final_exit, gap_m, ctx).await? {
-            Flight::Flown(flown) => {
-                note(
-                    ctx,
-                    "leave_plan",
-                    json!({"outcome": "flown", "plan": flown}),
-                    "Flew out by the detour hook plan.",
-                );
-                return Ok(());
-            }
-            Flight::NoWay(why) => {
-                note(
-                    ctx,
-                    "leave_plan",
-                    json!({"outcome": "no_way", "reason": &why}),
-                    &format!("Detour hook did not complete the exit ({why}); falling back."),
-                );
-                if ways.derived_out == Some(final_exit) {
-                    derived_no_way = Some(why);
-                }
-            }
-            Flight::Unplanned => {
-                // The detour hook confirmed a clear path to `final_exit`. If the ship is already
-                // at or past `final_exit` along the exit axis (for example after a shade escape
-                // carried it outside the structure walls), finish immediately instead of flying
-                // backwards toward `way_out`.
-                if let Ok(ship) = client.call("get_ship_state", json!({})).await
-                    && let Some(here) = parse_vec3(&ship["position"])
-                {
-                    let past_exit = ways.out.len() >= 2 && {
-                        let prev = ways.out[ways.out.len() - 2];
-                        let exit_dir = sub(final_exit, prev);
-                        dot(sub(here, final_exit), exit_dir) >= 0.0
-                    };
-                    if past_exit || norm(sub(here, final_exit)) <= gap_m {
-                        note(
-                            ctx,
-                            "leave_plan",
-                            json!({"outcome": "already_past_exit"}),
-                            "Ship is already clear past the exit point.",
-                        );
-                        return Ok(());
-                    }
-                }
-                note(
-                    ctx,
-                    "leave_plan",
-                    json!({"outcome": "unplanned"}),
-                    "Detour hook reported clear/unplanned; flying directly to exit point.",
-                );
-                fly_by(client, final_exit, gap_m, ctx).await?;
-                return Ok(());
-            }
-        }
-    }
-    if ways.unknown.is_none() {
-        let mut way = Way::by_points(&ways.out, ways, gap_m);
-        while way.go_on(client, ctx).await? {}
-        return Ok(());
-    }
-    let why = ways.unknown.as_deref().unwrap_or_default();
-    let poll = ctx.options.poll_interval;
-    let mut patience = Patience::new(0, poll);
-    let mut reached = Vec::new();
-    loop {
-        let beacons = marked(client, "Invisible Locator Beacon").await?;
-        if let Some(next) = beacons.iter().find(|id| !reached.contains(*id)) {
-            fly_near(client, next, gap_m, ctx).await?;
-            ensure_arrived(client).await?;
-            reached.push(next.clone());
-            // Its marker goes out some seconds after the ship has come to it, and then the next one shows.
-            patience = Patience::new(5, poll);
-        } else if !patience.wait(client, &[], LOOK.min(poll)).await {
-            break;
-        } else {
-            ctx.look(client, "looking for the next marker").await?;
-        }
-    }
-    if !reached.is_empty() {
-        return Ok(());
-    }
-    if let Some(no_way) = derived_no_way {
-        bail!("{no_way}");
-    }
-    if let Some(exit_pt) = ways.derived_out {
-        fly_by(client, exit_pt, gap_m, ctx).await?;
-        return Ok(());
-    }
-    bail!("no way out is known: {why}, and no beacon is marked. Fly out by hand");
 }
 
 fn ball_id(object: &Value) -> Option<String> {
@@ -2040,12 +2142,5 @@ pub async fn nearby(client: &mut impl GhostClient, type_name: &str, reach_m: f64
     let away_m = |object: &Value| object["distance"].as_f64().unwrap_or(f64::MAX);
     found.sort_by(|a, b| away_m(a).total_cmp(&away_m(b)));
     Ok(found)
-}
-
-/// Ids of the objects of a type that the tutorial marks and the ship sees.
-async fn marked(client: &mut impl GhostClient, type_name: &str) -> Result<Vec<String>> {
-    let listed = client.call("list_markers", json!({})).await?;
-    let markers = listed["markers"].as_array().into_iter().flatten();
-    Ok(markers.filter(|marker| marker["type_name"] == type_name).filter_map(ball_id).collect())
 }
 

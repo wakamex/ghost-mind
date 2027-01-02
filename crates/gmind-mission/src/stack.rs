@@ -157,6 +157,8 @@ pub struct StackedMissionSummary {
     pub stuck_after_check_ins: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub switch_wait_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_online_leaps: Option<usize>,
     pub step_count: usize,
 }
 
@@ -480,6 +482,7 @@ pub(crate) fn step_resources(step: &Step) -> Vec<ResourceClaim> {
         | Step::CrecheBay {}
         | Step::WreckRound { .. }
         | Step::KiteDrill { .. }
+        | Step::CutShip { .. }
         | Step::Weave { .. }
         | Step::LeapBursts { .. }
         | Step::Call { .. } => claims.push(ResourceClaim::Hull),
@@ -561,6 +564,7 @@ pub(crate) fn merge_mission_stack(
             check_in_every_s: sm.mission.check_in_every_s,
             stuck_after_check_ins: sm.mission.stuck_after_check_ins,
             switch_wait_s: sm.mission.switch_wait_s,
+            max_online_leaps: sm.mission.max_online_leaps,
             step_count: sm.mission.steps.len(),
         });
     }

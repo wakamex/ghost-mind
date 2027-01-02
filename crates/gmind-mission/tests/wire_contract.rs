@@ -526,13 +526,22 @@ async fn jump_gate_60km_away_waits_for_suppression_uses_multihop_and_jumps_clean
         "max_speed": 77.7,
         "solar_system_id": 30000001
     });
-    let at_gate = json!({
+    let at_gate_leaping = json!({
         "ball_id": "9000000000000000001",
         "in_space": true,
         "berthed": false,
         "position": [58_960.6, 0.0, 2_156.1],
         "speed": 0.0,
         "max_speed": 6_996.0,
+        "solar_system_id": 30000001
+    });
+    let at_gate = json!({
+        "ball_id": "9000000000000000001",
+        "in_space": true,
+        "berthed": false,
+        "position": [58_960.6, 0.0, 2_156.1],
+        "speed": 0.0,
+        "max_speed": 77.7,
         "solar_system_id": 30000001
     });
     let post_jump_loading = json!({
@@ -552,12 +561,14 @@ async fn jump_gate_60km_away_waits_for_suppression_uses_multihop_and_jumps_clean
         "max_speed": 77.7,
         "solar_system_id": 30000002
     });
-    // Until about the look that engages the Leap, then from there to the jump. Both places are on the line, so the nose
-    // points along it from either.
+    // Until about the look that engages the Leap, then one look arriving under Leap speed, then
+    // after the Leap is released until the jump. Both places are on the line, so the nose points
+    // along it from either.
     for _ in 0..6 {
         client.push_reply("get_ship_state", at_start.clone());
     }
-    for _ in 0..6 {
+    client.push_reply("get_ship_state", at_gate_leaping);
+    for _ in 0..5 {
         client.push_reply("get_ship_state", at_gate.clone());
     }
     client.push_reply("get_ship_state", post_jump_loading);
@@ -686,6 +697,140 @@ async fn sunlit_jump_with_salves_certifies_and_zero_salve_uncertified_reports_ex
     assert!(
         err_msg.contains("external=695 K") && err_msg.contains("occluders=0") && err_msg.contains("thermal_salves=0"),
         "uncertified rejection must report exact failing condition, got: {err_msg}"
+    );
+}
+
+#[tokio::test]
+async fn shaded_jump_checks_far_gate_sun_with_pilot_injuries() {
+    use ghost_world::atlas::{Atlas, AtlasLandmark};
+    use gmind_mission::safety::{certify_jump_live_to, ensure_certified, snapshot_from_values};
+
+    let make_snap = |shell_points: f64, fuel: f64| {
+        let ship = json!({"in_space": true, "ball_id": "9000000000000000001", "position": [10_000.0, 0.0, 0.0], "speed": 0.0, "solar_system_id": 30000001});
+        let temp = json!({"external": 2.7, "internal": 340.0, "overheat_at": 500.0});
+        let shell = json!({"shell_points": shell_points, "shell_points_cap": 100.0});
+        let vitals = json!({"capacitor": 240.0, "capacitor_capacity": 257.0, "fuel": fuel, "hull_damage": 0.0, "hull_hp": 2100.0});
+        let ships = json!({"ships": []});
+        snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, &SafetyLimits::default())
+    };
+
+    let mut atlas = Atlas::default();
+    let origin = atlas.system_mut(30000001);
+    origin.system_name = "SYS-ORIGIN".into();
+
+    // Hot destination: return gate at 1e10 m with frostline_m = (700/150)^2 * 1e10 => ~700 K.
+    let hot = atlas.system_mut(30000002);
+    hot.system_name = "SYS-HOT".into();
+    hot.record_stars(&[[0.0, 0.0, 0.0]], 1_000);
+    hot.frostline_m = Some((700.0_f64 / 150.0).powi(2) * 1.0e10);
+    hot.record_landmark(AtlasLandmark {
+        kind: "gate".into(),
+        name: "Stargate (SYS-ORIGIN)".into(),
+        position: [1.0e10, 0.0, 0.0],
+        radius_m: None,
+        to_system_id: Some(30000001),
+        to_system_name: Some("SYS-ORIGIN".into()),
+        frostline_m: None,
+        sun_frostline_m: None,
+    });
+
+    // Cold destination: return gate at frostline => ~150 K.
+    let cold = atlas.system_mut(30000003);
+    cold.system_name = "SYS-COLD".into();
+    cold.record_stars(&[[0.0, 0.0, 0.0]], 1_000);
+    cold.frostline_m = Some(1.0e10);
+    cold.record_landmark(AtlasLandmark {
+        kind: "gate".into(),
+        name: "Stargate (SYS-ORIGIN)".into(),
+        position: [1.0e10, 0.0, 0.0],
+        radius_m: None,
+        to_system_id: Some(30000001),
+        to_system_name: Some("SYS-ORIGIN".into()),
+        frostline_m: None,
+        sun_frostline_m: None,
+    });
+
+    let mut client = MockClient::new();
+    client.set_default("list_cargo", json!({"items": []}));
+
+    // 95 injuries, 0 salves, 700 K far gate, no known shade, no fuel to cast out -> refused with reason.
+    let hurt_no_fuel = make_snap(95.0, 0.0);
+    let err = ensure_certified(
+        "jump",
+        certify_jump_live_to(&mut client, &hurt_no_fuel, &[], Some(&atlas), Some("SYS-HOT"), false).await,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("700 K") && err.contains("shell=95.0/100.0") && err.contains("thermal_salves=0"),
+        "expected far-gate refusal reason, got: {err}"
+    );
+
+    // Same ship with 10 injuries -> allowed.
+    let light_injuries = make_snap(10.0, 0.0);
+    assert!(
+        ensure_certified(
+            "jump",
+            certify_jump_live_to(&mut client, &light_injuries, &[], Some(&atlas), Some("SYS-HOT"), false).await,
+        )
+        .is_ok(),
+        "10-injury ship should be allowed into 700 K far gate"
+    );
+
+    // Same 95-injury ship with Thermal Salves -> allowed.
+    client.set_default(
+        "list_cargo",
+        json!({"items": [{"type_name": "Thermal Salve", "quantity": 12}]}),
+    );
+    assert!(
+        ensure_certified(
+            "jump",
+            certify_jump_live_to(&mut client, &hurt_no_fuel, &[], Some(&atlas), Some("SYS-HOT"), false).await,
+        )
+        .is_ok(),
+        "95-injury ship with salves should be allowed into 700 K far gate"
+    );
+    client.set_default("list_cargo", json!({"items": []}));
+
+    // Same 95-injury ship with fuel for a cast out -> allowed.
+    let hurt_with_fuel = make_snap(95.0, 500.0);
+    assert!(
+        ensure_certified(
+            "jump",
+            certify_jump_live_to(&mut client, &hurt_with_fuel, &[], Some(&atlas), Some("SYS-HOT"), false).await,
+        )
+        .is_ok(),
+        "95-injury ship with fuel to cast out should be allowed into 700 K far gate"
+    );
+
+    // Same 95-injury ship into a cold system -> allowed.
+    assert!(
+        ensure_certified(
+            "jump",
+            certify_jump_live_to(&mut client, &hurt_no_fuel, &[], Some(&atlas), Some("SYS-COLD"), false).await,
+        )
+        .is_ok(),
+        "95-injury ship should be allowed into a cold system"
+    );
+
+    // Same 95-injury ship into an unknown system -> allowed.
+    assert!(
+        ensure_certified(
+            "jump",
+            certify_jump_live_to(&mut client, &hurt_no_fuel, &[], Some(&atlas), Some("SYS-UNKNOWN"), false).await,
+        )
+        .is_ok(),
+        "95-injury ship should be allowed into an unknown system"
+    );
+
+    // An escape through a gate is never refused for far-gate sun/injuries.
+    assert!(
+        ensure_certified(
+            "jump",
+            certify_jump_live_to(&mut client, &hurt_no_fuel, &[], Some(&atlas), Some("SYS-HOT"), true).await,
+        )
+        .is_ok(),
+        "escape through a gate must never be refused for far-gate sun/injuries"
     );
 }
 
@@ -1515,7 +1660,7 @@ async fn harvest_parked_ok_verifies_null_speed_ships_and_blocks_movers_or_excess
         "list_nearby",
         json!({
             "objects": [
-                {"ball_id": "9000000000000000710", "type_name": "Ingot", "category_name": "Asteroid", "distance": 1200.0}
+                {"ball_id": "9000000000000000710", "type_name": "Ingot", "category_name": "Asteroid", "distance": 900.0}
             ]
         }),
     );
@@ -1525,7 +1670,7 @@ async fn harvest_parked_ok_verifies_null_speed_ships_and_blocks_movers_or_excess
     // - execute_harvest target_pos: 1 Ingot (+X)
     // - Tick 2 build_live_world_state: 2 players (-X)
     let behind = json!({"direction": [-1.0, 0.0, 0.0], "distance": 1000.0, "centre_distance": 1000.0});
-    let in_front = json!({"direction": [1.0, 0.0, 0.0], "distance": 1200.0, "centre_distance": 1200.0});
+    let in_front = json!({"direction": [1.0, 0.0, 0.0], "distance": 900.0, "centre_distance": 900.0});
     client.push_reply("get_direction", behind.clone());
     client.push_reply("get_direction", behind.clone());
     client.push_reply("get_direction", in_front.clone());

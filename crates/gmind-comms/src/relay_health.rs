@@ -658,7 +658,7 @@ pub async fn probe_relay(raw_url: &str, settle: Duration) -> RelayProbe {
     probe_relay_inner(&clean_url, &url, settle).await
 }
 
-async fn connect_one(url: &RelayUrl, keys: &Keys) -> Result<nostr_sdk::prelude::Client, String> {
+async fn connect_one(url: &RelayUrl, keys: &Keys) -> Result<crate::ClientGuard, String> {
     let client = client_for(keys);
     client.add_relay(url).await.map_err(|e| e.to_string())?;
     let tried = client.try_connect().timeout(PROBE_TIMEOUT).await;
@@ -1344,7 +1344,7 @@ async fn sync_existing_profile(keys: &Keys, previous: &[String], current: &[Stri
     {
         let _ = reached.publish("your profile", latest, new_relays.iter()).await;
     }
-    reached.client.disconnect().await;
+    reached.close().await;
 }
 
 fn extract_kind_10050_relays(event: &Event) -> Vec<String> {
@@ -1423,7 +1423,7 @@ pub async fn audit_roster_relays(config_path: &Path, roster_path: &Path) -> Resu
         .collect();
     let pubkeys: Vec<PublicKey> = targets.iter().map(|(_, pk, _)| *pk).collect();
     let (lists, silent) = reached.lists_of(&pubkeys).await;
-    reached.client.disconnect().await;
+    reached.close().await;
     for (u, why) in silent {
         unreachable_relays.entry(u.to_string()).or_insert(why);
     }
@@ -1622,7 +1622,7 @@ mod tests {
         let r1_url = RelayUrl::parse(&r1).unwrap();
         let reached = Relays::reach(&keys, std::slice::from_ref(&r1_url)).await.unwrap();
         reached.publish("profile", &prof, std::iter::once(&r1_url)).await.unwrap();
-        reached.client.disconnect().await;
+        reached.close().await;
 
         let candidates = [r1.as_str(), r2.as_str(), r3.as_str()];
         let rep = maintain_relays_with_candidates(&cfg_path, &candidates, Duration::ZERO, true, false)
@@ -1657,7 +1657,7 @@ mod tests {
             .all(Filter::new().kind(Kind::Metadata).authors([keys.public_key()]), 1)
             .await;
         assert!(profs.iter().any(|e| e.id == prof.id), "kind 0 profile copied to r2");
-        check.client.disconnect().await;
+        check.close().await;
     }
 
     #[tokio::test]
@@ -1918,7 +1918,7 @@ mod tests {
             "expected cooldown backoff skip in down map: {:?}",
             reached.down
         );
-        reached.client.disconnect().await;
+        reached.close().await;
     }
 
     #[tokio::test]

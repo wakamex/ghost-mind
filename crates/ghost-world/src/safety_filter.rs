@@ -227,9 +227,6 @@ pub const WEAK_RAIDER_COMPANY_RANGE_M: f64 = 15_000.0;
 pub const WEAK_RAIDER_HULL_FLOOR: f64 = 1_900.0;
 /// Player proximity radius for `RiskEnvelope::parked_ok` checks (m).
 pub const PLAYER_COMPANY_RANGE_M: f64 = 25_000.0;
-/// Default shell injury ceiling (points) above which sunlit exploration without shade is
-/// refused (and `SafetyLimits::default().max_shell_injuries` stops new sorties).
-pub const DEFAULT_MAX_SHELL_INJURIES: f64 = 30.0;
 
 /// Speed above which a nearby player counts as moving for Contact 3 (`Company`) (m/s).
 pub const PLAYER_MOVING_SPEED_MPS: f64 = crate::ship_log::MOVING_MPS;

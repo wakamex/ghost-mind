@@ -1189,9 +1189,8 @@ radius_m = 25000.0
         let tightened = overlay.tighten_limits(SafetyLimits::default());
         assert_eq!(tightened.player_clearance_m, 40_000.0);
         assert_eq!(tightened.max_shell_injuries, 15.0);
-        // A looser max_shell_injuries (80 > default 30) must preserve the default 30.
-        let loose_shell: LocalOverlay = toml::from_str("max_shell_injuries = 80.0\n").unwrap();
-        assert_eq!(loose_shell.tighten_limits(SafetyLimits::default()).max_shell_injuries, 30.0);
+        // Without a limit of the pilot's own, injuries alone ground nobody.
+        assert_eq!(LocalOverlay::default().tighten_limits(SafetyLimits::default()).max_shell_injuries, f64::INFINITY);
         assert_eq!(tightened.cast_clearance_m, 2_500.0);
         for (asked, clearance_m) in [("4000.0", 4_000.0), ("1000.0", 2_500.0), ("inf", 2_500.0), ("nan", 2_500.0)] {
             let overlay: LocalOverlay = toml::from_str(&format!("min_cast_clearance_m = {asked}")).unwrap();

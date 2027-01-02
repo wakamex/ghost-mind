@@ -163,7 +163,7 @@ async fn deliver(cfg: &CommsConfig, keys: &Keys, letters: Vec<Letter>) -> Result
         let some = some.iter().map(|(event, theirs)| way.relays.publish("the tribe", event, theirs.iter()));
         sent.extend(join_all(some).await);
     }
-    way.relays.client.disconnect().await;
+    way.relays.close().await;
     Known::change(cfg, |known| {
         for (letter, sent) in letters.iter().zip(sent) {
             if letter.note.knows.is_some() && sent.is_ok_and(|sent| !sent.taken_by.is_empty()) {

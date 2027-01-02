@@ -20,6 +20,9 @@ const LOOKS_WITHOUT_GAIN: usize = 10;
 const FIT_BUSY_RETRIES: usize = 6;
 /// Maximum `list_modules` confirmation polls after a fit change before timing out.
 const FIT_CONFIRM_POLLS: usize = 8;
+/// Confirmation polls after `uninstall_module` (at up to 1 s per poll, matching `creche::take_off`'s
+/// 15 s window for server commit latency).
+const UNINSTALL_CONFIRM_POLLS: usize = 15;
 
 // Bounded short retries (<=500ms) while waiting for the server to commit module fit/online changes.
 #[allow(clippy::disallowed_methods)]
@@ -45,6 +48,27 @@ async fn wait_for_module_change(
             return true;
         }
         fit_delay(delay).await;
+    }
+    false
+}
+
+/// Waits up to `UNINSTALL_CONFIRM_POLLS` polls (at up to 1 s each) for `check` to hold on
+/// `list_modules`, tolerating transient `list_modules` errors within the window.
+async fn wait_for_uninstall_confirm(
+    client: &mut impl GhostClient,
+    ctx: &mut ExecContext<'_>,
+    check: impl Fn(&[Value]) -> bool,
+) -> bool {
+    let delay = ctx.options.poll_interval.min(Duration::from_secs(1));
+    for attempt in 0..UNINSTALL_CONFIRM_POLLS {
+        if let Ok(mods) = modules(client).await
+            && check(&mods)
+        {
+            return true;
+        }
+        if attempt + 1 < UNINSTALL_CONFIRM_POLLS && !delay.is_zero() {
+            fit_delay(delay).await;
+        }
     }
     false
 }
@@ -1142,9 +1166,40 @@ async fn probe_cast_way_out(
     CastWayOutProbe::Unavailable
 }
 
+/// Error returned when an uninstall RPC was accepted by the client but `list_modules` still
+/// shows the module afterwards. Callers must stop immediately and not send another fitting
+/// change on top of it.
+#[derive(Debug)]
+pub(crate) struct UnconfirmedUninstall(String);
+
+impl std::fmt::Display for UnconfirmedUninstall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnconfirmedUninstall {}
+
+pub(crate) fn is_unconfirmed_uninstall(err: &anyhow::Error) -> bool {
+    err.is::<UnconfirmedUninstall>()
+}
+
+pub(crate) fn unconfirmed_uninstall_err(type_name: &str, module_id: &Value) -> anyhow::Error {
+    let label = if type_name.trim().is_empty() {
+        format!("module_id {module_id}")
+    } else {
+        format!("\"{type_name}\" (module_id {module_id})")
+    };
+    UnconfirmedUninstall(format!(
+        "uninstall of {label} was not confirmed by list_modules; the change may still sit in the ship's fitting draft and hold back every later fitting change"
+    ))
+    .into()
+}
+
 async fn uninstall_one_module(
     client: &mut impl GhostClient,
     module_id: &Value,
+    type_name: &str,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
     let order = json!({"module_id": module_id});
@@ -1175,10 +1230,13 @@ async fn uninstall_one_module(
             Err(err) => return Err(err),
         }
     }
-    wait_for_module_change(client, ctx, |mods| {
+    if !wait_for_uninstall_confirm(client, ctx, |mods| {
         !mods.iter().any(|m| m["module_id"] == *module_id)
     })
-    .await;
+    .await
+    {
+        return Err(unconfirmed_uninstall_err(type_name, module_id));
+    }
     Ok(result)
 }
 
@@ -1357,6 +1415,164 @@ fn item_volume_m3(item: &Value) -> Option<f64> {
         .filter(|v| v.is_finite() && *v >= 0.0)
 }
 
+fn fmt_m3(val: f64) -> String {
+    if (val - val.round()).abs() < 0.05 {
+        format!("{:.0}", val.round())
+    } else {
+        let s = format!("{val:.1}");
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    }
+}
+
+fn hold_name(c: &Value, id: u64) -> String {
+    c["name"]
+        .as_str()
+        .or_else(|| c["type_name"].as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("container {id}"))
+}
+
+fn hold_free_m3(c: &Value) -> Option<f64> {
+    c["free"]
+        .as_f64()
+        .or_else(|| {
+            let cap = c["capacity"].as_f64()?;
+            let used = c["used"].as_f64()?;
+            Some(cap - used)
+        })
+        .filter(|f| f.is_finite())
+}
+
+fn show_info_volume_m3(info: &Value) -> Option<f64> {
+    if let Some(v) = item_volume_m3(info) {
+        return Some(v);
+    }
+    let row = info["attributes"].as_array()?.iter().find(|r| {
+        r["name"]
+            .as_str()
+            .is_some_and(|n| n.eq_ignore_ascii_case("volume"))
+    })?;
+    if let Some(v) = row["value"].as_f64() {
+        return (v.is_finite() && v >= 0.0).then_some(v);
+    }
+    let text = row["value"].as_str()?;
+    let trimmed = text.trim();
+    let num = trimmed
+        .strip_suffix("m3")
+        .or_else(|| trimmed.strip_suffix("m³"))
+        .unwrap_or(trimmed)
+        .trim()
+        .replace(',', "");
+    num.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+fn cargo_unit_volume_m3(cargo: &Value, type_name: &str, type_id: Option<u64>) -> Option<f64> {
+    cargo["items"].as_array()?.iter().find_map(|item| {
+        let matches_name = !type_name.is_empty()
+            && item["type_name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(type_name));
+        let matches_id = type_id.is_some_and(|tid| parse_u64_id(&item["type_id"]) == Some(tid));
+        if !matches_name && !matches_id {
+            return None;
+        }
+        let qty = item["quantity"].as_f64().filter(|q| q.is_finite() && *q > 0.0)?;
+        item_volume_m3(item).map(|v| v / qty)
+    })
+}
+
+async fn module_unit_volume_m3(
+    client: &mut impl GhostClient,
+    module: &Value,
+    cargo: &Value,
+) -> Option<f64> {
+    if let Some(v) = item_volume_m3(module) {
+        return Some(v);
+    }
+    let type_name = module["type_name"].as_str().unwrap_or("");
+    let type_id = parse_u64_id(&module["type_id"]);
+    if let Some(v) = cargo_unit_volume_m3(cargo, type_name, type_id) {
+        return Some(v);
+    }
+    let item_id = module.get("module_id").filter(|v| !v.is_null())?;
+    let info = client.call("show_info", json!({"item_id": item_id})).await.ok()?;
+    show_info_volume_m3(&info)
+}
+
+/// Checks that `cargo["containers"]` has room for every module in `to_remove`, counting them
+/// together in the hold each one will use. Unknown container lists, unknown free room on an
+/// accepting hold, or unknown module volume all pass so the order goes on as before.
+pub(crate) async fn ensure_uninstall_room(
+    client: &mut impl GhostClient,
+    cargo: &Value,
+    to_remove: &[&Value],
+) -> Result<()> {
+    let containers = cargo["containers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    if containers.is_empty() || to_remove.is_empty() {
+        return Ok(());
+    }
+    let mut holds: Vec<HoldSlot> = containers
+        .iter()
+        .filter_map(|c| {
+            let id = parse_u64_id(&c["container_id"]).or_else(|| parse_u64_id(&c["item_id"]))?;
+            Some(HoldSlot {
+                id,
+                free: hold_free_m3(c),
+                raw: c.clone(),
+            })
+        })
+        .collect();
+    if holds.is_empty() {
+        return Ok(());
+    }
+    let mut planned: Vec<(&Value, Option<f64>)> = Vec::with_capacity(to_remove.len());
+    for module in to_remove {
+        let vol = module_unit_volume_m3(client, module, cargo).await;
+        planned.push((*module, vol));
+    }
+    // Place larger modules first so two modules that only fit one by one into two holds pack.
+    planned.sort_by(|a, b| b.1.unwrap_or(0.0).total_cmp(&a.1.unwrap_or(0.0)));
+    for (module, vol_opt) in planned {
+        let Some(vol) = vol_opt.filter(|v| *v > 0.0) else {
+            continue;
+        };
+        let type_name = module["type_name"].as_str().unwrap_or("module");
+        let accepting: Vec<usize> = (0..holds.len())
+            .filter(|&i| crate::exec::can::container_accepts_item(&holds[i].raw, type_name))
+            .collect();
+        if accepting.is_empty() {
+            bail!("no hold accepts a {type_name} ({} m3)", fmt_m3(vol));
+        }
+        // If any accepting hold omits free room, do not refuse on partial knowledge.
+        if accepting.iter().any(|&i| holds[i].free.is_none()) {
+            continue;
+        }
+        let best = accepting
+            .iter()
+            .copied()
+            .max_by(|&a, &b| {
+                let gen_a = holds[a].raw["dedicated"] != true;
+                let gen_b = holds[b].raw["dedicated"] != true;
+                gen_a
+                    .cmp(&gen_b)
+                    .then_with(|| holds[a].free.unwrap_or(0.0).total_cmp(&holds[b].free.unwrap_or(0.0)))
+            })
+            .expect("non-empty accepting");
+        let best_free = holds[best].free.unwrap_or(0.0);
+        if best_free + 1e-6 < vol {
+            let name = hold_name(&holds[best].raw, holds[best].id);
+            bail!(
+                "no hold has {} m3 free for a {type_name} (most: {} m3 in {name})",
+                fmt_m3(vol),
+                fmt_m3(best_free)
+            );
+        }
+        holds[best].free = Some((best_free - vol).max(0.0));
+    }
+    Ok(())
+}
+
 fn is_cargo_space_error(err: &anyhow::Error) -> bool {
     let msg = format!("{err:#}").to_ascii_lowercase();
     msg.contains("does_not_fit")
@@ -1522,10 +1738,11 @@ pub async fn execute_uninstall_merged(
     let chosen_id_u64 = parse_u64_id(&chosen_id_val);
     let chosen_type = chosen["type_name"].as_str().unwrap_or("").to_owned();
     let cargo_before = client.call("list_cargo", json!({})).await?;
+    ensure_uninstall_room(client, &cargo_before, &[chosen]).await?;
     let has_merged_holds = !partition_merged_holds(&cargo_before, &all_mods, merged).0.is_empty();
 
     // The game may still be saving the merge.
-    crate::exec::creche::take_off(client, &chosen_id_val, ctx).await?;
+    crate::exec::creche::take_off(client, &chosen_id_val, &chosen_type, ctx).await?;
 
     let mut moved_from_merged_hold: Option<u64> = None;
     if has_merged_holds {
@@ -1716,11 +1933,17 @@ pub async fn execute_uninstall(
         }
     }
 
+    let cargo = client.call("list_cargo", json!({})).await.ok();
     let is_cast_torch = candidates.iter().any(|c| c.is_cast_emitter);
     if !is_cast_torch {
         candidates.sort_by_key(|c| !c.online);
         let chosen = &candidates[0];
-        let result = uninstall_one_module(client, &chosen.module_id, ctx).await?;
+        if let Some(cargo) = cargo.as_ref()
+            && let Some(m) = before_mods.iter().find(|m| m["module_id"] == chosen.module_id)
+        {
+            ensure_uninstall_room(client, cargo, &[m]).await?;
+        }
+        let result = uninstall_one_module(client, &chosen.module_id, &chosen.type_name, ctx).await?;
         return Ok(json!({"type": chosen.type_name, "module_id": chosen.module_id, "result": result}));
     }
 
@@ -1742,14 +1965,24 @@ pub async fn execute_uninstall(
         && matches!(probe_cast_way_out(client, ctx).await, CastWayOutProbe::Clear);
     if !guard_cast {
         let chosen = &candidates[0];
-        let result = uninstall_one_module(client, &chosen.module_id, ctx).await?;
+        if let Some(cargo) = cargo.as_ref()
+            && let Some(m) = before_mods.iter().find(|m| m["module_id"] == chosen.module_id)
+        {
+            ensure_uninstall_room(client, cargo, &[m]).await?;
+        }
+        let result = uninstall_one_module(client, &chosen.module_id, &chosen.type_name, ctx).await?;
         return Ok(json!({"type": chosen.type_name, "module_id": chosen.module_id, "result": result}));
     }
 
     let mut rolled_back: Vec<Value> = Vec::new();
     let mut last_why = String::new();
     for cand in &candidates {
-        let result = uninstall_one_module(client, &cand.module_id, ctx).await?;
+        if let Some(cargo) = cargo.as_ref()
+            && let Some(m) = before_mods.iter().find(|m| m["module_id"] == cand.module_id)
+        {
+            ensure_uninstall_room(client, cargo, &[m]).await?;
+        }
+        let result = uninstall_one_module(client, &cand.module_id, &cand.type_name, ctx).await?;
         match probe_cast_way_out(client, ctx).await {
             CastWayOutProbe::Clear | CastWayOutProbe::Unavailable => {
                 let mut out = json!({
@@ -2398,9 +2631,13 @@ pub async fn execute_detach_section(
         let is_listed = new_ship.as_ref().is_some_and(|ship| !ship["distance_m"].is_null());
         match last.map(|mods| are_gone(&mods)) {
             Some(true) => None,
-            Some(false) => Some("list_modules still shows modules of the Sections that were to leave"),
+            Some(false) => Some(format!(
+                "list_modules still shows modules of section {section_id} ({leaving_ids:?}); the change may still sit in the ship's fitting draft and hold back every later fitting change"
+            )),
             None if is_listed => None,
-            None => Some("neither list_modules nor list_ships shows that the Sections have left"),
+            None => Some(format!(
+                "neither list_modules nor list_ships shows that section {section_id} ({leaving_ids:?}) has left; the change may still sit in the ship's fitting draft and hold back every later fitting change"
+            )),
         }
     };
     if not_seen.is_none()
@@ -3855,6 +4092,231 @@ mod tests {
             .unwrap();
         assert_eq!(removed["module_id"], 102);
         assert!(fuel_short.install_log.is_empty());
+    }
+
+    #[tokio::test]
+    async fn uninstall_with_no_room_sends_no_order_and_names_missing_room() {
+        let mut client = gmind_client::MockClient::new();
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "cloaked": false, "speed": 0.0}),
+        );
+        client.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 901, "type_name": "Pulse Blaster", "group_name": "Weapon", "online": false}
+            ]}),
+        );
+        client.set_default(
+            "list_cargo",
+            json!({
+                "containers": [
+                    {"container_id": 101, "name": "Bay Alpha", "free": 5.0, "dedicated": false},
+                    {"container_id": 102, "name": "Bay Beta", "free": 11.0, "dedicated": false}
+                ],
+                "items": [
+                    {"item_id": 801, "type_name": "Pulse Blaster", "quantity": 1.0, "volume": 32.0}
+                ]
+            }),
+        );
+        let opts = RunOptions {
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        };
+        let mut ctx = ExecContext::new(0.0, &opts);
+
+        let err = execute_uninstall(&mut client, Some("Pulse Blaster"), None, &mut ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("no hold has 32 m3 free for a Pulse Blaster (most: 11 m3 in Bay Beta)"),
+            "{err}"
+        );
+        assert!(
+            !client.history().iter().any(|c| c.command == "uninstall_module"),
+            "no uninstall order should be sent when no hold has room"
+        );
+    }
+
+    #[tokio::test]
+    async fn uninstall_batch_room_check_fits_two_modules_one_per_hold() {
+        let mut client = gmind_client::MockClient::new();
+        let mod_a = json!({"module_id": 901, "type_name": "Pulse Blaster", "group_name": "Weapon"});
+        let mod_b = json!({"module_id": 902, "type_name": "Pulse Blaster", "group_name": "Weapon"});
+        let mod_c = json!({"module_id": 903, "type_name": "Pulse Blaster", "group_name": "Weapon"});
+        let cargo = json!({
+            "containers": [
+                {"container_id": 101, "name": "Bay Alpha", "free": 25.0, "dedicated": false},
+                {"container_id": 102, "name": "Bay Beta", "free": 22.0, "dedicated": false}
+            ],
+            "items": [
+                {"item_id": 801, "type_name": "Pulse Blaster", "quantity": 1.0, "volume": 20.0}
+            ]
+        });
+
+        ensure_uninstall_room(&mut client, &cargo, &[&mod_a, &mod_b])
+            .await
+            .expect("two 20 m3 modules fit one each into 25 m3 and 22 m3 holds");
+
+        let err = ensure_uninstall_room(&mut client, &cargo, &[&mod_a, &mod_b, &mod_c])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no hold has 20 m3 free for a Pulse Blaster"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_uninstall_errors_with_draft_warning_and_sends_no_second_change() {
+        let mut client = gmind_client::MockClient::new();
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "cloaked": false, "position": [0.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        client.set_default("cast_plot", json!({"plot": {"quote": {"castable": true}}}));
+        client.set_default("cast_abort", json!({"ok": true}));
+        client.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 10, "type_name": "Torchlighter", "group_name": "Cast Controller", "online": true},
+                {"module_id": 901, "type_name": "Cast Torch", "group_name": "Cast Emitter", "online": false},
+                {"module_id": 902, "type_name": "Cast Torch", "group_name": "Cast Emitter", "online": false}
+            ]}),
+        );
+        client.set_default(
+            "list_cargo",
+            json!({
+                "containers": [
+                    {"container_id": 101, "name": "Bay Alpha", "free": 100.0, "dedicated": false}
+                ],
+                "items": []
+            }),
+        );
+        client.set_default(
+            "show_info",
+            json!({"title": "Cast Torch", "attributes": [{"name": "Volume", "value": "8 m3"}]}),
+        );
+        client.set_default("uninstall_module", json!({"issued": true}));
+        let opts = RunOptions {
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        };
+        let mut ctx = ExecContext::new(0.0, &opts);
+
+        let err = execute_uninstall(&mut client, Some("Cast Torch"), None, &mut ctx)
+            .await
+            .unwrap_err();
+        assert!(is_unconfirmed_uninstall(&err), "{err}");
+        let text = err.to_string();
+        assert!(
+            text.contains("Cast Torch") && text.contains("902") && text.contains("draft") && text.contains("hold back"),
+            "{text}"
+        );
+        assert!(
+            client.history().iter().any(|c| c.command == "cast_plot"),
+            "expected guarded Cast Torch multi-candidate loop to be entered"
+        );
+        let uninstalls = client
+            .history()
+            .iter()
+            .filter(|c| c.command == "uninstall_module")
+            .count();
+        assert_eq!(uninstalls, 1, "must not send a second change on top of an unconfirmed one");
+
+        // Multi-uninstall helper in creche.rs also stops after the first unconfirmed uninstall.
+        let mut creche_client = gmind_client::MockClient::new();
+        creche_client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "solar_system_id": 1, "position": [0.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        creche_client.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 280.0, "overheat_at": 500.0}),
+        );
+        creche_client.set_default(
+            "get_shell_status",
+            json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+        );
+        creche_client.set_default(
+            "get_vitals",
+            json!({"hull_hp": 1000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}),
+        );
+        creche_client.set_default("list_ships", json!({"ships": []}));
+        creche_client.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 911, "type_name": "Headlight", "group_name": "Utility", "online": false, "placement": {"section_id": 1, "facing": "x+"}},
+                {"module_id": 912, "type_name": "Headlight", "group_name": "Utility", "online": false, "placement": {"section_id": 1, "facing": "x-"}}
+            ]}),
+        );
+        creche_client.set_default(
+            "list_cargo",
+            json!({
+                "containers": [
+                    {"container_id": 101, "name": "Bay Alpha", "free": 100.0, "dedicated": false}
+                ],
+                "items": [
+                    {"item_id": 801, "type_name": "Headlight", "quantity": 1.0, "volume": 4.0}
+                ]
+            }),
+        );
+        creche_client.set_default("uninstall_module", json!({"issued": true}));
+
+        let creche_err = crate::exec::creche::free_exterior_modules_for_merge(&mut creche_client, 2, &mut ctx)
+            .await
+            .unwrap_err();
+        assert!(is_unconfirmed_uninstall(&creche_err), "{creche_err}");
+        let creche_uninstalls = creche_client
+            .history()
+            .iter()
+            .filter(|c| c.command == "uninstall_module")
+            .count();
+        assert_eq!(
+            creche_uninstalls, 1,
+            "creche trim must not send a second uninstall on top of an unconfirmed one"
+        );
+    }
+
+    #[tokio::test]
+    async fn uninstall_with_room_succeeds_as_before() {
+        let mut client = gmind_client::MockClient::new();
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "cloaked": false, "speed": 0.0}),
+        );
+        client.push_reply(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 901, "type_name": "Pulse Blaster", "group_name": "Weapon", "online": false}
+            ]}),
+        );
+        client.set_default("list_modules", json!({"modules": []}));
+        client.set_default(
+            "list_cargo",
+            json!({
+                "containers": [
+                    {"container_id": 101, "name": "Bay Alpha", "free": 50.0, "dedicated": false}
+                ],
+                "items": [
+                    {"item_id": 801, "type_name": "Pulse Blaster", "quantity": 1.0, "volume": 32.0}
+                ]
+            }),
+        );
+        client.set_default("uninstall_module", json!({"ok": true}));
+        let opts = RunOptions {
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        };
+        let mut ctx = ExecContext::new(0.0, &opts);
+
+        let out = execute_uninstall(&mut client, Some("Pulse Blaster"), None, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(out["module_id"], 901);
+        assert_eq!(
+            client.history().iter().filter(|c| c.command == "uninstall_module").count(),
+            1
+        );
     }
 }
 

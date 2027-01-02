@@ -882,9 +882,19 @@ pub struct LeapGame {
     pub broken_off: usize,
     /// The piece on the harpoon, and since when. Every one that was, in order.
     reel: Option<(String, f64)>,
+    /// Whether a later `take` allows earlier in-flight reels to finish concurrently.
+    pub concurrent_reels: bool,
+    reels: Vec<(String, f64)>,
+    /// Whether removing a reeled loose piece emits an `object_removed` event with its `ball_id`.
+    pub emit_object_removed: bool,
+    removed_ids: Vec<String>,
     /// How long the game takes to reel one in.
     pub reel_s: f64,
     pub taken: Vec<String>,
+    /// Timestamp (s) when each `take` order arrived.
+    pub taken_times_s: Vec<(String, f64)>,
+    /// Timestamp (s) when each loose piece finished reeling and left space.
+    pub reeled_times_s: Vec<(String, f64)>,
     /// Pieces taken while at least one mining beam was lit, and pieces that arrived in cargo while lit.
     pub taken_while_lit: Vec<String>,
     pub reeled_while_lit: Vec<String>,
@@ -1390,8 +1400,14 @@ impl LeapGame {
             crude: 0.0,
             broken_off: 0,
             reel: None,
+            concurrent_reels: false,
+            reels: Vec::new(),
+            emit_object_removed: true,
+            removed_ids: Vec::new(),
             reel_s: REEL_S,
             taken: Vec::new(),
+            taken_times_s: Vec::new(),
+            reeled_times_s: Vec::new(),
             taken_while_lit: Vec::new(),
             reeled_while_lit: Vec::new(),
             aboard: 0.0,
@@ -2422,11 +2438,19 @@ impl LeapGame {
         if units > 0.0 && !self.beams.is_empty() {
             self.reeled_while_lit.push(id.to_owned());
         }
+        if units > 0.0 {
+            self.reeled_times_s.push((id.to_owned(), self.time_s));
+        }
         if units <= 0.0 && id != THEIRS {
             self.full_box = true;
             self.events.push("prompt_opened");
         }
+        let before_len = self.loose.len();
         self.loose.retain(|piece| piece.1 > 0.0 && (piece.0 != id || id != THEIRS));
+        if self.emit_object_removed && self.loose.len() < before_len {
+            self.events.push("object_removed");
+            self.removed_ids.push(id.to_owned());
+        }
     }
 
     /// What the game does by itself, with the events that tell of it.
@@ -2472,6 +2496,20 @@ impl LeapGame {
             }
         }
         if let Some((id, _)) = self.reel.take_if(|(_, since_s)| self.time_s >= *since_s + self.reel_s) {
+            self.reeled(&id);
+        }
+        let now_s = self.time_s;
+        let reel_s = self.reel_s;
+        let mut done_reels = Vec::new();
+        self.reels.retain(|(id, since_s)| {
+            if now_s >= *since_s + reel_s {
+                done_reels.push(id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for id in done_reels {
             self.reeled(&id);
         }
         if self.boards_s.first().is_some_and(|at| self.time_s >= *at) {
@@ -2570,7 +2608,11 @@ impl LeapGame {
         if (scanned_s - FOUND_S).abs() < STEP_S / 2.0 {
             self.events.extend(self.hidden.iter().chain(&self.veiled).map(|_| "object_added"));
         }
-        let reeling_s = self.reel.as_ref().map(|(_, since_s)| self.time_s - since_s);
+        let reeling_s = self
+            .reel
+            .as_ref()
+            .or_else(|| self.reels.first())
+            .map(|(_, since_s)| self.time_s - since_s);
         let is_casting = matches!(self.cast_phase(), Some(("charge" | "formation", _)));
         let casting_s = is_casting.then_some(self.time_s - self.set_out_s);
         for busy_s in self.scanning.then_some(scanned_s).into_iter().chain(reeling_s).chain(casting_s) {
@@ -3611,10 +3653,17 @@ impl LeapGame {
                     return Some(Err(anyhow!(GameError::new(-32000, "game_error", "too_far"))));
                 }
                 self.taken.push(id.to_owned());
+                self.taken_times_s.push((id.to_owned(), self.time_s));
                 if !self.beams.is_empty() {
                     self.taken_while_lit.push(id.to_owned());
                 }
-                self.reel = Some((id.to_owned(), self.time_s));
+                if self.concurrent_reels {
+                    if !self.reels.iter().any(|(existing, _)| existing == id) {
+                        self.reels.push((id.to_owned(), self.time_s));
+                    }
+                } else {
+                    self.reel = Some((id.to_owned(), self.time_s));
+                }
                 json!({"issued": true})
             }
             "answer_prompt" => {
@@ -3678,6 +3727,8 @@ struct Wire {
     at_s: f64,
     /// How long requests have waited for room so far.
     waited_s: f64,
+    /// The latest requests with their times, for the message when there are too many.
+    lately: VecDeque<(f64, String)>,
     /// Whether an answer was lost here. It is of no more use then.
     is_cut: bool,
     /// What all connections know, as in the client.
@@ -3686,7 +3737,7 @@ struct Wire {
 
 impl Default for Wire {
     fn default() -> Self {
-        Self { room: REQUESTS_AT_ONCE, at_s: 0.0, waited_s: 0.0, is_cut: false, kept: Arc::default() }
+        Self { room: REQUESTS_AT_ONCE, at_s: 0.0, waited_s: 0.0, lately: VecDeque::new(), is_cut: false, kept: Arc::default() }
     }
 }
 
@@ -3698,6 +3749,11 @@ impl Wire {
         let wait_s = (-self.room).max(0.0) / REQUESTS_PER_S;
         self.waited_s += wait_s;
         wait_s
+    }
+
+    /// The latest requests, one after the other.
+    fn told(&self) -> String {
+        self.lately.iter().map(|(at_s, what)| format!("{at_s:.2} {what}")).collect::<Vec<_>>().join("; ")
     }
 }
 
@@ -3768,12 +3824,16 @@ async fn pass_on(link: &mut impl Reach, seconds: f64) {
 }
 
 /// Takes `count` requests from what the game allows on a connection, after a wait for room as in the client.
-async fn take_requests(link: &mut impl Reach, count: usize) {
+async fn take_requests(link: &mut impl Reach, count: usize, what: String) {
     let wait_s = link.on(|game, wire| {
         game.catch_up();
+        wire.lately.push_back((game.time_s, what));
+        while wire.lately.len() > 60 {
+            wire.lately.pop_front();
+        }
         let (now_s, wait_s) = (game.time_s, wire.take(count, game.time_s));
         assert!(wait_s == 0.0 || !game.leaping() || game.may_wait_s > NO_ROOM_S, "a Leap has to wait {wait_s:.2} s for room at {now_s:.1} s");
-        assert!(wire.waited_s < game.may_wait_s, "more requests than the game takes at {now_s:.1} s");
+        assert!(wire.waited_s < game.may_wait_s, "more requests than the game takes at {now_s:.1} s: {}", wire.told());
         wait_s
     });
     pass_on(link, wait_s).await;
@@ -3796,7 +3856,7 @@ async fn call_on(link: &mut impl Reach, command: &str, arguments: Value) -> Resu
         game.count(command);
         (game.takes_s(command, &arguments), game.order_s)
     });
-    take_requests(link, 1).await;
+    take_requests(link, 1, command.to_owned()).await;
     let held_s = link.on(|game, _| game.holds_back_s(command, &arguments));
     pass_on(link, held_s).await;
     // A Leap engages at once, and the game answers when the ship shows it. A printer is as quick, and only a wreck that is
@@ -3832,7 +3892,8 @@ fn is_batchable_read(command: &str) -> bool {
 
 async fn call_batch_on(link: &mut impl Reach, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
     // A batch counts as one request more than it has calls.
-    take_requests(link, calls.len() + 1).await;
+    let what = calls.iter().map(|(command, _)| *command).collect::<Vec<_>>().join("+");
+    take_requests(link, calls.len() + 1, what).await;
     let held_s = link.on(|game, _| game.stop_mining_wait_s());
     pass_on(link, held_s).await;
     hear(link).await?;
@@ -3893,13 +3954,13 @@ macro_rules! serve {
             }
 
             async fn try_claim(&mut self, _controller_id: &str, _ttl_seconds: u32) -> Result<Value> {
-                take_requests(self, 1).await;
+                take_requests(self, 1, "claim".to_owned()).await;
                 pass_on(self, READ_S).await;
                 self.on(|game, _| game.lease_out())
             }
 
             async fn release(&mut self) -> Result<()> {
-                take_requests(self, 1).await;
+                take_requests(self, 1, "release".to_owned()).await;
                 pass_on(self, READ_S).await;
                 self.on(|game, _| game.take_lease_back());
                 Ok(())
@@ -4110,6 +4171,7 @@ impl LeapGame {
             }
         }
         let news = std::mem::take(&mut self.events);
+        let removed = std::mem::take(&mut self.removed_ids);
         // A combat event ends every wait.
         let name = *["locked_by"].iter().chain(names).find(|name| news.contains(name))?;
         let (prompt_id, prompt_text) = self.foreign_prompt.take().unwrap_or((
@@ -4125,6 +4187,7 @@ impl LeapGame {
             "scan_finished" => json!({"outcome": self.scan_outcome.0, "reason": self.scan_outcome.1}),
             "module_empty" => json!({"module_id": emptied, "charge_type_id": 98687}),
             "beam_failed" => json!({"reason": NOT_ACTIVATED}),
+            "object_removed" => json!({"ball_id": removed.into_iter().next().unwrap_or_default()}),
             _ => json!({}),
         };
         Some(json!({"event": name, "payload": payload}))

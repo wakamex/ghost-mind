@@ -25,7 +25,7 @@ use crate::exec::nav::{
     travel_point_multihop,
 };
 use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, up_to, wait_out};
-use crate::exec::pickup::pick_up;
+use crate::exec::pickup::{BeatPickup, pick_up_with_beat};
 use crate::fuel::tank_fuel_kg;
 use crate::guard::HOP_M;
 use crate::resolve::{
@@ -234,7 +234,7 @@ async fn maybe_swap_worn_lens(
     low_lens_warned: &mut HashSet<String>,
     options: Option<&crate::runner::RunOptions>,
 ) -> Option<(Option<String>, Option<f64>)> {
-    let loaded = charges.get("loaded").filter(|v| !v.is_null());
+    let loaded = has_loaded_lens(charges).then(|| &charges["loaded"]);
     let loaded_name = loaded
         .and_then(|l| l["type_name"].as_str().or_else(|| l["name"].as_str()))
         .map(str::to_owned);
@@ -298,7 +298,7 @@ async fn maybe_swap_worn_lens(
         {
             Ok(after) if after.as_object().is_some_and(|m| !m.is_empty()) => {
                 saw_list_charges = true;
-                if let Some(obj) = after.get("loaded").filter(|v| !v.is_null()) {
+                if let Some(obj) = has_loaded_lens(&after).then(|| &after["loaded"]) {
                     saw_loaded_obj = true;
                     let name = obj["type_name"]
                         .as_str()
@@ -431,7 +431,7 @@ async fn refresh_harvest_lenses(
                     kept.push(module_id.clone());
                     continue;
                 }
-                let loaded = charges.get("loaded").filter(|v| !v.is_null());
+                let loaded = has_loaded_lens(&charges).then(|| &charges["loaded"]);
                 if let Some(loaded_obj) = loaded {
                     let name = loaded_obj["type_name"]
                         .as_str()
@@ -549,6 +549,13 @@ async fn sweep_nearby_loose_ore(
     }
 }
 
+fn has_loaded_lens(charges: &Value) -> bool {
+    charges
+        .get("loaded")
+        .and_then(Value::as_object)
+        .is_some_and(|obj| obj.values().any(|v| !v.is_null()))
+}
+
 /// Selects every online Cutting Laser / mining module that has a loaded lens (ordered by highest
 /// lens health first). When a loaded lens is worn below [`LENS_SWAP_HEALTH`] (10%) and a spare is
 /// in cargo, swaps it via `load_charge` before cutting. When no laser has a loaded lens, falls
@@ -602,7 +609,7 @@ async fn select_mining_modules_with_lens_tracked(
             .await
         {
             Ok(charges) if charges.as_object().is_some_and(|m| !m.is_empty()) => {
-                let loaded = !charges["loaded"].is_null();
+                let loaded = has_loaded_lens(&charges);
                 let spare = charges["available"]
                     .as_array()
                     .is_some_and(|a| !a.is_empty());
@@ -663,7 +670,7 @@ async fn select_mining_modules_with_lens_tracked(
     if usable.iter().any(|u| u.rank == 0) {
         let mut kept = Vec::with_capacity(usable.len());
         for item in usable {
-            if item.rank == 1 {
+            if item.rank != 0 {
                 skipped.push(item.module.module_id);
             } else {
                 kept.push(item);
@@ -755,7 +762,7 @@ pub async fn require_lens(client: &mut impl GhostClient, laser_module_id: &Value
     let spare = charges["available"]
         .as_array()
         .is_some_and(|a| !a.is_empty());
-    let loaded = !charges["loaded"].is_null();
+    let loaded = has_loaded_lens(&charges);
     if !spare && !loaded {
         bail!("Cutting Laser has no loaded lens and no spare lens in cargo");
     }
@@ -1398,6 +1405,11 @@ pub struct HarvestParams<'a> {
     pub require_clear_exit: Option<&'a [Value]>,
     /// Whether the lasers are lit on the way to a rock, see [`EarlyBeams`].
     pub light_early: bool,
+    /// Whether loose pieces are ordered on an adaptive beat chosen by observed hold gain
+    /// for comparison against the default event-driven nearest-first pickup.
+    pub pickup_beat: bool,
+    /// Target distance (m) from the rock's surface to stand while cutting (default 900 m).
+    pub stand_m: Option<f64>,
 }
 
 /// Runs a directional scan and returns once it has ended, which takes the game 7.2 s and after which
@@ -1457,6 +1469,9 @@ fn is_debris(object: &Value) -> bool {
 
 /// How near to a rock's surface the ship cuts it, so that it can also take what breaks off.
 pub const CUT_REACH_M: f64 = 2_500.0;
+/// Default surface gap (m) to stand from a rock while cutting so freed pieces lie within about
+/// 1 km and need no pull before reeling in.
+pub const STAND_GAP_M: f64 = 900.0;
 /// How near it comes to a piece of a container.
 const DEBRIS_REACH_M: f64 = 250.0;
 
@@ -1507,10 +1522,16 @@ async fn get_into_reach(
     rock: &Value,
     ball_id: &str,
     lasers: &[Value],
+    stand_m: Option<f64>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<()> {
     let is_debris = is_debris(rock);
-    let (arrive_range_m, fly_gap_m) = (reach_m(rock), if is_debris { 180.0 } else { 1_500.0 });
+    let (max_reach_m, arrive_range_m, fly_gap_m) = if is_debris {
+        (DEBRIS_REACH_M, DEBRIS_REACH_M, 180.0)
+    } else {
+        let gap = stand_m.unwrap_or(STAND_GAP_M).clamp(350.0, CUT_REACH_M);
+        (CUT_REACH_M, (gap + 150.0).min(CUT_REACH_M), gap)
+    };
     let mut left_m = rock["distance"].as_f64().unwrap_or(0.0);
     if left_m <= arrive_range_m {
         return Ok(());
@@ -1518,22 +1539,39 @@ async fn get_into_reach(
     let sunlit_k = ctx.limits.sunlit_k;
     let snap = ctx.look(client, "choosing a side of the rock").await?;
     // Where the sun is hot, the shaded side first, so that the ship arrives in cover.
-    let shade = if is_debris || snap.is_in_mild_sun(sunlit_k) {
+    let shade = if is_debris || left_m <= max_reach_m || snap.is_in_mild_sun(sunlit_k) {
         None
     } else {
         compute_anti_sun_shade_point(client, ball_id, ROCK_CLEARANCE_M).await.ok()
+    };
+    let mut early_beams = if !lasers.is_empty() && !is_debris {
+        Rock::see(client, ball_id, &snap).await.map(|rock| EarlyBeams {
+            lasers: lasers.to_vec(),
+            ball_id: ball_id.to_owned(),
+            centre: rock.centre,
+            radius_m: rock.radius_m,
+            aim: ctx.options.faces.of(&rock),
+            is_last_flight: false,
+            lit: Vec::new(),
+            tried: false,
+        })
+    } else {
+        None
     };
     let mut is_straight = true;
     if let Some(place) = shade.filter(|place| place.distance_from_ship_m > 300.0) {
         is_straight = false;
         let point = place.shade_point;
-        if !go_beside(client, ball_id, |_, _| point, arrive_range_m, ctx).await? {
+        if !go_beside(client, ball_id, |_, _| point, max_reach_m, ctx).await? {
             // A ship in some other shadow cannot tell how hot the sun is here. When it turns out to be mild, it
             // is enough to have the rock in reach.
             let behind_m = norm(sub(point, place.target_centre)) - place.target_radius_m;
-            let in_reach_m = arrive_range_m - behind_m - 2.0 * POINT_GAP_M;
+            let in_reach_m = max_reach_m - behind_m - 2.0 * POINT_GAP_M;
             let gaps_m = [in_reach_m, 150.0].into_iter().skip(usize::from(!snap.is_shaded(sunlit_k)));
             for gap_m in gaps_m {
+                if gap_m <= 150.0 {
+                    ctx.early_beams = early_beams.take();
+                }
                 let flown = fly_into_shade(client, place.clone(), ROCK_CLEARANCE_M, gap_m, ctx).await?;
                 if flown["shaded"] == true {
                     break;
@@ -1543,21 +1581,27 @@ async fn get_into_reach(
         let way = client.call("get_direction", json!({"ball_id": ball_id})).await;
         left_m = way.ok().and_then(|way| way["distance"].as_f64()).unwrap_or(left_m);
     }
-    if left_m > arrive_range_m {
-        // Only on the straight way to the rock. One into the shade or off other players ends with more flight orders.
-        if !lasers.is_empty() && is_straight && !is_debris && let Some(rock) = Rock::see(client, ball_id, &snap).await {
-            ctx.early_beams = Some(EarlyBeams {
-                lasers: lasers.to_vec(),
-                ball_id: ball_id.to_owned(),
-                centre: rock.centre,
-                radius_m: rock.radius_m,
-                aim: ctx.options.faces.of(&rock),
-                is_last_flight: false,
-                lit: Vec::new(),
-                tried: false,
-            });
+    let target_arrive_m = if is_straight { arrive_range_m } else { max_reach_m };
+    if left_m > target_arrive_m {
+        if ctx.early_beams.is_none() {
+            ctx.early_beams = early_beams;
         }
-        on_heap(|| approach_object_for_harvest(client, ball_id, fly_gap_m, arrive_range_m, ctx)).await?;
+        if let Err(err) =
+            on_heap(|| approach_object_for_harvest(client, ball_id, fly_gap_m, target_arrive_m, ctx))
+                .await
+        {
+            if is_straight && !err.is::<Interrupted>() {
+                let way = client.call("get_direction", json!({"ball_id": ball_id})).await.ok();
+                let in_reach = way
+                    .and_then(|w| w["distance"].as_f64())
+                    .unwrap_or(left_m)
+                    <= max_reach_m;
+                if in_reach {
+                    return Ok(());
+                }
+            }
+            return Err(err);
+        }
     }
     Ok(())
 }
@@ -1722,6 +1766,7 @@ pub async fn execute_harvest(
     }
     let (mut gained, earlier) = (now - before, Duration::from_secs_f64(haul.seconds));
     let mut missed: BTreeMap<String, String> = BTreeMap::new();
+    let mut beat_state: Option<BeatPickup> = params.pickup_beat.then(BeatPickup::new);
     let mut hold_full: Option<String> = None;
     let mut used_up: Vec<Rock> = Vec::new();
     let mut rocks_cut_before: HashSet<String> = HashSet::new();
@@ -2006,7 +2051,10 @@ pub async fn execute_harvest(
             .await?;
         }
         let early_lasers: &[Value] = if params.light_early { &laser_ids } else { &[] };
-        if let Err(err) = on_heap(|| get_into_reach(client, &target_obj, &ball_id, early_lasers, ctx)).await {
+        if let Err(err) =
+            on_heap(|| get_into_reach(client, &target_obj, &ball_id, early_lasers, params.stand_m, ctx))
+                .await
+        {
             ctx.drop_early_beams(client, err.is::<Interrupted>()).await;
             let Some(why) = err.downcast_ref::<NoWay>().map(NoWay::to_string) else {
                 return Err(err);
@@ -2053,6 +2101,9 @@ pub async fn execute_harvest(
             None
         };
         let missed_before: HashSet<String> = missed.keys().cloned().collect();
+        if let Some(beat) = beat_state.as_mut() {
+            beat.reset_cut_counts();
+        }
         let length = Duration::from_secs(cut_duration);
         let fled_raiders = ctx.limits.flee_raiders;
         ctx.limits.flee_raiders = ctx.options.limits.flee_raiders;
@@ -2066,6 +2117,7 @@ pub async fn execute_harvest(
                 chosen: &mut next_rock,
                 is_due: true,
             },
+            beat: beat_state.as_mut(),
         };
         let cut = on_heap(|| {
             cut_many_with_pickup(
@@ -2123,23 +2175,52 @@ pub async fn execute_harvest(
                 })
         };
         let mut post_pieces = 0usize;
+        let mut post_orders = 0usize;
+        let mut post_timings = Vec::new();
         if let Some(why) = cut.hold_full {
             hold_full = Some(why);
         } else {
             let mut picked = if !effective_yields.is_empty() {
-                pick_up(client, is_wanted_piece, &mut missed, ctx).await?
+                pick_up_with_beat(client, is_wanted_piece, &mut missed, beat_state.as_mut(), ctx).await?
             } else {
-                pick_up(client, is_other_ore_piece, &mut missed, ctx).await?
+                pick_up_with_beat(client, is_other_ore_piece, &mut missed, beat_state.as_mut(), ctx).await?
             };
             if !effective_yields.is_empty() && picked.hold_full.is_none() {
-                let extra = pick_up(client, is_other_ore_piece, &mut missed, ctx).await?;
+                let extra =
+                    pick_up_with_beat(client, is_other_ore_piece, &mut missed, beat_state.as_mut(), ctx)
+                        .await?;
                 picked.pieces += extra.pieces;
+                picked.orders += extra.orders;
+                picked.piece_timings.extend(extra.piece_timings);
                 picked.hold_full = extra.hold_full;
             }
             post_pieces = picked.pieces;
+            post_orders = picked.orders;
+            post_timings = picked.piece_timings;
             hold_full = picked.hold_full;
         }
         let cut_pieces = cut.pieces_taken + post_pieces;
+        let cut_orders = cut.take_orders + post_orders;
+        let pickup_pieces: Vec<Value> = cut
+            .piece_timings
+            .into_iter()
+            .chain(
+                beat_state
+                    .as_mut()
+                    .map(|b| std::mem::take(&mut b.piece_timings))
+                    .unwrap_or_default(),
+            )
+            .chain(post_timings)
+            .map(|p| {
+                json!({
+                    "ball_id": p.ball_id,
+                    "distance_m": (p.distance_m * 10.0).round() / 10.0,
+                    "gone_s": (p.gone_s * 100.0).round() / 100.0,
+                })
+            })
+            .collect();
+        let pickup_mode = if params.pickup_beat { "beat" } else { "one_at_a_time" };
+        let pickup_beat_s = beat_state.as_ref().and_then(BeatPickup::current_beat_s);
         let had_prior_cut = rocks_cut_before.contains(&ball_id);
         let effective_rock_state = match cut.rock_state {
             Some(RockCutState::AlreadyEmpty | RockCutState::NeverHit) if had_prior_cut => {
@@ -2250,6 +2331,10 @@ pub async fn execute_harvest(
                     "final_solid": cut.final_solid,
                     "pieces_taken": cut_pieces,
                     "pieces_taken_while_cutting": cut.pieces_taken,
+                    "pickup_mode": pickup_mode,
+                    "pickup_beat_s": pickup_beat_s,
+                    "pickup_orders": cut_orders,
+                    "pickup_pieces": pickup_pieces,
                     "pieces_missed": cut_missed,
                     "hold_full": hold_full,
                 }),

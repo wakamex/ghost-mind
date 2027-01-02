@@ -5701,7 +5701,7 @@ mod wreck_tests {
     use gmind_testgame::leap_game::{Change, LeapGame, MERGES_PER_S, SCANNER_ID, SCAN_S, SYS_A, SYS_B};
     use gmind_mission::exec::nav::raid_at;
     use gmind_mission::exec::wreck_clock::WreckClock;
-    use gmind_mission::overlay::AvoidZone;
+    use gmind_mission::overlay::{AvoidZone, LocalOverlay};
     use gmind_mission::runner::run_mission;
     use gmind_mission::step::parse_mission_str;
     use ghost_world::atlas::WreckField;
@@ -7228,8 +7228,10 @@ mod wreck_tests {
         let here = [500_000.0, 0.0, 0.0];
         let mut game = LeapGame::new(here, [0.0; 3], 90.0);
         game.wrecks = vec![("near", "Spawn Container", add(here, [0.0, 0.0, 20_000.0]))];
+        // The pilot is hurt, and wants no flight above 30 injuries.
         game.danger = Some((0, false));
-        let options = RunOptions { auto_escape: false, ..RunOptions::default() };
+        let careful = LocalOverlay { max_shell_injuries: Some(30.0), ..LocalOverlay::default() };
+        let options = RunOptions { auto_escape: false, ..RunOptions::by(careful) };
         for _ in 0..2 {
             try_round(&mut game, &[], here, &options).await.unwrap_err();
             assert_eq!(options.progress.value(), Value::Null);

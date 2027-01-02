@@ -460,6 +460,11 @@ pub async fn start_job_with_exact(
                 cached_recipe = Some(recipe);
                 cached_cargo = Some(cargo);
             }
+            if is_auto_pick_short_refusal(err)
+                && let Some(recipe) = cached_recipe.take()
+            {
+                cached_recipe = Some(apply_auto_pick_refusal(recipe, err));
+            }
             if let (Some(recipe), Some(cargo)) = (cached_recipe.as_ref(), cached_cargo.as_ref())
                 && let Ok(distinct_plan) = plan_stacks_inner(recipe, cargo, keep, initial_want, false)
                 && distinct_plan.covers_one_run
@@ -499,6 +504,7 @@ pub async fn start_job_with_exact(
                 .find(|recipe| recipe["recipe_id"] == recipe_id)
                 .cloned()
         {
+            let recipe = apply_auto_pick_refusal(recipe, err);
             let (fallback_plan, decision_name) = if shared_refusal {
                 (
                     plan_shared_fallback(&recipe, &cargo, initial_want).ok(),
@@ -564,8 +570,11 @@ pub async fn start_job_with_exact(
                                 .find(|r| r["recipe_id"] == recipe_id)
                                 .cloned()
                         {
-                            cached_recipe = Some(fresh_recipe);
+                            let fresh_recipe = apply_auto_pick_refusal(fresh_recipe, err);
+                            cached_recipe = Some(apply_auto_pick_refusal(fresh_recipe, retry_err));
                             cached_cargo = Some(fresh_cargo);
+                        } else if let Some(prev) = cached_recipe.take() {
+                            cached_recipe = Some(apply_auto_pick_refusal(prev, retry_err));
                         }
                         if let (Some(r), Some(c)) = (cached_recipe.as_ref(), cached_cargo.as_ref())
                             && let Ok(distinct) = plan_stacks_inner(r, c, &[], initial_want, false)
@@ -699,6 +708,85 @@ fn is_auto_pick_short_refusal(err: &anyhow::Error) -> bool {
     let low = err.to_string().to_ascii_lowercase();
     low.contains("the stacks picked cover not even one run")
         || low.contains("name another material's stacks with item_ids")
+}
+
+/// Parses `(slot_name, material_name)` from a game auto-pick short refusal such as
+/// `The stacks picked cover not even one run: Any item carrying: Capacitor Dielectric drew Pyroxene (23789.5 of 27000 kg a run: short)`.
+fn parse_auto_pick_short(err: &anyhow::Error) -> Option<(Option<String>, String)> {
+    let text = err.to_string();
+    let (before_drew, after_drew) = text.split_once(" drew ")?;
+    let material = after_drew.split_once(" (")?.0.trim();
+    if material.is_empty() {
+        return None;
+    }
+    let slot_name = before_drew
+        .split_once("cover not even one run:")
+        .map(|(_, s)| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some((slot_name, material.to_owned()))
+}
+
+fn normalize_slot_tokens(name: &str) -> Vec<String> {
+    let lower = name.trim().to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("any item carrying")
+        .map(|s| s.trim_start_matches(|c: char| c.is_whitespace() || c == ':' || c == '\u{b7}'))
+        .unwrap_or(lower.as_str());
+    rest.split([',', '\u{b7}'])
+        .map(|tok| tok.trim().to_owned())
+        .filter(|tok| !tok.is_empty())
+        .collect()
+}
+
+fn recipe_without_material_in_slot(
+    recipe: &Value,
+    slot_name: Option<&str>,
+    material: &str,
+) -> Value {
+    let mut filtered = recipe.clone();
+    let Some(inputs) = filtered["inputs_per_run"].as_array_mut() else {
+        return filtered;
+    };
+    let strip_mat = |input: &mut Value| {
+        if let Some(stacks) = input["stacks"].as_array_mut() {
+            stacks.retain(|s| {
+                !s["type_name"]
+                    .as_str()
+                    .is_some_and(|m| m.trim().eq_ignore_ascii_case(material))
+            });
+        }
+    };
+    let mut matched_slot = false;
+    if let Some(target) = slot_name {
+        let target_tokens = normalize_slot_tokens(target);
+        if !target_tokens.is_empty() {
+            for input in inputs.iter_mut() {
+                let matches = input["name"]
+                    .as_str()
+                    .is_some_and(|n| normalize_slot_tokens(n) == target_tokens);
+                if matches {
+                    strip_mat(input);
+                    matched_slot = true;
+                }
+            }
+        }
+    }
+    if !matched_slot {
+        for input in inputs.iter_mut() {
+            strip_mat(input);
+        }
+    }
+    filtered
+}
+
+fn apply_auto_pick_refusal(recipe: Value, err: &anyhow::Error) -> Value {
+    if is_auto_pick_short_refusal(err)
+        && let Some((slot_name, refused)) = parse_auto_pick_short(err)
+    {
+        return recipe_without_material_in_slot(&recipe, slot_name.as_deref(), &refused);
+    }
+    recipe
 }
 
 /// Parses `(most_runs, facility_cap)` from the game's run-limit refusal. Returns `None` if `most`
@@ -3810,6 +3898,112 @@ pub mod tests {
             short.history().iter().filter(|c| c.command == "start_job").count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn start_job_excludes_refused_short_material_even_when_listed_mass_is_larger() {
+        let opts = RunOptions::default();
+
+        // 1. Single-slot recipe: Pyroxene has more listed mass than Olivine, so without
+        //    excluding the refused material the retry would re-pick Pyroxene (3001).
+        let mut single = MockClient::new();
+        single.push_error(
+            "start_job",
+            gmind_client::GameError::new(
+                -32000,
+                "game_error",
+                "The stacks picked cover not even one run: Any item carrying: Capacitor Dielectric drew Pyroxene (23789.5 of 27000 kg a run: short). Name another material's stacks with item_ids",
+            ),
+        );
+        single.set_default("start_job", json!({"started": true}));
+        single.set_default(
+            "list_recipes",
+            json!({"recipes": [{
+                "recipe_id": 129,
+                "name": "Capacitor",
+                "inputs_per_run": [{
+                    "name": "Any item carrying \u{b7} Capacitor Dielectric",
+                    "per_run": 27000.0,
+                    "stacks": [
+                        {"item_id": 3001, "type_name": "Pyroxene", "quantity": 60000.0},
+                        {"item_id": 3002, "type_name": "Olivine", "quantity": 52793.9},
+                    ]
+                }]
+            }]}),
+        );
+        single.set_default(
+            "list_cargo",
+            json!({"items": [
+                {"item_id": 3001, "type_name": "Pyroxene", "quantity": 60000.0, "volume": 18.75},
+                {"item_id": 3002, "type_name": "Olivine", "quantity": 52793.9, "volume": 16.0},
+            ]}),
+        );
+        start_job(&mut single, &json!(7), 129, Some(1), &[], &opts)
+            .await
+            .unwrap();
+        let single_starts: Vec<_> = single
+            .history()
+            .iter()
+            .filter(|c| c.command == "start_job")
+            .collect();
+        assert_eq!(single_starts.len(), 2);
+        assert!(single_starts[0].arguments.get("item_ids").is_none());
+        assert_eq!(single_starts[1].arguments["item_ids"], json!([3002]));
+
+        // 2. Multi-slot recipe with middle-dot list_recipes names: stripping Pyroxene from
+        //    Capacitor Dielectric leaves Pyroxene available for Melt Containment.
+        let mut client = MockClient::new();
+        client.push_error(
+            "start_job",
+            gmind_client::GameError::new(
+                -32000,
+                "game_error",
+                "The stacks picked cover not even one run: Any item carrying: Capacitor Dielectric drew Pyroxene (23789.5 of 27000 kg a run: short). Name another material's stacks with item_ids",
+            ),
+        );
+        client.set_default("start_job", json!({"started": true}));
+        client.set_default(
+            "list_recipes",
+            json!({"recipes": [{
+                "recipe_id": 129,
+                "name": "Capacitor",
+                "inputs_per_run": [
+                    {
+                        "name": "Any item carrying \u{b7} Capacitor Dielectric",
+                        "per_run": 27000.0,
+                        "stacks": [
+                            {"item_id": 3001, "type_name": "Pyroxene", "quantity": 60000.0},
+                            {"item_id": 3002, "type_name": "Olivine", "quantity": 52793.9},
+                        ]
+                    },
+                    {
+                        "name": "Any item carrying \u{b7} Melt Containment",
+                        "per_run": 1000.0,
+                        "stacks": [
+                            {"item_id": 3001, "type_name": "Pyroxene", "quantity": 60000.0},
+                        ]
+                    }
+                ]
+            }]}),
+        );
+        client.set_default(
+            "list_cargo",
+            json!({"items": [
+                {"item_id": 3001, "type_name": "Pyroxene", "quantity": 60000.0, "volume": 18.75},
+                {"item_id": 3002, "type_name": "Olivine", "quantity": 52793.9, "volume": 16.0},
+            ]}),
+        );
+        start_job(&mut client, &json!(7), 129, Some(1), &[], &opts)
+            .await
+            .unwrap();
+        let starts: Vec<_> = client
+            .history()
+            .iter()
+            .filter(|c| c.command == "start_job")
+            .collect();
+        assert_eq!(starts.len(), 2);
+        assert!(starts[0].arguments.get("item_ids").is_none());
+        assert_eq!(starts[1].arguments["item_ids"], json!([3002, 3001]));
     }
 
     #[tokio::test]

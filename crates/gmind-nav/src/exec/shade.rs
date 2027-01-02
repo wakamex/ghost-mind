@@ -2,7 +2,7 @@
 
 use crate::exec::ExecContext;
 use crate::exec::gate::check_stop_only;
-use crate::exec::nav::{NoWay, TRAVEL_MAX_M, fly_into_shade, fly_point};
+use crate::exec::nav::{NoWay, TRAVEL_MAX_M, fly_into_shade, fly_point, leg_toward};
 use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, up_to};
 use crate::resolve::{SHADE_GAP_M, compute_anti_sun_shade_point};
 use crate::runner::RunOptions;
@@ -43,6 +43,46 @@ pub fn exact_shade_points(ws: &WorldState) -> Vec<Vec3> {
     known_shades(ws).into_iter().map(|shade| shade.point).collect()
 }
 
+/// A shade beyond [`TRAVEL_MAX_M`] is reachable only when the ship has an online Leap and can
+/// cover the distance at its Leap speed before running out of capacitor charge or overheating to
+/// failure under the existing thermal forecast.
+fn far_shade_reachable(ws: &WorldState, distance_m: f64) -> bool {
+    if distance_m <= TRAVEL_MAX_M {
+        return true;
+    }
+    if !ws.ship_params.has_online_leap || ws.ship_params.leap_speed_mps <= 0.0 {
+        return false;
+    }
+    let travel_s = distance_m / ws.ship_params.leap_speed_mps;
+    let drain_mw = ws.ship_params.leap_cap_drain_mw;
+    if drain_mw > 0.0 && ws.cap_mj < drain_mw * travel_s {
+        return false;
+    }
+    if ws.heat_immune {
+        return true;
+    }
+    let cal = SafetyCalibration::default();
+    let tau_heat_s = if ws.tau_heat_s > 0.0 { ws.tau_heat_s } else { cal.tau_heat_default_s };
+    let leap_offset_k = if ws.leap_offset_k > 0.0 { ws.leap_offset_k } else { cal.leap_heat_offset_k };
+    let heat = ghost_world::thermal::forecast_heat_loss(
+        ws.internal_k,
+        ws.external_k,
+        ws.overheat_at_k,
+        ws.heat_grace,
+        ws.heat_triggered,
+        ws.salve_immune_s,
+        ws.shell_points,
+        ws.shell_points_cap,
+        tau_heat_s,
+        leap_offset_k,
+        0.0,
+        0.0,
+        false,
+        &cal,
+    );
+    heat.is_none_or(|loss| travel_s < loss.death_s)
+}
+
 fn shades(ws: &WorldState, place: impl Fn(Vec3, Option<&LiveOccluder>) -> Vec3) -> Vec<Shade> {
     let bodies = eligible_occluders(ws, &SafetyCalibration::default()).into_iter();
     let bodies = bodies.map(|(body, point, in_zone, _)| {
@@ -52,7 +92,7 @@ fn shades(ws: &WorldState, place: impl Fn(Vec3, Option<&LiveOccluder>) -> Vec3) 
     let remembered = ws.atlas_shades.iter().map(|&point| (false, Shade { point: place(point, None), behind: None }));
     let way_m = |shade: &Shade| norm(sub(shade.point, ws.rests()));
     let mut shades: Vec<(bool, Shade)> = bodies.chain(remembered).collect();
-    shades.retain(|(_, shade)| way_m(shade) <= TRAVEL_MAX_M && !ws.gives_no_shade(shade.point));
+    shades.retain(|(_, shade)| far_shade_reachable(ws, way_m(shade)) && !ws.gives_no_shade(shade.point));
     shades.sort_by(|(zone_a, a), (zone_b, b)| zone_a.cmp(zone_b).then(way_m(a).total_cmp(&way_m(b))));
     shades.into_iter().map(|(_, shade)| shade).collect()
 }
@@ -154,7 +194,26 @@ pub async fn seek_shade(
             let place = compute_anti_sun_shade_point(client, &body, clearance_m).await?;
             fly_into_shade(client, place, clearance_m, SHADE_GAP_M, ctx).await
         } else {
-            fly_point(client, point, SHADE_GAP_M, ctx).await
+            let mut here = snap.position.unwrap_or_default();
+            loop {
+                let (leg, is_final) = leg_toward(here, point);
+                let out = fly_point(client, leg, SHADE_GAP_M, ctx).await;
+                if is_final {
+                    break out;
+                }
+                let detail = match out {
+                    Ok(detail) => detail,
+                    Err(err) => break Err(err),
+                };
+                if detail["stopped_short"].as_bool() == Some(true) {
+                    break Ok(detail);
+                }
+                let next = ctx.read(client).await?.position.unwrap_or(leg);
+                if norm(sub(point, next)) >= norm(sub(point, here)) {
+                    break Ok(detail);
+                }
+                here = next;
+            }
         };
         why = match flown {
             Ok(ref detail) => {

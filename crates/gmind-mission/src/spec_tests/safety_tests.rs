@@ -469,7 +469,7 @@ mod tests {
     }
 
     #[test]
-    fn refuses_nearby_player_aggressor_and_high_shell() {
+    fn refuses_nearby_player_aggressor_and_more_injuries_than_the_pilot_wants() {
         let limits = SafetyLimits::default();
         let snap = snapshot_from_values(
             &json!({"in_space": true, "ball_id": "self-1", "position": [0.0, 0.0, 0.0]}),
@@ -486,8 +486,10 @@ mod tests {
         );
         let verdict = evaluate_preflight(&snap, &limits);
         assert!(!verdict.is_safe());
-        // The player, why distance decides, the raider and the shell.
-        assert_eq!(verdict.reasons().len(), 4, "{:?}", verdict.reasons());
+        // The player, why distance decides, and the raider. Injuries are a reason only above the pilot's own limit.
+        assert_eq!(verdict.reasons().len(), 3, "{:?}", verdict.reasons());
+        let careful = SafetyLimits { max_shell_injuries: 30.0, ..limits };
+        assert_eq!(evaluate_preflight(&snap, &careful).reasons().len(), 4);
     }
 
     fn abilities(leap_usable: bool, booster: &str) -> Value {

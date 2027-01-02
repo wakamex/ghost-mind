@@ -234,6 +234,7 @@ fn goal_of(mission: &StackedMissionSummary, steps: &[MergedStep]) -> Option<Acti
         check_in_every_s: mission.check_in_every_s,
         stuck_after_check_ins: mission.stuck_after_check_ins,
         switch_wait_s: mission.switch_wait_s,
+        max_online_leaps: mission.max_online_leaps,
         ..goal
     })
 }
@@ -289,11 +290,20 @@ pub async fn execute_step(
 ) -> Result<Value> {
     let defer_combat_signal = matches!(
         step,
-        Step::KiteDrill { .. } | Step::Weave { .. } | Step::LeapBursts { .. } | Step::Shield { .. }
+        Step::KiteDrill { .. }
+            | Step::CutShip { .. }
+            | Step::Weave { .. }
+            | Step::LeapBursts { .. }
+            | Step::Shield { .. }
     );
     let mut guarded = crate::exec::gate::GuardedClient::new(client, options, defer_combat_signal);
     let result = Box::pin(execute_step_inner(&mut guarded, step, baseline_hull_damage, options)).await;
-    if let Some(cut) = guarded.cut_reason() {
+    let cut = guarded.cut_reason();
+    drop(guarded);
+    if options.has_pending_weapon_stops() {
+        options.drain_pending_weapon_stops(client).await;
+    }
+    if let Some(cut) = cut {
         return Err(cut.into_error());
     }
     result
@@ -1030,6 +1040,25 @@ async fn run_step(
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             on_heap(|| crate::exec::dock::execute_board_ship(client, target, &mut ctx)).await?
         }
+        Step::CutShip {
+            target,
+            until,
+            weapons,
+            least_hull,
+            allow_piloted,
+            allow_friend,
+        } => {
+            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            let params = crate::exec::cut_ship::CutShipParams {
+                target: target.clone(),
+                until: *until,
+                weapons: weapons.clone(),
+                least_hull: *least_hull,
+                allow_piloted: allow_piloted.unwrap_or(false),
+                allow_friend: allow_friend.unwrap_or(false),
+            };
+            on_heap(|| crate::exec::cut_ship::execute_cut_ship(client, &params, &mut ctx)).await?
+        }
         Step::SetAssemblyPower { target, on } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             on_heap(|| crate::exec::dock::execute_set_assembly_power(client, target, *on, &mut ctx)).await?
@@ -1358,6 +1387,8 @@ async fn run_step(
             search_range_m,
             require_clear_exit,
             light_early,
+            pickup_beat,
+            stand_m,
             ..
         } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
@@ -1374,6 +1405,8 @@ async fn run_step(
                 search_range_m: *search_range_m,
                 require_clear_exit: require_clear_exit.as_deref(),
                 light_early: light_early.unwrap_or(true),
+                pickup_beat: pickup_beat.unwrap_or(false),
+                stand_m: *stand_m,
             };
             on_heap(|| crate::exec::harvest::execute_harvest(client, &params, &mut ctx)).await?
         }
@@ -1458,15 +1491,18 @@ async fn run_step(
             ))
             .await?
         }
-        Step::CrecheExit { outfit, require_leap, take_all, refuel } => {
+        Step::CrecheExit { outfit, require_leap, take_all, collect, may_drop, refuel } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            let refuel = refuel.unwrap_or(crate::step::CrecheRefuel::Enabled(true));
             on_heap(|| {
-                crate::exec::creche::execute_creche_exit(
+                crate::exec::creche::execute_creche_exit_with_collect(
                     client,
                     outfit.unwrap_or(true),
                     require_leap.unwrap_or(false),
                     take_all.unwrap_or(false),
-                    refuel.unwrap_or(true),
+                    collect.as_ref(),
+                    may_drop.as_deref(),
+                    refuel,
                     &mut ctx,
                 )
             })

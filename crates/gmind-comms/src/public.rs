@@ -422,7 +422,7 @@ pub async fn read(config: &Path, wanted: &Wanted) -> Result<Reading> {
     let (events, mut not_told) = relays.all(posts_since(from_s), PAGES).await;
     let authors = Vec::from_iter(BTreeSet::from_iter(events.iter().map(|event| event.pubkey)));
     let speakers = room.speakers(&relays, &authors, &mut not_told).await;
-    relays.client.disconnect().await;
+    relays.close().await;
     let speakers = match speakers {
         Err(_) if wanted.unproven => BTreeMap::new(),
         speakers => speakers.context("nobody can tell now who wrote the posts (--unproven shows them all the same)")?,
@@ -504,7 +504,7 @@ pub async fn come_back(config: &Path, relays: &[String], name: Option<&str>) -> 
     let ended = ended(&relays, std::slice::from_ref(&shown.identity.ends_by), &mut NotTold::new()).await;
     ensure!(!ended.contains(&shown.identity.ends_by), "somebody has published the secret that ends it: use --new-key");
     let answer = room.show(&relays, &keys, &shown).await;
-    relays.client.disconnect().await;
+    relays.close().await;
     let (delivery, speaker) = answer?;
     speaker.map(|speaker| Speaks::new(speaker, &shown.identity, delivery)).transpose()
 }
@@ -562,7 +562,7 @@ pub async fn join(config: &Path, relays: &[String], proof: Proof) -> Result<Spea
         room.show(&relays, &keys, &shown).await
     };
     let answer = answer.await;
-    relays.client.disconnect().await;
+    relays.close().await;
     let (delivery, speaker) = answer?;
     let why = "the room does not take it, because the wallet has signed for another key since, or somebody has published \
                the secret that ends it: use --new-key";
@@ -612,7 +612,7 @@ pub async fn post(config: &Path, text: &str) -> Result<Delivery> {
         room.publish(&relays, &EventBuilder::new(Kind::ChannelMessage, text).tag(tag).finalize(&keys)?).await
     };
     let answer = answer.await;
-    relays.client.disconnect().await;
+    relays.close().await;
     answer
 }
 
@@ -623,7 +623,7 @@ pub async fn leave(config: &Path) -> Result<Delivery> {
     let (keys, shown) = room.ours()?.context("our key for the public room is gone")?;
     let relays = Relays::reach(&keys, &room.relays).await?;
     let answer = room.show(&relays, &keys, &Shown { has_left: true, ..shown }).await;
-    relays.client.disconnect().await;
+    relays.close().await;
     Ok(answer?.0)
 }
 
@@ -649,7 +649,7 @@ pub async fn end(config: &Path, relays: &[String], secret: &str) -> Result<(BTre
         Ok((ended.iter().map(|shown| shown.identity.character).collect(), delivery))
     };
     let answer = answer.await;
-    relays.client.disconnect().await;
+    relays.close().await;
     answer
 }
 

@@ -215,6 +215,16 @@ pub struct WreckLookout {
     pub beacons: Vec<[f64; 3]>,
 }
 
+/// What ends a `cut_ship` step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CutUntil {
+    /// End as soon as a new ship or piece appears in view.
+    Piece,
+    /// End when the target ship is destroyed and its wreck appears.
+    Destroyed,
+}
+
 /// Optional clearing-drill plan for a `wreck_round` step. When set, stops with listed ferals are
 /// assessed for clearing survivability, cleared from standoff with `kite_drill`, and only then
 /// looted. When absent, stops with listed ferals are skipped or turned away from before entering reach.
@@ -340,6 +350,66 @@ pub struct HuntPack {
     /// Optional shared hunt/job identifier to isolate messages from prior hunts and seed cone order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_id: Option<String>,
+}
+
+/// Desired count for one module type in `creche_exit.collect`: a positive integer count or `"all"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum CollectTarget {
+    Count(u64),
+    All(CollectAll),
+}
+
+/// Sentinel string `"all"` for [`CollectTarget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum CollectAll {
+    All,
+}
+
+impl CollectTarget {
+    pub fn is_all(&self) -> bool {
+        matches!(self, Self::All(CollectAll::All))
+    }
+
+    pub fn count(&self) -> Option<usize> {
+        match self {
+            Self::Count(n) => Some(*n as usize),
+            Self::All(CollectAll::All) => None,
+        }
+    }
+
+    pub fn satisfied(&self, aboard: usize) -> bool {
+        match self {
+            Self::Count(n) => (aboard as u64) >= *n,
+            Self::All(CollectAll::All) => false,
+        }
+    }
+}
+
+/// Refuel setting for `creche_exit`: `true` fills the tank to full, `false` skips refueling,
+/// and a positive number fills up to that many kg.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum CrecheRefuel {
+    Enabled(bool),
+    ToKg(f64),
+}
+
+impl CrecheRefuel {
+    pub fn enabled(self) -> bool {
+        match self {
+            Self::Enabled(on) => on,
+            Self::ToKg(kg) => kg.is_finite() && kg > 0.0,
+        }
+    }
+
+    pub fn target_kg(self) -> Option<f64> {
+        match self {
+            Self::ToKg(kg) if kg.is_finite() && kg > 0.0 => Some(kg),
+            _ => None,
+        }
+    }
 }
 
 /// What the ship is to do with the object that a `flight` takes it to.
@@ -918,11 +988,22 @@ pub enum Step {
         /// allow and carrying the rest out in cargo.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         take_all: Option<bool>,
-        /// Whether to fill up at a Fueling Dock on the way out when the tank is less than half
-        /// full (default `true`). The detour takes minutes, so set `false` when the fuel aboard is
-        /// enough for what comes next.
+        /// Module targets to collect as `{module_name: count_or_"all"}`. Merges with Keeper
+        /// Assemblies and loots containers until every requested count is aboard or a game limit
+        /// is reached (32 Sections, 200 modules, or exterior module limit), then refuels and
+        /// flies out. Without `collect`, `creche_exit` behaves as before.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        refuel: Option<bool>,
+        collect: Option<BTreeMap<String, CollectTarget>>,
+        /// Module type names that `creche_exit` may uninstall when a module limit blocks
+        /// `collect`. When omitted or empty, no module aboard is removed automatically; the
+        /// result reports which modules would have to go.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        may_drop: Option<Vec<String>>,
+        /// Whether to fill up at a Fueling Dock on the way out when the tank is less than half
+        /// full (default `true`). Pass a positive number of kg to fill up to that amount instead,
+        /// or `false` when the fuel aboard is enough for what comes next.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refuel: Option<CrecheRefuel>,
     },
     /// Power on, undock if needed, and fly from a creche respawn pocket along the known `way_in`
     /// until at least one Keeper Assembly is in sight, then stop there without docking or leaving.
@@ -1029,6 +1110,16 @@ pub enum Step {
         /// the ship has stopped (default true).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         light_early: Option<bool>,
+        /// Whether loose pieces are ordered on an adaptive beat chosen by observed hold gain (cycling candidates
+        /// between cuts and while cutting) for comparison against the default event-driven nearest-first pickup
+        /// (default false).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pickup_beat: Option<bool>,
+        /// Target distance (m) from the rock's surface to stand while cutting so freed loose pieces lie within
+        /// reach without a pull (default 900 m).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("exclusiveMinimum" = 0))]
+        stand_m: Option<f64>,
         /// When `true`, enables onboard `P1:refine` of mined ore and `P1:drop` of by-products
         /// (respecting `keep` floors). Requires `Right::Jettison`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1344,6 +1435,27 @@ pub enum Step {
         #[schemars(extend("minimum" = 0))]
         clear_m: Option<f64>,
     },
+    /// Lock a target ship, aim at it, and hold beam weapons on it until a piece breaks off, it is destroyed, or hull
+    /// reaches `least_hull`. Releases the trigger on every exit path (including cancellation and daemon shutdown).
+    /// Requires the `other-ships` right over relays; refuses targets with a pilot aboard or marked as a friend in the
+    /// overlay unless explicitly permitted by `allow_piloted` or `allow_friend`.
+    CutShip {
+        target: Target,
+        until: CutUntil,
+        /// Optional beam weapons to hold. When omitted or empty, holds all beam weapons that have a charge and can fire.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        weapons: Option<Vec<ModuleTarget>>,
+        /// Optional minimum hull fraction (0.0..=1.0) at which to stop even if no piece came off.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("minimum" = 0, "maximum" = 1.0))]
+        least_hull: Option<f64>,
+        /// Allow cutting a target that has a pilot aboard.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_piloted: Option<bool>,
+        /// Allow cutting a target whose owner or pilot is marked as a friend in the overlay.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_friend: Option<bool>,
+    },
     /// Route-aware return home from any solar system to configured `[fuel]` home (`home_system_id`
     /// / `home_point`) or explicit overrides: plans gate hops dynamically via `list_known_systems`,
     /// `add_waypoint`+`get_route`, or local `atlas.json`, casts + jumps each gate with auto-refuel,
@@ -1574,6 +1686,9 @@ impl Step {
                 StepSpec { action, rights, ..base("kite_drill", scopes, HullMotion) }
             }
             Step::Weave { .. } => StepSpec { rights: SPAR, ..base("weave", OBS_NAV_SHIP, HullMotion) },
+            Step::CutShip { .. } => {
+                StepSpec { rights: OTHER_SHIPS, ..base("cut_ship", OBS_NAV_SHIP_COMBAT, HullMotion) }
+            }
             Step::LeapBursts { .. } => base("leap_bursts", OBS_NAV_SHIP, HullMotion),
             // Raw calls can do anything; the strict lint refuses them altogether.
             Step::Call { .. } => base("call", OBS, HullMotion),
@@ -2368,8 +2483,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "creche_exit",
         executable: true,
-        fields: "outfit?, require_leap?, take_all?, refuel?",
-        summary: "Outfit from Keeper Assemblies and containers (all reachable with take_all: true), fit Leap(s) and boosters, refuel (unless refuel: false), and fly out (or leave under sublight if no Leap is found unless require_leap: true)",
+        fields: "outfit?, require_leap?, take_all?, collect?, may_drop?, refuel?",
+        summary: "Outfit from Keeper Assemblies and containers (all reachable with take_all: true, or until collect: {name: count | \"all\"} is met or a game limit is hit, dropping only types in may_drop), fit Leap(s) and boosters, refuel (unless refuel: false), and fly out (or leave under sublight if no Leap is found unless require_leap: true)",
     },
     StepDoc {
         kind: "creche_bay",
@@ -2386,7 +2501,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "harvest",
         executable: true,
-        fields: "kind, stock?, yields?, target?, max_cuts?, cut_s?, max_rock_s?, min_pieces_per_min?, min_fuel_kg?, search_range_m?, require_clear_exit?, light_early?, drop?",
+        fields: "kind, stock?, yields?, target?, max_cuts?, cut_s?, max_rock_s?, min_pieces_per_min?, min_fuel_kg?, search_range_m?, require_clear_exit?, light_early?, pickup_beat?, stand_m?, drop?",
         summary: "Mine matching asteroids with lens + ghost-world beam-corridor checks until stock or cut limit",
     },
     StepDoc {
@@ -2412,6 +2527,12 @@ pub const STEP_DOCS: &[StepDoc] = &[
         executable: true,
         fields: "spar, consent_s?, watch_s?, weave_deg?, slug_speed_mps?",
         summary: "The target's side of a spar: agree to one slug at a time from the ship of the pilot who asks over gmind comms, fly across their line of sight on legs that change sides by chance, and tell the hull and injuries after each slug",
+    },
+    StepDoc {
+        kind: "cut_ship",
+        executable: true,
+        fields: "target, until, weapons?, least_hull?, allow_piloted?, allow_friend?",
+        summary: "Lock a target ship, aim at it, and hold beam weapons until the first new piece appears or the target is destroyed (stopping at least_hull if set, releasing the trigger on every exit path). Needs the other-ships right over relays; refuses piloted or overlay-friend targets unless allow_piloted or allow_friend is true",
     },
     StepDoc {
         kind: "leap_bursts",
@@ -2763,6 +2884,7 @@ mod tests {
                 {"do": "set_assembly_module_online", "target": hull, "module": "Thruster"},
                 {"do": "detach_section", "section_id": 1001, "connector_id": 2, "expected_sections_leaving": 1},
                 {"do": "merge_section"},
+                {"do": "cut_ship", "target": hull, "until": "piece"},
             ])),
             (&[Right::Jettison], json!([{"do": "loot_nearby"}, {"do": "can_put", "items": {"Water": 50}}, {"do": "move_cargo", "type": "Thruster", "container_id": 5001}, {"do": "wreck_round"}, {"do": "acquire", "item": "Displacement Shield", "loot": true}])),
             (&[Right::Fire], json!([{"do": "kite_drill"}])),
@@ -2871,6 +2993,43 @@ mod tests {
     }
 
     #[test]
+    fn creche_exit_refuel_accepts_bool_and_kg() {
+        for (raw, enabled, target_kg) in [
+            (json!({"do": "creche_exit", "refuel": true}), true, None),
+            (json!({"do": "creche_exit", "refuel": false}), false, None),
+            (json!({"do": "creche_exit", "refuel": 1200}), true, Some(1200.0)),
+            (json!({"do": "creche_exit", "refuel": 950.5}), true, Some(950.5)),
+        ] {
+            let parsed = parse_mission_values(std::slice::from_ref(&raw)).unwrap();
+            match &parsed[0].step {
+                Step::CrecheExit { refuel: Some(r), .. } => {
+                    assert_eq!(r.enabled(), enabled, "{raw}");
+                    assert_eq!(r.target_kg(), target_kg, "{raw}");
+                }
+                other => panic!("expected Step::CrecheExit with refuel, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn creche_exit_collect_and_may_drop_parse() {
+        let raw = json!({
+            "do": "creche_exit",
+            "collect": {"Leap": 2, "Thruster": "all"},
+            "may_drop": ["Headlight", "Spare Gun"],
+        });
+        let parsed = parse_mission_values(std::slice::from_ref(&raw)).unwrap();
+        match &parsed[0].step {
+            Step::CrecheExit { collect: Some(targets), may_drop: Some(drop_list), .. } => {
+                assert_eq!(targets.get("Leap"), Some(&CollectTarget::Count(2)));
+                assert_eq!(targets.get("Thruster"), Some(&CollectTarget::All(CollectAll::All)));
+                assert_eq!(drop_list, &vec!["Headlight".to_string(), "Spare Gun".to_string()]);
+            }
+            other => panic!("expected Step::CrecheExit with collect and may_drop, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn the_schema_and_the_list_of_steps_have_every_kind_and_field_that_a_mission_can_have() {
         let schema = mission_json_schema();
         let kinds = schema["$defs"]["Step"]["oneOf"].as_array().unwrap();
@@ -2958,6 +3117,7 @@ mod tests {
             json!({"do": "wreck_round"}),
             json!({"do": "kite_drill"}),
             json!({"do": "weave", "spar": spar}),
+            json!({"do": "cut_ship", "target": hull, "until": "piece"}),
             json!({"do": "leap_bursts"}),
             json!({"do": "flight", "to": "home"}),
             json!({"do": "call", "command": "get_ship_state"}),

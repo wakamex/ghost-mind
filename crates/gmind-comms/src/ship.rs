@@ -7,7 +7,8 @@
 use crate::config::{CommsConfig, Share, now_unix_secs};
 use crate::missed::relay_lists;
 use crate::{
-    RELAY_ANSWERS_WITHIN, Relays, connect_client, find_active_peer_for_pubkey, listed_relays, load_nostr_keys,
+    ClientGuard, RELAY_ANSWERS_WITHIN, Relays, connect_client, find_active_peer_for_pubkey, listed_relays,
+    load_nostr_keys,
     load_roster, parse_nostr_pubkey, parse_relays, pubkey_to_npub, with_reasons,
 };
 use anyhow::{Context, Result, anyhow, bail};
@@ -21,7 +22,7 @@ use nostr::nips::nip44;
 use nostr::prelude::{
     Event, EventBuilder, Filter, FinalizeEvent, Keys, Kind, PublicKey, RelayUrl, SecretKey, Tag, Timestamp,
 };
-use nostr_sdk::prelude::{Client, RelayStatus};
+use nostr_sdk::prelude::RelayStatus;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::hash_map::Entry;
@@ -791,7 +792,7 @@ pub(crate) fn open<'a>(ours: &Keys, roster: &'a TribeRoster, event: &Event) -> O
 /// The way to some of those on the roster.
 pub(crate) struct Post {
     keys: Keys,
-    client: Client,
+    client: ClientGuard,
     relays: HashMap<PublicKey, Vec<RelayUrl>>,
     opened: Instant,
 }
@@ -804,7 +805,7 @@ impl Post {
         let nobody = Keys::generate();
         let reached = Relays::reach(&nobody, &ours).await?;
         let (lists, _) = relay_lists(cfg, &reached, &receivers).await?;
-        reached.client.shutdown().await;
+        reached.close().await;
         let listed = lists.iter().map(|list| list.as_ref().map(|list| listed_relays(list, &ours)).unwrap_or_default());
         let relays: HashMap<PublicKey, Vec<RelayUrl>> = receivers.into_iter().zip(listed).collect();
         let all: BTreeSet<String> = relays.values().flatten().map(ToString::to_string).collect();
@@ -817,6 +818,16 @@ impl Post {
     pub(crate) fn is_fresh(&self) -> bool {
         let is_whole = self.relays.values().all(|relays| !relays.is_empty());
         self.opened.elapsed() < if is_whole { LISTS_HOLD } else { LISTS_HOLD / 12 }
+    }
+
+    /// Whether this post has a cached relay list for `key`.
+    pub(crate) fn has_recipient(&self, key: &PublicKey) -> bool {
+        self.relays.contains_key(key)
+    }
+
+    /// All recipient keys currently cached by this post.
+    pub(crate) fn recipients(&self) -> impl Iterator<Item = PublicKey> + '_ {
+        self.relays.keys().copied()
     }
 
     /// Whether it leads to all of these. The list of somebody who had none is looked for again sooner.
@@ -850,7 +861,7 @@ impl Post {
         let sealed = seal_at(&self.keys, key, topic, text, at_s)?;
         if let Some(limit) = per_relay_timeout {
             let sends = up.into_iter().map(|url| {
-                let client = self.client.clone();
+                let client = (*self.client).clone();
                 let sealed = sealed.clone();
                 async move {
                     match tokio::time::timeout(
@@ -1695,7 +1706,12 @@ mod tests {
         let listed = [RelayUrl::parse("ws://127.0.0.1:1").unwrap()];
         for (relays, minutes, holds) in [(&listed[..], 59, true), (&listed, 61, false), (&[], 4, true), (&[], 6, false)] {
             let relays = HashMap::from([(bob.public_key(), relays.to_vec())]);
-            let post = Post { keys: alice.clone(), client: Client::default(), relays, opened: Instant::now() };
+            let post = Post {
+                keys: alice.clone(),
+                client: ClientGuard::new(nostr_sdk::prelude::Client::default()),
+                relays,
+                opened: Instant::now(),
+            };
             tokio::time::advance(Duration::from_secs(60 * minutes)).await;
             assert_eq!(post.leads_to(&[viewer(&bob)]), holds, "after {minutes} min");
             assert!(!post.leads_to(&[viewer(&bob), viewer(&eve)]), "eve has been named since");
@@ -2517,7 +2533,7 @@ mod tests {
         .unwrap();
         let carol_client = connect_client(&carol.keys(), std::slice::from_ref(&url)).await.unwrap();
         carol_client.send_event(&order_ev).await.unwrap();
-        carol_client.disconnect().await;
+        carol_client.shutdown().await;
 
         // Run shadow session under hot + hostile combat telemetry; verify it never escapes or mutates.
         let signals = EventSignals::new();

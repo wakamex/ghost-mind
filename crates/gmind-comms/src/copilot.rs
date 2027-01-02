@@ -5,12 +5,12 @@
 //! lint and may do only what was granted. The daemon flies it like any other: by the owner's overlay, and with an eye on
 //! danger and escapes of its own, for which it needs no relay.
 
-use crate::config::{CommsConfig, now_unix_ms};
+use crate::config::{CommsConfig, now_unix_ms, now_unix_secs};
 use crate::ship::{
     NOW, ORDER, ORDER_HOLDS_S, Post, SHIELDS, SHIELDS_HOLDS_S, Viewer, effective_ship_roster, open, resolve_ship_peer,
     sealed_for, ship_viewers,
 };
-use crate::{connect_client, load_nostr_keys, parse_nostr_pubkey, pubkey_to_npub};
+use crate::{ClientGuard, connect_client, load_nostr_keys, parse_nostr_pubkey, pubkey_to_npub};
 use anyhow::{Context, Result, bail, ensure};
 use gmind_mission::ghost_world::{atomic_write_file, lock_sibling_file};
 use gmind_mission::{
@@ -21,15 +21,16 @@ use gmind_mission::{
     printable, sanitize_pack_name, single_step_mission_json, take_off_stack,
 };
 use nostr::prelude::{Event, Keys, PublicKey};
-use nostr_sdk::prelude::{ClientNotification, StreamExt};
+use nostr_sdk::prelude::{ClientNotification, RelayStatus, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
 use tokio::time::Instant;
 
 /// How often the settings are read for who may fly.
@@ -189,6 +190,306 @@ fn prepare_step_order(
     Ok((mission_json, mission.needed_rights_for_overlay(overlay), passes_strict, warnings))
 }
 
+struct EarsLink {
+    epoch: u64,
+    cfg_relays: Vec<String>,
+    keys: Keys,
+    client: ClientGuard,
+}
+
+struct PostLink {
+    epoch: u64,
+    cfg_relays: Vec<String>,
+    pubkey: PublicKey,
+    post: Arc<Post>,
+}
+
+#[derive(Default)]
+struct OrderLink {
+    next_epoch: u64,
+    ears: Option<EarsLink>,
+    post: Option<PostLink>,
+    last_at_ms: u64,
+    /// Last `created_at` Unix second stamped per recipient so rapid or concurrent replaceable `order`
+    /// events strictly advance `created_at` instead of colliding on NIP-33 tie-breaking.
+    last_created_at: HashMap<PublicKey, u64>,
+}
+
+/// Persistent relay link for giving co-pilot orders to one or more shared ships.
+///
+/// Holds one listening client and one `Post`, picks up roster or config changes and stale relay lists
+/// (`Post::is_fresh`) without a restart, and reconnects automatically after a lost connection.
+/// Multiple orders (including concurrent orders to different ships) share the same connections and
+/// each receives only its own answer.
+pub struct OrderSender {
+    config: PathBuf,
+    roster: PathBuf,
+    state: Arc<Mutex<OrderLink>>,
+}
+
+impl OrderSender {
+    /// Creates a new `OrderSender` that reads `config` and `roster` and opens relay connections on first use.
+    pub fn new(config: PathBuf, roster: PathBuf) -> Self {
+        Self {
+            config,
+            roster,
+            state: Arc::new(Mutex::new(OrderLink::default())),
+        }
+    }
+
+    async fn next_at_ms(&self) -> u64 {
+        let mut link = self.state.lock().await;
+        let now = now_unix_ms();
+        let next = now.max(link.last_at_ms.saturating_add(1));
+        link.last_at_ms = next;
+        next
+    }
+
+    async fn invalidate_ears(&self, epoch: u64) {
+        let mut link = self.state.lock().await;
+        if link.ears.as_ref().is_some_and(|e| e.epoch == epoch) {
+            link.ears.take();
+        }
+    }
+
+    async fn invalidate_post(&self, epoch: u64) {
+        let mut link = self.state.lock().await;
+        if link.post.as_ref().is_some_and(|p| p.epoch == epoch) {
+            link.post.take();
+        }
+    }
+
+    /// Gives an order to the ship of somebody who lets us fly it, and returns what came of it.
+    pub async fn order(&self, name: &str, order: Order) -> Result<Answer> {
+        Ok(self.order_waiting(name, order, None).await?.0)
+    }
+
+    /// Gives an order to a shared ship and, when `wait` is `Some(timeout)`, waits on the same relay subscription
+    /// until the remote daemon reports `mission_done` or `goal_failed` for the queued goal.
+    pub async fn order_waiting(
+        &self,
+        name: &str,
+        order: Order,
+        wait: Option<Duration>,
+    ) -> Result<(Answer, Option<StepResult>)> {
+        let at_ms = self.next_at_ms().await;
+        let default_overlay = gmind_mission::LocalOverlay::default();
+        let pre_warnings = match &order {
+            Order::Fly(text) | Order::FlyNext(text) => rights_and_warnings_for(text, &default_overlay)?.1,
+            Order::Step(step_input) => prepare_step_order(step_input, at_ms, &default_overlay)?.3,
+            Order::Stop(_) => Vec::new(),
+            Order::Script(req) => {
+                validate_remote_script_request(req)?;
+                Vec::new()
+            }
+        };
+        for warn in &pre_warnings {
+            eprintln!("warning: {}", printable(warn));
+        }
+        self.send_given_waiting(name, Given { at_ms, order }, wait).await
+    }
+
+    async fn send_given_waiting(
+        &self,
+        name: &str,
+        given: Given,
+        wait: Option<Duration>,
+    ) -> Result<(Answer, Option<StepResult>)> {
+        let (owner_alias, theirs, keys, eff_roster, ears_gen, mut heard, post_gen, post, at_s) = {
+            let mut link = self.state.lock().await;
+            let cfg = CommsConfig::load(&self.config)?;
+            let keys = load_nostr_keys(&cfg.key_path)?;
+            let (owner_alias, theirs, _) = resolve_ship_peer(&cfg, &self.roster, name)?;
+            let owner_npub = pubkey_to_npub(&theirs)?;
+            let mut eff_roster = effective_ship_roster(&cfg, &self.roster)?;
+            if eff_roster
+                .active_peers()
+                .all(|peer| parse_nostr_pubkey(&peer.npub).ok() != Some(theirs))
+            {
+                eff_roster.peers.push(gmind_mission::PeerEntry {
+                    alias: owner_alias.clone(),
+                    npub: owner_npub,
+                    kind: gmind_mission::PeerKind::Agent,
+                    revoked: false,
+                    outside_room: true,
+                });
+            }
+
+            let ears_ok = match link.ears.as_ref() {
+                Some(e) if e.cfg_relays == cfg.relays && e.keys.public_key() == keys.public_key() => {
+                    let relays = e.client.relays().await;
+                    !relays.is_empty()
+                        && relays
+                            .values()
+                            .any(|r| matches!(r.status(), RelayStatus::Connected | RelayStatus::Connecting))
+                }
+                _ => false,
+            };
+            if !ears_ok {
+                link.ears.take();
+                let ears = connect_client(&keys, &cfg.relays).await?;
+                ears.subscribe(sealed_for(keys.public_key(), &[NOW]))
+                    .await
+                    .context("listening for reports of the ship")?;
+                link.next_epoch = link.next_epoch.wrapping_add(1);
+                link.ears = Some(EarsLink {
+                    epoch: link.next_epoch,
+                    cfg_relays: cfg.relays.clone(),
+                    keys: keys.clone(),
+                    client: ears,
+                });
+            }
+
+            let post_ok = link.post.as_ref().is_some_and(|p| {
+                p.cfg_relays == cfg.relays
+                    && p.pubkey == keys.public_key()
+                    && p.post.is_fresh()
+                    && p.post.has_recipient(&theirs)
+            });
+            if !post_ok {
+                let mut receivers = BTreeSet::new();
+                receivers.insert(theirs);
+                if let Some(old) = link.post.as_ref()
+                    && old.cfg_relays == cfg.relays
+                    && old.pubkey == keys.public_key()
+                    && old.post.is_fresh()
+                {
+                    receivers.extend(old.post.recipients());
+                }
+                let receivers: Vec<PublicKey> = receivers.into_iter().collect();
+                if let Some(old) = link.post.take()
+                    && let Ok(post) = Arc::try_unwrap(old.post)
+                {
+                    post.close().await;
+                }
+                let post = Arc::new(Post::open(&cfg, receivers).await?);
+                link.next_epoch = link.next_epoch.wrapping_add(1);
+                link.post = Some(PostLink {
+                    epoch: link.next_epoch,
+                    cfg_relays: cfg.relays.clone(),
+                    pubkey: keys.public_key(),
+                    post,
+                });
+            }
+
+            let entry = link.last_created_at.entry(theirs).or_insert(0);
+            let at_s = now_unix_secs().max(entry.saturating_add(1));
+            *entry = at_s;
+
+            let ears_ref = link.ears.as_ref().expect("opened above");
+            let post_ref = link.post.as_ref().expect("opened above");
+            (
+                owner_alias,
+                theirs,
+                ears_ref.keys.clone(),
+                eff_roster,
+                ears_ref.epoch,
+                ears_ref.client.notifications(),
+                post_ref.epoch,
+                Arc::clone(&post_ref.post),
+                at_s,
+            )
+        };
+
+        let payload = serde_json::to_string(&given)?;
+        if let Err(why) = post.send_bounded(&owner_alias, &theirs, ORDER, &payload, at_s, None).await {
+            self.invalidate_post(post_gen).await;
+            return Err(why);
+        }
+
+        let mut last_records: Option<String> = None;
+        let answered = async {
+            while let Some(notification) = heard.next().await {
+                if matches!(notification, ClientNotification::Shutdown) {
+                    return (None, true);
+                }
+                let ClientNotification::Event { event, .. } = notification else { continue };
+                let Some((from, records)) = open(&keys, &eff_roster, &event) else { continue };
+                if parse_nostr_pubkey(&from.npub).ok() != Some(theirs) {
+                    continue;
+                }
+                if let Some(answer) = answer_in_records(&records, given.at_ms) {
+                    last_records = Some(records);
+                    return (Some(answer), false);
+                }
+            }
+            (None, true)
+        };
+        let (answer, stream_ended) = tokio::time::timeout(ANSWERED_WITHIN, answered)
+            .await
+            .unwrap_or((None, false));
+        if stream_ended {
+            self.invalidate_ears(ears_gen).await;
+        }
+        let Some(answer) = answer else {
+            bail!(
+                "the relays of {} have the order, but no answer came within {} s: `gmind daemon run --log FILE` may be off \
+                 there, or you may not fly the ship. The order lapses {} min after it was given",
+                owner_alias,
+                ANSWERED_WITHIN.as_secs(),
+                ORDER_HOLDS_S / 60
+            );
+        };
+
+        let outcome = if let (Some(wait_for), None, Some(goal_id)) = (wait, &answer.refused, &answer.flies) {
+            if let Some(found) = last_records.as_deref().and_then(|rec| outcome_in_records(rec, goal_id, given.at_ms)) {
+                Some(found)
+            } else {
+                let waited = async {
+                    while let Some(notification) = heard.next().await {
+                        if matches!(notification, ClientNotification::Shutdown) {
+                            return (None, true);
+                        }
+                        let ClientNotification::Event { event, .. } = notification else { continue };
+                        let Some((from, records)) = open(&keys, &eff_roster, &event) else { continue };
+                        if parse_nostr_pubkey(&from.npub).ok() != Some(theirs) {
+                            continue;
+                        }
+                        if let Some(found) = outcome_in_records(&records, goal_id, given.at_ms) {
+                            return (Some(found), false);
+                        }
+                    }
+                    (None, true)
+                };
+                let (found, stream_ended) = tokio::time::timeout(wait_for, waited)
+                    .await
+                    .unwrap_or((None, false));
+                if stream_ended {
+                    self.invalidate_ears(ears_gen).await;
+                }
+                if found.is_none() {
+                    bail!(
+                        "{}'s ship accepted \"{goal_id}\", but did not report completion within {} s",
+                        owner_alias,
+                        wait_for.as_secs()
+                    );
+                }
+                found
+            }
+        } else {
+            None
+        };
+
+        Ok((answer, outcome))
+    }
+
+    /// Shuts down the listening client and the post cleanly.
+    pub async fn close(self) {
+        let (ears, post) = {
+            let mut link = self.state.lock().await;
+            (link.ears.take(), link.post.take())
+        };
+        if let Some(ears) = ears {
+            ears.client.shutdown().await;
+        }
+        if let Some(post_link) = post
+            && let Ok(post) = Arc::try_unwrap(post_link.post)
+        {
+            post.close().await;
+        }
+    }
+}
+
 /// Gives an order to the ship of somebody who lets us fly it, and returns what came of it.
 pub async fn order_ship(config: &Path, roster: &Path, name: &str, order: Order) -> Result<Answer> {
     Ok(order_ship_waiting(config, roster, name, order, None).await?.0)
@@ -203,21 +504,10 @@ pub async fn order_ship_waiting(
     order: Order,
     wait: Option<Duration>,
 ) -> Result<(Answer, Option<StepResult>)> {
-    let at_ms = now_unix_ms();
-    let default_overlay = gmind_mission::LocalOverlay::default();
-    let pre_warnings = match &order {
-        Order::Fly(text) | Order::FlyNext(text) => rights_and_warnings_for(text, &default_overlay)?.1,
-        Order::Step(step_input) => prepare_step_order(step_input, at_ms, &default_overlay)?.3,
-        Order::Stop(_) => Vec::new(),
-        Order::Script(req) => {
-            validate_remote_script_request(req)?;
-            Vec::new()
-        }
-    };
-    for warn in &pre_warnings {
-        eprintln!("warning: {}", printable(warn));
-    }
-    send_order_waiting(config, roster, name, Given { at_ms, order }, wait).await
+    let sender = OrderSender::new(config.to_path_buf(), roster.to_path_buf());
+    let res = sender.order_waiting(name, order, wait).await;
+    sender.close().await;
+    res
 }
 
 /// Sends a single typed step (JSON object or `.gmind` line) to a shared ship without requiring a mission file.
@@ -251,102 +541,10 @@ async fn send_order_waiting(
     given: Given,
     wait: Option<Duration>,
 ) -> Result<(Answer, Option<StepResult>)> {
-    let cfg = CommsConfig::load(config)?;
-    let keys = load_nostr_keys(&cfg.key_path)?;
-    let (owner_alias, theirs, _) = resolve_ship_peer(&cfg, roster, name)?;
-    let owner_npub = pubkey_to_npub(&theirs)?;
-    let mut eff_roster = effective_ship_roster(&cfg, roster)?;
-    if eff_roster
-        .active_peers()
-        .all(|peer| parse_nostr_pubkey(&peer.npub).ok() != Some(theirs))
-    {
-        eff_roster.peers.push(gmind_mission::PeerEntry {
-            alias: owner_alias.clone(),
-            npub: owner_npub.clone(),
-            kind: gmind_mission::PeerKind::Agent,
-            revoked: false,
-            outside_room: true,
-        });
-    }
-
-    let ears = connect_client(&keys, &cfg.relays).await?;
-    let mut heard = ears.notifications();
-    ears.subscribe(sealed_for(keys.public_key(), &[NOW])).await.context("listening for reports of the ship")?;
-    let post = Post::open(&cfg, vec![theirs]).await?;
-    let sent = post.send(&owner_alias, &theirs, ORDER, &serde_json::to_string(&given)?).await;
-    post.close().await;
-
-    let mut last_records: Option<String> = None;
-    let answered = async {
-        while let Some(notification) = heard.next().await {
-            let ClientNotification::Event { event, .. } = notification else { continue };
-            let Some((from, records)) = open(&keys, &eff_roster, &event) else { continue };
-            if parse_nostr_pubkey(&from.npub).ok() != Some(theirs) {
-                continue;
-            }
-            if let Some(answer) = answer_in_records(&records, given.at_ms) {
-                last_records = Some(records);
-                return Some(answer);
-            }
-        }
-        None
-    };
-    let answer = match sent {
-        Ok(()) => Ok(tokio::time::timeout(ANSWERED_WITHIN, answered).await.ok().flatten()),
-        Err(why) => Err(why),
-    };
-    let answer = match answer {
-        Ok(Some(ans)) => ans,
-        Ok(None) => {
-            ears.shutdown().await;
-            bail!(
-                "the relays of {} have the order, but no answer came within {} s: `gmind daemon run --log FILE` may be off \
-                 there, or you may not fly the ship. The order lapses {} min after it was given",
-                owner_alias,
-                ANSWERED_WITHIN.as_secs(),
-                ORDER_HOLDS_S / 60
-            );
-        }
-        Err(why) => {
-            ears.shutdown().await;
-            return Err(why);
-        }
-    };
-
-    let outcome = if let (Some(wait_for), None, Some(goal_id)) = (wait, &answer.refused, &answer.flies) {
-        if let Some(found) = last_records.as_deref().and_then(|rec| outcome_in_records(rec, goal_id, given.at_ms)) {
-            Some(found)
-        } else {
-            let waited = async {
-                while let Some(notification) = heard.next().await {
-                    let ClientNotification::Event { event, .. } = notification else { continue };
-                    let Some((from, records)) = open(&keys, &eff_roster, &event) else { continue };
-                    if parse_nostr_pubkey(&from.npub).ok() != Some(theirs) {
-                        continue;
-                    }
-                    if let Some(found) = outcome_in_records(&records, goal_id, given.at_ms) {
-                        return Some(found);
-                    }
-                }
-                None
-            };
-            let found = tokio::time::timeout(wait_for, waited).await.ok().flatten();
-            if found.is_none() {
-                ears.shutdown().await;
-                bail!(
-                    "{}'s ship accepted \"{goal_id}\", but did not report completion within {} s",
-                    owner_alias,
-                    wait_for.as_secs()
-                );
-            }
-            found
-        }
-    } else {
-        None
-    };
-
-    ears.shutdown().await;
-    Ok((answer, outcome))
+    let sender = OrderSender::new(config.to_path_buf(), roster.to_path_buf());
+    let res = sender.send_given_waiting(name, given, wait).await;
+    sender.close().await;
+    res
 }
 
 /// What this owner answers to the order from this time, if it is in these report records.
@@ -1155,6 +1353,7 @@ pub fn validate_remote_script_request(req: &ScriptRequest) -> Result<()> {
             check_in_every_s,
             stuck_after_check_ins,
             switch_wait_s,
+            max_online_leaps,
             raider_outlook_s,
             max_gear_loss_chance,
             ..
@@ -1164,6 +1363,7 @@ pub fn validate_remote_script_request(req: &ScriptRequest) -> Result<()> {
                 *stuck_after_check_ins,
             )?;
             gmind_mission::script_ipc::validate_switch_wait_s(*switch_wait_s)?;
+            gmind_mission::script_ipc::validate_max_online_leaps(*max_online_leaps)?;
             gmind_mission::script_ipc::validate_raider_outlook_s(*raider_outlook_s)?;
             gmind_mission::script_ipc::validate_max_gear_loss_chance(*max_gear_loss_chance)?;
             lint_live_order_steps(steps.clone()).refuse_errors()?;
@@ -1420,6 +1620,7 @@ impl ScriptTransport for CommsScriptTransport {
                 check_in_every_s: opts.check_in_every_s,
                 stuck_after_check_ins: opts.stuck_after_check_ins,
                 switch_wait_s: opts.switch_wait_s,
+                max_online_leaps: opts.max_online_leaps,
                 allow_rights: self.allow_rights.clone(),
                 mode: self.mode,
             };
@@ -2320,6 +2521,7 @@ mod tests {
             check_in_every_s: None,
             stuck_after_check_ins: None,
             switch_wait_s: None,
+            max_online_leaps: None,
             // Even if caller claims AttackPlayer, owner Cockpit refuses because [[shares]] lacks it.
             allow_rights: vec![Right::AttackPlayer],
             mode: ClaimMode::Normal,
@@ -2351,6 +2553,7 @@ mod tests {
             check_in_every_s: None,
             stuck_after_check_ins: None,
             switch_wait_s: None,
+            max_online_leaps: None,
             allow_rights: Vec::new(),
             mode: ClaimMode::Normal,
         };
@@ -2500,6 +2703,7 @@ mod tests {
             check_in_every_s: None,
             stuck_after_check_ins: None,
             switch_wait_s: None,
+            max_online_leaps: None,
             allow_rights: Vec::new(),
             mode: ClaimMode::Normal,
         };
@@ -2733,6 +2937,7 @@ mod tests {
             check_in_every_s: None,
             stuck_after_check_ins: None,
             switch_wait_s: None,
+            max_online_leaps: None,
             allow_rights: Vec::new(),
             mode: ClaimMode::Normal,
         };
@@ -3000,6 +3205,7 @@ mod tests {
             check_in_every_s: None,
             stuck_after_check_ins: None,
             switch_wait_s: None,
+            max_online_leaps: None,
         };
         let ans = crew.gets(Order::Script(req), now_unix_ms()).await.unwrap();
         let ScriptResponse::Outcome { outcome, .. } = ans.script_response.as_ref().unwrap() else {
@@ -3055,6 +3261,7 @@ mod tests {
             check_in_every_s: None,
             stuck_after_check_ins: None,
             switch_wait_s: None,
+            max_online_leaps: None,
         };
         let mut ts = now_unix_ms();
         let mut next_ts = || {
@@ -3113,5 +3320,336 @@ mod tests {
 
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = daemon_loop.await;
+    }
+
+    struct CountingProxy {
+        url: String,
+        active: Arc<std::sync::atomic::AtomicUsize>,
+        accepted: Arc<std::sync::atomic::AtomicUsize>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl CountingProxy {
+        async fn start(backend_url: &str, handshake_delay: Duration) -> Self {
+            let backend_addr = backend_url.trim_start_matches("ws://").to_owned();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let url = format!("ws://{addr}");
+            let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let active_loop = Arc::clone(&active);
+            let accepted_loop = Arc::clone(&accepted);
+            let task = tokio::spawn(async move {
+                struct ActiveGuard(Arc<std::sync::atomic::AtomicUsize>);
+                impl Drop for ActiveGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                while let Ok((mut client, _)) = listener.accept().await {
+                    accepted_loop.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    active_loop.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let guard = ActiveGuard(Arc::clone(&active_loop));
+                    let backend = backend_addr.clone();
+                    tokio::spawn(async move {
+                        let _guard = guard;
+                        if !handshake_delay.is_zero() {
+                            tokio::time::sleep(handshake_delay).await;
+                        }
+                        let Ok(mut upstream) = tokio::net::TcpStream::connect(&backend).await else {
+                            return;
+                        };
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                    });
+                }
+            });
+            Self { url, active, accepted, task }
+        }
+
+        fn active(&self) -> usize {
+            self.active.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn accepted(&self) -> usize {
+            self.accepted.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for CountingProxy {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn order_sender_reuses_connections_for_50_orders_and_closes_cleanly() {
+        let (_relay, backend_url) = relay(LocalRelayBuilder::default).await;
+        let ears_proxy = CountingProxy::start(&backend_url, Duration::ZERO).await;
+        let post_proxy = CountingProxy::start(&backend_url, Duration::ZERO).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let alice = Member::new(dir.path(), "alice", &[&post_proxy.url]).await;
+        let carol = Member::new(dir.path(), "carol", &[&post_proxy.url]).await;
+        let dave = Member::new(dir.path(), "dave", &[&post_proxy.url]).await;
+        let bob = Member::new(dir.path(), "bob", &[&backend_url]).await;
+        alice.knows(&[("bob", &bob)]);
+        carol.knows(&[("bob", &bob)]);
+        bob.knows(&[("Alice", &alice), ("Carol", &carol), ("Dave", &dave)]);
+        for member in [&alice, &carol, &dave, &bob] {
+            member.publishes(&[], &[]).await;
+        }
+        // Keep ship daemons directly on `backend_url` while their published kind 10050 points Bob's
+        // `Post` at `post_proxy`, and route Bob's local `ears` client through `ears_proxy`.
+        for member in [&alice, &carol, &dave] {
+            crate::update_relays(
+                &member.config,
+                std::slice::from_ref(&backend_url),
+                std::slice::from_ref(&post_proxy.url),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        crate::update_relays(
+            &bob.config,
+            std::slice::from_ref(&ears_proxy.url),
+            std::slice::from_ref(&backend_url),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        share_ship(&alice.config, &alice.roster, "bob", 1, Some(vec![])).unwrap();
+        share_ship(&carol.config, &carol.roster, "bob", 1, Some(vec![])).unwrap();
+
+        let spawn_daemon = |dir: &Path, name: &str, member: &Member| {
+            let folder = dir.join(format!("daemon-{name}"));
+            std::fs::create_dir(&folder).unwrap();
+            let cockpit = Cockpit {
+                config: member.config.clone(),
+                roster: member.roster.clone(),
+                stack: folder.join("stack.toml"),
+                status: folder.join("status.json"),
+                missions: folder.join("missions"),
+                overlay: Some(folder.join("overlay.toml")),
+                overlay_cache: OverlayCache::default(),
+                shields_out: None,
+                is_seen: true,
+            };
+            let log = folder.join("watch.ndjson");
+            let sink = LogSink::spawn(&log, "daemon").unwrap();
+            let writes = sink.clone();
+            let tell = move |kind: &str, record: Value, _: &str| writes.write("decision", kind, record);
+            let takes = tokio::spawn(cockpit.take_orders(tell));
+            let shows = tokio::spawn(show_ship(
+                member.config.clone(),
+                member.roster.clone(),
+                log,
+                Duration::from_millis(1_200),
+                |_: &str, _: Option<&str>| {},
+            ));
+            (takes, shows, sink)
+        };
+        let (a_takes, a_shows, _a_sink) = spawn_daemon(dir.path(), "alice", &alice);
+        let (c_takes, c_shows, _c_sink) = spawn_daemon(dir.path(), "carol", &carol);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let fly = |id: &str| Order::Fly(mission(id, wait()));
+        let jump = |id: &str| Order::Fly(mission(id, json!([{"do": "jump", "gate_to": "SYS-B"}])));
+
+        let sender = OrderSender::new(bob.config.clone(), bob.roster.clone());
+        let first = sender.order("alice", fly("first")).await.unwrap();
+        assert_eq!(first.flies.as_deref(), Some("first"));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let ears_baseline = ears_proxy.active();
+        let post_baseline = post_proxy.active();
+        assert!(ears_baseline > 0, "expected active ears proxy connection after first order");
+        assert!(post_baseline > 0, "expected active post proxy connection after first order");
+
+        // Concurrent orders to two different ships share the same connections and keep answers separate.
+        let (a_ans, c_ans) = tokio::join!(
+            sender.order("alice", fly("conc-alice")),
+            sender.order("carol", fly("conc-carol")),
+        );
+        assert_eq!(a_ans.unwrap().flies.as_deref(), Some("conc-alice"));
+        assert_eq!(c_ans.unwrap().flies.as_deref(), Some("conc-carol"));
+
+        // 2 refused orders + 2 unanswered orders (to dave, who has no daemon) + 43 accepted orders = 50 total.
+        let refused_out = futures_util::future::join_all([
+            sender.order("alice", jump("refused-1")),
+            sender.order("carol", jump("refused-2")),
+        ])
+        .await;
+        for ans in refused_out {
+            assert!(ans.unwrap().refused.is_some());
+        }
+
+        let unanswered = futures_util::future::join_all([
+            sender.order("dave", fly("unanswered-1")),
+            sender.order("dave", fly("unanswered-2")),
+        ])
+        .await;
+        for res in unanswered {
+            let err = res.unwrap_err().to_string();
+            assert!(err.contains("no answer came within"), "{err}");
+        }
+
+        for batch_start in (0..43).step_by(10) {
+            let batch_end = (batch_start + 10).min(43);
+            let futs = (batch_start..batch_end).map(|idx| {
+                let target = if idx % 2 == 0 { "alice" } else { "carol" };
+                let id = format!("bulk-{idx}");
+                let sender = &sender;
+                async move {
+                    let ans = sender.order(target, fly(&id)).await.unwrap();
+                    assert_eq!(ans.flies.as_deref(), Some(id.as_str()));
+                }
+            });
+            futures_util::future::join_all(futs).await;
+        }
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let ears_after = ears_proxy.active();
+        let post_after = post_proxy.active();
+        assert!(
+            ears_after <= ears_baseline,
+            "expected no more ears connections after 50 orders ({ears_after}) than after one ({ears_baseline})"
+        );
+        assert!(
+            post_after <= post_baseline,
+            "expected no more post connections after 50 orders ({post_after}) than after one ({post_baseline})"
+        );
+
+        sender.close().await;
+        let closed = tokio::time::timeout(Duration::from_secs(3), async {
+            while ears_proxy.active() > 0 || post_proxy.active() > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(
+            closed.is_ok(),
+            "expected 0 open proxy connections after close, got ears={} post={}",
+            ears_proxy.active(),
+            post_proxy.active()
+        );
+
+        a_takes.abort();
+        a_shows.abort();
+        c_takes.abort();
+        c_shows.abort();
+    }
+
+    #[tokio::test]
+    async fn order_ship_with_slow_handshake_relay_leaks_no_connections() {
+        let (_fast_relay, fast_backend_url) = relay(LocalRelayBuilder::default).await;
+        let (_slow_relay, slow_backend_url) = relay(LocalRelayBuilder::default).await;
+        let fast_proxy = CountingProxy::start(&fast_backend_url, Duration::ZERO).await;
+        let post_proxy = CountingProxy::start(&fast_backend_url, Duration::ZERO).await;
+        let slow_proxy = CountingProxy::start(&slow_backend_url, Duration::from_millis(1_500)).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bob = Member::new(dir.path(), "bob", &[&fast_backend_url]).await;
+        let mut ships = Vec::new();
+        for s in 0..5 {
+            let name = format!("ship-{s}");
+            let member = Member::new(dir.path(), &name, &[&post_proxy.url, &slow_proxy.url]).await;
+            member.knows(&[("bob", &bob)]);
+            member.publishes(&[], &[]).await;
+            // Keep ship daemons on `fast_backend_url` while their kind 10050 routes Bob's `Post`
+            // through both `post_proxy` and `slow_proxy`.
+            crate::update_relays(
+                &member.config,
+                std::slice::from_ref(&fast_backend_url),
+                &[post_proxy.url.clone(), slow_proxy.url.clone()],
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+            share_ship(&member.config, &member.roster, "bob", 1, Some(vec![])).unwrap();
+            ships.push((name, member));
+        }
+        let bob_peers: Vec<(&str, &Member)> = ships.iter().map(|(n, m)| (n.as_str(), m)).collect();
+        bob.knows(&bob_peers);
+        bob.publishes(&[], &[]).await;
+        // Route only Bob's local client through `fast_proxy` and `slow_proxy` so ship daemons stay on `fast_backend_url`.
+        crate::update_relays(
+            &bob.config,
+            &[fast_proxy.url.clone(), slow_proxy.url.clone()],
+            std::slice::from_ref(&fast_backend_url),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let mut tasks = Vec::new();
+        let mut sinks = Vec::new();
+        for (name, member) in &ships {
+            let folder = dir.path().join(format!("daemon-{name}"));
+            std::fs::create_dir(&folder).unwrap();
+            let cockpit = Cockpit {
+                config: member.config.clone(),
+                roster: member.roster.clone(),
+                stack: folder.join("stack.toml"),
+                status: folder.join("status.json"),
+                missions: folder.join("missions"),
+                overlay: Some(folder.join("overlay.toml")),
+                overlay_cache: OverlayCache::default(),
+                shields_out: None,
+                is_seen: true,
+            };
+            let log = folder.join("watch.ndjson");
+            let sink = LogSink::spawn(&log, "daemon").unwrap();
+            let writes = sink.clone();
+            let tell = move |kind: &str, record: Value, _: &str| writes.write("decision", kind, record);
+            tasks.push(tokio::spawn(cockpit.take_orders(tell)));
+            tasks.push(tokio::spawn(show_ship(
+                member.config.clone(),
+                member.roster.clone(),
+                log,
+                Duration::from_millis(1_200),
+                |_: &str, _: Option<&str>| {},
+            )));
+            sinks.push(sink);
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let fly = |id: &str| Order::Fly(mission(id, wait()));
+        // 10 rounds x 5 distinct ships = 50 order_ship calls, spaced by >1s per ship so NIP-33
+        // replaceable `order` events get strictly newer `created_at` seconds on each ship.
+        for round in 0u64..10 {
+            let round_start = Instant::now();
+            let calls = (0usize..5).map(|s| {
+                let idx = round * 5 + s as u64;
+                let config = bob.config.clone();
+                let roster = bob.roster.clone();
+                let target = format!("ship-{s}");
+                let id = format!("slow-{idx}");
+                async move {
+                    let ans = order_ship(&config, &roster, &target, fly(&id)).await.unwrap();
+                    assert_eq!(ans.flies.as_deref(), Some(id.as_str()));
+                }
+            });
+            futures_util::future::join_all(calls).await;
+            let elapsed = round_start.elapsed();
+            if round < 9 && elapsed < Duration::from_millis(1_100) {
+                tokio::time::sleep(Duration::from_millis(1_100) - elapsed).await;
+            }
+        }
+
+        // Wait longer than handshake_delay so any leaked connecting task would complete and remain open.
+        tokio::time::sleep(Duration::from_millis(2_000)).await;
+        assert!(slow_proxy.accepted() > 0, "expected slow relay to be dialed");
+        assert!(post_proxy.accepted() > 0, "expected post relay to be dialed");
+        assert_eq!(slow_proxy.active(), 0, "slow relay connections leaked");
+        assert_eq!(fast_proxy.active(), 0, "fast relay connections leaked");
+        assert_eq!(post_proxy.active(), 0, "post relay connections leaked");
+
+        for task in tasks {
+            task.abort();
+        }
     }
 }

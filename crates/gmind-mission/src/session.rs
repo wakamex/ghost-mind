@@ -904,6 +904,7 @@ pub async fn run_arbiter_daemon_session(
         .await;
         let res = gmind_spec::run_options::on_heap(|| session.run()).await;
         session.options.drain_pending_beam_stops(session.client).await;
+        session.options.drain_pending_weapon_stops(session.client).await;
         res
     };
     beats.beat_while(owner).await
@@ -923,6 +924,7 @@ pub(crate) async fn fly(
     session.state.goals = goals;
     let ended = Box::pin(session.run()).await;
     session.options.drain_pending_beam_stops(session.client).await;
+    session.options.drain_pending_weapon_stops(session.client).await;
     if session.state.goals.is_empty() && session.outcome.as_ref().is_some_and(|outcome| outcome.failed.is_empty()) {
         // The missions are done, but the ship may not be out of danger.
         ended.as_ref().map_err(|error| anyhow::anyhow!("{error:#}"))?;
@@ -2592,6 +2594,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.watch_shield(&mut tick);
         if !is_parking && !feral_fighting && !orphan_cast_active && !rejoin_holding && !swap_pending_pre {
             self.watch_chista(&mut tick);
+            gmind_spec::run_options::on_heap(|| self.trim_spare_leaps_at_rest(&tick.world)).await;
         }
         self.hold_without_power(&mut tick);
         self.hold_refused(&mut tick);
@@ -4067,6 +4070,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 check_in_every_s,
                 stuck_after_check_ins,
                 switch_wait_s,
+                max_online_leaps,
                 allow_rights,
                 mode,
             } => {
@@ -4174,6 +4178,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     stuck_after_check_ins,
                 )
                 .and_then(|()| crate::script_ipc::validate_switch_wait_s(switch_wait_s))
+                .and_then(|()| crate::script_ipc::validate_max_online_leaps(max_online_leaps))
                 .and_then(|()| crate::script_ipc::validate_raider_outlook_s(raider_outlook_s))
                 .and_then(|()| crate::script_ipc::validate_max_gear_loss_chance(max_gear_loss_chance))
                 {
@@ -4500,6 +4505,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 goal.check_in_every_s = check_in_every_s;
                 goal.stuck_after_check_ins = stuck_after_check_ins;
                 goal.switch_wait_s = switch_wait_s;
+                goal.max_online_leaps = max_online_leaps;
                 goal.allow_attack_player = allow_rights.contains(&crate::step::Right::AttackPlayer);
                 if self.options.log.is_some() {
                     goal.execution_id = Some(crate::telemetry::unique_id());
@@ -7565,6 +7571,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     tick.world.snap.shell_points_cap,
                 );
                 self.escape.clear_escape_fly();
+                self.escape.last_escape_error = None;
                 self.escape.from_heat = false;
                 self.escape.from_someone = false;
                 self.escape.from_a_player = false;
@@ -7731,7 +7738,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
             is_safe_but_hurt(&ws, &tick.envelope, &SafetyCalibration::default())
         };
         let leap = self.ship.leap.as_ref().filter(|leap| leap.flees());
-        self.escape.note_engine_limit(world.snap.speed, world.snap.max_speed);
+        self.escape.note_engine_limit(
+            world.snap.ship_ball_id.as_deref(),
+            world.snap.speed,
+            world.snap.max_speed,
+        );
         (self.escape.is_leaping, self.escape.is_driven) = (leap.is_some(), leap.is_some_and(|leap| !leap.coasts));
         if !world.snap.is_shaded(self.options.limits.sunlit_k) {
             self.options.note_sunlit_temp(
@@ -9993,6 +10004,72 @@ impl<'a, G: GhostClient> Session<'a, G> {
         });
     }
 
+    /// Switches off spare online Leap engines while the ship rests in shade with no danger, so
+    /// escapes start with the mission's requested Leap count without ever waiting to trim.
+    async fn trim_spare_leaps_at_rest(&mut self, world: &ArbiterWorld) {
+        if self.escape.active
+            || self.signals.needs_answers()
+            || self.signals.is_cloaked()
+            || self.ship.flown_by_hand
+            || self.ship.leap.is_some()
+            || world.ws.leaping
+            || !world.snap.in_space
+            || world.ws.docked
+            || !world.snap.is_shaded(self.options.limits.sunlit_k)
+            || !world.snap.aggressors.is_empty()
+            || !world.snap.npcs.is_empty()
+            || world.ws.heat_triggered
+            || world.ws.heat_grace > 0.0
+            || !self.rests(world.snap.solar_system_id)
+            || !self.client.holds_lease()
+        {
+            return;
+        }
+        let mut opts = self.options.clone();
+        opts.max_online_leaps = self
+            .state
+            .goals
+            .iter()
+            .find(|g| !g.cancelling && g.max_online_leaps.is_some())
+            .and_then(|g| g.max_online_leaps)
+            .or(self.options.max_online_leaps);
+        let want_keep = opts.max_online_leaps.unwrap_or(1).max(1);
+        let ship_ball_id = world.snap.ship_ball_id.as_deref();
+        let needs_trim = match self.client.kept() {
+            Some(kept) => {
+                if let Some((id, ids)) = kept
+                    .online_leaps
+                    .as_ref()
+                    .filter(|(id, _)| ship_ball_id.is_none_or(|want| want == id))
+                {
+                    let already_trimmed_here = kept
+                        .leaps_trimmed
+                        .as_ref()
+                        .filter(|(tid, _, _, _)| tid == id)
+                        .is_some_and(|(_, trimmed_ids, _, trimmed_want)| {
+                            trimmed_ids == ids && *trimmed_want <= want_keep
+                        });
+                    ids.len() > want_keep && !already_trimmed_here
+                } else {
+                    self.polls.cached_modules().is_some_and(|m| {
+                        ghost_world::wire::parse_fitted_modules(m).online_leap_ids.len() > want_keep
+                    })
+                }
+            }
+            None => self.polls.cached_modules().is_some_and(|m| {
+                ghost_world::wire::parse_fitted_modules(m).online_leap_ids.len() > want_keep
+            }),
+        };
+        if !needs_trim {
+            return;
+        }
+        let trimmed =
+            crate::exec::leap::trim_extra_online_leaps(self.client, ship_ball_id, &opts).await;
+        if trimmed.offlined > 0 {
+            self.polls.invalidate_modules();
+        }
+    }
+
     /// Engages closing or attacking ferals when `assess_ferals` chose `fight` outside `EscapeMode`
     /// (for example while parked in shade when Frail Mycena close within engagement range).
     fn watch_feral_fight(&mut self, tick: &mut Tick, is_parking: bool) {
@@ -11623,8 +11700,28 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     });
                 }
                 ShipCommand::EscapeCast => return Some("escape_cast"),
-                ShipCommand::FlyToPoint { into_shade: true, .. } => return Some("escape_shade"),
-                ShipCommand::FlyToPoint { into_shade: false, .. } => return Some("escape_away"),
+                ShipCommand::FlyToPoint { into_shade: true, .. } => {
+                    return Some(
+                        if self.escape.last_escape_error.is_some()
+                            && !self.escape.escape_fly_closing(&tick.world)
+                        {
+                            "escape_failed"
+                        } else {
+                            "escape_shade"
+                        },
+                    );
+                }
+                ShipCommand::FlyToPoint { into_shade: false, .. } => {
+                    return Some(
+                        if self.escape.last_escape_error.is_some()
+                            && !self.escape.escape_fly_closing(&tick.world)
+                        {
+                            "escape_failed"
+                        } else {
+                            "escape_away"
+                        },
+                    );
+                }
                 ShipCommand::Undock => return Some("undock_escape"),
                 ShipCommand::CancelDocking => return Some("cancel_docking"),
                 ShipCommand::ExecuteStep { step, .. } if matches!(**step, Step::Undock { .. }) => {
@@ -11640,7 +11737,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
             Some("salves_only")
         } else if self.escape.active {
             if self.escape.last_escape_fly.is_some() {
-                Some("escape")
+                if self.escape.escape_fly_closing(&tick.world) {
+                    Some("escape")
+                } else {
+                    Some("escape_failed")
+                }
+            } else if self.escape.last_escape_error.is_some() {
+                Some("escape_failed")
             } else if tick.world.nearest_shade_point().is_some() {
                 Some("none_under_way_shade_known")
             } else {
@@ -11726,12 +11829,24 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 .map(|(p, _)| p)
                 .or_else(|| world.place_to_rest(&self.options.limits));
             let pure_shade = !self.escape.from_a_player && world.snap.aggressors.is_empty();
+            let ordered_sublight = tick.orders.iter().any(|o| {
+                o.priority == 0
+                    && matches!(
+                        o.command,
+                        ShipCommand::FlyToPoint { activate_leap: false, into_shade: true, .. }
+                    )
+            });
+            let leap_barred = ordered_sublight
+                || self.escape.leap_permanently_refused
+                || world.now_ms < self.escape.leap_backoff_until_ms
+                || (pure_shade && world.now_ms < self.escape.shade_leap_backoff_until_ms);
             let shade_s = gmind_spec::run_options::estimate_shade_time_s(
                 ws,
                 target_pt,
                 shield_drop_s,
                 pure_shade,
                 self.escape.indoors,
+                !leap_barred,
             );
             let escape_eta_s = if !world.has_cast_gear || heat_escape == Some("escape_shade") {
                 shade_s
@@ -11746,6 +11861,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 death_s: Some(LossForecastTracker::round1(hf.death_s)),
                 basis: if self.position_forecast_active { "position" } else { "temperature" },
                 escape: heat_escape,
+                escape_error: (heat_escape == Some("escape_failed"))
+                    .then(|| self.escape.last_escape_error.clone())
+                    .flatten(),
                 escape_eta_s,
                 planned_arrival_s: ws
                     .planned_flight
@@ -11780,6 +11898,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 death_s: Some(LossForecastTracker::round1(death_s)),
                 basis: "rate",
                 escape,
+                escape_error: (escape == Some("escape_failed"))
+                    .then(|| self.escape.last_escape_error.clone())
+                    .flatten(),
                 escape_eta_s: None,
                 planned_arrival_s: None,
                 predicted_peak_k: None,
@@ -11799,6 +11920,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 death_s: Some(LossForecastTracker::round1(death_s)),
                 basis: "rate",
                 escape,
+                escape_error: (escape == Some("escape_failed"))
+                    .then(|| self.escape.last_escape_error.clone())
+                    .flatten(),
                 escape_eta_s: None,
                 planned_arrival_s: None,
                 predicted_peak_k: None,
@@ -11829,18 +11953,37 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 death_s: None,
                 basis: "position",
                 escape,
+                escape_error: (escape == Some("escape_failed"))
+                    .then(|| self.escape.last_escape_error.clone())
+                    .flatten(),
                 escape_eta_s: None,
                 planned_arrival_s: None,
                 predicted_peak_k: None,
             });
         }
 
+        let keep_heat_forecast = best.is_none()
+            && !safe_planned_flight
+            && (self.escape.is_leaping
+                || self.ship.leap.is_some()
+                || gmind_spec::run_options::will_leave_shade(
+                    ws.leaping,
+                    ws.speed_mps,
+                    ws.ship_params.cruise_speed_mps,
+                    ws.ship_params.tau_s(),
+                ));
         let emitted = self
             .options
             .loss_forecast
             .lock()
             .ok()
-            .and_then(|mut lf| lf.update(best, Instant::now()));
+            .and_then(|mut lf| {
+                if keep_heat_forecast && lf.has_active_heat() {
+                    None
+                } else {
+                    lf.update(best, Instant::now())
+                }
+            });
         if let Some(payload) = emitted {
             self.options.log_decision("loss_forecast", payload);
         }
@@ -12448,6 +12591,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         options.return_casts = goal.and_then(|g| g.return_casts);
         options.steps_left = goal.map(steps_left).unwrap_or_default();
         options.max_shell_injuries = goal.and_then(|g| g.max_shell_injuries);
+        options.max_online_leaps = goal
+            .and_then(|g| g.max_online_leaps)
+            .or(self.options.max_online_leaps);
         if !options.exempt_from_bingo && !is_own(&win.goal_id) {
             options.active_goal_id = Some(win.goal_id.clone());
         }
@@ -12671,8 +12817,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
         // The ship stands where it was to find shade, or gets no nearer, and is in the sun all the
         // same. So the next look has to find it another place.
         let end_lower = end.to_ascii_lowercase();
+        // Arriving at an intermediate leg short of a shade beyond TRAVEL_MAX_M is not a failed
+        // shade: return false so the next leg is issued instead of blacklisting the shade.
+        let arrived_at_target = end_lower.starts_with("arrived")
+            && !world.snap.position.is_some_and(|here| norm(sub(point, here)) > gap_m.max(2_000.0));
         let is_over = end_lower.starts_with("blocked")
-            || end_lower.starts_with("arrived")
+            || arrived_at_target
             || end_lower.contains("stall")
             || end_lower.contains("timed out")
             || end_lower.contains("timeout");
@@ -13212,14 +13362,19 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         Some(id.clone()),
                     )
                     .unwrap_or(id);
+                    let (leg_point, final_leg) = match world.snap.position {
+                        Some(here) => crate::exec::nav::leg_toward(here, *point),
+                        None => (*point, true),
+                    };
                     let is_attacked = !world.snap.aggressors.is_empty();
                     let leg = if self.escape.leaps_on || close_armed_attacker_needs_leap_first(&world.ws, is_attacked) {
-                        LeapLeg::away(self.client, id, *point, &self.options).await
-                    } else if *into_shade {
+                        LeapLeg::away(self.client, id, leg_point, &self.options).await
+                    } else if *into_shade && final_leg {
                         let leap_mps = world.ws.ship_params.leap_speed_mps;
-                        LeapLeg::into(self.client, id, *point, leap_mps, &self.options).await
+                        LeapLeg::into(self.client, id, leg_point, leap_mps, &self.options).await
                     } else {
-                        LeapLeg::toward(self.client, id, *point, *distance, &self.options).await
+                        let leg_gap = if final_leg { *distance } else { 50.0 };
+                        LeapLeg::toward(self.client, id, leg_point, leg_gap, &self.options).await
                     };
                     let leap = LeapUnderWay { goal_id: win.goal_id.clone(), leg, coasts: false, due: Instant::now() };
                     let look = leap.look(self.client, options).await;
@@ -13229,19 +13384,37 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         self.polls.invalidate_modules();
                         self.polls.forget_abilities();
                         self.escape.note_leap_unavailable(world.now_ms);
+                        self.escape.last_escape_error = Some("leap_permanently_refused".into());
                     } else if look.refused {
                         self.escape.note_leap_refused(world.now_ms);
+                        self.escape.escape_fly_accepted = false;
+                        self.escape.last_escape_error = Some("leap_refused".into());
                     } else if look.blocked {
                         let line = look
                             .blocked_line
                             .or_else(|| Some((world.snap.position.unwrap_or(world.ws.pos), *point)));
                         self.escape.note_shade_leap_blocked_at(world.now_ms, line);
+                        self.escape.escape_fly_accepted = false;
+                        self.escape.last_escape_error = Some("leap_blocked".into());
                     } else if self.ship.leap.is_none() {
                         self.escape.note_leap_usable();
+                        if win.goal_id == "P0:safety" {
+                            self.escape.escape_fly_accepted = true;
+                            self.escape.last_escape_error = None;
+                        }
+                    } else if win.goal_id == "P0:safety" {
+                        self.escape.escape_fly_accepted = true;
+                        self.escape.last_escape_error = None;
                     }
                 }
             }
-            ShipCommand::FlyToPoint { point, go_around, .. } => self.ordered_flight = Some((*point, *go_around)),
+            ShipCommand::FlyToPoint { point, go_around, .. } => {
+                self.ordered_flight = Some((*point, *go_around));
+                if win.goal_id == "P0:safety" {
+                    self.escape.escape_fly_accepted = true;
+                    self.escape.last_escape_error = None;
+                }
+            }
             ShipCommand::Undock | ShipCommand::CancelDocking => {
                 self.polls.forget_dock_status();
                 self.escape.clear_escape_fly();
@@ -13502,10 +13675,27 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.logged.failed_orders.log(win, error, started_ms, &self.options);
         if matches!(win.command, ShipCommand::EscapeCast) {
             self.escape.note_cast_failed(world.now_ms);
+            if win.goal_id == "P0:safety" {
+                self.escape.last_escape_error = Some(error.to_owned());
+            }
         }
         // A flight that the game did not take is not under way, and must not count as if it were.
-        if win.goal_id == "P0:safety" && matches!(win.command, ShipCommand::FlyToPoint { .. }) {
+        if win.goal_id == "P0:safety"
+            && let ShipCommand::FlyToPoint { point, into_shade, .. } = &win.command
+        {
             self.escape.clear_escape_fly();
+            let repeats =
+                error.contains("and travel covers ") || error.contains("cast closer first");
+            if repeats && *into_shade {
+                self.options.no_shade.add(
+                    self.client,
+                    Some("P0:safety"),
+                    &world.snap,
+                    *point,
+                    "refused: beyond single-order travel limit",
+                );
+            }
+            self.escape.last_escape_error = Some(error.to_owned());
         }
         if crate::telemetry::operations::failure_code(error) == "docked" {
             self.polls.forget_dock_status();

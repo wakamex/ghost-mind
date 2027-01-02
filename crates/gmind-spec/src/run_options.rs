@@ -335,6 +335,7 @@ pub struct LossForecastSnapshot {
     pub death_s: Option<f64>,
     pub basis: &'static str,
     pub escape: Option<&'static str>,
+    pub escape_error: Option<String>,
     pub escape_eta_s: Option<f64>,
     /// Seconds to planned arrival in shade when firing during an active flight, if any.
     pub planned_arrival_s: Option<f64>,
@@ -342,14 +343,42 @@ pub struct LossForecastSnapshot {
     pub predicted_peak_k: Option<f64>,
 }
 
+/// Whether a ship currently reading cold in shade will coast or Leap out of its shade (so an
+/// active heat loss forecast must not be withdrawn).
+pub fn will_leave_shade(
+    leaping: bool,
+    speed_mps: f64,
+    cruise_speed_mps: f64,
+    tau_s: f64,
+) -> bool {
+    if leaping {
+        return true;
+    }
+    if !speed_mps.is_finite() || speed_mps <= 1.0 {
+        return false;
+    }
+    let cruise = cruise_speed_mps.max(20.0);
+    if speed_mps > cruise * 1.1 {
+        return true;
+    }
+    speed_mps * tau_s.max(0.0) > 150.0
+}
+
 /// Estimates real flight time (s) from `ws` to `shade_point` (shield drop + turn + Leap with
 /// residual 400 m engine tail, or sublight cruise), returning `None` when no shade is known.
+///
+/// When `allow_leap` is `false` (for example because the flight ordered is sublight or Leap is
+/// barred/backed off), prices the trip as sublight flight. When `allow_leap` is `true` and
+/// `escape_shade_uses_leap` selects a Leap, caps powered Leap time by available capacitor
+/// (`ws.cap_mj / ws.ship_params.leap_cap_drain_mw`) and prices any unpowered remainder at sublight
+/// cruise speed.
 pub fn estimate_shade_time_s(
     ws: &ghost_world::safety_filter::WorldState,
     shade_point: Option<ghost_world::shapes::Vec3>,
     shield_drop_s: f64,
     is_pure_shade: bool,
     indoors: bool,
+    allow_leap: bool,
 ) -> Option<f64> {
     let pt = shade_point?;
     let here = ws.rests();
@@ -360,14 +389,15 @@ pub fn estimate_shade_time_s(
     if dist <= 150.0 {
         return Some(LossForecastTracker::round1(shield_drop_s.max(0.0)));
     }
-    let leaps = ghost_world::safety_filter::escape_shade_uses_leap(
-        ws,
-        dist,
-        is_pure_shade,
-        indoors,
-        Some(ws.cap_mj),
-    );
-    let leg_s: f64 = ghost_world::thermal::point_flight_heat_legs(
+    let leaps = allow_leap
+        && ghost_world::safety_filter::escape_shade_uses_leap(
+            ws,
+            dist,
+            is_pure_shade,
+            indoors,
+            Some(ws.cap_mj),
+        );
+    let legs = ghost_world::thermal::point_flight_heat_legs(
         &ws.ship_params,
         dist,
         150.0,
@@ -375,10 +405,25 @@ pub fn estimate_shade_time_s(
         leaps,
         ghost_world::thermal::LEAP_INTO_RESIDUAL_TAIL_M,
         None,
-    )
-    .iter()
-    .map(|l| l.seconds.max(0.0))
-    .sum();
+    );
+    let mut cap_left_mj = ws.cap_mj.max(0.0);
+    let drain_mw = ws.ship_params.leap_cap_drain_mw;
+    let cruise_mps = ws.ship_params.cruise_speed_mps.max(20.0);
+    let mut leg_s = 0.0;
+    for l in &legs {
+        if matches!(l.offset, ghost_world::thermal::HeatOffsetMode::Leap) && drain_mw > 0.0 {
+            let powered_s = l.seconds.max(0.0).min((cap_left_mj / drain_mw).max(0.0));
+            cap_left_mj = (cap_left_mj - powered_s * drain_mw).max(0.0);
+            leg_s += powered_s;
+            let unpowered_s = (l.seconds.max(0.0) - powered_s).max(0.0);
+            if unpowered_s > 0.0 {
+                let rem_m = unpowered_s * ws.ship_params.leap_speed_mps.max(cruise_mps);
+                leg_s += rem_m / cruise_mps;
+            }
+        } else {
+            leg_s += l.seconds.max(0.0);
+        }
+    }
     Some(LossForecastTracker::round1(shield_drop_s.max(0.0) + leg_s))
 }
 
@@ -390,6 +435,10 @@ pub struct LossForecastTracker {
 impl LossForecastTracker {
     pub fn round1(v: f64) -> f64 {
         (v.max(0.0) * 10.0).round() / 10.0
+    }
+
+    pub fn has_active_heat(&self) -> bool {
+        self.active.as_ref().is_some_and(|(prev, _)| prev.cause == "heat")
     }
 
     /// Emits `decision/loss_forecast` while a blocking mission step runs whenever the ship is
@@ -453,7 +502,7 @@ impl LossForecastTracker {
                         .total_cmp(&ghost_world::shapes::norm(ghost_world::shapes::sub(*b, here)))
                 })
         });
-        let shade_s = estimate_shade_time_s(&ws, nearest_shade, shield_drop_s, true, ws.indoors);
+        let shade_s = estimate_shade_time_s(&ws, nearest_shade, shield_drop_s, true, ws.indoors, true);
 
         let has_cast_gear =
             !snap.stranded && options.has_cast_gear.load(std::sync::atomic::Ordering::Relaxed);
@@ -553,6 +602,7 @@ impl LossForecastTracker {
                 death_s: Some(Self::round1(hf.death_s)),
                 basis: "temperature",
                 escape: None,
+                escape_error: None,
                 escape_eta_s: None,
                 planned_arrival_s: planned_arrival_s.map(Self::round1),
                 predicted_peak_k: predicted_peak_k.map(Self::round1),
@@ -560,6 +610,19 @@ impl LossForecastTracker {
         } else {
             None
         };
+        if next.is_none()
+            && !safe_planned_flight
+            && !safe_shaded_leap
+            && self.has_active_heat()
+            && will_leave_shade(
+                snap.max_speed.is_some_and(|mps| mps > ws.ship_params.cruise_speed_mps.max(20.0) * 1.5),
+                snap.speed,
+                ws.ship_params.cruise_speed_mps,
+                ws.ship_params.tau_s(),
+            )
+        {
+            return;
+        }
         if let Some(payload) = self.update(next, Instant::now()) {
             options.log_decision("loss_forecast", payload);
         }
@@ -576,6 +639,11 @@ impl LossForecastTracker {
                 "basis": cur.basis,
                 "escape": cur.escape,
             });
+            if cur.escape == Some("escape_failed")
+                && let Some(err) = cur.escape_error.as_deref()
+            {
+                payload["escape_error"] = json!(err);
+            }
             if let Some(eta_s) = cur.escape_eta_s {
                 payload["escape_eta_s"] = json!(eta_s);
             }
@@ -611,6 +679,7 @@ impl LossForecastTracker {
                 let changed = prev.cause != cur.cause
                     || prev.basis != cur.basis
                     || prev.escape != cur.escape
+                    || prev.escape_error != cur.escape_error
                     || (prev.left_s - cur.left_s).abs() >= 10.0
                     || (prev.left_s > 0.0 && cur.left_s == 0.0)
                     || prev.escape_eta_s.is_some() != cur.escape_eta_s.is_some()
@@ -891,6 +960,9 @@ pub struct RunOptions {
     /// survival; `Some(0.0)` = refuse flights forecasting Shell injuries; `Some(n)` = accept up to
     /// `n` new injuries while the Shell survives).
     pub max_shell_injuries: Option<f64>,
+    /// Optional number of online Leap engines to keep when trimming spare Leaps (`None` = keep 1
+    /// when unboosted, or all booster-linked Leaps).
+    pub max_online_leaps: Option<usize>,
     /// The share of fuel and charge, against time, in the choice between a Leap and the engines: what the `flight` under
     /// way says as its `economy`.
     pub flight_economy: f64,
@@ -951,6 +1023,9 @@ pub struct RunOptions {
     /// Drained once the ship has escaped, or immediately if the server refuses an escape order while
     /// beams are lit.
     pub pending_beam_stops: Arc<std::sync::Mutex<Vec<Value>>>,
+    /// Weapon module IDs held by `cut_ship` whose `stop_weapon` cleanup must run after cancellation
+    /// or drop so triggers are always released.
+    pub pending_weapon_stops: Arc<std::sync::Mutex<Vec<Value>>>,
 }
 
 impl Default for RunOptions {
@@ -1001,6 +1076,7 @@ impl Default for RunOptions {
             fuel_reserve_kg: None,
             return_casts: None,
             max_shell_injuries: None,
+            max_online_leaps: None,
             flight_economy: ghost_world::leap::DEFAULT_FLIGHT_ECONOMY,
             exempt_from_bingo: false,
             is_way_home: false,
@@ -1026,6 +1102,7 @@ impl Default for RunOptions {
             instance_id: None,
             defer_beam_stops_on_escape: false,
             pending_beam_stops: Arc::new(std::sync::Mutex::new(Vec::new())),
+            pending_weapon_stops: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 }
@@ -1440,6 +1517,40 @@ impl RunOptions {
         };
         for id in ids {
             let _ = client.call("stop_mining", json!({"module_id": id})).await;
+        }
+    }
+
+    /// Queues held beam weapon module IDs to be released with `stop_weapon` on cleanup.
+    pub fn defer_weapon_stops(&self, module_ids: Vec<Value>) {
+        if module_ids.is_empty() {
+            return;
+        }
+        let Ok(mut pending) = self.pending_weapon_stops.lock() else {
+            return;
+        };
+        for id in module_ids {
+            if !pending.contains(&id) {
+                pending.push(id);
+            }
+        }
+    }
+
+    /// True when one or more held beam weapons are still awaiting deferred `stop_weapon` cleanup.
+    pub fn has_pending_weapon_stops(&self) -> bool {
+        self.pending_weapon_stops
+            .lock()
+            .is_ok_and(|pending| !pending.is_empty())
+    }
+
+    /// Releases every deferred beam weapon in `pending_weapon_stops`, clearing the queue first so
+    /// the lock is never held across an `.await`.
+    pub async fn drain_pending_weapon_stops(&self, client: &mut impl gmind_client::GhostClient) {
+        let ids: Vec<Value> = match self.pending_weapon_stops.lock() {
+            Ok(mut pending) => std::mem::take(&mut *pending),
+            Err(_) => return,
+        };
+        for id in ids {
+            let _ = client.call("stop_weapon", json!({"module_id": id})).await;
         }
     }
 
@@ -1928,6 +2039,103 @@ mod tests {
             (&rows[9]["source"], &rows[9]["forecast"], &rows[9]["real"], &rows[9]["completed"]),
             (&json!("cast"), &json!(5.4), &json!(5.0), &json!(true))
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn estimate_shade_time_s_respects_barred_leap_and_capacitor() {
+        let mut ws = ghost_world::safety_filter::WorldState {
+            pos: [0.0, 0.0, 0.0],
+            vel: [0.0, 0.0, 0.0],
+            external_k: 620.0,
+            overheat_at_k: 500.0,
+            cap_mj: 1_000.0,
+            ..Default::default()
+        };
+        ws.ship_params.has_online_leap = true;
+        ws.ship_params.leap_speed_mps = 10_000.0;
+        ws.ship_params.cruise_speed_mps = 100.0;
+        ws.ship_params.leap_cap_drain_mw = 20.0;
+        let shade = Some([35_000.0, 0.0, 0.0]);
+
+        let leap_s = estimate_shade_time_s(&ws, shade, 0.0, true, false, true).unwrap();
+        let barred_s = estimate_shade_time_s(&ws, shade, 0.0, true, false, false).unwrap();
+        assert!(
+            barred_s > leap_s + 200.0,
+            "barred Leap must estimate sublight flight time, not Leap time (leap={leap_s}s, barred={barred_s}s)"
+        );
+
+        // Low capacitor (40 MJ at 20 MW = 2 s of Leap = 20 km) forces the remaining distance at sublight.
+        ws.cap_mj = 40.0;
+        let low_cap_s = estimate_shade_time_s(&ws, shade, 0.0, true, false, true).unwrap();
+        assert!(
+            low_cap_s > leap_s + 100.0 && low_cap_s < barred_s,
+            "low capacitor must price unpowered remainder at sublight (leap={leap_s}s, low_cap={low_cap_s}s, barred={barred_s}s)"
+        );
+    }
+
+    #[test]
+    fn loss_forecast_does_not_clear_heat_while_leaping_or_coasting_through_shade() {
+        let path = test_log_path("loss_forecast_cold_reading");
+        let _ = std::fs::remove_file(&path);
+        let sink = LogSink::spawn(&path, "test").unwrap();
+        let opts = RunOptions { log: Some(sink.clone()), ..RunOptions::default() };
+        let mut tracker = LossForecastTracker::default();
+        let limits = SafetyLimits::default();
+        let read_forecasts = |p: &std::path::Path| -> Vec<Value> {
+            std::fs::read_to_string(p)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|row| row["kind"] == "decision" && row["name"] == "loss_forecast")
+                .map(|row| row["payload"].clone())
+                .collect()
+        };
+
+        // 1. Hot reading opens an active heat loss forecast.
+        let hot = crate::safety::snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [0.0, 0.0, 0.0], "speed": 500.0, "max_speed": 10_000.0}),
+            &json!({"external": 640.0, "internal": 510.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 5.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+            &json!({"ships": []}),
+            &limits,
+        );
+        tracker.update_step_heat_with_context(&hot, &opts, None, false, None);
+        sink.flush();
+        assert_eq!(read_forecasts(&path).len(), 1);
+        assert!(tracker.has_active_heat());
+
+        // 2. Single cold reading while crossing shadow under Leap/fast coast must NOT clear it.
+        let cold_leaping = crate::safety::snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [5_000.0, 0.0, 0.0], "speed": 4_000.0, "max_speed": 10_000.0}),
+            &json!({"external": 80.0, "internal": 490.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 5.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 200.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+            &json!({"ships": []}),
+            &limits,
+        );
+        tracker.update_step_heat_with_context(&cold_leaping, &opts, None, false, None);
+        sink.flush();
+        assert_eq!(read_forecasts(&path).len(), 1, "cold reading under Leap must not emit all-clear");
+        assert!(tracker.has_active_heat());
+
+        // 3. Once stopped in shade (speed 0, normal max_speed), all-clear IS emitted.
+        let cold_stopped = crate::safety::snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [5_000.0, 0.0, 0.0], "speed": 0.0, "max_speed": 100.0}),
+            &json!({"external": 80.0, "internal": 450.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 5.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 200.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+            &json!({"ships": []}),
+            &limits,
+        );
+        tracker.update_step_heat_with_context(&cold_stopped, &opts, None, false, None);
+        sink.flush();
+        let rows = read_forecasts(&path);
+        assert_eq!(rows.len(), 2, "stopped cold reading must emit all-clear: {rows:?}");
+        assert!(rows[1]["left_s"].is_null());
+        assert!(!tracker.has_active_heat());
+
         let _ = std::fs::remove_file(&path);
     }
 }

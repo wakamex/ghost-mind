@@ -4876,7 +4876,7 @@ mod home_tests {
 mod jump_tests {
     use gmind_mission::exec::cast::CAST_UNREACHABLE;
     use anyhow::{Result, bail};
-    use ghost_world::shapes::{Vec3, dot, normalize, scale};
+    use ghost_world::shapes::{Vec3, dot, norm, normalize, scale, sub};
     use gmind_client::GhostClient;
     use gmind_mission::exec::ExecContext;
     use gmind_mission::exec::escape::Interrupted;
@@ -4894,7 +4894,7 @@ mod jump_tests {
     use gmind_mission::runner::run_mission;
     use gmind_mission::step::parse_mission_str;
     #[cfg(unix)]
-    use gmind_mission::{exec::nav::WaypointDetourHook, overlay::AvoidZone, resolve::{norm, sub}};
+    use gmind_mission::{exec::nav::WaypointDetourHook, overlay::AvoidZone};
     use gmind_client::MockClient;
 
     #[tokio::test(start_paused = true)]
@@ -5832,5 +5832,427 @@ mod jump_tests {
             msg.contains("Torchlighter") && msg.contains("Cast Torch"),
             "refusal must name missing cast gear: {msg}"
         );
+    }
+
+    #[derive(Clone)]
+    struct StructureCastState {
+        pos: Vec3,
+        inside_radius_m: f64,
+        structure_name: &'static str,
+        has_hull_boxes: bool,
+        sun_k: f64,
+        shade_pt: Option<Vec3>,
+        flown_to: Vec<Vec3>,
+        cast_commits: Vec<(Vec3, Vec3)>,
+        cast_status_ready: bool,
+        last_plot_target: Option<Vec3>,
+    }
+
+    #[derive(Clone)]
+    struct StructureCastClient(Arc<std::sync::Mutex<StructureCastState>>);
+
+    impl StructureCastClient {
+        fn new(
+            start: Vec3,
+            inside_radius_m: f64,
+            structure_name: &'static str,
+            has_hull_boxes: bool,
+            sun_k: f64,
+            shade_pt: Option<Vec3>,
+        ) -> Self {
+            Self(Arc::new(std::sync::Mutex::new(StructureCastState {
+                pos: start,
+                inside_radius_m,
+                structure_name,
+                has_hull_boxes,
+                sun_k,
+                shade_pt,
+                flown_to: Vec::new(),
+                cast_commits: Vec::new(),
+                cast_status_ready: false,
+                last_plot_target: None,
+            })))
+        }
+
+        fn is_inside(st: &StructureCastState) -> bool {
+            norm(st.pos) < st.inside_radius_m
+        }
+
+        fn external_k(st: &StructureCastState) -> f64 {
+            if Self::is_inside(st)
+                || st.shade_pt.is_some_and(|sh| norm(sub(st.pos, sh)) <= 200.0)
+            {
+                2.7
+            } else {
+                st.sun_k
+            }
+        }
+
+        fn quote_json(st: &StructureCastState, dist_m: f64) -> Value {
+            let blocked = Self::is_inside(st);
+            json!({
+                "castable": true,
+                "distance": dist_m,
+                "arrival": if blocked { 0.0 } else { 1.0 },
+                "break_chance": if blocked { 1.0 } else { 0.0 },
+                "miss_chance": 0.0,
+                "charge_need": 100.0,
+                "fuel_kg": 100.0,
+                "fuel_held_kg": 5_000.0,
+                "fuel_short": false,
+                "heat_k": 0.1,
+                "heat_limit_k": 800.0,
+                "landing_spread": 8.0,
+                "limit": "charge",
+                "reaches": {"charge": 3.0e17, "fathom": 1.0e12},
+                "temperature_k": 40.0,
+                "external_k": Self::external_k(st),
+            })
+        }
+    }
+
+    impl gmind_client::GhostClient for StructureCastClient {
+        type Beside = Self;
+        async fn beside(&self) -> anyhow::Result<Self> { Ok(self.clone()) }
+        fn holds_lease(&self) -> bool { true }
+        async fn try_claim(&mut self, _controller_id: &str, _ttl_seconds: u32) -> anyhow::Result<Value> {
+            Ok(json!({"claimed": true}))
+        }
+        async fn release(&mut self) -> anyhow::Result<()> { Ok(()) }
+        async fn wait_event(&mut self, _names: &[&str], _timeout: Duration) -> anyhow::Result<Option<Value>> {
+            Ok(None)
+        }
+        fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> { None }
+        fn since_landing(&self) -> Option<Duration> { None }
+        fn recent_events(&self, _name: &str, _within: Duration) -> Option<Vec<Value>> { None }
+        fn set_harmless(&self, _ids: std::collections::HashSet<String>) {}
+        fn is_in_front(&self) -> Option<bool> { Some(true) }
+
+        async fn call(&mut self, command: &str, args: Value) -> anyhow::Result<Value> {
+            let mut st = self.0.lock().unwrap();
+            match command {
+                "get_ship_state" => Ok(json!({
+                    "in_space": true, "solar_system_id": 1, "position": st.pos,
+                    "velocity": [0.0, 0.0, 0.0], "speed": 0.0, "max_speed": 60.0,
+                    "ball_id": "100", "radius": 28.0
+                })),
+                "get_temperature" => Ok(json!({
+                    "external": Self::external_k(&st),
+                    "internal": 40.0,
+                    "overheat_at": 500.0
+                })),
+                "get_vitals" => Ok(json!({
+                    "hull_hp": 1000.0, "hull_damage": 0.0,
+                    "capacitor": 500.0, "capacitor_capacity": 500.0,
+                    "fuel": 5_000.0, "fuel_capacity": 10_000.0
+                })),
+                "get_shell_status" => Ok(json!({"shell_points": 0.0, "shell_points_cap": 100.0})),
+                "get_ship_stats" => Ok(json!({
+                    "mass_kg": 100_000.0, "max_speed": 60.0, "fuel_capacity": 10_000.0
+                })),
+                "list_modules" => Ok(json!({"modules": [
+                    {"module_id": 1, "type_name": "Cast Vector Controller", "online": true},
+                    {"module_id": 2, "type_name": "Thruster", "online": true}
+                ]})),
+                "list_abilities" => Ok(json!({"abilities": []})),
+                "list_ships" => Ok(json!({"ships": []})),
+                "list_nearby" => Ok(json!({"objects": []})),
+                "list_markers" => Ok(json!({"markers": []})),
+                "list_cargo" => Ok(json!({"items": []})),
+                "list_collision_objects" => {
+                    if Self::is_inside(&st) {
+                        Ok(json!({"objects": [{
+                            "ball_id": "10", "type_name": st.structure_name,
+                            "boxes": if st.has_hull_boxes { 3 } else { 0 },
+                            "pieces": 100, "radius": st.inside_radius_m, "gap": 0.0
+                        }]}))
+                    } else {
+                        Ok(json!({"objects": []}))
+                    }
+                }
+                "get_collision_shapes" => {
+                    let here = st.pos;
+                    let rel = |p: Vec3| [p[0] - here[0], p[1] - here[1], p[2] - here[2]];
+                    let boxes = if st.has_hull_boxes {
+                        json!([
+                            [rel([100.0, 0.0, 0.0]), [10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]],
+                            [rel([0.0, 100.0, 0.0]), [10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]],
+                            [rel([0.0, 0.0, 100.0]), [10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]],
+                        ])
+                    } else {
+                        json!([])
+                    };
+                    Ok(json!({"objects": [{
+                        "ball_id": "10", "type_name": st.structure_name, "boxes": boxes
+                    }]}))
+                }
+                "get_cast_quote" => {
+                    let dest = [
+                        args["x"].as_f64().unwrap_or(st.pos[0]),
+                        args["y"].as_f64().unwrap_or(st.pos[1]),
+                        args["z"].as_f64().unwrap_or(st.pos[2]),
+                    ];
+                    let dist = args["distance"].as_f64().unwrap_or_else(|| norm(sub(dest, st.pos)));
+                    Ok(Self::quote_json(&st, dist))
+                }
+                "cast_plot" => {
+                    let dest = [
+                        args["x"].as_f64().unwrap_or(st.pos[0]),
+                        args["y"].as_f64().unwrap_or(st.pos[1]),
+                        args["z"].as_f64().unwrap_or(st.pos[2]),
+                    ];
+                    let dist = args["distance"].as_f64().unwrap_or_else(|| norm(sub(dest, st.pos)));
+                    st.last_plot_target = Some(dest);
+                    let q = Self::quote_json(&st, dist);
+                    let blocked = Self::is_inside(&st);
+                    Ok(json!({
+                        "aligned": !blocked,
+                        "plot": {"aligned": !blocked, "quote": q}
+                    }))
+                }
+                "cast_commit" => {
+                    let from = st.pos;
+                    let to = st.last_plot_target.take().unwrap_or(from);
+                    st.pos = to;
+                    st.cast_commits.push((from, to));
+                    st.cast_status_ready = true;
+                    Ok(json!({"committed": true, "pending": false, "charge_s": 1.0}))
+                }
+                "cast_abort" => {
+                    st.last_plot_target = None;
+                    Ok(json!({"aborted": true}))
+                }
+                "get_cast_status" => {
+                    if let Some(dest) = st.last_plot_target {
+                        let q = Self::quote_json(&st, norm(sub(dest, st.pos)));
+                        let dir = normalize(sub(dest, st.pos)).unwrap_or([1.0, 0.0, 0.0]);
+                        Ok(json!({
+                            "plotted": true,
+                            "charging": false,
+                            "plot": {"aligned": !Self::is_inside(&st), "off_rad": 0.0, "direction": dir, "quote": q},
+                            "arrival": Value::Null
+                        }))
+                    } else if st.cast_status_ready {
+                        Ok(json!({
+                            "plotted": false,
+                            "charging": false,
+                            "plot": Value::Null,
+                            "arrival": {"outcome": "arrived", "off_m": 0.0, "solar_system_id": 1, "position": st.pos}
+                        }))
+                    } else {
+                        Ok(json!({"plotted": false, "charging": false, "plot": Value::Null, "arrival": Value::Null}))
+                    }
+                }
+                "fly_to" => {
+                    let to = [
+                        args["x"].as_f64().unwrap_or(st.pos[0]),
+                        args["y"].as_f64().unwrap_or(st.pos[1]),
+                        args["z"].as_f64().unwrap_or(st.pos[2]),
+                    ];
+                    st.pos = to;
+                    st.flown_to.push(to);
+                    Ok(json!({"flying": true}))
+                }
+                "stop_ship" => Ok(json!({"stopped": true})),
+                "get_flight_state" => Ok(json!({"flying": false, "last_end": "arrived"})),
+                "get_map_info" => Ok(json!({"system_id": 1, "title": "TestSys", "celestials": []})),
+                "list_known_systems" => Ok(json!({"systems": []})),
+                _ => Ok(json!({})),
+            }
+        }
+    }
+
+    fn test_structure_options(shade_pt: Option<Vec3>, home_point: Option<Vec3>) -> RunOptions {
+        let mut overlay = gmind_mission::overlay::LocalOverlay::default();
+        overlay.creches.insert(
+            "Test Structure".to_owned(),
+            gmind_mission::overlay::CrechePlan {
+                hull: [
+                    gmind_mission::overlay::HullBox { number: 0, centre: [100.0, 0.0, 0.0] },
+                    gmind_mission::overlay::HullBox { number: 1, centre: [0.0, 100.0, 0.0] },
+                    gmind_mission::overlay::HullBox { number: 2, centre: [0.0, 0.0, 100.0] },
+                ],
+                way_in: vec![[50.0, 0.0, 0.0]],
+                way_out: vec![[500.0, 0.0, 0.0], [10_500.0, 0.0, 0.0]],
+            },
+        );
+        if let Some(hp) = home_point {
+            overlay.fuel.home_system_id = Some(1);
+            overlay.fuel.home_point = Some(hp);
+        }
+        let mut opts = RunOptions {
+            poll_interval: Duration::from_millis(1),
+            overlay: Arc::new(overlay),
+            ..RunOptions::default()
+        };
+        let mut atlas = ghost_world::Atlas::default();
+        let sys = atlas.system_mut(1);
+        sys.record_stars(&[[0.0, 0.0, 0.0]], 1_000);
+        sys.frostline_m = Some(1.971e10);
+        if let Some(pt) = shade_pt {
+            sys.shades.push(ghost_world::atlas::AtlasShade {
+                point: pt,
+                occluder_ball_id: "shade-1".into(),
+                occluder_type_name: "Asteroid".into(),
+                external_k: 2.7,
+                verified_ms: 1_000,
+                notes: String::new(),
+            });
+        }
+        opts.atlas = Some(atlas);
+        opts
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn flight_home_inside_structure_with_blocked_casts_exits_on_engines_then_casts_and_arrives() {
+        let home = [50_000_000_000.0, 0.0, 0.0];
+        let mut client = StructureCastClient::new([0.0, 0.0, 0.0], 5_000.0, "Test Structure", true, 670.0, None);
+        let opts = test_structure_options(None, Some(home));
+        gmind_nav::exec::home::execute_go_home(&mut client, Some(1), None, Some(home), false, false, 0.0, &opts)
+            .await
+            .expect("flight home should exit structure on engines, then cast home");
+        let st = client.0.lock().unwrap();
+        assert!(
+            st.flown_to.iter().any(|p| norm(sub(*p, [10_500.0, 0.0, 0.0])) < 1.0),
+            "expected ship to fly out to exit point on engines, got {:?}",
+            st.flown_to
+        );
+        assert_eq!(st.cast_commits.len(), 1, "expected one cast commit after leaving structure");
+        assert!(norm(sub(st.cast_commits[0].1, home)) < 1.0, "expected cast to arrive home");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cast_to_far_point_inside_structure_exits_on_engines_then_casts_and_arrives() {
+        let dest = [50_000_000_000.0, 0.0, 0.0];
+        let mut client = StructureCastClient::new([0.0, 0.0, 0.0], 5_000.0, "Test Structure", true, 670.0, None);
+        let opts = test_structure_options(None, None);
+        gmind_nav::exec::cast::execute_cast(&mut client, None, Some(dest), None, false, 0.0, &opts)
+            .await
+            .expect("cast to far point should exit structure on engines, then cast and arrive");
+        let st = client.0.lock().unwrap();
+        assert!(
+            st.flown_to.iter().any(|p| norm(sub(*p, [10_500.0, 0.0, 0.0])) < 1.0),
+            "expected ship to fly out to exit point on engines, got {:?}",
+            st.flown_to
+        );
+        assert_eq!(st.cast_commits.len(), 1, "expected one cast commit after leaving structure");
+        assert!(norm(sub(st.cast_commits[0].1, dest)) < 1.0, "expected cast to arrive at far point");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cast_from_structure_with_known_shade_beside_exit_waits_in_shade_not_sun() {
+        let dest = [50_000_000_000.0, 0.0, 0.0];
+        let shade = [11_000.0, 500.0, 0.0];
+        let mut client = StructureCastClient::new(
+            [0.0, 0.0, 0.0],
+            5_000.0,
+            "Test Structure",
+            true,
+            670.0,
+            Some(shade),
+        );
+        let mut opts = test_structure_options(Some(shade), None);
+        // Add an interior shade (inside the hull AABB) and a distant shade (500 km away);
+        // nearest_exit_shade must skip both and pick `shade` beside the exit.
+        if let Some(atlas) = opts.atlas.as_mut() {
+            let sys = atlas.system_mut(1);
+            for pt in [[50.0, 50.0, 50.0], [500_000.0, 0.0, 0.0]] {
+                sys.shades.push(ghost_world::atlas::AtlasShade {
+                    point: pt,
+                    occluder_ball_id: "other-shade".into(),
+                    occluder_type_name: "Asteroid".into(),
+                    external_k: 2.7,
+                    verified_ms: 1_000,
+                    notes: String::new(),
+                });
+            }
+        }
+        gmind_nav::exec::cast::execute_cast(&mut client, None, Some(dest), None, false, 0.0, &opts)
+            .await
+            .expect("cast should exit structure, wait in nearest known shade, then cast");
+        let st = client.0.lock().unwrap();
+        assert!(
+            st.flown_to.iter().any(|p| norm(sub(*p, shade)) < 1.0),
+            "expected ship to fly into shade beside exit, got {:?}",
+            st.flown_to
+        );
+        assert_eq!(st.cast_commits.len(), 1);
+        assert!(
+            norm(sub(st.cast_commits[0].0, shade)) < 1.0,
+            "expected cast to launch from shade {:?}, launched from {:?}",
+            shade,
+            st.cast_commits[0].0
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn escape_cast_away_inside_structure_exits_on_engines_then_casts_away() {
+        let mut client = StructureCastClient::new([0.0, 0.0, 0.0], 5_000.0, "Test Structure", true, 670.0, None);
+        let opts = test_structure_options(None, None);
+        let state = ghost_world::safety_filter::WorldState {
+            pos: [0.0, 0.0, 0.0],
+            external_k: 2.7,
+            internal_k: 40.0,
+            overheat_at_k: 500.0,
+            cap_mj: 500.0,
+            ..Default::default()
+        };
+        let out = gmind_nav::guard::cast_away(&mut client, &state, &opts)
+            .await
+            .expect("cast_away inside structure should exit on engines then cast away");
+        assert!(out.contains("CastToColdSpace"), "unexpected cast_away result: {out}");
+        let st = client.0.lock().unwrap();
+        assert!(
+            st.flown_to.iter().any(|p| norm(sub(*p, [10_500.0, 0.0, 0.0])) < 1.0),
+            "expected escape to fly out of structure on engines first, got {:?}",
+            st.flown_to
+        );
+        assert_eq!(st.cast_commits.len(), 1, "expected one escape cast after leaving structure");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cast_in_open_with_one_rock_in_the_way_still_goes_round_as_before() {
+        const HERE: Vec3 = [1.0e11, 0.0, 0.0];
+        const DEST: Vec3 = [1.0e11, 0.0, 5.0e10];
+        let mut game = LeapGame::new(HERE, DEST, 40.0);
+        game.rock = Some(([1.0e11, 0.0, 5_000.0], 500.0));
+        let log_file = tempfile::NamedTempFile::new().unwrap();
+        let opts = RunOptions {
+            log: Some(gmind_mission::telemetry::LogSink::spawn(log_file.path(), "test").unwrap()),
+            ..RunOptions::default()
+        };
+        let out = gmind_nav::exec::cast::execute_cast(&mut game, None, Some(DEST), None, false, 0.0, &opts)
+            .await
+            .expect("open-space cast blocked by one rock should still go round");
+        assert!(
+            out["via"].is_array() || game.calls.get("cast_commit").copied().unwrap_or(0) >= 1,
+            "expected open-space cast to go round and arrive: {out}"
+        );
+        drop(opts);
+        let log_text = std::fs::read_to_string(log_file.path()).unwrap();
+        assert!(
+            !log_text.contains("\"structure_exit\""),
+            "open-space rock must not trigger structure_exit: {log_text}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cast_inside_unknown_structure_with_no_way_out_fails_and_names_structure() {
+        let dest = [500_000_000.0, 0.0, 0.0];
+        let mut client = StructureCastClient::new([0.0, 0.0, 0.0], 5_000.0, "Vault 99", false, 670.0, None);
+        let opts = RunOptions {
+            poll_interval: Duration::from_millis(1),
+            ..RunOptions::default()
+        };
+        let err = gmind_nav::exec::cast::execute_cast(&mut client, None, Some(dest), None, false, 0.0, &opts)
+            .await
+            .expect_err("unknown structure with no way out must fail");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("Vault 99"),
+            "expected error to name enclosing structure Vault 99, got: {msg}"
+        );
+        let st = client.0.lock().unwrap();
+        assert!(st.cast_commits.is_empty(), "must not commit any cast when no way out exists");
     }
 }
