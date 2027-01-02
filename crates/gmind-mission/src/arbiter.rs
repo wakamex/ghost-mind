@@ -1468,11 +1468,8 @@ pub struct EscapeMode {
     pub from_policy_fight: bool,
     /// True on ticks where a heat-only escape above the 800 K cast limit has no shade or motion
     /// escape available and can only wrap Thermal Salves, so helpful steps (Thermal Salve craft,
-    /// jettison, short flights) are not blocked. Also true while an escape that comes too late leaves the ship to its
-    /// mission's own flight into shade.
+    /// jettison, short flights) are not blocked.
     pub salves_only: bool,
-    /// Whether the heat would kill the pilot before the escape gets to its shade, by the last `loss_forecast`.
-    pub is_too_late: bool,
 }
 
 /// The goal id of an escape's order to give the ship its power back.
@@ -2673,19 +2670,6 @@ impl EscapeMode {
                     .unwrap_or_else(|| "Heat".into());
                 return EscapeTick::Resolved { drop_foreground: false, contact_label };
             }
-            // An escape that the heat outruns is no better than the mission's own flight into shade, which then has the ship.
-            let yields_to_goal = self.is_too_late
-                && self.from_heat
-                && self.goal_shade.is_some()
-                && !self.is_leaping
-                && !want_cast
-                && !has_aggressors
-                && !world.ws.threats.under_active_fire
-                && !world.ws.threats.attacking_me
-                && !world.ws.threats.targeting_me;
-            if yields_to_goal {
-                proposals.retain(|p| !matches!(p.command, ShipCommand::FlyToPoint { .. }));
-            }
             let has_escape_motion = proposals.iter().any(|p| {
                 matches!(
                     p.command,
@@ -2711,7 +2695,7 @@ impl EscapeMode {
                 && !self.is_leaping
                 && !self.leaps_on
                 && self.last_escape_fly.is_none();
-            if salves_only_heat_escape || yields_to_goal {
+            if salves_only_heat_escape {
                 self.salves_only = true;
                 blocked.remove(&ResourceSlot::HullMotion);
                 blocked.remove(&ResourceSlot::CargoTransfer);
@@ -6451,21 +6435,6 @@ pub(crate) mod tests {
                 assert!(!proposals.iter().any(|p| matches!(p.command, ShipCommand::FlyToPoint { .. })), "{case}");
                 assert!(escape.last_escape_fly.is_none(), "the next tick plans anew");
             }
-        }
-    }
-
-    #[test]
-    fn an_escape_that_comes_too_late_leaves_the_ship_to_its_missions_flight_into_shade() {
-        let world = hot_world_with_shade();
-        let goal = Some([10_000.0, 31_000.0, 0.0]);
-        for (is_too_late, goal_shade, yields) in [(true, goal, true), (false, goal, false), (true, None, false)] {
-            let mut escape = EscapeMode { is_too_late, goal_shade, ..EscapeMode::default() };
-            let tick = escape.tick(&world, 0.0, &RunOptions::default());
-            let EscapeTick::Active { proposals, blocked_slots, .. } = tick else { panic!("{tick:?}") };
-            let flies = proposals.iter().any(|p| matches!(p.command, ShipCommand::FlyToPoint { .. }));
-            let is_blocked = blocked_slots.contains(&ResourceSlot::HullMotion);
-            let case = format!("too late: {is_too_late}, goal: {goal_shade:?}");
-            assert_eq!((flies, is_blocked, escape.salves_only), (!yields, !yields, yields), "{case}");
         }
     }
 

@@ -11254,7 +11254,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let world = &tick.world;
         let snap = &world.snap;
         let ws = &world.ws;
-        self.escape.is_too_late = false;
         if !snap.in_space || ws.docked {
             let cleared = self
                 .options
@@ -11333,7 +11332,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 pure_shade,
                 self.escape.indoors,
             );
-            self.escape.is_too_late = shade_s.is_some_and(|shade_s| shade_s > hf.death_s);
             let escape_eta_s = if !world.has_cast_gear || heat_escape == Some("escape_shade") {
                 shade_s
             } else {
