@@ -393,6 +393,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             container_id,
             container,
             quantity,
+            merged,
         } => json!({
             "action": "move_to_container",
             "type": item_type,
@@ -400,6 +401,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             "container_id": container_id,
             "container": container,
             "quantity": quantity,
+            "merged": merged,
         }),
         Step::MergeSection {
             ball_id,

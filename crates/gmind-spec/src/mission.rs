@@ -894,10 +894,20 @@ pub fn describe_step(step: &Step) -> String {
             container_id,
             container,
             quantity,
-        } => format!(
-            "Move cargo (type {:?}, item_id {:?}, qty {:?}) into container (id {:?}, name {:?})",
-            item_type, item_id, quantity, container_id, container
-        ),
+            merged,
+        } => {
+            if *merged {
+                format!(
+                    "Move cargo (type {:?}, item_id {:?}, qty {:?}) from the merged Sections' holds into the ship's own holds",
+                    item_type, item_id, quantity
+                )
+            } else {
+                format!(
+                    "Move cargo (type {:?}, item_id {:?}, qty {:?}) into container (id {:?}, name {:?})",
+                    item_type, item_id, quantity, container_id, container
+                )
+            }
+        }
         Step::MergeSection {
             ball_id,
             max_exterior,

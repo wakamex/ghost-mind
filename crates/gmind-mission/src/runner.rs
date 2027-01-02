@@ -12,7 +12,8 @@ use crate::exec::craft::is_no_active_job_error;
 use crate::exec::dock::{FuelWanted, docked, execute_refuel, is_full_hold_error, see_emptied, undock};
 use crate::exec::fit::{
     execute_deliver_section, execute_detach_section, execute_install, execute_install_exterior,
-    execute_link_modules, execute_merge_section, execute_move_cargo, execute_move_module,
+    execute_link_modules, execute_merge_section, execute_move_cargo, execute_move_cargo_merged,
+    execute_move_module,
     execute_rename_ship, execute_set_module_online, execute_uninstall, execute_uninstall_merged, execute_unlink_modules,
     merged_joint,
 };
@@ -1181,20 +1182,39 @@ async fn run_step(
             container_id,
             container,
             quantity,
+            merged,
         } => {
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
-            on_heap(|| {
-                execute_move_cargo(
-                    client,
-                    item_type.as_deref(),
-                    *item_id,
-                    *container_id,
-                    container.as_deref(),
-                    *quantity,
-                    &mut ctx,
-                )
-            })
-            .await?
+            if *merged {
+                if container_id.is_some() || container.is_some() {
+                    bail!("move_cargo with merged: true takes no container_id or container");
+                }
+                let ids = &options.merged_section_ids;
+                on_heap(|| {
+                    execute_move_cargo_merged(
+                        client,
+                        item_type.as_deref(),
+                        *item_id,
+                        *quantity,
+                        ids,
+                        &mut ctx,
+                    )
+                })
+                .await?
+            } else {
+                on_heap(|| {
+                    execute_move_cargo(
+                        client,
+                        item_type.as_deref(),
+                        *item_id,
+                        *container_id,
+                        container.as_deref(),
+                        *quantity,
+                        &mut ctx,
+                    )
+                })
+                .await?
+            }
         }
         Step::MergeSection {
             ball_id,

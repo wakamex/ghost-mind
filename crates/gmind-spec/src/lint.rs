@@ -829,6 +829,7 @@ fn lint_steps_with_system(
                 container_id,
                 container,
                 quantity,
+                merged,
             } => {
                 if item_id.is_none() && item_type.as_deref().is_none_or(|t| t.trim().is_empty()) {
                     diagnostics.push(Diagnostic {
@@ -838,7 +839,17 @@ fn lint_steps_with_system(
                         message: "move_cargo requires type or item_id".into(),
                     });
                 }
-                if container_id.is_none() && container.as_deref().is_none_or(|c| c.trim().is_empty()) {
+                if *merged && (container_id.is_some() || container.is_some()) {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "move_cargo_merged_conflict".into(),
+                        message: "move_cargo with merged: true takes no container_id or container".into(),
+                    });
+                } else if !*merged
+                    && container_id.is_none()
+                    && container.as_deref().is_none_or(|c| c.trim().is_empty())
+                {
                     diagnostics.push(Diagnostic {
                         severity: Severity::Error,
                         step: Some(idx),

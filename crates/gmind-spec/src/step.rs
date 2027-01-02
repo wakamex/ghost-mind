@@ -657,6 +657,10 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(extend("exclusiveMinimum" = 0))]
         quantity: Option<f64>,
+        /// Move goods out of the holds on the Sections that the mission's last `merge_section`
+        /// step brought, into the ship's own holds. Takes no `container_id` or `container`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        merged: bool,
     },
     MergeSection {
         /// Optional docked target ball_id when docked to multiple assemblies.
@@ -1392,6 +1396,7 @@ impl Step {
         const OBS_NAV: &[&str] = &["observe", "nav"];
         const OBS_SHIP: &[&str] = &["observe", "ship"];
         const OBS_SHIP_CHAR: &[&str] = &["observe", "ship", "character"];
+        const OBS_CARGO_SHIP: &[&str] = &["observe", "cargo", "ship"];
         const OBS_NAV_SHIP: &[&str] = &["observe", "nav", "ship"];
         const OBS_NAV_CARGO_SHIP: &[&str] = &["observe", "nav", "cargo", "ship"];
         const OBS_NAV_CARGO_IND: &[&str] = &["observe", "nav", "cargo", "industry"];
@@ -1463,6 +1468,7 @@ impl Step {
             Step::MergeSection { .. } => {
                 StepSpec { rights: OTHER_SHIPS, ..base("merge_section", OBS_SHIP, HullMotion) }
             }
+            Step::Uninstall { merged: true, .. } => base("uninstall", OBS_CARGO_SHIP, ShipSystem),
             Step::Uninstall { .. } => base("uninstall", OBS_SHIP, ShipSystem),
             Step::SetModuleOnline { .. } => base("set_module_online", OBS_SHIP, ShipSystem),
             Step::LoadCharge { .. } => base("load_charge", OBS_SHIP, ShipSystem),
@@ -2223,8 +2229,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "move_cargo",
         executable: true,
-        fields: "type?, item_id?, container_id?, container?, quantity?",
-        summary: "Move a cargo stack (or partial quantity) into a target container on the ship",
+        fields: "type?, item_id?, container_id?, container?, quantity?, merged?",
+        summary: "Move a cargo stack (or partial quantity) into a target container on the ship; merged:true moves goods from the last merge_section's holds into the ship's own holds",
     },
     StepDoc {
         kind: "merge_section",

@@ -1309,8 +1309,179 @@ struct UninstallCandidate {
 const NO_MERGED_SECTIONS: &str = "merged: true, but no earlier merge_section step of this mission told which Sections it \
                                   brought: name the section_id and connector_id, or the module_id";
 
+struct HoldSlot {
+    id: u64,
+    free: Option<f64>,
+    raw: Value,
+}
+
+fn module_section_id(mods: &[Value], module_id: u64) -> Option<u64> {
+    mods.iter()
+        .find(|m| parse_u64_id(&m["module_id"]) == Some(module_id))
+        .and_then(|m| {
+            parse_u64_id(&m["placement"]["section_id"]).or_else(|| parse_u64_id(&m["section_id"]))
+        })
+}
+
+fn partition_merged_holds(
+    cargo: &Value,
+    mods: &[Value],
+    merged: &[u64],
+) -> (HashSet<u64>, Vec<HoldSlot>) {
+    let mut merged_holds = HashSet::new();
+    let mut own_holds = Vec::new();
+    for c in cargo["containers"].as_array().into_iter().flatten() {
+        let Some(id) = parse_u64_id(&c["container_id"]).or_else(|| parse_u64_id(&c["item_id"]))
+        else {
+            continue;
+        };
+        let section_id = parse_u64_id(&c["section_id"]).or_else(|| module_section_id(mods, id));
+        if section_id.is_some_and(|sid| merged.contains(&sid)) {
+            merged_holds.insert(id);
+        } else {
+            let free = c["free"].as_f64().filter(|f| f.is_finite());
+            own_holds.push(HoldSlot {
+                id,
+                free,
+                raw: c.clone(),
+            });
+        }
+    }
+    (merged_holds, own_holds)
+}
+
+fn item_volume_m3(item: &Value) -> Option<f64> {
+    item["volume"]
+        .as_f64()
+        .or_else(|| item["volume_m3"].as_f64())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+fn is_cargo_space_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("does_not_fit")
+        || msg.contains("does not fit")
+        || msg.contains("notenoughcargospace")
+        || msg.contains("not enough cargo")
+        || msg.contains("cargo space")
+        || msg.contains("cargo full")
+        || msg.contains("insufficient space")
+        || msg.contains("no room")
+}
+
+async fn wait_for_cargo_move(
+    client: &mut impl GhostClient,
+    src_id: u64,
+    dest_id: u64,
+    split_qty: Option<f64>,
+    src_qty_before: f64,
+    ctx: &mut ExecContext<'_>,
+) {
+    let delay = ctx.options.poll_interval.min(Duration::from_millis(250));
+    for _ in 0..FIT_CONFIRM_POLLS {
+        if let Ok(now) = client.call("list_cargo", json!({})).await {
+            let items = now["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let src_now = items.iter().find(|i| parse_u64_id(&i["item_id"]) == Some(src_id));
+            let moved = match (split_qty, src_now) {
+                (Some(q), Some(it)) if q < src_qty_before - 1e-6 => {
+                    it["quantity"].as_f64().is_some_and(|now_q| now_q < src_qty_before - 1e-6)
+                }
+                (_, Some(it)) => parse_u64_id(&it["container_id"]) == Some(dest_id),
+                (_, None) => true,
+            };
+            if moved {
+                break;
+            }
+        }
+        fit_delay(delay).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn move_stack_to_own_holds(
+    client: &mut impl GhostClient,
+    src_id: u64,
+    type_name: &str,
+    stack_qty: f64,
+    want_qty: f64,
+    unit_vol: Option<f64>,
+    own_holds: &mut [HoldSlot],
+    ctx: &mut ExecContext<'_>,
+) -> Result<(f64, usize)> {
+    let mut order_idx: Vec<usize> = (0..own_holds.len())
+        .filter(|&i| crate::exec::can::container_accepts_item(&own_holds[i].raw, type_name))
+        .collect();
+    // Prefer general (non-dedicated) holds before dedicated holds, then highest known free room.
+    order_idx.sort_by(|&a, &b| {
+        let ded_a = own_holds[a].raw["dedicated"] == true;
+        let ded_b = own_holds[b].raw["dedicated"] == true;
+        ded_a.cmp(&ded_b).then_with(|| match (own_holds[a].free, own_holds[b].free) {
+            (Some(fa), Some(fb)) => fb.total_cmp(&fa),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        })
+    });
+
+    let mut moved = 0.0;
+    let mut moves = 0usize;
+    let mut stack_left = stack_qty;
+    let mut rem_want = want_qty.min(stack_qty);
+    let is_whole = (stack_qty - stack_qty.round()).abs() < 1e-6
+        && (rem_want - rem_want.round()).abs() < 1e-6;
+
+    for idx in order_idx {
+        if rem_want <= 1e-6 || stack_left <= 1e-6 {
+            break;
+        }
+        let max_fit = match (own_holds[idx].free, unit_vol) {
+            (Some(free), Some(uv)) if uv > 1e-9 => {
+                let raw = (free + 1e-6) / uv;
+                if is_whole { raw.floor() } else { raw }
+            }
+            (Some(free), _) if free <= 1e-6 => 0.0,
+            _ => rem_want,
+        };
+        let take = rem_want.min(stack_left).min(max_fit);
+        if take <= 1e-6 {
+            continue;
+        }
+        let dest_id = own_holds[idx].id;
+        let mut order = json!({
+            "item_id": src_id,
+            "container_id": dest_id,
+        });
+        let split_qty = if take < stack_left - 1e-6 {
+            order["quantity"] = json!(take);
+            Some(take)
+        } else {
+            None
+        };
+        match call_with_fit_retry(client, "move_to_container", order, ctx).await {
+            Ok(res) => {
+                if res["pending"] == true {
+                    wait_for_cargo_move(client, src_id, dest_id, split_qty, stack_left, ctx).await;
+                }
+                if let (Some(free), Some(uv)) = (own_holds[idx].free.as_mut(), unit_vol) {
+                    *free = (*free - take * uv).max(0.0);
+                }
+                moved += take;
+                stack_left -= take;
+                rem_want -= take;
+                moves += 1;
+            }
+            Err(err) if is_cargo_space_error(&err) => {
+                own_holds[idx].free = Some(0.0);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok((moved, moves))
+}
+
 /// Executes `Step::Uninstall` with `merged: true`: takes one matching module off the `merged`
-/// Sections, and none from anywhere else.
+/// Sections, and none from anywhere else. If the game places it into a hold on the merged
+/// Sections, moves it into one of the ship's own holds before returning.
 pub async fn execute_uninstall_merged(
     client: &mut impl GhostClient,
     module_type: Option<&str>,
@@ -1326,27 +1497,121 @@ pub async fn execute_uninstall_merged(
         bail!(NO_MERGED_SECTIONS);
     }
     ensure_uncloaked(client, ctx, "uninstall").await?;
-    let mut candidates = modules(client).await?;
-    candidates.retain(|m| {
-        let section_id = parse_u64_id(&m["placement"]["section_id"]).or_else(|| parse_u64_id(&m["section_id"]));
-        let is_named = |want: &str| {
-            ["type_name", "group_name", "name"]
-                .iter()
-                .any(|key| m[*key].as_str().is_some_and(|name| name.eq_ignore_ascii_case(want)))
-        };
-        section_id.is_some_and(|id| merged.contains(&id))
-            && module_id.is_none_or(|id| parse_u64_id(&m["module_id"]) == Some(id))
-            && module_type.is_none_or(is_named)
-    });
+    let all_mods = modules(client).await?;
+    let mut candidates: Vec<&Value> = all_mods
+        .iter()
+        .filter(|m| {
+            let section_id = parse_u64_id(&m["placement"]["section_id"]).or_else(|| parse_u64_id(&m["section_id"]));
+            let is_named = |want: &str| {
+                ["type_name", "group_name", "name"]
+                    .iter()
+                    .any(|key| m[*key].as_str().is_some_and(|name| name.eq_ignore_ascii_case(want)))
+            };
+            section_id.is_some_and(|id| merged.contains(&id))
+                && module_id.is_none_or(|id| parse_u64_id(&m["module_id"]) == Some(id))
+                && module_type.is_none_or(is_named)
+        })
+        .collect();
     // Online ones first, as without `merged`.
     candidates.sort_by_key(|m| m["online"] != true);
-    let Some(chosen) = candidates.first() else {
+    let Some(chosen) = candidates.first().copied() else {
         let want = module_type.map_or_else(|| format!("module_id {module_id:?}"), |want| format!("\"{want}\""));
         bail!("no fitted module matching {want} on the merged Sections {merged:?}");
     };
+    let chosen_id_val = chosen["module_id"].clone();
+    let chosen_id_u64 = parse_u64_id(&chosen_id_val);
+    let chosen_type = chosen["type_name"].as_str().unwrap_or("").to_owned();
+    let cargo_before = client.call("list_cargo", json!({})).await?;
+    let has_merged_holds = !partition_merged_holds(&cargo_before, &all_mods, merged).0.is_empty();
+
     // The game may still be saving the merge.
-    crate::exec::creche::take_off(client, &chosen["module_id"], ctx).await?;
-    Ok(json!({"type": chosen["type_name"], "module_id": chosen["module_id"]}))
+    crate::exec::creche::take_off(client, &chosen_id_val, ctx).await?;
+
+    let mut moved_from_merged_hold: Option<u64> = None;
+    if has_merged_holds {
+        let before_items = cargo_before["items"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let before_qty = |id: u64| -> f64 {
+            before_items
+                .iter()
+                .find(|i| parse_u64_id(&i["item_id"]) == Some(id))
+                .and_then(|i| i["quantity"].as_f64())
+                .unwrap_or(0.0)
+        };
+        let delay = ctx.options.poll_interval.min(Duration::from_millis(250));
+        let mut landed: Option<(Value, Value)> = None;
+        for attempt in 0..FIT_CONFIRM_POLLS {
+            if let Ok(after) = client.call("list_cargo", json!({})).await {
+                let items = after["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                let found = chosen_id_u64
+                    .and_then(|cid| items.iter().find(|i| parse_u64_id(&i["item_id"]) == Some(cid)))
+                    .or_else(|| {
+                        if chosen_type.is_empty() {
+                            return None;
+                        }
+                        let (merged_holds, _) = partition_merged_holds(&after, &all_mods, merged);
+                        items.iter().find(|i| {
+                            let Some(id) = parse_u64_id(&i["item_id"]) else {
+                                return false;
+                            };
+                            let Some(cid) = parse_u64_id(&i["container_id"]) else {
+                                return false;
+                            };
+                            merged_holds.contains(&cid)
+                                && i["type_name"]
+                                    .as_str()
+                                    .is_some_and(|n| n.eq_ignore_ascii_case(&chosen_type))
+                                && i["quantity"].as_f64().unwrap_or(0.0) >= before_qty(id) + 1.0 - 1e-6
+                        })
+                    })
+                    .cloned();
+                if let Some(item) = found {
+                    landed = Some((after, item));
+                    break;
+                }
+            }
+            if attempt + 1 < FIT_CONFIRM_POLLS {
+                fit_delay(delay).await;
+            }
+        }
+        if let Some((after, item)) = landed {
+            let (merged_holds, mut own_holds) = partition_merged_holds(&after, &all_mods, merged);
+            if let (Some(src_id), Some(src_cid)) = (
+                parse_u64_id(&item["item_id"]),
+                parse_u64_id(&item["container_id"]),
+            ) && merged_holds.contains(&src_cid)
+            {
+                let stack_qty = item["quantity"].as_f64().unwrap_or(1.0).max(1.0);
+                let unit_vol = item_volume_m3(&item).map(|v| v / stack_qty);
+                let item_name = item["type_name"].as_str().unwrap_or(&chosen_type);
+                let (moved, _) = move_stack_to_own_holds(
+                    client,
+                    src_id,
+                    item_name,
+                    stack_qty,
+                    1.0,
+                    unit_vol,
+                    &mut own_holds,
+                    ctx,
+                )
+                .await?;
+                if moved < 1.0 - 1e-6 {
+                    bail!(
+                        "uninstalled \"{chosen_type}\" (module_id {chosen_id_val}) landed in merged hold {src_cid} and could not move it into the ship's own holds (not enough room)"
+                    );
+                }
+                moved_from_merged_hold = Some(src_cid);
+            }
+        }
+    }
+
+    let mut reply = json!({"type": chosen_type, "module_id": chosen_id_val});
+    if let Some(cid) = moved_from_merged_hold {
+        reply["moved_from_merged_hold"] = json!(cid);
+    }
+    Ok(reply)
 }
 
 /// The Section and connector at which the `merged` Sections hang on the rest of the ship.
@@ -2220,6 +2485,124 @@ pub async fn execute_unlink_modules(
         "target_id": dst.module_id,
         "result": result,
     }))
+}
+
+/// Executes `Step::MoveCargo` with `merged: true`: moves goods of one type (or a specific
+/// `item_id`), up to `quantity`, out of the holds on the `merged` Sections into the ship's own
+/// holds. Goods already in the ship's own holds are left where they are.
+pub async fn execute_move_cargo_merged(
+    client: &mut impl GhostClient,
+    item_type: Option<&str>,
+    item_id: Option<u64>,
+    quantity: Option<f64>,
+    merged: &[u64],
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    if let Some(q) = quantity
+        && (!q.is_finite() || q <= 0.0)
+    {
+        bail!("move_cargo quantity must be finite and above 0");
+    }
+    let item_type = item_type.map(str::trim).filter(|s| !s.is_empty());
+    if item_id.is_none() && item_type.is_none() {
+        bail!("move_cargo requires type or item_id");
+    }
+    if merged.is_empty() {
+        bail!(NO_MERGED_SECTIONS);
+    }
+    ensure_uncloaked(client, ctx, "move_cargo").await?;
+    let all_mods = modules(client).await?;
+    let cargo = client.call("list_cargo", json!({})).await?;
+    let (merged_holds, mut own_holds) = partition_merged_holds(&cargo, &all_mods, merged);
+
+    let mut sources: Vec<(u64, u64, String, f64, Option<f64>)> = cargo["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| {
+            let cid = parse_u64_id(&i["container_id"])?;
+            if !merged_holds.contains(&cid) {
+                return None;
+            }
+            let id = parse_u64_id(&i["item_id"])?;
+            let qty = i["quantity"].as_f64().filter(|q| q.is_finite() && *q > 1e-6)?;
+            let name = i["type_name"].as_str().unwrap_or("").to_owned();
+            let matched = match (item_id, item_type) {
+                (Some(want_id), _) => id == want_id,
+                (None, Some(want_ty)) => name.eq_ignore_ascii_case(want_ty),
+                (None, None) => false,
+            };
+            if !matched {
+                return None;
+            }
+            let unit_vol = item_volume_m3(i).map(|v| v / qty);
+            Some((cid, id, name, qty, unit_vol))
+        })
+        .collect();
+    sources.sort_by_key(|(cid, id, _, _, _)| (*cid, *id));
+
+    if sources.is_empty() {
+        return Ok(json!({
+            "type": item_type,
+            "item_id": item_id,
+            "merged_section_ids": merged,
+            "moved": 0.0,
+            "stayed": 0.0,
+            "remaining_in_merged": 0.0,
+            "moves": 0,
+            "moved_all": true,
+            "already_there": true,
+        }));
+    }
+
+    let total_in_merged: f64 = sources.iter().map(|(_, _, _, qty, _)| *qty).sum();
+    let target_total = quantity.map_or(total_in_merged, |q| q.min(total_in_merged));
+    let mut rem_want = target_total;
+    let mut total_moved = 0.0;
+    let mut total_moves = 0usize;
+
+    for (_, src_id, name, stack_qty, unit_vol) in sources {
+        if rem_want <= 1e-6 {
+            break;
+        }
+        let want_from_stack = rem_want.min(stack_qty);
+        let (moved, moves) = move_stack_to_own_holds(
+            client,
+            src_id,
+            &name,
+            stack_qty,
+            want_from_stack,
+            unit_vol,
+            &mut own_holds,
+            ctx,
+        )
+        .await?;
+        total_moved += moved;
+        total_moves += moves;
+        rem_want -= moved;
+        if moved < want_from_stack - 1e-6 {
+            break;
+        }
+    }
+
+    let stayed = (target_total - total_moved).max(0.0);
+    let remaining_in_merged = (total_in_merged - total_moved).max(0.0);
+    let mut out = json!({
+        "type": item_type,
+        "item_id": item_id,
+        "merged_section_ids": merged,
+        "moved": total_moved,
+        "stayed": stayed,
+        "remaining_in_merged": remaining_in_merged,
+        "moves": total_moves,
+        "moved_all": stayed <= 1e-6,
+    });
+    if stayed > 1e-6 {
+        out["message"] = json!(format!(
+            "moved {total_moved} of {target_total}, {stayed} stayed in the merged Sections' holds"
+        ));
+    }
+    Ok(out)
 }
 
 /// Executes `Step::MoveCargo`: moves a stack (or partial quantity) into a target ship container via `move_to_container`.

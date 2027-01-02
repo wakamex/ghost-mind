@@ -5010,6 +5010,336 @@ mod fit_tests {
     }
 
     #[tokio::test]
+    async fn move_cargo_merged_moves_over_several_holds_and_stacks_and_detach_takes_none() {
+        let confirm_err = |mut detail: Value| {
+            if let Some(obj) = detail.as_object_mut() {
+                obj.insert("reason".into(), json!("confirm_needed"));
+            }
+            GameError::from_rpc_error(&json!({
+                "code": -32000,
+                "message": "Detaching takes 2 Sections off your ship: pass confirm true to detach",
+                "data": {"code": "game_error", "detail": detail}
+            }))
+        };
+        let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+        let mut ctx = ExecContext::new(0.0, &opts);
+
+        // Lint rejects merged: true combined with container_id or container.
+        let bad_doc = gmind_mission::mission::parse_mission_doc_str(
+            r#"{"format": 1, "name": "bad", "steps": [{"do": "move_cargo", "type": "Propulsion Engine R10", "merged": true, "container_id": 101}]}"#,
+        )
+        .unwrap();
+        let bad_report = gmind_mission::lint::lint_mission(
+            &bad_doc,
+            gmind_mission::lint::LintOptions { strict: true },
+        );
+        assert!(bad_report.diagnostics.iter().any(|d| d.code == "move_cargo_merged_conflict"));
+
+        let mut client = MockClient::new();
+        client.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 101, "type_name": "Cargo Hold", "online": true, "placement": {"section_id": 7}},
+                {"module_id": 102, "type_name": "Cargo Hold", "online": true, "placement": {"section_id": 7}},
+                {"module_id": 301, "type_name": "Cargo Hold", "online": true, "placement": {"section_id": 201}},
+                {"module_id": 302, "type_name": "Cargo Hold", "online": true, "placement": {"section_id": 202}}
+            ]}),
+        );
+        client.set_default(
+            "list_sections",
+            json!({"sections": [
+                {"section_id": 7, "root": true, "joints": [{"connector": 1, "section_id": 201}]},
+                {"section_id": 201, "root": false, "joints": [
+                    {"connector": 1, "section_id": 7},
+                    {"connector": 2, "section_id": 202}
+                ]},
+                {"section_id": 202, "root": false, "joints": [{"connector": 1, "section_id": 201}]}
+            ]}),
+        );
+        // 24 R10 engines (10 m3 each) across 3 stacks and 2 merged holds (301, 302).
+        // Own hold 101 already has 2 R10 engines (500) and 3 M-Lens (501); they must stay put.
+        client.set_default(
+            "list_cargo",
+            json!({
+                "containers": [
+                    {"container_id": 101, "name": "Cargo Hold #A", "dedicated": false, "free": 100.0},
+                    {"container_id": 102, "name": "Cargo Hold #B", "dedicated": false, "free": 140.0},
+                    {"container_id": 301, "name": "Cargo Hold #M1", "dedicated": false, "free": 50.0},
+                    {"container_id": 302, "name": "Cargo Hold #M2", "dedicated": false, "free": 50.0}
+                ],
+                "items": [
+                    {"item_id": 500, "type_name": "Propulsion Engine R10", "quantity": 2.0, "volume": 20.0, "container_id": 101},
+                    {"item_id": 501, "type_name": "M-Lens", "quantity": 3.0, "volume": 3.0, "container_id": 101},
+                    {"item_id": 601, "type_name": "Propulsion Engine R10", "quantity": 10.0, "volume": 100.0, "container_id": 301},
+                    {"item_id": 602, "type_name": "Propulsion Engine R10", "quantity": 6.0, "volume": 60.0, "container_id": 301},
+                    {"item_id": 603, "type_name": "Propulsion Engine R10", "quantity": 8.0, "volume": 80.0, "container_id": 302}
+                ]
+            }),
+        );
+        client.set_default("move_to_container", json!({"moved": true}));
+
+        let out = execute_move_cargo_merged(
+            &mut client,
+            Some("Propulsion Engine R10"),
+            None,
+            None,
+            &[201, 202],
+            &mut ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["moved"], 24.0);
+        assert_eq!(out["stayed"], 0.0);
+        assert_eq!(out["remaining_in_merged"], 0.0);
+        assert_eq!(out["moved_all"], true);
+
+        let mut remaining: BTreeMap<u64, (u64, f64)> = BTreeMap::from([
+            (500, (101, 2.0)),
+            (501, (101, 3.0)),
+            (601, (301, 10.0)),
+            (602, (301, 6.0)),
+            (603, (302, 8.0)),
+        ]);
+        let mut moved_to_own = 0.0;
+        let moves: Vec<_> = client.history().iter().filter(|c| c.command == "move_to_container").collect();
+        assert!(moves.len() >= 3, "expected moves across stacks/holds: {moves:?}");
+        for call in moves {
+            let item_id = call.arguments["item_id"].as_u64().unwrap();
+            let dest = call.arguments["container_id"].as_u64().unwrap();
+            assert!(matches!(dest, 101 | 102), "must move only into own holds, got {dest}");
+            assert!(!matches!(item_id, 500 | 501), "goods already in own holds must stay where they are");
+            let entry = remaining.get_mut(&item_id).unwrap();
+            let qty = call.arguments.get("quantity").and_then(Value::as_f64).unwrap_or(entry.1);
+            entry.1 -= qty;
+            if entry.1 <= 1e-6 {
+                entry.0 = dest;
+            }
+            moved_to_own += qty;
+        }
+        assert_eq!(moved_to_own, 24.0);
+        assert_eq!(remaining[&500], (101, 2.0));
+        assert_eq!(remaining[&501], (101, 3.0));
+        for id in [601, 602, 603] {
+            assert!(remaining[&id].1 <= 1e-6 || matches!(remaining[&id].0, 101 | 102), "item {id}: {:?}", remaining[&id]);
+        }
+
+        // Now detach_section(merged=true, confirm=true) cuts off [201, 202] with none of them aboard.
+        let (sec, conn) = merged_joint(&mut client, &[201, 202], &mut ctx).await.unwrap();
+        client.push_error(
+            "detach_section",
+            confirm_err(json!({
+                "sections_leaving": [201, 202],
+                "modules_leaving": [{"module_id": 301}, {"module_id": 302}],
+                "groups_lost": [],
+                "links_cut": []
+            })),
+        );
+        client.push_reply("detach_section", json!({"detached": true, "creation_id": 777002}));
+        client.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 101, "type_name": "Cargo Hold", "online": true, "placement": {"section_id": 7}},
+                {"module_id": 102, "type_name": "Cargo Hold", "online": true, "placement": {"section_id": 7}}
+            ]}),
+        );
+        client.set_default("get_ship_state", json!({"ball_id": "100"}));
+        client.set_default("list_nearby", json!({"objects": []}));
+        client.set_default("list_ships", json!({"ships": []}));
+        let detached = execute_detach_section(
+            &mut client,
+            &DetachSectionParams {
+                section_id: Some(sec),
+                module_id: None,
+                connector_id: Some(conn),
+                confirm: true,
+                expected_sections_leaving: None,
+                expected_section_ids: &[201, 202],
+                allow_groups_lost: false,
+                allow_links_cut: false,
+            },
+            &mut ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(detached["confirmed"], true);
+        assert_eq!(detached["sections_leaving"], json!([201, 202]));
+    }
+
+    #[tokio::test]
+    async fn move_cargo_merged_moves_what_fits_and_reports_stayed() {
+        let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let mut client = MockClient::new();
+        client.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 101, "type_name": "Cargo Hold", "online": true, "placement": {"section_id": 7}},
+                {"module_id": 102, "type_name": "Cargo Hold", "online": true, "placement": {"section_id": 7}},
+                {"module_id": 301, "type_name": "Cargo Hold", "online": true, "placement": {"section_id": 201}}
+            ]}),
+        );
+        // Own holds can fit 10 + 4 = 14 engines (10 m3 each); 24 sit in merged hold 301.
+        client.set_default(
+            "list_cargo",
+            json!({
+                "containers": [
+                    {"container_id": 101, "name": "Cargo Hold #A", "dedicated": false, "free": 100.0},
+                    {"container_id": 102, "name": "Cargo Hold #B", "dedicated": false, "free": 40.0},
+                    {"container_id": 301, "name": "Cargo Hold #M1", "dedicated": false, "free": 50.0}
+                ],
+                "items": [
+                    {"item_id": 601, "type_name": "Propulsion Engine R10", "quantity": 24.0, "volume": 240.0, "container_id": 301}
+                ]
+            }),
+        );
+        client.set_default("move_to_container", json!({"moved": true}));
+
+        let out = execute_move_cargo_merged(
+            &mut client,
+            Some("Propulsion Engine R10"),
+            None,
+            Some(24.0),
+            &[201],
+            &mut ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["moved"], 14.0);
+        assert_eq!(out["stayed"], 10.0);
+        assert_eq!(out["remaining_in_merged"], 10.0);
+        assert_eq!(out["moved_all"], false);
+        let msg = out["message"].as_str().unwrap_or("");
+        assert!(msg.contains("14") && msg.contains("10") && msg.contains("stayed"), "{msg}");
+        let moves: Vec<_> = client.history().iter().filter(|c| c.command == "move_to_container").collect();
+        assert_eq!(moves.len(), 2);
+        assert_eq!(moves[0].arguments, json!({"item_id": 601, "container_id": 101, "quantity": 10.0}));
+        assert_eq!(moves[1].arguments, json!({"item_id": 601, "container_id": 102, "quantity": 4.0}));
+    }
+
+    #[tokio::test]
+    async fn uninstall_merged_moves_module_from_merged_hold_to_own_hold_and_errors_when_own_full() {
+        let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+        let mut ctx = ExecContext::new(0.0, &opts);
+
+        // 1. Game drops uninstalled module into merged hold 301; we move it to own hold 101.
+        let mut client = MockClient::new();
+        client.push_reply(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 101, "type_name": "Cargo Hold", "online": true, "placement": {"section_id": 7}},
+                {"module_id": 301, "type_name": "Cargo Hold", "online": true, "placement": {"section_id": 201}},
+                {"module_id": 401, "type_name": "Thruster", "online": true, "placement": {"section_id": 201}}
+            ]}),
+        );
+        client.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 101, "type_name": "Cargo Hold", "online": true, "placement": {"section_id": 7}},
+                {"module_id": 301, "type_name": "Cargo Hold", "online": true, "placement": {"section_id": 201}}
+            ]}),
+        );
+        client.push_reply(
+            "list_cargo",
+            json!({
+                "containers": [
+                    {"container_id": 101, "name": "Cargo Hold #A", "dedicated": false, "free": 100.0},
+                    {"container_id": 301, "name": "Cargo Hold #M1", "dedicated": false, "free": 100.0}
+                ],
+                "items": []
+            }),
+        );
+        client.set_default(
+            "list_cargo",
+            json!({
+                "containers": [
+                    {"container_id": 101, "name": "Cargo Hold #A", "dedicated": false, "free": 100.0},
+                    {"container_id": 301, "name": "Cargo Hold #M1", "dedicated": false, "free": 90.0}
+                ],
+                "items": [
+                    {"item_id": 401, "type_name": "Thruster", "quantity": 1.0, "volume": 10.0, "container_id": 301}
+                ]
+            }),
+        );
+        client.set_default("get_ship_state", json!({"in_space": true, "solar_system_id": 1, "position": [0.0, 0.0, 0.0], "speed": 0.0}));
+        client.set_default("get_temperature", json!({"external": 2.7, "internal": 280.0, "overheat_at": 500.0}));
+        client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+        client.set_default("get_vitals", json!({"hull_hp": 1000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}));
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default("uninstall_module", json!({"ok": true}));
+        client.set_default("move_to_container", json!({"moved": true}));
+
+        let steps = parse_mission_str(r#"[{"do": "uninstall", "type": "Thruster", "merged": true}]"#).unwrap();
+        let (scopes, _) = gmind_mission::derive_mission_permissions(&steps);
+        assert!(scopes.contains("cargo"), "uninstall(merged=true) needs cargo scope: {scopes:?}");
+        let scoped_opts = RunOptions {
+            poll_interval: Duration::ZERO,
+            allowed_scopes: scopes.into_iter().collect(),
+            merged_section_ids: vec![201],
+            ..RunOptions::default()
+        };
+        let out = gmind_mission::runner::execute_step(&mut client, &steps[0].step, 0.0, &scoped_opts)
+            .await
+            .unwrap();
+        assert_eq!(out["module_id"], 401);
+        assert_eq!(out["moved_from_merged_hold"], 301);
+        let mc = client.history().iter().rfind(|c| c.command == "move_to_container").unwrap();
+        assert_eq!(mc.arguments, json!({"item_id": 401, "container_id": 101}));
+
+        // 2. When ship's own hold has no room, uninstall_merged errors instead of leaving it on the piece.
+        let mut full = MockClient::new();
+        full.push_reply(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 101, "type_name": "Cargo Hold", "online": true, "placement": {"section_id": 7}},
+                {"module_id": 301, "type_name": "Cargo Hold", "online": true, "placement": {"section_id": 201}},
+                {"module_id": 401, "type_name": "Thruster", "online": true, "placement": {"section_id": 201}}
+            ]}),
+        );
+        full.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 101, "type_name": "Cargo Hold", "online": true, "placement": {"section_id": 7}},
+                {"module_id": 301, "type_name": "Cargo Hold", "online": true, "placement": {"section_id": 201}}
+            ]}),
+        );
+        full.push_reply(
+            "list_cargo",
+            json!({
+                "containers": [
+                    {"container_id": 101, "name": "Cargo Hold #A", "dedicated": false, "free": 0.0},
+                    {"container_id": 301, "name": "Cargo Hold #M1", "dedicated": false, "free": 100.0}
+                ],
+                "items": []
+            }),
+        );
+        full.set_default(
+            "list_cargo",
+            json!({
+                "containers": [
+                    {"container_id": 101, "name": "Cargo Hold #A", "dedicated": false, "free": 0.0},
+                    {"container_id": 301, "name": "Cargo Hold #M1", "dedicated": false, "free": 90.0}
+                ],
+                "items": [
+                    {"item_id": 401, "type_name": "Thruster", "quantity": 1.0, "volume": 10.0, "container_id": 301}
+                ]
+            }),
+        );
+        full.set_default("get_ship_state", json!({"in_space": true, "solar_system_id": 1, "position": [0.0, 0.0, 0.0], "speed": 0.0}));
+        full.set_default("get_temperature", json!({"external": 2.7, "internal": 280.0, "overheat_at": 500.0}));
+        full.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+        full.set_default("get_vitals", json!({"hull_hp": 1000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}));
+        full.set_default("list_ships", json!({"ships": []}));
+        full.set_default("uninstall_module", json!({"ok": true}));
+
+        let err = execute_uninstall_merged(&mut full, Some("Thruster"), None, &[201], &mut ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("merged hold 301") && err.contains("not enough room"), "{err}");
+        assert!(!full.history().iter().any(|c| c.command == "move_to_container"));
+    }
+
+    #[tokio::test]
     async fn merge_section_enforces_preview_exterior_and_load_guards() {
         let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
         let mut ctx = ExecContext::new(0.0, &opts);
