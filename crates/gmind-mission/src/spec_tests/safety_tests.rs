@@ -983,6 +983,96 @@ mod tests {
     }
 
     #[test]
+    fn craft_player_hold_and_company_refusals_allow_parked_harmless_pilot_by_duel_odds() {
+        let policy = Arc::new(
+            DuelPolicy::from_json_str(
+                &json!({
+                    "schema": "ghost.duel_policy.v1",
+                    "us_hull_hp": 2_100.0,
+                    "ships": {
+                        "StarterHull": {"pilot": "HarmlessPilot", "loss_as_flown": 0.0},
+                        "MinorRiskHull": {"pilot": "MinorRiskPilot", "loss_as_flown": 0.05},
+                        "RiskyHull": {"pilot": "RiskyPilot", "loss_as_flown": 0.40}
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+        );
+        let limits = SafetyLimits {
+            duel_policy: Some(policy),
+            player_clearance_m: 25_000.0,
+            ..SafetyLimits::default()
+        };
+        let player = |name: &str, ship_name: &str| NearbyShipSummary {
+            pilot_id: None,
+            ball_id: "p-1".into(),
+            name: name.into(),
+            ship_name: ship_name.into(),
+            type_name: "Starter".into(),
+            npc: false,
+            distance_m: 700.0,
+            speed_mps: 0.0,
+            speed_known: true,
+            closing: false,
+            targeting_me: false,
+            attacking_me: false,
+            attacks_from_afar: false,
+            position: None,
+            friend: false,
+            tribe_member: false,
+            empty_hull: false,
+            target_shield: None,
+        };
+
+        let mut snap = safe_snapshot();
+        snap.external_k = 2.7;
+        snap.hull_hp = 2_100.0;
+        snap.danger = None;
+        let harmless = player("HarmlessPilot", "StarterHull");
+        snap.nearby_players = vec![harmless.clone()];
+        snap.all_players = vec![harmless.clone()];
+        assert!(craft_player_hold_with_limits(&snap, false, &[], Some(&limits)).is_none());
+        assert!(company_refusals(&snap, &limits).is_empty());
+
+        // Legacy call without limits still holds by distance.
+        assert!(craft_player_hold(&snap, false, &[]).is_some());
+
+        // Targeting or attacking still holds.
+        let mut targeting = snap.clone();
+        targeting.nearby_players[0].targeting_me = true;
+        targeting.all_players[0].targeting_me = true;
+        assert!(craft_player_hold_with_limits(&targeting, false, &[], Some(&limits)).is_some());
+        assert!(!company_refusals(&targeting, &limits).is_empty());
+
+        // Nonzero death chance or unknown pilot still holds.
+        for (name, ship_name) in [
+            ("MinorRiskPilot", "MinorRiskHull"),
+            ("RiskyPilot", "RiskyHull"),
+            ("UnknownPilot", "UnknownHull"),
+        ] {
+            let mut other = snap.clone();
+            let ship = player(name, ship_name);
+            other.nearby_players = vec![ship.clone()];
+            other.all_players = vec![ship];
+            assert!(
+                craft_player_hold_with_limits(&other, false, &[], Some(&limits)).is_some(),
+                "{name} must still hold crafting"
+            );
+            assert!(
+                !company_refusals(&other, &limits).is_empty(),
+                "{name} must still refuse company"
+            );
+        }
+
+        // Different hull HP invalidates the duel odds.
+        let mut other_hull = snap.clone();
+        other_hull.hull_hp = 3_850.0;
+        assert!(craft_player_hold_with_limits(&other_hull, false, &[], Some(&limits)).is_some());
+        assert!(!company_refusals(&other_hull, &limits).is_empty());
+    }
+
+    #[test]
     fn staggered_poll_cache_backs_off_while_parked_and_wakes_on_object_event() {
         let mut cache = StaggeredPollCache::new();
         let mut nearby_polls = 0usize;

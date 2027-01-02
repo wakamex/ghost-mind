@@ -170,7 +170,7 @@ pub use safety::{
     LiveTickExtras, NearbyShipSummary, PARKED_OK_CLOSE_FLOOR_M, SafetyLimits, SafetySnapshot,
     SafetyVerdict, StaggeredPollCache, build_live_world_state,
     build_live_world_state_from_tick, certify_jump_live, certify_start_mining_live,
-    craft_player_hold, ensure_certified, evaluate_backup_decision,
+    craft_player_hold, craft_player_hold_with_limits, ensure_certified, evaluate_backup_decision,
     evaluate_preflight, player_refusal_reason, read_live_tick_batch, read_safety_snapshot,
 };
 pub use script::{

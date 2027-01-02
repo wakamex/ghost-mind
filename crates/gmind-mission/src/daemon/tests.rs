@@ -904,6 +904,152 @@ fn contact_tracker_triggers_pre_hit_evade_and_hostile_pos_inside_15km_fcu_range(
 }
 
 #[test]
+fn contact_tracker_watches_parked_duel_harmless_pilot_within_fcu_range() {
+    let arms: crate::group_fire::Arms =
+        serde_json::from_str(r#"{"pilots": {"HarmlessPilot": {"Cutting Laser": 1}}}"#).unwrap();
+    let policy = crate::duel::DuelPolicy::from_json_str(
+        &json!({
+            "schema": "ghost.duel_policy.v1",
+            "us_hull_hp": 2_100.0,
+            "ships": {
+                "StarterHull": {"pilot": "HarmlessPilot", "loss_as_flown": 0.0},
+                "MinorRiskHull": {"pilot": "MinorRiskPilot", "loss_as_flown": 0.05}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let limits = SafetyLimits {
+        arms: std::sync::Arc::new(arms),
+        duel_policy: Some(std::sync::Arc::new(policy)),
+        player_clearance_m: 25_000.0,
+        ..SafetyLimits::default()
+    };
+    let overlay = LocalOverlay::default();
+
+    let make_snap = |name: &str, ship_name: &str, targeting: bool| {
+        let ship = crate::safety::NearbyShipSummary {
+            pilot_id: None,
+            ball_id: "p-1".into(),
+            name: name.into(),
+            ship_name: ship_name.into(),
+            type_name: "Starter".into(),
+            npc: false,
+            distance_m: 700.0,
+            speed_mps: 0.0,
+            speed_known: true,
+            closing: false,
+            targeting_me: targeting,
+            attacking_me: false,
+            attacks_from_afar: false,
+            position: Some([700.0, 0.0, 0.0]),
+            friend: false,
+            tribe_member: false,
+            empty_hull: false,
+            target_shield: None,
+        };
+        SafetySnapshot {
+            friends: vec![],
+            npcs: vec![],
+            in_space: true,
+            ship_ball_id: Some("self-1".into()),
+            ship_name: "Self".into(),
+            ship_type: "Hull".into(),
+            solar_system_id: 1,
+            position: Some([0.0, 0.0, 0.0]),
+            velocity: [0.0; 3],
+            speed: 0.0,
+            max_speed: None,
+            ship_radius_m: None,
+            sublight_max_mps: None,
+            tau_s: None,
+            throttle: None,
+            external_k: 2.7,
+            internal_k: 40.0,
+            overheat_at_k: 500.0,
+            shell_points: 0.0,
+            shell_points_cap: 100.0,
+            heat_grace: 0.0,
+            heat_armed: true,
+            heat_triggered: false,
+            heat_immune: false,
+            strain_grace: 0.0,
+            strain_armed: false,
+            strain_triggered: false,
+            corruption_grace: 0.0,
+            corruption_armed: false,
+            corruption_triggered: false,
+            corruption_immune: false,
+            hull_hp: 2100.0,
+            hull_damage: 0.0,
+            capacitor: 250.0,
+            capacitor_capacity: 257.0,
+            power_output: None,
+            power_load: None,
+            fuel_burn_per_minute: None,
+            warp_burn_per_second: None,
+            thermal_model: None,
+            fuel: Some(500.0),
+            fuel_capacity: Some(1500.0),
+            fuel_missing_tank: false,
+            c_fuel_bay_kg: 0.0,
+            d_fuel_bay_kg: 0.0,
+            fuel_by_tank: Vec::new(),
+            danger: None,
+            stronger: vec![],
+            can_power_up: false,
+            stranded: false,
+            nearby_players: vec![ship.clone()],
+            all_players: vec![ship],
+            raid: None,
+            raiders_are_dangerous: false,
+            stands_raiders: false,
+            hit_by_another: false,
+            leap_out_mps: None,
+            since_landing_s: None,
+            aggressors: Vec::new(),
+            left_only: false,
+        }
+    };
+
+    // Parked 0.7 km away with 0% duel loss and danger = None: Watch only, no known_hostile_evade.
+    let mut tracker = ContactTracker::default();
+    let mut ws = ghost_world::WorldState::default();
+    tracker.evaluate_tick(
+        &make_snap("HarmlessPilot", "StarterHull", false),
+        &limits,
+        &overlay,
+        &mut ws,
+        None,
+    );
+    assert!(!ws.threats.known_hostile_evade);
+    assert_eq!(
+        tracker.seen.get("p-1").map(|c| c.last_level),
+        Some(ContactLevel::Watch)
+    );
+
+    // Targeting or nonzero duel loss still triggers known_hostile_evade.
+    for (name, ship_name, targeting) in [
+        ("HarmlessPilot", "StarterHull", true),
+        ("MinorRiskPilot", "MinorRiskHull", false),
+    ] {
+        let mut tracker = ContactTracker::default();
+        let mut ws = ghost_world::WorldState::default();
+        tracker.evaluate_tick(
+            &make_snap(name, ship_name, targeting),
+            &limits,
+            &overlay,
+            &mut ws,
+            None,
+        );
+        assert!(
+            ws.threats.known_hostile_evade,
+            "{name} (targeting={targeting}) must still trigger known_hostile_evade"
+        );
+    }
+}
+
+#[test]
 fn relaunch_args_with_character_pins_missing_selector_and_preserves_explicit_ones() {
     let base: Vec<String> = ["daemon", "run", "--stack", "s.toml"]
         .into_iter()

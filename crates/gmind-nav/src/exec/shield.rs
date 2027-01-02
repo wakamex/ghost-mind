@@ -7,7 +7,8 @@ use crate::exec::pace::{up_to, wait_out};
 use crate::group_fire::Stronger;
 use crate::runner::RunOptions;
 use crate::safety::{
-    SafetyLimits, SafetySnapshot, player_refusal_reason, players_for_limits, stronger_in_view,
+    SafetyLimits, SafetySnapshot, is_parked_harmless_by_duel, player_refusal_reason,
+    players_for_limits, stronger_in_view,
 };
 use crate::safety::{HoldBlocker, danger_meanwhile_detail};
 use anyhow::{Context, Result, bail, ensure};
@@ -137,9 +138,15 @@ pub fn shield_hold_detail(
             DROPS_S,
             limits.max_death_chance,
         )?,
-        // Without a Leap to get away by, their distance decides.
+        // Without a Leap to get away by, distance decides unless the duel odds show a parked
+        // non-hostile pilot is harmless against this hull.
         None => {
-            let reason = active.iter().find_map(|player| player_refusal_reason(player, limits))?;
+            let reason = active.iter().find_map(|player| {
+                if is_parked_harmless_by_duel(player, snap.hull_hp, limits) {
+                    return None;
+                }
+                player_refusal_reason(player, limits)
+            })?;
             (reason, Vec::new())
         }
     };
@@ -544,6 +551,110 @@ mod tests {
         assert!(
             why_it_stays_up(&snap2, &default_limits).is_none(),
             "known raised target shield (+8 s) at 23.0 km must let shield down proceed at default 10%"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn parked_harmless_player_by_duel_odds_allows_shield_down_without_leap_estimate() {
+        use crate::duel::DuelPolicy;
+        use crate::safety::read_safety_snapshot;
+
+        let arms: crate::group_fire::Arms = serde_json::from_str(
+            r#"{"pilots": {"HarmlessPilot": {"Cutting Laser": 1}}}"#,
+        )
+        .unwrap();
+        let policy = DuelPolicy::from_json_str(
+            &json!({
+                "schema": "ghost.duel_policy.v1",
+                "us_hull_hp": 2_000.0,
+                "ships": {
+                    "StarterHull": {"pilot": "HarmlessPilot", "loss_as_flown": 0.0},
+                    "RiskyHull": {"pilot": "RiskyPilot", "loss_as_flown": 0.25},
+                    "MinorRiskHull": {"pilot": "MinorRiskPilot", "loss_as_flown": 0.05}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let limits = SafetyLimits {
+            arms: std::sync::Arc::new(arms),
+            duel_policy: Some(std::sync::Arc::new(policy)),
+            player_clearance_m: 25_000.0,
+            ..SafetyLimits::default()
+        };
+
+        // Live list_ships omits speed (speed: null) and Leap is unusable while the shield is up.
+        let mut mock = gmind_client::MockClient::new();
+        gmind_testgame::seed_safe_space(&mut mock);
+        mock.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "solar_system_id": 1, "position": [0.0, 0.0, 0.0], "speed": 0.0, "max_speed": 0.0}),
+        );
+        mock.set_default(
+            "list_abilities",
+            json!({"ship_powered": true, "modules": [
+                {"module_id": 42, "type_name": "Displacement Shield", "active": true, "cooldown": false}
+            ]}),
+        );
+        mock.set_default(
+            "list_ships",
+            json!({"ships": [{
+                "ball_id": "p-1",
+                "pilot_name": "HarmlessPilot",
+                "name": "StarterHull",
+                "type_name": "Starter",
+                "npc": false,
+                "distance": 700.0,
+                "speed": null,
+                "targeting_me": false,
+                "attacking_me": false
+            }]}),
+        );
+        mock.set_default(
+            "get_direction",
+            json!({"direction": [1.0, 0.0, 0.0], "distance": 700.0}),
+        );
+
+        let snap = read_safety_snapshot(&mut mock, &limits).await.unwrap();
+        assert!(snap.danger.is_none(), "shield up without usable Leap must have danger = None");
+        assert!(
+            snap.all_players[0].speed_known,
+            "unknown-speed duel-harmless pilot must be speed-verified without manual patching"
+        );
+        assert!(
+            why_it_stays_up(&snap, &limits).is_none(),
+            "parked pilot 0.7 km away with 0% duel loss must let the shield lower"
+        );
+
+        let mut targeting = snap.clone();
+        targeting.all_players[0].targeting_me = true;
+        assert!(
+            why_it_stays_up(&targeting, &limits).is_some(),
+            "a targeting pilot must still keep the shield up"
+        );
+
+        let mut attacking = snap.clone();
+        attacking.aggressors = vec![attacking.all_players[0].clone()];
+        attacking.aggressors[0].attacking_me = true;
+        assert!(
+            why_it_stays_up(&attacking, &limits).is_some(),
+            "an attacking pilot must still keep the shield up"
+        );
+
+        let mut minor_risk = snap.clone();
+        minor_risk.all_players[0].name = "MinorRiskPilot".into();
+        minor_risk.all_players[0].ship_name = "MinorRiskHull".into();
+        assert!(
+            why_it_stays_up(&minor_risk, &limits).is_some(),
+            "a parked pilot with a nonzero death chance must still keep the shield up"
+        );
+
+        let mut risky = snap.clone();
+        risky.all_players[0].name = "RiskyPilot".into();
+        risky.all_players[0].ship_name = "RiskyHull".into();
+        assert!(
+            why_it_stays_up(&risky, &limits).is_some(),
+            "a parked pilot with a high death chance must still keep the shield up"
         );
     }
 

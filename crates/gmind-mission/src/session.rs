@@ -87,7 +87,7 @@ use crate::resolve::SHADE_GAP_M;
 use crate::runner::RunOptions;
 use crate::safety::{
     CRAFT_PARKED_SPEED_MPS, CRAFT_VERIFIED_SHADE_K, Fight, LiveTickExtras, SafetyLimits, SafetySnapshot,
-    StaggeredPollCache, build_live_world_state_from_tick, craft_player_hold, evaluate_backup_decision, fight_so_far,
+    StaggeredPollCache, build_live_world_state_from_tick, craft_player_hold_with_limits, evaluate_backup_decision, fight_so_far,
     hull_base, is_cast_plotted, is_system_loading, leap_from_left, mark_raid, place_ships, read_live_tick_batch,
 };
 use crate::step::{FlightTo, MissionStep, RiskOverrides, Step};
@@ -6458,7 +6458,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
 
         let craft_held_reason =
-            craft_player_hold(&snap, ws.docked, &self.options.overlay.avoid_pilots).map(|(_, reason)| reason.to_owned());
+            craft_player_hold_with_limits(&snap, ws.docked, &self.options.overlay.avoid_pilots, Some(&limits))
+                .map(|(_, reason)| reason.to_owned());
         let active_duel_assessment = self.assess_duel(&snap, &ws);
         self.ship.in_duel = active_duel_assessment.as_ref().is_some_and(|duel| duel.gate_pass);
         let (active_feral_fight, feral_must_escape) = if active_duel_assessment.is_none() {

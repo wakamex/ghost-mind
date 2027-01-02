@@ -197,6 +197,8 @@ impl ContactTracker {
             unarmed_check_ship.speed_known = ship.speed_known || prev.is_some();
             unarmed_check_ship.closing = ship.closing || own_closing;
             let resting_unarmed = !attacks_us && crate::safety::is_resting_unarmed(&unarmed_check_ship, limits);
+            let parked_harmless_by_duel = !attacks_us
+                && crate::safety::is_parked_harmless_by_duel(&unarmed_check_ship, snap.hull_hp, limits);
             let on_sight = stronger.map(|other| PilotThreatAction::Evade { prefer_cast: true, reason: other.reason() });
             let overlay_action = if ship.is_shielded_non_aggressor() && !attacks_us {
                 PilotThreatAction::Watch {
@@ -210,6 +212,14 @@ impl ContactTracker {
                 PilotThreatAction::Watch {
                     reason: format!(
                         "unarmed player \"{}\" at rest at {:.1} km",
+                        ship.name,
+                        ship.distance_m / 1000.0,
+                    ),
+                }
+            } else if parked_harmless_by_duel {
+                PilotThreatAction::Watch {
+                    reason: format!(
+                        "parked player \"{}\" at {:.1} km is harmless by duel odds",
                         ship.name,
                         ship.distance_m / 1000.0,
                     ),

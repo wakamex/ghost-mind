@@ -428,6 +428,18 @@ pub fn craft_player_hold(
     docked: bool,
     hostile_pilots: &[String],
 ) -> Option<(f64, &'static str)> {
+    craft_player_hold_with_limits(snapshot, docked, hostile_pilots, None)
+}
+
+/// Like [`craft_player_hold`], but when `limits` is given, parked non-hostile players rated
+/// harmless (`0%` loss against this ship's hull) by the loaded duel policy do not hold crafting by
+/// distance alone.
+pub fn craft_player_hold_with_limits(
+    snapshot: &SafetySnapshot,
+    docked: bool,
+    hostile_pilots: &[String],
+    limits: Option<&SafetyLimits>,
+) -> Option<(f64, &'static str)> {
     let in_verified_shade = snapshot.external_k < CRAFT_VERIFIED_SHADE_K || docked;
     let mut worst: Option<(f64, &'static str)> = None;
 
@@ -447,6 +459,11 @@ pub fn craft_player_hold(
             && hostile_pilots
                 .iter()
                 .any(|h| h.eq_ignore_ascii_case(&p.name));
+        if !is_listed_hostile
+            && limits.is_some_and(|limits| is_parked_harmless_by_duel(p, snapshot.hull_hp, limits))
+        {
+            continue;
+        }
         let reason = if is_listed_hostile || p.attacking_me || p.targeting_me {
             Some("a hostile player in range")
         } else if p.speed_mps >= CRAFT_PARKED_SPEED_MPS {
@@ -1798,7 +1815,7 @@ async fn verify_selected_player_speeds(
     snap: &mut SafetySnapshot,
     samples: &mut HashMap<String, ObservedShipSample>,
     sample_wait: Duration,
-    only_unarmed: Option<&Arms>,
+    only_exempt: Option<&SafetyLimits>,
 ) {
     let active_ids: HashSet<String> = snap
         .nearby_players
@@ -1947,16 +1964,16 @@ async fn verify_selected_player_speeds(
         if p.speed_known || p.ball_id.is_empty() {
             continue;
         }
-        if let Some(arms) = only_unarmed
-            && (p.friend || p.attacking_me || p.targeting_me || !arms.is_unarmed(p))
+        if let Some(limits) = only_exempt
+            && !is_parked_exemption_candidate(p, snap.hull_hp, limits)
         {
             continue;
         }
-        // For already-verified unarmed players, compare `list_ships` distance against their
-        // verified 3D anchor from our current position at zero RPC cost. Any closing motion is
-        // flagged immediately; stationary anchors skip `get_direction` while Leaping and cap
-        // periodic tangential re-checks to at most one stale player per poll.
-        if only_unarmed.is_some()
+        // For already-verified unarmed or duel-harmless players, compare `list_ships` distance
+        // against their verified 3D anchor from our current position at zero RPC cost. Any closing
+        // motion is flagged immediately; stationary anchors skip `get_direction` while Leaping and
+        // cap periodic tangential re-checks to at most one stale player per poll.
+        if only_exempt.is_some()
             && let Some(prev) = samples.get(&p.ball_id).copied()
             && prev.verified
         {
@@ -2149,10 +2166,19 @@ pub fn track_unarmed_closing(
     samples: &mut HashMap<String, ObservedShipSample>,
     arms: &Arms,
 ) -> bool {
+    track_selected_closing(snap, samples, |p, _| arms.is_unarmed(p))
+}
+
+fn track_selected_closing(
+    snap: &mut SafetySnapshot,
+    samples: &mut HashMap<String, ObservedShipSample>,
+    mut include: impl FnMut(&NearbyShipSummary, f64) -> bool,
+) -> bool {
     let now = tokio::time::Instant::now();
+    let hull_hp = snap.hull_hp;
     let mut marked: HashSet<String> = HashSet::new();
     for p in &mut snap.all_players {
-        if p.ball_id.is_empty() || !p.speed_known || !arms.is_unarmed(p) {
+        if p.ball_id.is_empty() || !p.speed_known || !include(p, hull_hp) {
             continue;
         }
         let prev_sample = samples.get(&p.ball_id).copied();
@@ -3361,8 +3387,8 @@ fn pilot_target_ball_id(
     (is_member || is_friend_profile).then(|| parse_id_string(&ship["ball_id"]))?
 }
 
-/// Returns true when non-unarmed players alone already require leaving or evading, making any
-/// extra `get_direction` probes or 1 s verification wait on listed unarmed players moot.
+/// Returns true when non-exempt players alone already require leaving or evading, making any
+/// extra `get_direction` probes or 1 s verification wait on unarmed or duel-harmless players moot.
 fn non_unarmed_alone_forces_leave(snap: &SafetySnapshot, limits: &SafetyLimits) -> bool {
     let non_unarmed: Vec<NearbyShipSummary> = snap
         .all_players
@@ -3371,7 +3397,7 @@ fn non_unarmed_alone_forces_leave(snap: &SafetySnapshot, limits: &SafetyLimits) 
             !p.friend
                 && (p.attacking_me
                     || p.targeting_me
-                    || !limits.arms.is_unarmed(p)
+                    || !is_parked_exemption_candidate(p, snap.hull_hp, limits)
                     || limits.avoid_pilots.iter().any(|h| h.eq_ignore_ascii_case(&p.name)))
         })
         .cloned()
@@ -3440,11 +3466,13 @@ async fn verify_unarmed_in_surroundings(
             snap,
             &mut samples,
             Duration::from_secs(1),
-            Some(&limits.arms),
+            Some(limits),
         )
         .await;
     }
-    track_unarmed_closing(snap, &mut samples, &limits.arms);
+    track_selected_closing(snap, &mut samples, |p, hull_hp| {
+        is_parked_exemption_candidate(p, hull_hp, limits)
+    });
     if let Some(mut kept) = client.kept() {
         kept.ship_samples = samples;
     }
@@ -3568,20 +3596,17 @@ async fn see_surroundings_inner(
             judge_company(&mut snap, limits, &abilities, &dock);
         }
     }
-    // Verify motion and closing state of listed unarmed players after judge_company sets
-    // leap_out_mps so we skip all unarmed RPCs/waits when non-unarmed strangers already force an
-    // escape, and reuse kept samples across callers and during Leaps without crowding Leap RPCs.
-    let has_unarmed_unknown = snap.all_players.iter().any(|p| {
-        !p.speed_known
-            && !p.friend
-            && !p.attacking_me
-            && !p.targeting_me
-            && limits.arms.is_unarmed(p)
-    });
+    // Verify motion and closing state of unarmed or duel-harmless players after judge_company sets
+    // leap_out_mps so we skip all probes/waits when non-exempt strangers already force an escape,
+    // and reuse kept samples across callers and during Leaps without crowding Leap RPCs.
+    let has_unarmed_unknown = snap
+        .all_players
+        .iter()
+        .any(|p| !p.speed_known && is_parked_exemption_candidate(p, snap.hull_hp, limits));
     let has_unarmed_known = snap
         .all_players
         .iter()
-        .any(|p| p.speed_known && !p.friend && limits.arms.is_unarmed(p));
+        .any(|p| p.speed_known && is_parked_exemption_candidate(p, snap.hull_hp, limits));
     if has_unarmed_unknown || has_unarmed_known {
         Box::pin(verify_unarmed_in_surroundings(client, &mut snap, limits, has_unarmed_unknown))
             .await;
@@ -3837,21 +3862,8 @@ pub fn is_quiet_parked(player: &NearbyShipSummary) -> bool {
 /// Recent-shot window (ms) during which a player who fired at or near us cannot count as quiet parked.
 const QUIET_SHOT_WINDOW_MS: u64 = 300_000;
 
-/// Whether `player` is verified at rest (`speed_known && speed_mps < 5 m/s`), not closing, not
-/// locking or attacking, not listed as an explicit hostile in the overlay, has not fired recently,
-/// and is listed in shared weapon records (`Arms`) as unarmed.
-pub fn is_resting_unarmed(player: &NearbyShipSummary, limits: &SafetyLimits) -> bool {
-    if player.npc
-        || player.attacking_me
-        || player.targeting_me
-        || player.closing
-        || !player.speed_known
-        || player.speed_mps >= CRAFT_PARKED_SPEED_MPS
-        || !limits.arms.is_unarmed(player)
-    {
-        return false;
-    }
-    let explicitly_hostile = limits
+fn is_explicitly_hostile(player: &NearbyShipSummary, limits: &SafetyLimits) -> bool {
+    limits
         .avoid_pilots
         .iter()
         .any(|h| h.eq_ignore_ascii_case(&player.name))
@@ -3862,16 +3874,85 @@ pub fn is_resting_unarmed(player: &NearbyShipSummary, limits: &SafetyLimits) -> 
                     crate::overlay::PilotThreatTier::Neutral
                         | crate::overlay::PilotThreatTier::Friend
                 )
-        });
-    if explicitly_hostile {
-        return false;
-    }
-    let fired_recently = limits
+        })
+}
+
+fn fired_recently(player: &NearbyShipSummary, limits: &SafetyLimits) -> bool {
+    limits
         .sightings
         .as_ref()
         .and_then(|s| s.recent_shot_ms(&player.ball_id))
-        .is_some_and(|at| crate::daemon_core::now_ms().saturating_sub(at) <= QUIET_SHOT_WINDOW_MS);
-    !fired_recently
+        .is_some_and(|at| crate::daemon_core::now_ms().saturating_sub(at) <= QUIET_SHOT_WINDOW_MS)
+}
+
+/// Whether `player` is verified at rest (`speed_known && speed_mps < 5 m/s`), not closing, not
+/// locking or attacking, not listed as an explicit hostile in the overlay, has not fired recently,
+/// and is listed in shared weapon records (`Arms`) as unarmed.
+pub fn is_resting_unarmed(player: &NearbyShipSummary, limits: &SafetyLimits) -> bool {
+    !player.npc
+        && !player.attacking_me
+        && !player.targeting_me
+        && !player.closing
+        && player.speed_known
+        && player.speed_mps < CRAFT_PARKED_SPEED_MPS
+        && limits.arms.is_unarmed(player)
+        && !is_explicitly_hostile(player, limits)
+        && !fired_recently(player, limits)
+}
+
+/// Whether `player` is a candidate for passive parked-speed verification: either listed unarmed in
+/// `limits.arms` or rated harmless (`0%` loss against `hull_hp`) in `limits.duel_policy`.
+fn is_parked_exemption_candidate(
+    player: &NearbyShipSummary,
+    hull_hp: f64,
+    limits: &SafetyLimits,
+) -> bool {
+    if player.npc || player.friend || player.attacking_me || player.targeting_me {
+        return false;
+    }
+    if limits.arms.is_unarmed(player) {
+        return true;
+    }
+    if limits.keep_distance || is_explicitly_hostile(player, limits) {
+        return false;
+    }
+    let Some(policy) = limits.duel_policy.as_ref() else {
+        return false;
+    };
+    (policy.us_hull_hp - hull_hp).abs() < 0.5
+        && policy
+            .loss_to(&player.ship_name, &player.name)
+            .is_some_and(|loss| loss.is_finite() && loss <= 0.0)
+}
+
+/// Whether `player` is verified parked, non-hostile, has not fired recently, and is rated harmless
+/// (`0%` loss) against this ship's hull by the loaded duel policy.
+pub fn is_parked_harmless_by_duel(
+    player: &NearbyShipSummary,
+    hull_hp: f64,
+    limits: &SafetyLimits,
+) -> bool {
+    if limits.keep_distance
+        || player.npc
+        || player.attacking_me
+        || player.targeting_me
+        || player.closing
+        || !player.speed_known
+        || player.speed_mps >= CRAFT_PARKED_SPEED_MPS
+        || is_explicitly_hostile(player, limits)
+        || fired_recently(player, limits)
+    {
+        return false;
+    }
+    let Some(policy) = limits.duel_policy.as_ref() else {
+        return false;
+    };
+    if (policy.us_hull_hp - hull_hp).abs() >= 0.5 {
+        return false;
+    }
+    policy
+        .loss_to(&player.ship_name, &player.name)
+        .is_some_and(|loss| loss.is_finite() && loss <= 0.0)
 }
 
 /// Filters `players` for threat calculations, excluding verified resting unarmed players (listed
@@ -4444,6 +4525,7 @@ pub fn company_refusals(snapshot: &SafetySnapshot, limits: &SafetyLimits) -> Vec
             .filter(|p| {
                 !p.is_shielded_non_aggressor()
                     && !is_resting_unarmed(p, limits)
+                    && !is_parked_harmless_by_duel(p, snapshot.hull_hp, limits)
                     && p.distance_m <= limits.player_clearance_m
             })
             .count();
@@ -4457,6 +4539,7 @@ pub fn company_refusals(snapshot: &SafetySnapshot, limits: &SafetyLimits) -> Vec
     for player in players.iter().filter(|p| {
         !p.is_shielded_non_aggressor()
             && !is_resting_unarmed(p, limits)
+            && !is_parked_harmless_by_duel(p, snapshot.hull_hp, limits)
             && !(limits.beside_parked && is_quiet_parked(p))
     }) {
         if let Some(reason) = player_refusal_reason(player, limits) {
