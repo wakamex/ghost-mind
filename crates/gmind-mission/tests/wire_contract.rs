@@ -512,10 +512,11 @@ async fn jump_gate_60km_away_waits_for_suppression_uses_multihop_and_jumps_clean
     );
     client.set_default(
         "get_flight_input",
-        json!({"suppressed": false, "forward": [1.0, 0.0, 0.0], "guided": {"flight": null}}),
+        // (the nose is on the line that passes 2 km beside the gate, whose ball has a radius of 200 m)
+        json!({"suppressed": false, "forward": [0.999_332, 0.0, 0.036_545], "guided": {"flight": null}}),
     );
 
-    // Ship moves from [0,0,0] to [58_200, 0, 0] after the leap hop, then jumps to system 30000002.
+    // Ship moves 59 km along that line with the leap hop, to 2.3 km from the ball, then jumps to system 30000002.
     let at_start = json!({
         "ball_id": "9000000000000000001",
         "in_space": true,
@@ -529,7 +530,7 @@ async fn jump_gate_60km_away_waits_for_suppression_uses_multihop_and_jumps_clean
         "ball_id": "9000000000000000001",
         "in_space": true,
         "berthed": false,
-        "position": [58_200.0, 0.0, 0.0],
+        "position": [58_960.6, 0.0, 2_156.1],
         "speed": 0.0,
         "max_speed": 6_996.0,
         "solar_system_id": 30000001
@@ -551,7 +552,8 @@ async fn jump_gate_60km_away_waits_for_suppression_uses_multihop_and_jumps_clean
         "max_speed": 77.7,
         "solar_system_id": 30000002
     });
-    // Up to and including the look that engages the Leap, then from there to the jump.
+    // Until about the look that engages the Leap, then from there to the jump. Both places are on the line, so the nose
+    // points along it from either.
     for _ in 0..6 {
         client.push_reply("get_ship_state", at_start.clone());
     }

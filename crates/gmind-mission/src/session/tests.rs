@@ -282,9 +282,9 @@ fn game_at_rest() -> (LeapGame, Vec3) {
     (game, [503_005.0, 0.0, 0.0])
 }
 
-/// A flight from there that has the ship for some `seconds`, and is too short for a Leap.
+/// A flight from there that has the ship for some `seconds`, since it spares the charge that a Leap takes.
 fn flight_for(seconds: f64) -> Value {
-    json!({"do": "flight", "to": "point", "point": [501_505.0 + 77.7 * (seconds - 7.0), 0.0, 0.0]})
+    json!({"do": "flight", "to": "point", "point": [501_505.0 + 77.7 * (seconds - 7.0), 0.0, 0.0], "economy": 1.0})
 }
 
 /// A ship at rest in sunlight that does not heat it too much.

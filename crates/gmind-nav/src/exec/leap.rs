@@ -10,7 +10,7 @@
 //! Leaps back for as long.
 
 use crate::daemon::NeedsAnswers;
-use crate::exec::nav::{MULTIHOP_LEAP_MIN_M, order_flight};
+use crate::exec::nav::order_flight;
 use crate::exec::pace::{Patience, SOON, Trend, coast_due, due_in, wait_out};
 use crate::resolve::parse_vec3;
 use crate::runner::RunOptions;
@@ -83,8 +83,10 @@ const MAX_MEASURED_RELEASE_S: f64 = 10.0;
 /// A push shorter than this is timed from that answer. For up to a second the ship still reports its sublight limit, so
 /// looks would end it too late.
 const SHORT_PUSH_S: f64 = 1.5;
+/// How far a Leap leads aside of something in its way at the least, so that the next one has the way free.
+const LEAST_ASIDE_M: f64 = 12_000.0;
 /// Allowed on top where a late release must not bring the ship closer than planned.
-const RELEASE_SPARE_S: f64 = 0.19;
+pub(crate) const RELEASE_SPARE_S: f64 = 0.19;
 /// From letting go of a Leap until the one back starts, at the least. The turn takes nearly all of it, and turns from 160
 /// degrees on took 4.5 to 5.4 s.
 const TURN_BACK_S: f64 = 4.5;
@@ -145,6 +147,16 @@ pub fn leap_release_delay_s(client: &mut impl GhostClient, ship_ball_id: Option<
         .filter(|(id, _)| matches_ship(id))
         .map_or(1, |(_, ids)| ids.len());
     estimate_release_delay_s(online_leaps)
+}
+
+/// How long the game took to answer the ship's last release of a Leap, and at least the usual delay. A Leap may push on for
+/// that long.
+pub fn leap_reply_delay_s(client: &mut impl GhostClient, ship_ball_id: Option<&str>) -> f64 {
+    client
+        .kept()
+        .and_then(|kept| kept.leap_reply_s.clone())
+        .filter(|(id, reply_s)| ship_ball_id.is_none_or(|want| want == id) && reply_s.is_finite() && *reply_s > 0.0)
+        .map_or(RELEASE_DELAY_S, |(_, reply_s)| reply_s.clamp(RELEASE_DELAY_S, MAX_MEASURED_RELEASE_S))
 }
 
 /// Shortest effective Leap push duration (s) given `release_delay_s`.
@@ -682,7 +694,10 @@ pub struct LeapLeg {
     nose: Option<(Instant, Vec3)>,
     /// The flight that turns the ship was ordered a second time.
     sent_again: bool,
-    engaged: bool,
+    /// When the first Leap engaged.
+    engaged: Option<Instant>,
+    /// When the coasting ship was seen to have come to the end of the leg, and how fast it still was.
+    pub ended: Option<(Instant, f64)>,
     /// From the start of the turn until the ship has coasted down.
     _under_way: Option<NeedsAnswers>,
     log: Option<LogSink>,
@@ -702,7 +717,7 @@ impl LeapLeg {
             module_id,
             target,
             gap_m,
-            stop_short_m: (gap_m + 1_500.0).max(SHORTEST_STOP_M),
+            stop_short_m: Self::stops_short_m(gap_m),
             reach: None,
             beside: None,
             spare_s: RELEASE_SPARE_S,
@@ -737,7 +752,8 @@ impl LeapLeg {
             turn: Trend::default(),
             nose: None,
             sent_again: false,
-            engaged: false,
+            engaged: None,
+            ended: None,
             _under_way: NeedsAnswers::new(options.signals.as_ref()),
             log: options.log.clone(),
         }
@@ -816,12 +832,27 @@ impl LeapLeg {
 
     /// Whether the Leap engaged at any time during this leg.
     pub fn engaged(&self) -> bool {
+        self.engaged.is_some()
+    }
+
+    /// When the Leap of this leg first engaged.
+    pub fn engaged_at(&self) -> Option<Instant> {
         self.engaged
+    }
+
+    /// How far before its target a leg [toward](Self::toward) it ends.
+    pub fn stops_short_m(gap_m: f64) -> f64 {
+        (gap_m + 1_500.0).max(SHORTEST_STOP_M)
     }
 
     /// Whether the Leap ended early because an obstacle stood in its path (`leap_ends_elsewhere`).
     pub fn blocked(&self) -> bool {
         self.met.is_some()
+    }
+
+    /// Whether a leg that was to end at its target ends short of it, because something stands close behind that.
+    pub fn stops_before_rear_wall(&self) -> bool {
+        self.guard_rear_wall && self.stop_short_m > 0.0 && self.stop_short_m <= SHORTEST_STOP_M
     }
 
     /// Whether the leg goes to where it was meant to pass.
@@ -984,12 +1015,12 @@ impl LeapLeg {
                             let aside_m = if self.is_away {
                                 goal_m
                             } else {
-                                // Until what it met stands square to its way, and at least as far as a Leap pays. When no
+                                // Until what it met stands square to its way, and at least far enough to clear it. When no
                                 // free way leads nearer, it goes that far along the one that loses least, to come out from
                                 // beside what shuts the others.
                                 let gain_m = gain_m(&aside);
                                 let abeam_m = if gain_m > self.stop_short_m { met_m * goal_m / gain_m } else { 0.0 };
-                                (abeam_m.max(MULTIHOP_LEAP_MIN_M) + self.stop_short_m).min(goal_m)
+                                (abeam_m.max(LEAST_ASIDE_M) + self.stop_short_m).min(goal_m)
                             };
                             self.target = add(from, scale(aside, aside_m));
                             let left_m = norm(sub(to_target, scale(aside, aside_m)));
@@ -1037,18 +1068,7 @@ impl LeapLeg {
                 }
                 let base_delay_s = leap_release_delay_s(client, ship["ball_id"].as_str());
                 self.release_delay_s = if self.reach.is_none() {
-                    let reply_s = client
-                        .kept()
-                        .and_then(|kept| kept.leap_reply_s.clone())
-                        .filter(|(id, r)| {
-                            ship["ball_id"].as_str().is_none_or(|want| want == id)
-                                && r.is_finite()
-                                && *r > 0.0
-                        })
-                        .map_or(RELEASE_DELAY_S, |(_, r)| {
-                            r.clamp(RELEASE_DELAY_S, MAX_MEASURED_RELEASE_S)
-                        });
-                    base_delay_s.max(reply_s)
+                    base_delay_s.max(leap_reply_delay_s(client, ship["ball_id"].as_str()))
                 } else {
                     base_delay_s
                 };
@@ -1092,7 +1112,7 @@ impl LeapLeg {
                     self.fly_there(client).await?;
                     return Ok(LegState::Refused(err));
                 }
-                self.engaged = true;
+                self.engaged.get_or_insert_with(Instant::now);
                 self.enter(Phase::Hold);
                 Ok(LegState::Flying(FIRST_LOOK))
             }
@@ -1265,6 +1285,7 @@ impl LeapLeg {
                     return Ok(LegState::Coasting(wait));
                 }
                 self.ends_beside(position, speed);
+                self.ended = Some((read_at, speed));
                 Ok(LegState::Over)
             }
         }
@@ -1344,7 +1365,7 @@ impl LeapLeg {
         self.push_start = Some((push_started, start_rest, forward));
         self.push_reply_s = None;
         client.call("activate_module", json!({"module_id": self.module_id})).await?;
-        self.engaged = true;
+        self.engaged.get_or_insert_with(Instant::now);
         self.enter(Phase::Hold);
         let mut wait_s = (hold_s - self.push_beside_s() - self.spare_s).max(0.0);
         // On a ship whose true Leap speed has not yet been observed (e.g. a 14 km/s multi-booster
@@ -1528,7 +1549,7 @@ impl LeapLeg {
             wait_out(client, wait).await;
         }
         self.release(client).await;
-        self.engaged
+        self.engaged()
     }
 
     fn enter(&mut self, phase: Phase) {
@@ -2279,6 +2300,7 @@ mod tests {
             leg.stop_short_m
         );
         assert!(leg.reach.is_none(), "reach must clear when stopping short of rear wall");
+        assert!(leg.stops_before_rear_wall(), "the rest of the way must not count on a Leap that ends at the target");
     }
 
     #[tokio::test(start_paused = true)]

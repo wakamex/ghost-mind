@@ -6306,7 +6306,7 @@ mod wreck_tests {
     async fn a_round_leaves_a_wreck_only_when_the_game_has_emptied_it() {
         let home = [500_000.0, 0.0, 0.0];
         let wreck = |id, km: f64| (id, "Spawn Container", add(home, [0.0, 1_000.0 * km, 0.0]));
-        let mut whole_s = Vec::new();
+        let mut left_s = Vec::new();
         // The game takes this long, or forever. Something in two of the wrecks may not fit into the hold.
         let bulky = vec!["in reach too", "far"];
         for (emptied_s, bulky) in [(0.0, vec![]), (3.0, vec![]), (3.0, bulky), (7.0, vec![]), (f64::INFINITY, vec![])] {
@@ -6316,9 +6316,11 @@ mod wreck_tests {
             let out = round_with(&mut game, &[], home, RunOptions::default()).await;
             let looted = if emptied_s.is_infinite() { &[][..] } else { &["beside", "in reach too", "far"] };
             assert_eq!((&game.looted[..], &out["total_looted"]), (looted, &json!(3)), "{emptied_s} s: {out}");
-            whole_s.push(game.time_s);
+            // It counts until the Leap away from the last wreck: the last few km home may go by Leap or on the engines.
+            let from_far = |(_, at): &&(f64, Vec3)| norm(sub(*at, game.wrecks[2].2)) < 5_000.0;
+            left_s.push(game.engaged.iter().find(from_far).expect("no Leap away from the last wreck").0);
         }
-        let longer_s: Vec<f64> = whole_s.iter().map(|s| s - whole_s[0]).collect();
+        let longer_s: Vec<f64> = left_s.iter().map(|s| s - left_s[0]).collect();
         // It leaves the reach of one twice, and each time it takes 3 s to turn. It gives up after 30 s or when it is out
         // of reach.
         let most_s = [0.1, 1.0, 8.0, 8.0, 40.0];

@@ -2805,6 +2805,7 @@ async fn build_live_world_state_inner(
         c.cached_stats = stats.or(c.cached_stats.take());
         (mods, stats) = (c.cached_modules.clone(), c.cached_stats.clone());
     }
+    let knows_modules = mods.is_some();
     if let Some(mods) = mods {
         let parsed = ghost_world::wire::parse_fitted_modules(&mods);
         ws.ship_params.has_online_leap = parsed.has_online_leap;
@@ -2858,6 +2859,9 @@ async fn build_live_world_state_inner(
     {
         online_leaps_count = ids.len();
         ws.ship_params.leap_cap_drain_mw = leaps_drain_mw(online_leaps_count);
+    }
+    if knows_modules {
+        note_leap_ship(client, snapshot, &ws.ship_params);
     }
     let release_delay_s = of_this_ship(kept_release_s)
         .filter(|v| v.is_finite() && *v > 0.0)
@@ -3007,6 +3011,7 @@ pub async fn read_leap_ship_params(
     }
     let mods = client.call("list_modules", json!({})).await.ok();
     let stats = client.call("get_ship_stats", json!({})).await.ok();
+    let knows_modules = mods.is_some();
     if let Some(mods) = mods {
         let parsed = ghost_world::wire::parse_fitted_modules(&mods);
         ship.has_online_leap = parsed.has_online_leap;
@@ -3026,7 +3031,18 @@ pub async fn read_leap_ship_params(
         .filter(|(id, _)| Some(id) == snapshot.ship_ball_id.as_ref())
         .map(|(_, value)| value);
     count_with(&mut ship, stats.as_ref(), last_leap);
+    if knows_modules {
+        note_leap_ship(client, snapshot, &ship);
+    }
     ship
+}
+
+/// Keeps what the Leaps of the ship count with, so that the choice of how to fly a stretch need not read its modules again.
+fn note_leap_ship(client: &mut impl GhostClient, snapshot: &SafetySnapshot, ship: &LeapShipParams) {
+    let id = snapshot.ship_ball_id.clone().filter(|_| ship.has_online_leap);
+    if let Some(mut kept) = client.kept() {
+        kept.leap_ship = id.map(|id| (id, ship.clone()));
+    }
 }
 
 /// Evaluates `ghost_world::safety_filter` against `world`, returning both the full

@@ -150,6 +150,8 @@ pub struct ExecContext<'a> {
     looked: Instant,
     /// What it read then.
     pub seen: Option<SafetySnapshot>,
+    /// What the guard found before a Leap was chosen, and when. The travel that leaps goes by it while it is fresh.
+    guarded: Option<(Instant, Box<(ghost_world::WorldState, ghost_world::ChainState)>)>,
     /// Where raiders were, by ball id, when a place was last [judged](nav::raid_at) by that, and when that was.
     pub raiders_at: Option<(Instant, HashMap<String, Vec3>)>,
     /// True while an unarmed drill owns the step, so `look` never switches any gun on.
@@ -191,6 +193,7 @@ impl<'a> ExecContext<'a> {
             stop_on_pilot: None,
             looked: Instant::now(),
             seen: None,
+            guarded: None,
             raiders_at: None,
             unarmed: false,
             drills: false,

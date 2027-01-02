@@ -9,8 +9,8 @@ use crate::exec::dock::{docked, undock};
 use crate::exec::gate::{check_signals, verify_snapshot};
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{
-    NoWay, clear_held_throttle, ensure_arrived, flight_end, is_held_throttle_end, order_flight,
-    travel_near, travel_near_for_drill,
+    NoWay, choose_flight, clear_held_throttle, ensure_arrived, flight_end, is_held_throttle_end, log_choice,
+    order_flight, travel_near, travel_near_for_drill,
 };
 use crate::exec::pace::{Patience, SOON, arrival_due, up_to};
 use crate::exec::route::{Flight, Way, fly_round_walls};
@@ -23,6 +23,7 @@ use crate::runner::RunOptions;
 use crate::safety::{SafetySnapshot, read_safety_snapshot, read_safety_snapshot_with};
 use anyhow::{Context, Result, ensure};
 use ghost_world::flight::{Held, Keys, Moving, UP};
+use ghost_world::leap::Stretch;
 use ghost_world::rendezvous::{Rendezvous, RendezvousLook};
 use ghost_world::shapes::{Vec3, cross, dot, normalize};
 use ghost_world::wire::parse_fitted_modules;
@@ -514,6 +515,8 @@ pub async fn rendezvous_with_ship(
     .await
 }
 
+/// For a `flight` step (`is_flight_step`) the ship chooses between its Leap and its engines by what each costs it, and a
+/// guided flight that takes the place of the rendezvous has to have arrived.
 #[allow(clippy::too_many_arguments)]
 async fn rendezvous_with_ship_inner(
     client: &mut impl GhostClient,
@@ -523,7 +526,7 @@ async fn rendezvous_with_ship_inner(
     yield_if_partner_closing: bool,
     baseline_hull_damage: f64,
     options: &RunOptions,
-    check_fallback_arrived: bool,
+    is_flight_step: bool,
 ) -> Result<RendezvousOutcome> {
     wait_for_flight_unsuppressed(client, options).await;
 
@@ -590,7 +593,7 @@ async fn rendezvous_with_ship_inner(
             gap_m,
             baseline_hull_damage,
             options,
-            check_fallback_arrived,
+            is_flight_step,
         )
         .await?;
         return Ok(RendezvousOutcome::Arrived(snap));
@@ -607,6 +610,25 @@ async fn rendezvous_with_ship_inner(
             if leap_id.is_none() {
                 flyer.leap_mps = live_max;
             }
+        }
+    }
+
+    // From how far the engines take the ship there, when it does not leap.
+    let mut engines_from_m = None;
+    if is_flight_step
+        && leap_id.is_some()
+        && let Some(here) = parse_vec3(&ship_state["position"])
+        && let Some(distance_m) = way["distance"].as_f64().filter(|distance_m| *distance_m > gap_m)
+    {
+        let to = parse_vec3(&way["direction"]).map_or(here, |line| add(here, scale(line, distance_m)));
+        let mut ctx = ExecContext::new(baseline_hull_damage, options);
+        let stretch = Stretch::to_point(distance_m, gap_m);
+        let choice = Box::pin(choose_flight(client, stretch, to, &mut ctx)).await?;
+        if let Some(ref choice) = choice {
+            log_choice(options, distance_m, choice);
+        }
+        if !choice.is_some_and(|choice| choice.leaps) {
+            engines_from_m = Some(distance_m);
         }
     }
 
@@ -633,6 +655,7 @@ async fn rendezvous_with_ship_inner(
         ship_ball_id.as_deref(),
         &mut ctrl,
         leap_id.clone(),
+        engines_from_m,
         yield_if_partner_closing,
         baseline_hull_damage,
         options,
@@ -648,6 +671,7 @@ async fn rendezvous_with_ship_inner(
     result
 }
 
+/// A ship whose engines are to take it there `engines_from_m` leaps only once the other one gets farther away than that.
 #[allow(clippy::too_many_arguments)]
 async fn rendezvous_loop(
     client: &mut impl GhostClient,
@@ -655,13 +679,17 @@ async fn rendezvous_loop(
     ship_ball_id: Option<&str>,
     ctrl: &mut Rendezvous,
     mut leap_id: Option<Value>,
+    engines_from_m: Option<f64>,
     yield_if_partner_closing: bool,
     baseline_hull_damage: f64,
     options: &RunOptions,
     state: &mut ManualFlightState,
 ) -> Result<RendezvousOutcome> {
+    // (a slow ship on its engines may need longer: twice the time that the way takes, as for a travel)
+    let engines_s = engines_from_m.map_or(0.0, |far_m| 2.0 * far_m / ctrl.ship.engine_mps.max(1.0));
     let max_s = (options.max_flight_polls as f64 * options.poll_interval.as_secs_f64().max(1.0))
-        .clamp(120.0, 600.0);
+        .clamp(120.0, 600.0)
+        .max(engines_s);
     let deadline = Instant::now() + Duration::from_secs_f64(max_s);
     let mut track = TargetTrack::default();
     let mut model: Option<(Instant, Moving)> = None;
@@ -803,7 +831,8 @@ async fn rendezvous_loop(
         let surface_gap_then = (norm(to_target_then) - radius_sum_m).max(0.0);
 
         let leap_cooling_back = leap_retry_after.is_some_and(|until| now < until);
-        let mut order = if leap_cooling_back && !state.held.leap {
+        let on_engines = engines_from_m.is_some_and(|far_m| surface_gap_m <= 1.1 * far_m);
+        let mut order = if (leap_cooling_back || on_engines) && !state.held.leap {
             let mut sublight = *ctrl;
             sublight.ship.leap_mps = sublight.ship.engine_mps;
             sublight.order(&RendezvousLook {
@@ -1004,8 +1033,9 @@ pub async fn fly_object_guarded(
     fly_object_guarded_inner(client, ball_id, gap_m, baseline_hull_damage, options, false).await
 }
 
-/// Same as [`fly_object_guarded`], and checks [`ensure_arrived`] when a guided `fly_to` ran
-/// (never reading stale `guided.last_end` after manual closed-loop ship rendezvous).
+/// Same as [`fly_object_guarded`] for a `flight` step: to a ship that the game lists it goes by Leap or on the engines as
+/// [`choose_flight`] finds, and it checks [`ensure_arrived`] when a guided `fly_to` ran (never reading stale
+/// `guided.last_end` after manual closed-loop ship rendezvous).
 pub async fn fly_object_guarded_checked(
     client: &mut impl GhostClient,
     ball_id: &str,

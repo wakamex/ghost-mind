@@ -69,8 +69,7 @@ pub use shapes::{Hull, HullClass, Vec3, add, cross, dot, norm, normalize, scale,
 pub use survivability::{
     COLLISION_WARN_CLEARANCE_M, CheckPart, CheckVerdict, CollisionLookInput,
     DEFAULT_ENEMY_THREAT_RADIUS_M, DEFAULT_WAY_OUT_SHADE_RADIUS_M, EmergencyShellInput,
-    EnemyContactInput, OrderStep, PartFinding, SURVIVABILITY_HOT_LEAP_FROM_M,
-    SURVIVABILITY_LEAP_FROM_M, SURVIVABILITY_SHADE_RADIUS_M, SurvivabilityInput,
+    EnemyContactInput, OrderStep, PartFinding, SURVIVABILITY_SHADE_RADIUS_M, SurvivabilityInput,
     SurvivabilityReport, evaluate_order_survivability, should_use_leap_for_leg, steps_from_json,
 };
 pub use thermal::{MAX_SAFE_LEAP_INTERNAL_K, SHADOW_TEMP_K, SHIP_CRITICAL_TEMP_K};

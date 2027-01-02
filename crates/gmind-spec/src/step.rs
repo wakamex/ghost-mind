@@ -342,6 +342,33 @@ pub struct HuntPack {
     pub job_id: Option<String>,
 }
 
+/// What the ship is to do with the object that a `flight` takes it to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FlightEnd {
+    /// Loot it.
+    Loot,
+    /// Take it aboard.
+    Take,
+    /// Put a can beside it, for a friend to take.
+    HandOver,
+}
+
+impl FlightEnd {
+    /// From how near the ship can do it. The game's own limit is 2.5 km.
+    pub fn reach_m(self) -> f64 {
+        match self {
+            Self::Loot => 2_300.0,
+            Self::Take | Self::HandOver => 2_400.0,
+        }
+    }
+
+    /// The gap to fly to. A flight to another ship is over at up to 1.15 times its gap, which is still in reach.
+    pub fn gap_m(self) -> f64 {
+        0.85 * self.reach_m()
+    }
+}
+
 /// Where a `flight` step goes, named by `to`. Every place takes only its own fields.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "to", rename_all = "snake_case", deny_unknown_fields)]
@@ -362,6 +389,11 @@ pub enum FlightTo {
         /// Leap engagement is refused.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         leap: Option<bool>,
+        /// How much fuel and charge count against time in the choice between a Leap and the engines: from 0, where only
+        /// time counts, to 1, where time does not. By default a third.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(range(min = 0.0, max = 1.0))]
+        economy: Option<f64>,
     },
     /// An object that the game lists, or with `shade` the shade behind it.
     Object {
@@ -377,6 +409,13 @@ pub enum FlightTo {
         /// As for a point.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         leap: Option<bool>,
+        /// As for a point.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(range(min = 0.0, max = 1.0))]
+        economy: Option<f64>,
+        /// Ends the flight where the ship can do this, in place of a `gap`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<FlightEnd>,
     },
     /// The nearest shade.
     Shade {
@@ -1984,18 +2023,22 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "flight",
         executable: true,
-        fields: "to, and by it: point: point [x,y,z], system?, gap?, leap? | object: target ({type|category|ball_id}), system?, gap?, shade?, leap? | \
+        fields: "to, and by it: point: point [x,y,z], system?, gap?, leap?, economy? | \
+            object: target ({type|category|ball_id}), system?, gap? or until?, shade?, leap?, economy? | \
             shade: radius?, clearance? | outside: system?, gap? | dock: target, take?, stay?, connect?, ship_port?, target_port? | \
             home: system_id? | system_name?, point?, refuel?, shade?",
         summary: "Fly the ship to a place, with the way, the Leaps and the stops in shade planned. `point`: a coordinate, round walls near \
-            it. `object`: a target, or the shade behind it (shade: true). `shade`: if sunlit, the nearest shade within `radius` (2,000 km), \
+            it. `object`: a target, or the shade behind it (shade: true); until: loot, take or hand_over ends the flight where the ship \
+            can do that, in place of a gap. `shade`: if sunlit, the nearest shade within `radius` (2,000 km), \
             `clearance` (60 m) behind a body or where the atlas knows one, and on to the next when there is no way or no shade. \
             `outside`: out of an enclosing structure on the engines. `dock`: dock at a station or assembly; take: true empties its hold \
             into the cargo; undocks afterward unless stay: true; connect: true docks only at a connector, which merge_section needs; \
             ship_port and target_port ([section_id, connector_id] from list_dock_ports, both or neither) pin that exact pair and refuse \
             with the ready ports if it is not ready. \
             `home`: cast and jump gate by gate to the home of the overlay's [fuel] table or the one named here, then come to rest in \
-            shade; ends as done at once when already at home. leap: true requires a Leap and refuses in shade if none is ready",
+            shade; ends as done at once when already at home. leap: true requires a Leap and refuses in shade if none is ready; \
+            economy: how much fuel and charge count against time in the choice between a Leap and the engines, from 0 (only time) to 1 \
+            (only fuel and charge), by default a third",
     },
     StepDoc {
         kind: "wait",

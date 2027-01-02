@@ -816,6 +816,9 @@ pub struct RunOptions {
     /// survival; `Some(0.0)` = refuse flights forecasting Shell injuries; `Some(n)` = accept up to
     /// `n` new injuries while the Shell survives).
     pub max_shell_injuries: Option<f64>,
+    /// The share of fuel and charge, against time, in the choice between a Leap and the engines: what the `flight` under
+    /// way says as its `economy`.
+    pub flight_economy: f64,
     /// Lets casts commit below the bingo-fuel floor because they are part of the trip home.
     pub exempt_from_bingo: bool,
     /// The mission itself brings the ship home, so its casts keep only the escape reserve and no fuel for a way back.
@@ -921,6 +924,7 @@ impl Default for RunOptions {
             fuel_reserve_kg: None,
             return_casts: None,
             max_shell_injuries: None,
+            flight_economy: ghost_world::leap::DEFAULT_FLIGHT_ECONOMY,
             exempt_from_bingo: false,
             is_way_home: false,
             steps_left: Vec::new(),

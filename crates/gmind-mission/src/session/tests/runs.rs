@@ -422,7 +422,7 @@ fn failures(report: &RunReport) -> Vec<String> {
 async fn a_stack_comes_to_its_steps_in_the_order_of_its_preview() {
     let fly = |z: f64| json!({"do": "flight", "to": "point", "point": [503_005.0, 0.0, z]});
     let print = print_step();
-    let far = json!({"do": "flight", "to": "point", "point": [505_505.0, 0.0, 0.0]});
+    let far = json!({"do": "flight", "to": "point", "point": [505_505.0, 0.0, 0.0], "economy": 1.0});
     for (tag, job_s, stack, ended) in [
         (
             "prints_end_beside",

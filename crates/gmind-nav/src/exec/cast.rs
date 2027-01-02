@@ -13,7 +13,7 @@ use crate::exec::laid_cast::{
 };
 use crate::exec::leap::{COASTED_MPS, LONGEST_LOOK_M, tau_s};
 use crate::exec::nav::{
-    ASIDE_GAP_M, FLIGHTS_ASIDE, MULTIHOP_LEAP_MIN_M, NoWay, fly_aside, fly_away, square_to, travel_point_multihop,
+    ASIDE_GAP_M, FLIGHTS_ASIDE, NoWay, fly_aside, fly_away, square_to, travel_point_multihop,
 };
 use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, Trend, due_in, up_to, wait_for};
 use crate::exec::shell::look_after;
@@ -53,6 +53,8 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::Instant;
 
+/// To a place nearer than this the ship flies, by Leap or on its engines, as a cast takes the same fuel at any distance.
+pub const CAST_FROM_M: f64 = 12_000.0;
 /// Hard timeout waiting for `cast_plot` alignment before aborting and failing cleanly.
 const CAST_ALIGN_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -321,7 +323,7 @@ pub async fn fly_instead_of_cast(
     options: &RunOptions,
 ) -> Result<Value> {
     if let Some(ref sink) = options.log {
-        let why = json!({"distance_m": distance_m.round(), "cast_from_m": MULTIHOP_LEAP_MIN_M});
+        let why = json!({"distance_m": distance_m.round(), "cast_from_m": CAST_FROM_M});
         sink.write("decision", "cast_too_short", why);
     }
     let mut ctx = ExecContext::new(baseline_hull_damage, options);
@@ -442,7 +444,7 @@ async fn execute_cast_depth(
                         return Ok(there);
                     }
                     options.check_destination(snap.solar_system_id, p)?;
-                    if dist < MULTIHOP_LEAP_MIN_M && options.along.is_empty() {
+                    if dist < CAST_FROM_M && options.along.is_empty() {
                         return on_heap(|| {
                             fly_instead_of_cast(client, p, dist, baseline_hull_damage, options)
                         })
@@ -460,7 +462,7 @@ async fn execute_cast_depth(
             return Ok(there);
         }
         options.check_destination(snap.solar_system_id, p)?;
-        if dist < MULTIHOP_LEAP_MIN_M && options.along.is_empty() {
+        if dist < CAST_FROM_M && options.along.is_empty() {
             return on_heap(|| fly_instead_of_cast(client, p, dist, baseline_hull_damage, options)).await;
         }
         (hop(here, p), Some(p), Some(p), None, dist, "point".to_owned())
@@ -1512,7 +1514,7 @@ async fn resolve_target_position(
             && let Some(dist) = plot["plot"]["quote"]["distance"]
                 .as_f64()
                 .or(quoted_distance_m)
-                .filter(|d| d.is_finite() && *d >= MULTIHOP_LEAP_MIN_M)
+                .filter(|d| d.is_finite() && *d >= CAST_FROM_M)
         {
             return Some(add(here, scale(dir, dist)));
         }
@@ -1882,7 +1884,7 @@ async fn execute_split_point_hop(
     {
         let v = cross(line, u);
         let offset_m = (dist * 0.35).min(40.0e9);
-        if offset_m >= MULTIHOP_LEAP_MIN_M {
+        if offset_m >= CAST_FROM_M {
             for side in [u, v, scale(v, -1.0), scale(u, -1.0)] {
                 let via = add(mid, scale(side, offset_m));
                 if options.check_destination(snap.solar_system_id, via).is_err() {
@@ -1903,7 +1905,7 @@ async fn execute_split_point_hop(
     if chosen.is_none() && allow_short_steps {
         for frac in [1.0 / 3.0, 0.25] {
             let step_m = dist * frac;
-            if step_m < MULTIHOP_LEAP_MIN_M {
+            if step_m < CAST_FROM_M {
                 continue;
             }
             let via = add(here, scale(way, frac));
@@ -2084,7 +2086,7 @@ async fn execute_split_hot_cap_hop(
     {
         let v = cross(line, u);
         let offset_m = (dist * 0.35).min(40.0e9);
-        if offset_m >= MULTIHOP_LEAP_MIN_M {
+        if offset_m >= CAST_FROM_M {
             for side in [u, v, scale(v, -1.0), scale(u, -1.0)] {
                 candidates.push((add(mid, scale(side, offset_m)), true));
             }

@@ -1,6 +1,7 @@
 //! Core trait and error types shared between live Ghost Protocol clients and offline tests.
 
 use anyhow::{Result, anyhow};
+use ghost_world::leap::LeapShipParams;
 use ghost_world::shapes::Hull;
 use ghost_world::wire::{parse_root_turn_radius, slowest_turn_radius};
 use serde_json::Value;
@@ -188,6 +189,8 @@ pub struct Kept {
     pub raider_ranges: HashMap<String, RaiderRange>,
     /// The ball id of the ship that last leapt, and how fast its Leap was in m/s.
     pub leap: Option<(String, f64)>,
+    /// The ball id of the ship whose modules were last read, and what its Leaps were counted with then, when it has one online.
+    pub leap_ship: Option<(String, LeapShipParams)>,
     /// The ball id of the ship that last released a Leap, and the measured delay (s) from the
     /// release order until `max_speed` fell back below leaping speed.
     pub leap_release_s: Option<(String, f64)>,

@@ -9,11 +9,11 @@
 use crate::daemon::LIGHT_SECOND_M;
 use crate::exec::ExecContext;
 use crate::exec::cast::{
-    emit_cast_completed_decision, ensure_fuel_for_return, fly_instead_of_cast, landing_failure, leave_behind,
+    CAST_FROM_M, emit_cast_completed_decision, ensure_fuel_for_return, fly_instead_of_cast, landing_failure, leave_behind,
     report_cast_fuel_before_leaving, surroundings_listed, watch_cast,
 };
 use crate::exec::leap::LONGEST_LOOK_M;
-use crate::exec::nav::{FLIGHTS_ASIDE, MULTIHOP_LEAP_MIN_M, fly_aside};
+use crate::exec::nav::{FLIGHTS_ASIDE, fly_aside};
 use crate::exec::pace::{FIRST_OBJECT, Patience, due_in, up_to};
 use crate::exec::route::come_to_rest;
 use crate::resolve::{count_cargo_qty, object_ball_id, parse_vec3};
@@ -135,7 +135,7 @@ pub async fn execute_laid_cast(
             };
             let here = from.position.context("ship position unavailable")?;
             let way_m = norm(sub(point, here));
-            if way_m < MULTIHOP_LEAP_MIN_M {
+            if way_m < CAST_FROM_M {
                 let flight = fly_instead_of_cast(client, point, way_m, ctx.baseline_hull_damage, options);
                 return Box::pin(flight).await;
             }

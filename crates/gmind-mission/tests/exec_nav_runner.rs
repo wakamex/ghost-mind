@@ -4418,6 +4418,8 @@ mod shade_tests {
     async fn a_place_that_is_in_the_sun_after_all_is_left_for_the_next_and_remembered() {
         let mut game = LeapGame::with_deceptive_rock();
         (game.sunny_k, game.others) = (200.0, vec![("rock-2", [HERE[0], 0.0, -4_000.0], 60.0)]);
+        // Each game sees two flights or more, and some go by Leap, which asks for more than a flight on the engines.
+        game.may_wait_s *= 2.0;
         let options = RunOptions::default();
         let found = seek(&mut game, "", &options).await.unwrap();
         assert_eq!((&found["flights"], game.shaded()), (&json!(2), true), "{found}");
@@ -4427,6 +4429,7 @@ mod shade_tests {
         assert_eq!((&found["flights"], game.shaded()), (&json!(1), true), "{found}");
         // The atlas remembers a place where no body stands any more.
         let mut game = beside_rocks([-6_000.0, 9e9]);
+        game.may_wait_s *= 2.0;
         let options = RunOptions { atlas: Some(atlas_with(&game, 3_000.0)), ..RunOptions::default() };
         let found = seek(&mut game, "", &options).await.unwrap();
         assert_eq!((&found["flights"], game.shaded()), (&json!(2), true), "{found}");
@@ -5629,7 +5632,7 @@ mod pickup_tests {
         use gmind_testgame::walls::WallWorld;
 
         let origin = [1.0e9, 0.0, 0.0];
-        let goal = add(origin, [12_500.0, 0.0, 0.0]); // >= MULTIHOP_LEAP_MIN_M so runner enters travel_styled
+        let goal = add(origin, [12_500.0, 0.0, 0.0]); // far enough for a Leap to pay, so runner enters travel_styled
         let wp0 = add(origin, [350.0, 340.0, 0.0]);
         let wp1 = add(origin, [450.0, 340.0, 0.0]);
         let waypoints = vec![wp0, wp1, goal];

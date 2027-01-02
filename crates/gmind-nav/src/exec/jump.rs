@@ -6,7 +6,7 @@ pub use gmind_spec::run_options::{casts_to_gate, most_casts};
 use crate::exec::ExecContext;
 use crate::exec::cast::{CAST_UNREACHABLE, execute_cast};
 use crate::exec::flight::{break_cloak, fly_object_guarded, is_cloak_refusal, wait_for_flight_unsuppressed};
-use crate::exec::nav::{MULTIHOP_LEAP_MIN_M, travel_to_gate};
+use crate::exec::nav::{leaps_to_gate, travel_to_gate};
 use crate::exec::pace::{Patience, SOON};
 use crate::resolve::{reach_told, resolve_stargate, resolve_target};
 use crate::runner::{RunOptions, on_heap};
@@ -429,14 +429,17 @@ pub async fn execute_jump(
     let Gate { label, ball_id, way: dir_reply, distance_m: mut dist, .. } = gate;
     let ball_id = ball_id.with_context(|| format!("Stargate {label} not visible on local overview"))?;
 
-    // Long Stargate approaches (e.g. landing 12-500 km off-gate after a site cast) go by Leap first, instead of
-    // crawling sublight for minutes and timing out `max_flight_polls`.
-    if dist >= MULTIHOP_LEAP_MIN_M
-        && let Some(ball) = snap.position.zip(dir_reply.as_ref()).and_then(|(here, way)| reach_told(way, here))
+    // Stargate approaches on which a Leap pays (e.g. landing up to 500 km off-gate after a site cast) go by Leap first,
+    // instead of crawling sublight for minutes and timing out `max_flight_polls`.
+    let mut exec_ctx = ExecContext::new(baseline_hull_damage, options);
+    let gap_m = JUMP_APPROACH_TARGET_M - 50.0;
+    if dist > JUMP_APPROACH_TARGET_M
+        && let Some((here, way)) = snap.position.zip(dir_reply.as_ref())
+        && let Some(ball) = reach_told(way, here)
+        && on_heap(|| leaps_to_gate(client, &ball, here, gap_m, &mut exec_ctx)).await?
     {
         wait_for_flight_unsuppressed(client, options).await;
-        let mut exec_ctx = ExecContext::new(baseline_hull_damage, options);
-        travel_to_gate(client, &ball, &ball_id, JUMP_APPROACH_TARGET_M - 50.0, &mut exec_ctx).await?;
+        travel_to_gate(client, &ball, &ball_id, gap_m, &mut exec_ctx).await?;
         dist = client
             .call("get_direction", json!({"ball_id": ball_id}))
             .await

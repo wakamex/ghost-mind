@@ -865,9 +865,10 @@ async fn cast_shell_injury_budget_goes_without_limit_or_above_forecast_and_refus
     // 2. Cold shade ship casting to 673 K sun followed by 14 km of sunlit sublight flight, in legs too
     //    short for a Leap: goes without a limit (reporting forecast before leaving) and is refused with 0.
     let sunlit_dest = [STAR_AWAY_M, 400_000.0, 0.0];
-    let post_sun_legs: Vec<Value> = [3_500.0, 7_000.0, 10_500.0, 14_000.0]
-        .map(|y| json!({"do": "flight", "to": "point", "point": add(sunlit_dest, [0.0, y, 0.0]), "gap": 100}))
-        .into();
+    let post_sun_legs: Vec<Value> = (1..=28)
+        .map(|leg| add(sunlit_dest, [0.0, 500.0 * f64::from(leg), 0.0]))
+        .map(|point| json!({"do": "flight", "to": "point", "point": point, "gap": 50}))
+        .collect();
     let (post_casts_0, post_done_0, post_plan_0, post_log_0) = run_cast_case(
         start,
         sunlit_dest,
@@ -1068,7 +1069,7 @@ async fn preflight_heat_check_counts_short_walled_point_flight_as_sublight_and_l
     use crate::exec::nav::{DetourReply, WaypointDetourHook};
 
     let start = [STAR_AWAY_M, 0.0, 0.0];
-    let goal = add(start, [0.0, 10_000.0, 0.0]); // 10 km: >= DRILL_LEAP_MIN_M (4 km), < MULTIHOP_LEAP_MIN_M (12 km)
+    let goal = add(start, [0.0, 10_000.0, 0.0]); // 10 km: a Leap pays, but not round walls
 
     let run_case = |tag: &'static str, with_walls: bool| async move {
         let dir = temp_dir(&format!("preflight_walled_leap_{tag}"));
@@ -1145,7 +1146,7 @@ async fn preflight_heat_check_counts_short_walled_point_flight_as_sublight_and_l
         (reached, game.flown_from.is_empty(), !game.engaged.is_empty(), moved_m, plan, failed)
     };
 
-    // 1. With walls within 10 km and detour_hook set: fly_to_point flies sublight (< 12 km), so
+    // 1. With walls within 10 km and detour_hook set: fly_to_point flies sublight, so
     //    preflight refuses before leaving and logs the sublight forecast in flight_plan.
     let (reached_w, no_fly_to_w, leaped_w, moved_w, plan_w, failed_w) =
         run_case("with_walls", true).await;

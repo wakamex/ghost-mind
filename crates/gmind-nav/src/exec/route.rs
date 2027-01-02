@@ -7,13 +7,15 @@ use crate::exec::ExecContext;
 use crate::exec::flight::{fly_point_guarded, steer_to_object, wait_for_flight_unsuppressed};
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{
-    DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M, NoWay, ObstacleBall, Surroundings, WaypointDetourHook,
-    check_far_point, ensure_within_travel, fly_point, keep_off_star, order_flight,
+    DetourQuery, DetourReply, NoWay, ObstacleBall, Surroundings, WaypointDetourHook,
+    check_far_point, choose_flight, choose_way_now, ensure_within_travel, fly_point, keep_off_star, leap_figures,
+    order_flight,
 };
 use crate::exec::pace::{Patience, SOON, arrival_due, coast_due, up_to};
 use crate::resolve::{centre_told, parse_vec3, place_told};
 use crate::safety::SafetySnapshot;
 use anyhow::{Context, Result, bail};
+use ghost_world::leap::Stretch;
 use ghost_world::safety_filter::point_to_segment_distance;
 use ghost_world::shadow::{SHIP_REACH_M, ShadowScene, WayClearance};
 use ghost_world::shapes::{Hull, Vec3, add, dot, norm, normalize, scale, sub};
@@ -122,7 +124,8 @@ pub struct CachedSurroundings {
 }
 
 /// Flies to a point as a `flight` step does. Where walls stand between, it goes round them: the whole way by the hook's
-/// plan when that is short, and else only up to the last corner, from where a Leap has the way free.
+/// plan when a Leap past the walls would cost more than that, and else only up to the last corner, from where a Leap has the
+/// way free.
 pub async fn fly_to_point(
     client: &mut impl GhostClient,
     point: Vec3,
@@ -134,9 +137,14 @@ pub async fn fly_to_point(
         let far_m = parse_vec3(&ship["position"]).map_or(0.0, |here| norm(sub(point, here)));
         // (before it flies round the walls)
         ensure_within_travel(far_m)?;
-        if walls_within(client, far_m.max(1_000.0)).await {
-            if far_m < MULTIHOP_LEAP_MIN_M {
-                return fly_route(client, point, gap_m, ctx).await;
+        let listed = client.call("list_collision_objects", json!({})).await.unwrap_or_default();
+        let reach_m = far_m.max(1_000.0);
+        if has_walls_within(&listed, reach_m) {
+            if far_m < gmind_spec::solids::REACH_M {
+                let way = Stretch { walled_m: walled_m(&listed, reach_m), ..Stretch::to_point(far_m, gap_m) };
+                if !choose_flight(client, way, point, ctx).await?.is_some_and(|choice| choice.leaps) {
+                    return fly_route(client, point, gap_m, ctx).await;
+                }
             }
             check_far_point(client, point, ctx).await?;
             if let Flight::NoWay(why) = fly_planned_excluding(client, point, END_M, None, true, ctx).await? {
@@ -239,6 +247,20 @@ pub async fn walls_within(client: &mut impl GhostClient, reach_m: f64) -> bool {
 pub fn has_walls_within(listed: &Value, reach_m: f64) -> bool {
     let mut objects = listed["objects"].as_array().into_iter().flatten();
     objects.any(|object| has_inside(object) && object["gap"].as_f64().is_none_or(|gap_m| gap_m < reach_m))
+}
+
+/// How far the engines have to take the ship before the structures that [`has_walls_within`] finds are out of its way: to
+/// one and half round it, or out from inside one.
+pub fn walled_m(listed: &Value, reach_m: f64) -> f64 {
+    let objects = listed["objects"].as_array().into_iter().flatten().filter(|object| has_inside(object));
+    objects
+        .filter_map(|object| {
+            // (one of unknown size may fill the whole way)
+            let (gap_m, radius_m) = (object["gap"].as_f64().unwrap_or(0.0), object["radius"].as_f64().unwrap_or(reach_m));
+            let out_m = if gap_m > 0.0 { gap_m + std::f64::consts::PI * radius_m } else { radius_m };
+            (gap_m < reach_m).then_some(out_m)
+        })
+        .fold(0.0, f64::max)
 }
 
 /// The centre of an object that does not move.
@@ -434,9 +456,15 @@ async fn fly_planned_excluding(
         };
         let mut leads_on = false;
         if corners_only {
-            let here = ctx.read(client).await?.position.context("ship position unavailable")?;
+            let snap = ctx.read(client).await?;
+            let here = snap.position.context("ship position unavailable")?;
+            let ship = leap_figures(client, &snap).await;
             let starts = std::iter::once(&here).chain(&waypoints);
-            let far = starts.zip(&waypoints).position(|(a, b)| norm(sub(*b, *a)) >= MULTIHOP_LEAP_MIN_M);
+            let far = starts.zip(&waypoints).position(|(a, b)| {
+                let leg_m = norm(sub(*b, *a));
+                let way = Stretch::to_point(leg_m, TURN_M);
+                leg_m >= gmind_spec::solids::REACH_M || choose_way_now(&ship, &snap, way, *b, ctx.options).leaps
+            });
             let last = waypoints.len() - 1;
             let near = far.unwrap_or(last).min(last);
             leads_on = near < last;
@@ -2217,11 +2245,16 @@ pub async fn check_sunlit_flight_heat_over(
     }
     // Look-back 656 Fix 4: when the ship already stands in overheating sun and is flying to a
     // known verified shade, allow the sublight rescue if it finishes before Shell injury instead
-    // of leaving the ship stopped in sunlight, unless an online Leap can make the 4+ km hop
+    // of leaving the ship stopped in sunlight, unless an online Leap can make the hop
     // directly (in which case let `fly_point` Leap it instead of crawling on engines).
+    let can_leap = has_online_leap
+        && match ctx.seen.clone() {
+            Some(snap) => leap_figures(client, &snap).await.shortest_leap_m() <= dist_m,
+            None => true,
+        };
     if !started_in_shade
         && dest_is_known_shade
-        && !(has_online_leap && dist_m >= crate::exec::nav::DRILL_LEAP_MIN_M)
+        && !can_leap
         && refusal_survives_to_shade(
             &thermal,
             internal_k,

@@ -764,7 +764,7 @@ async fn a_shot_by_a_ship_that_no_look_has_shown_yet_counts_by_what_the_next_one
     }
     let (far, near): (Change, Change) = (|game| comes(game, 178.5), |game| comes(game, 90.0));
     let wait = json!([{"do": "wait", "seconds": 15}]);
-    let flight = json!([{"do": "flight", "to": "point", "point": [597_000.0, 0.0, 0.0], "gap": 100}]);
+    let flight = json!([{"do": "flight", "to": "point", "point": [597_000.0, 0.0, 0.0], "gap": 100, "economy": 1.0}]);
     for (what, steps) in [("waits", &wait), ("flies", &flight)] {
         for (from, change, stays) in [("far", far, true), ("near", near, false)] {
             for at_s in [2.0, 5.3, 8.1] {
@@ -863,7 +863,9 @@ async fn a_pilot_takes_an_inoculation_during_a_step_and_the_step_goes_on() {
 async fn a_player_who_attacks_during_any_cast_is_left_by_leap_while_the_game_still_stops_the_cast() {
     const HERE: Vec3 = [600_000.0, 0.0, 0.0];
     let to = [82e9, 0.0, 0.0];
-    let flight = json!([{"do": "cast", "point": to, "refuel": false}, {"do": "flight", "to": "point", "point": add(to, [0.0, 0.0, 4_100.0])}]);
+    // (the flight after it stays on the engines, so that every Leap is one away from the player)
+    let on = json!({"do": "flight", "to": "point", "point": add(to, [0.0, 0.0, 4_100.0]), "economy": 1.0});
+    let flight = json!([{"do": "cast", "point": to, "refuel": false}, on]);
     let shoots: fn(&mut LeapGame) = |game| {
         game.ship.hull_damage += 26.0;
         game.tell_of_hit("26 from Stranger [TAG] - Cutting Laser - Hits");
@@ -2759,9 +2761,10 @@ async fn a_ship_held_in_the_sun_near_shades_reaches_shade_at_rest_without_injury
             steps: None,
             released_s: None,
         },
+        // (no Leap is so short, and one would have to see the wall, which no look shows here)
         HeldInSunCase {
-            name: "held 2 km before the shade",
-            wall: |_, to| to[1] > 1_500.0,
+            name: "held 1.95 km before the shade",
+            wall: |_, to| to[1] > 1_850.0,
             from_m: 0.0,
             inside_k: 10.0,
             steps: None,
@@ -2825,7 +2828,10 @@ async fn a_ship_held_in_the_sun_near_shades_reaches_shade_at_rest_without_injury
         (game.wall, game.wanders, game.goes_around) = (wall, true, true);
         put_on_stack(
             &dir,
-            &steps.unwrap_or_else(|| json!([{"do": "flight", "to": "point", "point": goal}])).to_string(),
+            // (on the engines, as the walls hold only those)
+            &steps
+                .unwrap_or_else(|| json!([{"do": "flight", "to": "point", "point": goal, "gap": 150.0, "economy": 1.0}]))
+                .to_string(),
         );
         let (_, log) = Box::pin(watch_session(&mut game, &dir, 1500, None)).await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);

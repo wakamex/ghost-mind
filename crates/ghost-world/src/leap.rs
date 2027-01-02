@@ -577,9 +577,255 @@ pub fn simulate_leap_leg(
     }
 }
 
+/// How much fuel and charge count against time when a step does not say: time counts twice as much as both together,
+/// as suits farming.
+pub const DEFAULT_FLIGHT_ECONOMY: f64 = 1.0 / 3.0;
+
+/// A stretch to fly, as each of the two ways would fly it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct Stretch {
+    /// How far the engines would have to take the ship.
+    pub engines_m: f64,
+    /// How far a Leap would carry it.
+    pub leap_m: f64,
+    /// What the engines would have to fly all the same after the Leap.
+    pub tail_m: f64,
+    /// What they would have to fly before it, past walls through which nothing leaps.
+    pub walled_m: f64,
+    /// How far a Leap may run on past its end.
+    pub spare_m: f64,
+    /// The flight is over as soon as the coasting ship has no more than this left to coast.
+    pub coasts_in_m: f64,
+    /// What the ship has to have charged before it leaps, when that is more than the Leap takes.
+    pub start_mj: f64,
+}
+
+impl Stretch {
+    /// A flight to `gap_m` from a point, by a Leap that comes to rest there as exactly as releases take effect.
+    pub fn to_point(distance_m: f64, gap_m: f64) -> Self {
+        let gap_m = gap_m.max(0.0);
+        let off_m = crate::thermal::LEAP_INTO_RESIDUAL_TAIL_M.max(gap_m);
+        Self { spare_m: off_m, ..Self::ends_short(distance_m, gap_m, off_m) }
+    }
+
+    /// A flight to `gap_m` from something, by a Leap that ends `stop_m` before it and runs no nearer.
+    pub fn ends_short(distance_m: f64, gap_m: f64, stop_m: f64) -> Self {
+        let engines_m = (distance_m - gap_m).max(0.0);
+        Self {
+            engines_m,
+            leap_m: (distance_m - stop_m).max(0.0),
+            tail_m: (stop_m - gap_m).clamp(0.0, engines_m),
+            ..Self::default()
+        }
+    }
+}
+
+/// The heat that a stretch is flown in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StretchHeat {
+    /// With the temperature outside as its `sunlit_external_k`.
+    pub model: ThermalModel,
+    pub internal_k: f64,
+    pub overheat_at_k: f64,
+}
+
+/// What one way of flying a stretch costs the ship.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct WayCost {
+    /// With turning, charging, speeding up and slowing down.
+    pub time_s: f64,
+    /// The part of it that the ship waits for charge.
+    pub charging_s: f64,
+    /// The part of it that the engines take after a Leap.
+    pub tail_s: f64,
+    pub fuel_kg: f64,
+    pub charge_mj: f64,
+    pub peak_k: Option<f64>,
+}
+
+/// Which way a stretch is flown, and what both would cost.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct FlightChoice {
+    pub leaps: bool,
+    pub reason: &'static str,
+    /// The share of fuel and charge that it was made with.
+    pub economy: f64,
+    pub engines: WayCost,
+    /// `None` when the ship cannot leap this stretch.
+    pub leap: Option<WayCost>,
+}
+
+impl FlightChoice {
+    pub fn can_leap(&self) -> bool {
+        self.leap.is_some()
+    }
+}
+
+impl LeapShipParams {
+    /// The shortest way that a Leap of this ship takes it, from rest to rest.
+    pub fn shortest_leap_m(&self) -> f64 {
+        let online = (self.leap_cap_drain_mw / DEFAULT_LEAP_CAP_DRAIN_MW).round().max(1.0) as usize;
+        leap_shortest_push_m(self.leap_speed_mps, estimate_leap_release_delay_s(online))
+    }
+}
+
+/// Chooses between a Leap and the engines by what each costs this ship now. `economy` is the share of fuel and charge in
+/// that, from 0, where only time counts, to 1, where time does not. Fuel and charge count as shares of what is aboard, and
+/// both time and these are measured against the dearer way, so that no unit weighs more than another. A way that overheats
+/// the ship loses against one that does not.
+pub fn choose_way(
+    ship: &LeapShipParams,
+    stretch: &Stretch,
+    heat: Option<&StretchHeat>,
+    recharge_mw: f64,
+    economy: f64,
+) -> FlightChoice {
+    use crate::thermal::{HeatOffsetMode, LEAP_ALIGN_OVERHEAD_S, predict_temp_after};
+    let (cruise_mps, tau_s) = (ship.cruise_speed_mps.max(1.0), ship.tau_s());
+    let economy = if economy.is_finite() { economy.clamp(0.0, 1.0) } else { DEFAULT_FLIGHT_ECONOMY };
+    let cost = |parts: &[(f64, HeatOffsetMode)], charging_s: f64, tail_s: f64, charge_mj: f64| {
+        let time_s: f64 = parts.iter().map(|(s, _)| s).sum();
+        let peak_k = heat.map(|heat| {
+            let (mut now_k, mut peak_k) = (heat.internal_k, heat.internal_k);
+            for (s, mode) in parts {
+                let goes_to_k = heat.model.sunlit_external_k + heat.model.offset_for_mode(*mode);
+                let fades_s = if goes_to_k >= now_k { heat.model.tau_heat_s } else { heat.model.tau_cool_s };
+                now_k = predict_temp_after(now_k, goes_to_k, *s, fades_s);
+                peak_k = peak_k.max(now_k);
+            }
+            peak_k
+        });
+        // The ship burns about as much in a second on its engines as in a Leap.
+        let fuel_kg = (time_s - charging_s) * ship.leap_fuel_rate_per_s.max(0.0);
+        WayCost { time_s, charging_s, tail_s, fuel_kg, charge_mj, peak_k }
+    };
+    let engines_s = LEAP_ALIGN_OVERHEAD_S + stretch.engines_m / cruise_mps + tau_s;
+    let engines = cost(&[(engines_s, HeatOffsetMode::Sublight)], 0.0, 0.0, 0.0);
+    let stays = |reason| FlightChoice { leaps: false, reason, economy, engines, leap: None };
+    if !ship.has_online_leap {
+        return stays("no Leap online");
+    }
+    let leap_m = stretch.leap_m - stretch.walled_m;
+    if leap_m <= 0.0 || ship.shortest_leap_m() > leap_m + stretch.spare_m {
+        let is_walled = stretch.walled_m > 0.0;
+        return stays(if is_walled { "a wall is in the lane" } else { "the shortest Leap would run past the end" });
+    }
+    let flown = simulate_leap_leg(ship, leap_m, 0.0, 0.0, false);
+    let charging_s = if ship.cap_max_mj > 0.0 {
+        // (what the capacitor does not hold at once has to come in on the way)
+        let on_the_way_s = (flown.cap_used_mj - ship.cap_max_mj).max(0.0) / recharge_mw.max(0.25);
+        let needs_mj = flown.cap_used_mj.max(stretch.start_mj);
+        on_the_way_s + cap_recharge_wait_s(ship.cap_mj, needs_mj, ship.cap_max_mj, recharge_mw)
+    } else {
+        0.0
+    };
+    let coast_s = if stretch.coasts_in_m > 0.0 {
+        let left_s = tau_s * (flown.peak_speed_mps * tau_s / stretch.coasts_in_m).max(1.0).ln();
+        left_s.min(flown.decel_s)
+    } else {
+        flown.decel_s
+    };
+    let tail_s = if stretch.tail_m > 0.0 { stretch.tail_m / cruise_mps + tau_s } else { 0.0 };
+    // Charge weighs by what is stored now, so that it is dear to a ship that has little of it.
+    let charge_share = if ship.cap_max_mj > 0.0 { flown.cap_used_mj / ship.cap_mj.max(flown.cap_used_mj) } else { 0.0 };
+    let parts = [
+        (charging_s, HeatOffsetMode::Idle),
+        (stretch.walled_m / cruise_mps, HeatOffsetMode::Sublight),
+        (LEAP_ALIGN_OVERHEAD_S, HeatOffsetMode::Sublight),
+        (flown.hold_s, HeatOffsetMode::Leap),
+        (coast_s, HeatOffsetMode::Idle),
+        (tail_s, HeatOffsetMode::Sublight),
+    ];
+    let leap = cost(&parts, charging_s, tail_s, flown.cap_used_mj);
+
+    let overheats = |way: &WayCost| {
+        way.peak_k.zip(heat).is_some_and(|(peak_k, heat)| heat.overheat_at_k > 0.0 && peak_k >= heat.overheat_at_k)
+    };
+    let (leaps, reason) = match (overheats(&leap), overheats(&engines)) {
+        (false, true) => (true, "only the Leap keeps the ship cool"),
+        (true, false) => (false, "only the engines keep the ship cool"),
+        _ => {
+            let of = |part: f64, whole: f64| if whole > 0.0 { part / whole } else { 0.0 };
+            let leap_takes = of(leap.fuel_kg, ship.fuel_units) + charge_share;
+            let engines_take = of(engines.fuel_kg, ship.fuel_units);
+            let (most_s, most) = (leap.time_s.max(engines.time_s), leap_takes.max(engines_take));
+            let costs = |time_s: f64, takes: f64| (1.0 - economy) * of(time_s, most_s) + economy * of(takes, most);
+            if costs(leap.time_s, leap_takes) < costs(engines.time_s, engines_take) {
+                (true, "the Leap costs less")
+            } else {
+                (false, "the engines cost less")
+            }
+        }
+    };
+    FlightChoice { leaps, reason, economy, engines, leap: Some(leap) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A heavy freighter with three Leaps in full sun, 16 K inside.
+    fn freighter() -> (LeapShipParams, StretchHeat) {
+        let ship = LeapShipParams {
+            mass_kg: 15_450_000.0,
+            agility: 0.42,
+            cruise_speed_mps: 45.0,
+            leap_speed_mps: 4_000.0,
+            cap_mj: 1_414.0,
+            cap_max_mj: 1_414.0,
+            leap_cap_drain_mw: 6.0,
+            fuel_units: 2_000.0,
+            leap_fuel_rate_per_s: 0.029,
+            brake_decel_mps2: 0.0,
+            has_online_leap: true,
+            online_boosters: 2,
+        };
+        let model = ThermalModel { sunlit_external_k: 400.0, ..ThermalModel::default() };
+        (ship, StretchHeat { model, internal_k: 16.0, overheat_at_k: 500.0 })
+    }
+
+    #[test]
+    fn a_short_stretch_goes_by_what_each_way_costs_this_ship() {
+        let (ship, heat) = freighter();
+        let way = Stretch::to_point(6_600.0, 50.0);
+        let choose = |ship: &LeapShipParams, way: &Stretch, economy| {
+            choose_way(ship, way, Some(&heat), STARTER_CAP_RECHARGE_MW, economy)
+        };
+        let usual = choose(&ship, &way, DEFAULT_FLIGHT_ECONOMY);
+        let leap = usual.leap.unwrap();
+        assert!(usual.leaps, "{usual:?}");
+        assert!(leap.time_s < 60.0 && usual.engines.time_s > 140.0, "{usual:?}");
+        assert!((8.0..16.0).contains(&leap.charge_mj) && leap.fuel_kg < usual.engines.fuel_kg, "{usual:?}");
+        assert!(leap.peak_k.unwrap() < usual.engines.peak_k.unwrap(), "{usual:?}");
+
+        let thrifty = choose(&ship, &way, 1.0);
+        assert!(!thrifty.leaps && thrifty.can_leap(), "turned to charge and fuel: {thrifty:?}");
+
+        let fast = LeapShipParams { cruise_speed_mps: 450.0, ..ship.clone() };
+        let empty = LeapShipParams { cap_mj: 0.0, ..ship.clone() };
+        let bare = LeapShipParams { has_online_leap: false, ..ship.clone() };
+        let walled = Stretch { walled_m: 5_500.0, ..way };
+        let short = Stretch::to_point(3_500.0, 50.0);
+        assert!(choose(&ship, &short, DEFAULT_FLIGHT_ECONOMY).leaps);
+        for (what, ship, way) in [
+            ("fast cruise", &fast, &way),
+            ("little charge", &empty, &short),
+            ("no Leap", &bare, &way),
+            ("a wall in the lane", &ship, &walled),
+            ("nearer than the shortest Leap", &ship, &Stretch::to_point(1_500.0, 50.0)),
+        ] {
+            let choice = choose(ship, way, DEFAULT_FLIGHT_ECONOMY);
+            assert!(!choice.leaps, "{what}: {choice:?}");
+        }
+    }
+
+    #[test]
+    fn a_way_that_overheats_the_ship_loses_against_one_that_does_not() {
+        let (ship, mut heat) = freighter();
+        heat.model.sunlit_external_k = 666.0;
+        let choice = choose_way(&ship, &Stretch::to_point(6_600.0, 50.0), Some(&heat), 0.36, 1.0);
+        assert!(choice.leaps && choice.engines.peak_k.unwrap() >= 500.0, "{choice:?}");
+    }
 
     #[test]
     fn a_leap_released_when_told_comes_to_rest_level_with_the_point() {

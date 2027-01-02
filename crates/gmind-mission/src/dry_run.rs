@@ -74,8 +74,10 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             target,
             gap,
             shade,
+            until,
             ..
         }) => {
+            let gap = until.map(|end| end.gap_m()).or(*gap);
             let resolved = resolve_target(client, target).await?;
             if *shade == Some(true) {
                 let geom = compute_anti_sun_shade_point(

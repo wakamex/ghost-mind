@@ -4520,7 +4520,8 @@ def stay_until_hot(ctx):
         return "stay"
     return "default"
 
-r = fly(flight(to="point", point=[15000000000.0, -6000.0, 0.0]), on_escape=stay_until_hot)
+# (on its engines, which leave time for the change on the way)
+r = fly(flight(to="point", point=[15000000000.0, -6000.0, 0.0], economy=1.0), on_escape=stay_until_hot)
 "#;
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let mut guard_escapes = 0u64;

@@ -416,8 +416,17 @@ fn lint_steps_with_system(
         }
 
         match &ms.step {
-            Step::Flight(FlightTo::Object { target, system, gap, .. }) => {
+            Step::Flight(FlightTo::Object { target, system, gap, shade, leap, economy, until }) => {
                 check_system(system.as_deref(), "flight", idx, &mut diagnostics);
+                check_economy(*economy, idx, &mut diagnostics);
+                if until.is_some() && (gap.is_some() || *shade == Some(true) || *leap == Some(true)) {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "until_with_gap".into(),
+                        message: "flight takes `until` in place of `gap`, and neither `shade` nor `leap` beside it".into(),
+                    });
+                }
                 if target.is_hardcoded_id() {
                     diagnostics.push(Diagnostic {
                         severity: strict_sev,
@@ -430,8 +439,9 @@ fn lint_steps_with_system(
                     check_non_negative(*g, idx, "gap", &mut diagnostics);
                 }
             }
-            Step::Flight(FlightTo::Point { point, system, gap, .. }) => {
+            Step::Flight(FlightTo::Point { point, system, gap, economy, .. }) => {
                 check_system(system.as_deref(), "flight", idx, &mut diagnostics);
+                check_economy(*economy, idx, &mut diagnostics);
                 check_vec3(point, idx, "point", &mut diagnostics);
                 let has_system = system.as_deref().is_some_and(|s| !s.trim().is_empty())
                     || (!left_system && mission_system.is_some());
@@ -1916,6 +1926,17 @@ fn check_non_negative(val: f64, step: usize, field: &str, out: &mut Vec<Diagnost
     }
 }
 
+fn check_economy(economy: Option<f64>, step: usize, out: &mut Vec<Diagnostic>) {
+    if economy.is_some_and(|e| !(0.0..=1.0).contains(&e)) {
+        out.push(Diagnostic {
+            severity: Severity::Error,
+            step: Some(step),
+            code: "invalid_number".into(),
+            message: "economy must be from 0 (only time counts) to 1 (only fuel and charge count)".into(),
+        });
+    }
+}
+
 fn check_positive(val: f64, step: usize, field: &str, out: &mut Vec<Diagnostic>) {
     if !val.is_finite() || val <= 0.0 {
         out.push(Diagnostic {
@@ -1945,6 +1966,22 @@ mod tests {
             let report = lint_str(&step, LintOptions::default());
             let found = report.diagnostics.iter().filter(|found| found.code == "ship_name").count();
             assert_eq!((found, report.has_errors()), (errors, errors > 0), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_flight_takes_a_preference_and_what_it_is_for() {
+        for (fields, code) in [
+            (r#""until": "loot", "economy": 1"#, None),
+            (r#""until": "hand_over", "economy": 0"#, None),
+            (r#""economy": 1.5"#, Some("invalid_number")),
+            (r#""until": "take", "gap": 500"#, Some("until_with_gap")),
+            (r#""until": "take", "shade": true"#, Some("until_with_gap")),
+        ] {
+            let step = format!(r#"[{{"do": "flight", "to": "object", "target": {{"type": "Miner Wreck"}}, {fields}}}]"#);
+            let report = lint_str(&step, LintOptions::default());
+            let found = report.diagnostics.iter().find(|found| found.severity == Severity::Error);
+            assert_eq!(found.map(|found| found.code.as_str()), code, "{fields}");
         }
     }
 

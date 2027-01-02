@@ -4,7 +4,7 @@ use crate::daemon::extract_system_security;
 use crate::exec::ExecContext;
 use crate::exec::cast::execute_cast;
 use crate::exec::jump::execute_jump;
-use crate::exec::nav::{MULTIHOP_LEAP_MIN_M, travel_point_fast, travel_point_multihop};
+use crate::exec::nav::{travel_point_fast, travel_point_multihop};
 use crate::exec::shade::seek_shade;
 use crate::resolve::{norm, resolve_stargate, sub};
 use crate::runner::RunOptions;
@@ -226,7 +226,7 @@ pub async fn plan_home_route_hops(
 }
 
 /// Loose arrival radius (m) for `go_home` point legs during attack transit or when `shade = false`.
-const GO_HOME_TRANSIT_GAP_M: f64 = MULTIHOP_LEAP_MIN_M;
+const GO_HOME_TRANSIT_GAP_M: f64 = 12_000.0;
 
 fn pilot_listed(snap: &crate::safety::SafetySnapshot, pilot_id: u64) -> bool {
     snap.all_players

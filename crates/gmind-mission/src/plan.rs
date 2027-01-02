@@ -734,7 +734,7 @@ fn note_step_cast_needs(
                 && gate_to.is_none()
                 && point.is_some_and(|pt| {
                     snap.position
-                        .is_some_and(|p| norm(sub(pt, p)) < crate::exec::nav::MULTIHOP_LEAP_MIN_M)
+                        .is_some_and(|p| norm(sub(pt, p)) < crate::exec::cast::CAST_FROM_M)
                 });
             if !short_point_hop {
                 needs.needs_caster_for.get_or_insert("cast");
@@ -789,7 +789,7 @@ fn note_step_cast_needs(
             let short_point_hop = system.is_none()
                 && point.is_some_and(|pt| {
                     snap.position
-                        .is_some_and(|p| norm(sub(pt, p)) < crate::exec::nav::MULTIHOP_LEAP_MIN_M)
+                        .is_some_and(|p| norm(sub(pt, p)) < crate::exec::cast::CAST_FROM_M)
                 });
             if !already_system && !short_point_hop {
                 needs.torches_needed = needs.torches_needed.saturating_add(3);
@@ -1575,7 +1575,8 @@ async fn resolve_step(
             gap,
             shade,
             leap,
-            ..
+            economy,
+            until,
         }) => {
             let resolved = resolve_target(client, target).await?;
             let concrete = Step::Flight(FlightTo::Object {
@@ -1584,6 +1585,8 @@ async fn resolve_step(
                 gap: *gap,
                 shade: *shade,
                 leap: *leap,
+                economy: *economy,
+                until: *until,
             });
             if *shade == Some(true) {
                 let geom = compute_anti_sun_shade_point(

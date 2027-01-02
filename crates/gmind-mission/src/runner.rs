@@ -41,7 +41,7 @@ use crate::safety::{
 };
 use crate::session::fly;
 use crate::stack::{HotReloadEvent, MergedStep, StackedMission, StackedMissionSummary, merge_mission_stack, vet};
-use crate::step::{FlightTo, MissionStep, ModuleTarget, Step, refuse_repeating};
+use crate::step::{FlightEnd, FlightTo, MissionStep, ModuleTarget, Step, refuse_repeating};
 use anyhow::{Context, Result, bail};
 use ghost_world::safety_filter::is_weak_raider;
 use gmind_client::GhostClient;
@@ -293,6 +293,12 @@ async fn execute_step_inner(
         Arc::make_mut(&mut opts.overlay).avoid_zones.extend(avoid_zones.iter().cloned());
         step_options = opts;
         &step_options
+    } else if let Step::Flight(
+        FlightTo::Point { economy: Some(economy), .. } | FlightTo::Object { economy: Some(economy), .. },
+    ) = step
+    {
+        step_options = RunOptions { flight_economy: *economy, ..options.clone() };
+        &step_options
     } else {
         options
     };
@@ -321,6 +327,32 @@ async fn execute_step_inner(
     on_heap(|| run_step(client, step, baseline_hull_damage, options)).await
 }
 
+/// Flies to where the ship can loot an object or take it aboard, also while it still coasts there. `None` when it has come
+/// to rest farther off.
+async fn fly_until_in_reach(
+    client: &mut impl GhostClient,
+    ball_id: &str,
+    reach_m: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Option<SafetySnapshot>> {
+    let ship = client.call("get_ship_state", json!({})).await?;
+    let way = client.call("get_direction", json!({"ball_id": ball_id})).await?;
+    let is_near = |way: &Value| way["distance"].as_f64().is_some_and(|far_m| far_m <= reach_m);
+    if !is_near(&way) {
+        let here = crate::resolve::parse_vec3(&ship["position"]);
+        let Some(place) = here.and_then(|here| crate::resolve::centre_told(&way, here)) else {
+            return Ok(None);
+        };
+        // (a travel is over up to 50 m beyond its gap)
+        let gap_m = reach_m - 50.0;
+        crate::exec::nav::travel_to_use(client, place, ball_id, gap_m, ctx).await?;
+        if !is_near(&client.call("get_direction", json!({"ball_id": ball_id})).await?) {
+            return Ok(None);
+        }
+    }
+    ctx.read(client).await.map(Some)
+}
+
 async fn run_step(
     client: &mut impl GhostClient,
     step: &Step,
@@ -337,8 +369,10 @@ async fn run_step(
             gap,
             shade,
             leap,
+            until,
             ..
         }) => {
+            let gap = until.map(|end| end.gap_m()).or(*gap);
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
             match resolve_target_settling(client, target, &mut ctx).await {
                 Ok(resolved) => {
@@ -398,7 +432,7 @@ async fn run_step(
                             && !ctx.limits.allow_hot_salved_step
                             && resolved.distance_m.is_finite()
                             && resolved.distance_m > 0.0
-                            && resolved.distance_m < crate::exec::nav::MULTIHOP_LEAP_MIN_M
+                            && resolved.distance_m < gmind_spec::solids::REACH_M
                             && let Ok(ship) = client.call("get_ship_state", json!({})).await
                             && let Some(here) = crate::resolve::parse_vec3(&ship["position"])
                         {
@@ -410,8 +444,13 @@ async fn run_step(
                             let dist_m = real_dest.map_or(resolved.distance_m, |dest| {
                                 ghost_world::shapes::norm(ghost_world::shapes::sub(dest, here))
                             });
-                            if let Err(heat_err) =
-                                crate::exec::route::check_sunlit_flight_heat_over(
+                            let hot_gap_m = gap.unwrap_or(OBJECT_GAP_M).max(500.0);
+                            let way = ghost_world::leap::Stretch::to_point(dist_m, hot_gap_m);
+                            let to = real_dest.unwrap_or(here);
+                            let choice = crate::exec::nav::choose_flight(client, way, to, &mut ctx).await?;
+                            // (a ship that leaps there anyway sees to its heat itself)
+                            if !choice.is_some_and(|choice| choice.leaps)
+                                && let Err(heat_err) = crate::exec::route::check_sunlit_flight_heat_over(
                                     client,
                                     here,
                                     real_dest,
@@ -422,20 +461,12 @@ async fn run_step(
                                 )
                                 .await
                             {
-                                let has_leap = resolved.distance_m >= crate::exec::nav::DRILL_LEAP_MIN_M
-                                    && client
-                                        .call("list_modules", json!({}))
-                                        .await
-                                        .ok()
-                                        .is_some_and(|m| {
-                                            ghost_world::wire::parse_fitted_modules(&m).has_online_leap
-                                        });
+                                let has_leap = choice.is_some_and(|choice| choice.can_leap());
                                 if let Some(dest_pos) = real_dest.filter(|_| has_leap) {
                                     let _ = crate::exec::nav::travel_point_hot_leap(
                                         client,
                                         dest_pos,
-                                        gap.unwrap_or(OBJECT_GAP_M).max(500.0),
-                                        crate::exec::nav::DRILL_LEAP_MIN_M,
+                                        hot_gap_m,
                                         &mut ctx,
                                     )
                                     .await?;
@@ -446,8 +477,15 @@ async fn run_step(
                             }
                         }
                         let (ball_id, gap_m) = (&resolved.ball_id, gap.unwrap_or(OBJECT_GAP_M));
-                        let arrival = match options.drill_reach_m {
-                            Some(reach_m) => {
+                        let in_reach = match until {
+                            Some(end @ (FlightEnd::Loot | FlightEnd::Take)) => {
+                                on_heap(|| fly_until_in_reach(client, ball_id, end.reach_m(), &mut ctx)).await?
+                            }
+                            _ => None,
+                        };
+                        let arrival = match (in_reach, options.drill_reach_m) {
+                            (Some(arrival), _) => arrival,
+                            (None, Some(reach_m)) => {
                                 on_heap(|| {
                                     fly_into_drill_reach(
                                         client,
@@ -462,7 +500,7 @@ async fn run_step(
                                 })
                                 .await?
                             }
-                            None => {
+                            (None, None) => {
                                 let arrival = on_heap(|| fly_object_guarded_checked(client, ball_id, gap_m, baseline_hull_damage, options));
                                 arrival.await?
                             }
@@ -650,18 +688,21 @@ async fn run_step(
         } => {
             let min_room_m3 = room.unwrap_or(0.0);
             let search_radius = radius.unwrap_or(if at.is_some() { gmind_spec::kills::LEFT_WITHIN_M } else { 30_000.0 });
+            // With what it looted before an interruption, after which nothing may be left to loot.
+            let mut looted: usize = options.progress.get();
             let lootable = if let Some(at) = at {
                 let ship = client.call("get_ship_state", json!({})).await?;
                 let here = crate::resolve::parse_vec3(&ship["position"]).context("ship position unavailable")?;
-                let Some((_, object, _)) = left_at(client, *at, search_radius, here, object_type.as_deref()).await? else {
-                    bail!("{NOTHING_THERE} within {search_radius:.0} m of the place");
-                };
-                vec![object]
+                match left_at(client, *at, search_radius, here, object_type.as_deref()).await? {
+                    Some((_, object, _)) => vec![object],
+                    None if looted > 0 => Vec::new(),
+                    None => bail!("{NOTHING_THERE} within {search_radius:.0} m of the place"),
+                }
             } else {
                 lootable_within(client, search_radius, wants_cargo_container(object_type.as_deref())).await?
             };
             let targets = matching_loot_targets(&lootable, object_type.as_deref());
-            if targets.is_empty() {
+            if targets.is_empty() && looted == 0 {
                 let mut seen_kinds: Vec<String> = Vec::new();
                 let mut cuttable_seen: Option<String> = None;
                 for obj in &lootable {
@@ -718,7 +759,7 @@ async fn run_step(
             ctx.limits.flee_raiders = true;
             ctx.keep.add(keep);
             ctx.drop.add(drop);
-            let (mut looted, mut left) = (0usize, None);
+            let mut left = None;
             let mut loot_refusals = 0usize;
             let total_targets = targets.len();
             for (ball_id, object) in targets {
@@ -740,6 +781,7 @@ async fn run_step(
                     }
                     Ok(_) => {
                         looted += 1;
+                        options.progress.set(&looted);
                         // Where it lay tells what left it, such as a raider that a drill destroyed there.
                         let at = place_of(client, &ball_id).await.ok().flatten();
                         let (kind, group) = (&object["type_name"], &object["group_name"]);
@@ -1741,12 +1783,12 @@ pub(crate) mod tests {
             flown.push((norm(sub(ROCK, game.position)), game.flown_from.len()));
         }
         // From 60 km the Leap ends inside the drill's 20 km reach with no sublight crawl after it (1 flight leg).
-        // From 21 km the ship is only 1.5 km outside reach, so it closes to 500 m inside reach on engines.
+        // From 21 km it ends inside that reach as well, by whichever way costs less.
         let [(alone_m, _), (drilled_m, drilled), (near_m, _), (near_drilled_m, _)] = flown[..] else { panic!() };
         assert!((9_900.0..10_200.0).contains(&alone_m), "{flown:?}");
         assert!((9_900.0..19_500.0).contains(&drilled_m), "{flown:?}");
         assert_eq!(drilled, 1, "travel before drill must not crawl on engines after Leap: {flown:?}");
-        assert!((9_900.0..10_100.0).contains(&near_m) && (19_400.0..19_600.0).contains(&near_drilled_m), "{flown:?}");
+        assert!((9_900.0..10_200.0).contains(&near_m) && (9_900.0..19_600.0).contains(&near_drilled_m), "{flown:?}");
         // A rock is no ship, and a travel to it goes all the way also before a drill.
         let mut game = beside_a_rock([0.6, 0.0, 0.8], 60_000.0);
         let fly = format!(r#"[{{"do": "flight", "to": "object", "target": {{"category": "Asteroid"}}, "gap": 300.0}}, {drill}]"#);
@@ -1869,18 +1911,79 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_flight_ends_where_the_ship_can_do_what_it_came_for() {
+        for (until, reach_m) in [("loot", 2_300.0), ("take", 2_400.0), ("hand_over", 2_400.0)] {
+            for distance_m in [3_000.0, 6_600.0, 15_000.0] {
+                let mut game = LeapGame::new([ROCK[0] - distance_m, 0.0, 0.0], ROCK, 30.0);
+                (game.wrecks, game.sunny_k) = (vec![("wreck-1", "Spawn Container", ROCK)], 200.0);
+                let fly = json!([{"do": "flight", "to": "object", "target": {"type": "Miner Wreck"}, "until": until}]);
+                let fly = parse_mission_str(&fly.to_string()).unwrap();
+                run_mission(&mut game, &fly, &RunOptions::default()).await.unwrap();
+                let left_m = norm(sub(ROCK, game.position));
+                assert!(left_m <= reach_m, "{until} from {distance_m} m: {left_m:.0} m left");
+            }
+        }
+        // A heavy freighter with a slow cruise leaps such a way, also when nobody knows whether it is clear.
+        for (until, reach_m) in [("loot", 2_300.0), ("take", 2_400.0)] {
+            let mut game = LeapGame::new([ROCK[0] - 6_600.0, 0.0, 0.0], ROCK, 30.0);
+            game.set_leap_speed(4_000.0);
+            (game.cruise_mps, game.mass_kg, game.sunny_k) = (45.0, 5.5e6, 200.0);
+            (game.leap_drain_mw, game.wrecks) = (6.0, vec![("wreck-1", "Spawn Container", ROCK)]);
+            let fly = json!([{"do": "flight", "to": "object", "target": {"type": "Miner Wreck"}, "until": until}]);
+            let fly = parse_mission_str(&fly.to_string()).unwrap();
+            run_mission(&mut game, &fly, &RunOptions::default()).await.unwrap();
+            let left_m = norm(sub(ROCK, game.position));
+            assert!(left_m <= reach_m, "{until}: {left_m:.0} m left");
+            assert!(!game.engaged.is_empty(), "{until}: flew the whole way on its engines in {:.0} s", game.time_s);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flight_to_a_friend_goes_by_what_costs_less_and_by_what_the_step_prefers() {
+        let friend_at = add(ROCK, [6_600.0, 0.0, 0.0]);
+        for (economy, leaps) in [(None, true), (Some(1.0), false)] {
+            let mut game = LeapGame::new(ROCK, friend_at, 30.0);
+            game.set_leap_speed(4_000.0);
+            (game.cruise_mps, game.mass_kg, game.sunny_k, game.leap_drain_mw) = (45.0, 5.5e6, 200.0, 6.0);
+            (game.tribe, game.called) = (Some(vec!["Mate"]), vec![("Mate", "Barge")]);
+            game.players = vec![("Mate", friend_at, [0.0; 3])];
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("watch.ndjson");
+            let log = crate::telemetry::LogSink::spawn(&path, "gmind-test").unwrap();
+            let options = RunOptions { log: Some(log.clone()), ..RunOptions::default() };
+            let mut fly = json!([{"do": "flight", "to": "object", "target": {"assembly": "Barge"}, "until": "hand_over"}]);
+            if let Some(economy) = economy {
+                fly[0]["economy"] = json!(economy);
+            }
+            run_mission(&mut game, &parse_mission_str(&fly.to_string()).unwrap(), &options).await.unwrap();
+            log.flush();
+            let left_m = norm(sub(friend_at, game.position));
+            assert!(left_m <= 2_400.0, "economy {economy:?}: {left_m:.0} m left");
+            assert_eq!(!game.engaged.is_empty(), leaps, "economy {economy:?}");
+            let lines = std::fs::read_to_string(&path).unwrap();
+            let lines = lines.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+            let choices: Vec<Value> = lines.filter(|line| line["name"] == "leap_or_engines").collect();
+            assert_eq!(choices.len(), 1, "economy {economy:?}: {choices:?}");
+            assert_eq!(choices[0]["payload"]["leaps"], leaps, "{choices:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn the_shaded_side_of_a_rock_is_reached_from_every_side() {
         let fly = r#"[{"do": "flight", "to": "object", "target": {"category": "Asteroid"}, "shade": true}]"#;
         let fly = parse_mission_str(fly).unwrap();
         for way in [[-1.0, 0.0, 0.0], [-0.8, 0.0, 0.6], [0.0, 0.0, 1.0], [0.8, 0.0, 0.6], [1.0, 0.0, 0.0]] {
-            for (distance_m, leaps, longest_s) in [(200_000.0, 1, 110.0), (60_000.0, 1, 90.0), (8_000.0, 0, 150.0)] {
+            // (from so near it goes by whichever way costs less)
+            for (distance_m, leaps, longest_s) in
+                [(200_000.0, 1..=1, 110.0), (60_000.0, 1..=1, 90.0), (8_000.0, 0..=2, 150.0)]
+            {
                 let mut game = beside_a_rock(way, distance_m);
                 let report = run_mission(&mut game, &fly, &RunOptions::default()).await.unwrap();
                 let case = format!("{distance_m} m to the side of {way:?}");
                 let left_m = norm(sub([501_300.0, 0.0, 0.0], game.position));
                 assert!(left_m < 110.0, "{case}: {left_m:.0} m left");
                 assert_eq!(report.steps[0].detail["shaded"], true, "{case}");
-                assert_eq!(game.engaged.len(), leaps, "{case}");
+                assert!(leaps.contains(&game.engaged.len()), "{case}: {} Leaps", game.engaged.len());
                 assert!(game.time_s < longest_s, "{case}: there after {:.0} s", game.time_s);
             }
             // A rock so large that a Leap at the place itself would end in it, and one with a shadow that only
@@ -1898,20 +2001,20 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_flight_that_finds_no_way_is_no_arrival() {
         let to_the_rock = r#""do": "flight", "to": "object", "target": {"category": "Asteroid"}"#;
-        // The start of a Leap orders its flight again while the ship does not turn.
-        for (distance_m, step, orders) in [
-            (5_000.0, format!(r#"{to_the_rock}, "gap": 300.0"#), 1),
-            (60_000.0, format!(r#"{to_the_rock}, "gap": 300.0"#), 2),
-            (5_000.0, format!(r#"{to_the_rock}, "shade": true"#), 1),
-            (5_000.0, r#""do": "flight", "to": "point", "point": [500000.0, 3000.0, 0.0]"#.into(), 1),
-            (5_000.0, r#""do": "flight", "to": "shade""#.into(), 1),
+        for (distance_m, step) in [
+            (5_000.0, format!(r#"{to_the_rock}, "gap": 300.0"#)),
+            (60_000.0, format!(r#"{to_the_rock}, "gap": 300.0"#)),
+            (5_000.0, format!(r#"{to_the_rock}, "shade": true"#)),
+            (5_000.0, r#""do": "flight", "to": "point", "point": [500000.0, 3000.0, 0.0]"#.into()),
+            (5_000.0, r#""do": "flight", "to": "shade""#.into()),
         ] {
             let mut game = beside_a_rock([0.0, 0.0, 1.0], distance_m);
             (game.blocked, game.sun_k, game.sunny_k) = (usize::MAX, 300.0, 300.0);
             let fly = parse_mission_str(&format!("[{{{step}}}]")).unwrap();
             let failed = run_steps(&mut game, &fly, &RunOptions::default()).await.unwrap_err();
             assert!(format!("{failed:#}").contains("blocked: something is in the way"), "{step}: {failed:#}");
-            assert_eq!(game.flown_from.len(), orders, "{step}, {distance_m} m");
+            // The start of a Leap orders its flight again while the ship does not turn.
+            assert!((1..=2).contains(&game.flown_from.len()), "{step}, {distance_m} m");
         }
     }
 

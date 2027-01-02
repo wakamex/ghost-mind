@@ -673,11 +673,12 @@ pub fn describe_step(step: &Step) -> String {
         Step::Flight(FlightTo::Object {
             target: t,
             gap,
+            until,
             ..
         }) => format!(
             "Fly to nearest {} (gap {:.0} m)",
             t.describe(),
-            gap.unwrap_or(200.0)
+            until.map(|end| end.gap_m()).or(*gap).unwrap_or(200.0)
         ),
         Step::Flight(FlightTo::Point {
             point: p,

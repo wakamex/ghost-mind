@@ -53,7 +53,7 @@ use crate::exec::flight::{break_cloak, is_cloak_refusal};
 use gmind_nav::exec::scan::{check_scan_within, start_scan};
 use crate::exec::leap::{LONGEST_LOOK_M, LOOKS_AT_ONCE, shut_off};
 use crate::exec::nav::{
-    NoWay, PASS_FROM_M, listed_raiders_at, order_flight, safe_unit_toward, travel_into_reach, travel_point_multihop,
+    NoWay, listed_raiders_at, order_flight, safe_unit_toward, travel_into_reach, travel_point_multihop,
 };
 use crate::exec::route::come_to_rest;
 use crate::exec::wreck_clock::{WreckClock, chance_of_exchange};
@@ -883,7 +883,7 @@ impl Round {
     ) -> (HashSet<String>, HashSet<String>) {
         let has_choice = self.left(ctx).nth(1).is_some();
         let far_m = |wreck: &Wreck| norm(sub(wreck.position, here));
-        let by_leap = PASS_FROM_M..=self.cast_over_m;
+        let by_leap = self.standoff_m..=self.cast_over_m;
         let matters = |wreck: &Wreck| wreck.shut.is_some() || has_choice && by_leap.contains(&far_m(wreck));
         let near = self.left(ctx).filter(|(id, wreck)| self.in_view.contains(*id) && matters(wreck));
         let mut near: Vec<_> = near.map(|(id, wreck)| (wreck.shut.is_none(), far_m(wreck), id.clone())).collect();

@@ -6185,7 +6185,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                     ws.atlas_shades.iter().any(|&s| norm(sub(s, *pt)) <= 700.0);
                                 // (without a Leap, `fly_point` stops in shade on the way only on a far flight)
                                 let may_stop = ws.ship_params.has_online_leap
-                                    || norm(sub(*pt, ws.pos)) >= crate::exec::nav::MULTIHOP_LEAP_MIN_M;
+                                    || norm(sub(*pt, ws.pos)) >= gmind_spec::solids::REACH_M;
                                 Some((*pt, is_shade, !ws.indoors && may_stop))
                             }
                             Step::Call { command, arguments, .. } if command == "fly_to" => {
@@ -10310,6 +10310,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         .max(25.0);
                     let mut ship_params_for_check = world.ws.ship_params.clone();
                     ship_params_for_check.cruise_speed_mps = cruise_mps;
+                    ship_params_for_check.has_online_leap = has_online_leap;
+                    ship_params_for_check.cap_mj = world.ws.cap_mj;
+                    ship_params_for_check.cap_max_mj = world.snap.capacitor_capacity;
+                    let shortest_leap_m = ship_params_for_check.shortest_leap_m();
                     let mut pos = here;
                     let mut total_sublight_m = 0.0_f64;
                     let mut sublight_legs = 0usize;
@@ -10327,7 +10331,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                             break;
                         };
                         match step.as_ref() {
-                            Step::Flight(FlightTo::Point { point: dest, gap, leap, system: in_system }) => {
+                            Step::Flight(FlightTo::Point { point: dest, gap, leap, system: in_system, economy }) => {
                                 let leg_m = norm(sub(*dest, pos));
                                 let gap_m = gap.unwrap_or(50.0);
                                 let is_first_move = first_dest.is_none();
@@ -10355,7 +10359,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                 has_travel_leg = true;
                                 let lane_check = if is_first_move
                                     && world.ws.indoors
-                                    && leg_m >= crate::exec::nav::DRILL_LEAP_MIN_M
+                                    && leg_m >= shortest_leap_m
                                 {
                                     Some(
                                         crate::exec::nav::check_leap_lane_near_structure(
@@ -10375,12 +10379,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                         .as_ref()
                                         .is_some_and(crate::exec::nav::LeapLaneCheck::is_clear);
                                 if *leap == Some(true) {
-                                    if leg_m < crate::exec::nav::DRILL_LEAP_MIN_M {
+                                    if leg_m < shortest_leap_m {
                                         failed = Some((
                                             goal.id.clone(),
                                             format!(
-                                                "leap_required: target is {leg_m:.0} m away (minimum Leap distance is {:.0} m)",
-                                                crate::exec::nav::DRILL_LEAP_MIN_M
+                                                "leap_required: target is {leg_m:.0} m away (minimum Leap distance is {shortest_leap_m:.0} m)"
                                             ),
                                         ));
                                         break;
@@ -10427,44 +10430,55 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                         })
                                 };
                                 // `runner.rs` delegates `FlightTo::Point` (unless `leap: true`) to
-                                // `fly_to_point`, which flies the whole leg on sublight engines via
-                                // `fly_route` when `detour_hook` is set, walls stand within the leg
-                                // distance, and the target is nearer than `MULTIHOP_LEAP_MIN_M` (12 km).
+                                // `fly_to_point`, which flies a leg of less than `REACH_M` on sublight
+                                // engines via `fly_route` when `detour_hook` is set, walls stand within the
+                                // leg distance, and a Leap past them does not pay.
                                 // For follow-up legs without a cast, subtracting `norm(pos - here)`
                                 // from the reach guarantees by the triangle inequality that a wall
                                 // measured from `here` is still within `leg_m` of `pos`.
                                 let wall_reach_m = leg_m.max(1_000.0) - norm(sub(pos, here));
-                                let walls_force_sublight = *leap != Some(true)
+                                let may_have_walls = *leap != Some(true)
                                     && self.options.detour_hook.is_some()
                                     && !has_cast_leg
-                                    && leg_m < crate::exec::nav::MULTIHOP_LEAP_MIN_M
-                                    && wall_reach_m > 0.0
-                                    && {
-                                        if collision_objects.is_none() {
-                                            collision_objects = Some(
-                                                self.client
-                                                    .call("list_collision_objects", json!({}))
-                                                    .await
-                                                    .unwrap_or_default(),
-                                            );
-                                        }
-                                        collision_objects.as_ref().is_some_and(|listed| {
-                                            crate::exec::route::has_walls_within(
-                                                listed,
-                                                wall_reach_m,
-                                            )
-                                        })
-                                    };
-                                let hot_sun_leap = world.snap.overheat_at_k > 0.0
+                                    && leg_m < gmind_spec::solids::REACH_M
+                                    && wall_reach_m > 0.0;
+                                let walled_m = if may_have_walls {
+                                    if collision_objects.is_none() {
+                                        collision_objects = Some(
+                                            self.client
+                                                .call("list_collision_objects", json!({}))
+                                                .await
+                                                .unwrap_or_default(),
+                                        );
+                                    }
+                                    collision_objects.as_ref().map_or(0.0, |listed| {
+                                        crate::exec::route::walled_m(listed, wall_reach_m)
+                                    })
+                                } else {
+                                    0.0
+                                };
+                                let leg_options = RunOptions {
+                                    flight_economy: economy.unwrap_or(self.options.flight_economy),
+                                    ..self.options.clone()
+                                };
+                                let choice = crate::exec::nav::choose_way_now(
+                                    &ship_params_for_check,
+                                    &world.snap,
+                                    ghost_world::leap::Stretch {
+                                        walled_m,
+                                        ..ghost_world::leap::Stretch::to_point(leg_m, gap_m)
+                                    },
+                                    *dest,
+                                    &leg_options,
+                                );
+                                // (`fly_point` also leaps what would overheat the ship on its engines)
+                                let hot_sun_leap = walled_m == 0.0
+                                    && world.snap.overheat_at_k > 0.0
                                     && env_k.is_some_and(|k| k >= world.snap.overheat_at_k);
-                                let leap_distance_ok = leg_m >= crate::exec::nav::MULTIHOP_LEAP_MIN_M
-                                    || (leg_m >= crate::exec::nav::DRILL_LEAP_MIN_M
-                                        && (*leap == Some(true) || hot_sun_leap));
-                                let use_leap = has_online_leap
-                                    && (!is_first_move || world.ws.cap_mj >= ESCAPE_LEAP_MIN_CAP_MJ)
+                                let must_leap = *leap == Some(true) || hot_sun_leap;
+                                let use_leap = (!is_first_move || world.ws.cap_mj >= ESCAPE_LEAP_MIN_CAP_MJ)
                                     && !blocked_indoors
-                                    && !walls_force_sublight
-                                    && leap_distance_ok;
+                                    && (choice.leaps || (must_leap && choice.can_leap()));
                                 if let Some(ext_k) = env_k {
                                     sunlit_k_for_sublight.get_or_insert(ext_k);
                                     trip_legs.extend(ghost_world::thermal::point_flight_heat_legs(

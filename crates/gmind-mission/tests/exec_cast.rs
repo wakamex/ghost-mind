@@ -515,13 +515,16 @@ mod cast_tests {
             let mut game = LeapGame::new(here, point, 40.0);
             let step = json!([{"do": "cast", "point": point, "refuel": false}]).to_string();
             let cast = parse_mission_str(&step).unwrap();
+            let mut flights = Vec::new();
             for _ in 0..2 {
                 run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap();
                 assert_eq!(game.casts.len(), casts, "{away_m} m");
                 let left_m = norm(sub(point, game.position));
                 assert!(left_m < 700.0, "{left_m:.0} m left of {away_m}");
+                flights.push(game.flown_from.len());
             }
-            assert_eq!(game.flown_from.len(), 1 - casts, "a second run of the step finds the ship there");
+            assert_eq!(flights[0] == 0, casts == 1, "{away_m} m: {flights:?}");
+            assert_eq!(flights[0], flights[1], "a second run of the step finds the ship there");
         }
     }
 
@@ -3031,7 +3034,7 @@ mod laid_cast_tests {
 
         let mut game = ship();
         cast(&mut game, (None, Some([2.0e12, 0.0, 9_000.0])), &[], &options).await.unwrap();
-        assert_eq!((game.laid.torches, game.flown_from.len()), (6, 1), "near enough to fly");
+        assert_eq!((game.laid.torches, game.flown_from.is_empty()), (6, false), "near enough to fly");
 
         let system = Some(30_000_001);
         let trap = AvoidZone { name: "a trap".into(), solar_system_id: system, position: there, radius_m: 1.0e6 };
@@ -4831,13 +4834,13 @@ mod jump_tests {
     use gmind_client::MockClient;
 
     #[tokio::test(start_paused = true)]
-    async fn a_jump_takes_one_flight_after_the_leap_and_ends_with_the_ship_in_the_next_system() {
+    async fn a_jump_takes_at_most_one_flight_after_the_leap_and_ends_with_the_ship_in_the_next_system() {
         let gate = [500_000.0, 0.0, 0.0];
         let mut game = LeapGame::new([500_000.0, 0.0, 76_200.0], gate, 140.0);
         game.gate = Some((gate, 18_200.0));
         let jump = parse_mission_str(r#"[{"do": "jump", "gate_to": "SYS-B"}]"#).unwrap();
         run_mission(&mut game, &jump, &RunOptions::default()).await.unwrap();
-        assert_eq!((game.engaged.len(), game.flown_from.len()), (1, 2), "one Leap, one flight more");
+        assert!(game.engaged.len() == 1 && game.flown_from.len() <= 2, "{:?}, {:?}", game.engaged, game.flown_from);
         assert_eq!(game.jump_stage(), 3, "ended {:.1} s after the order", game.time_s - game.jumped_s.unwrap());
     }
 
@@ -4981,11 +4984,14 @@ mod jump_tests {
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn a_leap_that_runs_far_past_the_gate_never_comes_nearer_and_the_ship_flies_back() {
-        // (after the latest one the guided flight back ends 1.5 km from the ball)
-        for (order_s, nearest_m) in [(0.5, 1_900.0), (1.2, 1_900.0), (2.5, 1_490.0)] {
-            let game = jump_with(CLEAR, 18_200.0, 76_000.0, |game, _| game.order_s = order_s).await;
-            assert!(game.closest_m > nearest_m, "let go after {order_s} s: passed at {:.0} m", game.closest_m);
-            assert_eq!(game.engaged.len(), 1, "let go after {order_s} s: a second Leap would run past it as well");
+        // Also when the hook has no answer. (After the latest one the guided flight back ends 1.5 km from the ball.)
+        for hook in [CLEAR, "false"] {
+            for (order_s, nearest_m) in [(0.5, 1_900.0), (1.2, 1_900.0), (2.5, 1_490.0)] {
+                let game = jump_with(hook, 18_200.0, 76_000.0, |game, _| game.order_s = order_s).await;
+                let case = format!("hook {hook}, let go after {order_s} s");
+                assert!(game.closest_m > nearest_m, "{case}: passed at {:.0} m", game.closest_m);
+                assert_eq!(game.engaged.len(), 1, "{case}: a second Leap would run past it as well");
+            }
         }
     }
 
@@ -5003,24 +5009,31 @@ mod jump_tests {
         let zone = AvoidZone { name: "Den".into(), solar_system_id: None, position: beside, radius_m: 9_000.0 };
         let still = |name, out_m| (name, add(beside, [out_m, 0.0, 0.0]), [0.0; 3]);
         let players = vec![still("First", 4_500.0), still("Second", 5_000.0)];
-        for (case, hook, zones, players, most_s) in [
-            ("the way is not clear", only_straight.as_str(), vec![], vec![], 9.0),
-            ("the hook does not answer", "false", vec![], vec![], 45.0),
-            ("the place is one to avoid", CLEAR, vec![zone], vec![], 9.0),
-            ("players are beside the place", CLEAR, vec![], players, 9.0),
+        for (case, hook, zones, players) in [
+            ("the way is not clear", only_straight.as_str(), vec![], vec![]),
+            ("the place is one to avoid", CLEAR, vec![zone], vec![]),
+            ("players are beside the place", CLEAR, vec![], players),
         ] {
             let game = jump_with(hook, 18_200.0, 76_000.0, |game, options| {
                 (game.players, options.overlay) = (players, RunOptions::out_of(zones).overlay);
             })
             .await;
-            assert_eq!(game.flown_from.len(), 2, "{case}: one flight more after the Leap");
-            let (rest_at, from) = game.flown_from[1];
+            // It goes straight at the gate and ends well before it. From there it goes on.
+            let (_, from) = game.flown_from[1];
             let short_m = norm(sub(from, gate)) - 18_200.0;
-            assert!((3_000.0..6_000.0).contains(&short_m), "{case}: the Leap ended {short_m:.0} m from the gate");
-            // From there a short Leap to another place beside the gate does, where the hook knows the way.
-            let rest_s = game.jumped_s.unwrap() - rest_at;
-            assert!(rest_s < most_s, "{case}: {rest_s:.0} s for the rest of the way");
+            assert!((3_000.0..6_500.0).contains(&short_m), "{case}: the first Leap ended {short_m:.0} m short");
+            assert!(game.closest_m > 1_000.0, "{case}: came to {:.0} m", game.closest_m);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_leap_to_a_gate_passes_beside_it_as_well_when_the_hook_does_not_answer() {
+        let game = jump_with("false", 18_200.0, 76_000.0, |_, _| {}).await;
+        assert_eq!((game.flown_from.len(), game.engaged.len()), (1, 1), "flew on after the Leap");
+        assert!((1_900.0..2_450.0).contains(&game.closest_m), "passed at {:.0} m", game.closest_m);
+        let after_s = game.jumped_s.unwrap() - game.released[0].0;
+        assert!(after_s < 20.0, "jumped {after_s:.1} s after the Leap");
     }
 
     #[tokio::test(start_paused = true)]

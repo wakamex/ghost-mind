@@ -29,10 +29,6 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::time::Instant;
 
-/// Distance above which point flights normally use Leap when online (12 km).
-pub const SURVIVABILITY_LEAP_FROM_M: f64 = 12_000.0;
-/// Minimum distance for a hot or `leap: true` Leap (4 km).
-pub const SURVIVABILITY_HOT_LEAP_FROM_M: f64 = 4_000.0;
 /// Distance within which a point counts as inside a known atlas shade (250 m).
 pub const SURVIVABILITY_SHADE_RADIUS_M: f64 = 250.0;
 /// Default maximum distance to a known shade that counts as a reachable way out (2,000 km).
@@ -397,12 +393,14 @@ pub fn should_use_leap_for_leg(
     if !has_leap {
         return false;
     }
-    if require_leap {
-        return distance_m >= SURVIVABILITY_HOT_LEAP_FROM_M;
-    }
-    may_leap
-        && (distance_m >= SURVIVABILITY_LEAP_FROM_M
-            || (hot_on_engines && distance_m >= SURVIVABILITY_HOT_LEAP_FROM_M))
+    let choice = crate::leap::choose_way(
+        params,
+        &crate::leap::Stretch::to_point(distance_m, 0.0),
+        None,
+        crate::leap::DEFAULT_CAP_RECHARGE_MW,
+        crate::leap::DEFAULT_FLIGHT_ECONOMY,
+    );
+    choice.can_leap() && (require_leap || may_leap && (hot_on_engines || choice.leaps))
 }
 
 fn resolve_system_id(label: &str, atlas: Option<&Atlas>) -> Option<u64> {
@@ -780,10 +778,11 @@ pub fn evaluate_order_survivability(input: &SurvivabilityInput<'_>) -> Survivabi
                                     "{label}: leap=true requires an online Leap and online Leap Booster"
                                 )
                             });
-                        } else if d < SURVIVABILITY_HOT_LEAP_FROM_M {
+                        } else if !should_use_leap_for_leg(params, d, true, true, false) {
                             heat_hard_refusal.get_or_insert_with(|| {
                                 format!(
-                                    "{label}: leap=true target is {d:.0} m away (minimum {SURVIVABILITY_HOT_LEAP_FROM_M:.0} m)"
+                                    "{label}: leap=true target is {d:.0} m away (minimum {:.0} m)",
+                                    params.shortest_leap_m()
                                 )
                             });
                         }

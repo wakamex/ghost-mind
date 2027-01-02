@@ -5,7 +5,6 @@
 //! evaluates every step of a mission stack without needing a live game connection or failing
 //! silently on missing live RPCs or unevaluated steps.
 
-use crate::exec::nav::{DRILL_LEAP_MIN_M, MULTIHOP_LEAP_MIN_M};
 use crate::fuel::{DEFAULT_PER_CAST_FUEL_KG, tank_fuel_kg};
 use crate::plan::{
     cast_equipment_error, collect_cast_needs_from_steps, what_is_lacking,
@@ -19,7 +18,7 @@ use crate::stack::{StackedMission, merge_mission_stack, vet};
 use crate::step::{FlightTo, Step, Target};
 use anyhow::{Context, Result, anyhow, bail};
 use ghost_world::Atlas;
-use ghost_world::leap::{LeapShipParams, simulate_leap_leg};
+use ghost_world::leap::{DEFAULT_CAP_RECHARGE_MW, LeapShipParams, Stretch, choose_way, simulate_leap_leg};
 use ghost_world::thermal::{
     HeatOffsetMode, LEAP_STOP_SHORT_TAIL_M, SHADOW_TEMP_K, TripHeat, TripHeatLeg, TripHeatShip,
     point_flight_heat_legs, trip_heat,
@@ -768,7 +767,7 @@ pub async fn plan_from_log(
         let mut notes: Vec<String> = Vec::new();
 
         match &ps.step {
-            Step::Flight(FlightTo::Point { point: pt, gap, leap, .. }) => {
+            Step::Flight(FlightTo::Point { point: pt, gap, leap, economy, .. }) => {
                 let req_leap = *leap == Some(true);
                 let label = format!(
                     "{step_kind} [{:.0}, {:.0}, {:.0}]",
@@ -845,9 +844,10 @@ pub async fn plan_from_log(
                     && leg_sunlit_k.is_some_and(|k| k >= snap.overheat_at_k);
                 let use_leap = has_leap
                     && dist_m.is_some_and(|d| {
-                        req_leap && d >= DRILL_LEAP_MIN_M
-                            || d >= MULTIHOP_LEAP_MIN_M
-                            || (hot_sun && d >= DRILL_LEAP_MIN_M)
+                        let way = Stretch::to_point(d, gap.unwrap_or(0.0));
+                        let economy = economy.unwrap_or(options.flight_economy);
+                        let choice = choose_way(&ship_params, &way, None, DEFAULT_CAP_RECHARGE_MW, economy);
+                        choice.leaps || (choice.can_leap() && (req_leap || hot_sun))
                     });
                 if req_leap {
                     if !has_leap {
@@ -859,11 +859,11 @@ pub async fn plan_from_log(
                         missing_hardware.push(msg.clone());
                         issues.push(msg);
                     } else if let Some(d) = dist_m
-                        && d < DRILL_LEAP_MIN_M
+                        && d < ship_params.shortest_leap_m()
                     {
                         let msg = format!(
                             "step {}: leap=true target is {:.0} m away (minimum Leap distance is {:.0} m)",
-                            ps.index, d, DRILL_LEAP_MIN_M
+                            ps.index, d, ship_params.shortest_leap_m()
                         );
                         notes.push(msg.clone());
                         issues.push(msg);
@@ -1326,12 +1326,10 @@ pub async fn plan_from_log(
                                 .as_ref()
                                 .and_then(|at| at.landing_external_k(cursor_sys, shade_pt, 0.0).ok())
                         };
-                        let has_leap = ship_params.has_online_leap && ship_params.online_boosters > 0;
                         let hot_sun = snap.overheat_at_k > 0.0
                             && leg_sunlit_k.is_some_and(|k| k >= snap.overheat_at_k);
-                        let use_leap = has_leap
-                            && (dist_m >= MULTIHOP_LEAP_MIN_M
-                                || (hot_sun && dist_m >= DRILL_LEAP_MIN_M));
+                        let use_leap =
+                            ghost_world::should_use_leap_for_leg(&ship_params, dist_m, true, false, hot_sun);
                         let (mode, est_s, fuel_kg) = if use_leap {
                             let sim = simulate_leap_leg(&ship_params, dist_m, 1_500.0, 0.8, false);
                             ("leap".to_owned(), sim.total_flight_s, sim.fuel_used_units)
