@@ -1603,8 +1603,10 @@ async fn a_ship_the_sun_would_kill_stays_in_shade_beside_a_group_until_it_has_co
         assert_eq!(named(&log, "group_fire")[0]["verdict"], "leave");
         // Before that it may be sent to the shade where it already is.
         let leapt_s = game.engaged[0].0;
-        let t0 = log[0]["ts_ms"].as_f64().unwrap();
-        let starts: Vec<f64> = named(&log, "escape_start").iter().map(|r| (r["ts_ms"].as_f64().unwrap() - t0) / 1e3).collect();
+        let t0 = log.iter().filter_map(|r| r["ts_ms"].as_f64()).fold(f64::INFINITY, f64::min);
+        let starts: Vec<f64> = named(&log, "escape_start").iter().map(|r| (r["ts_ms"].as_f64().unwrap_or(t0) - t0) / 1e3).collect();
+        let verdicts: Vec<_> = named(&log, "group_fire").iter().map(|r| ((r["ts_ms"].as_f64().unwrap_or(t0) - t0) / 1e3, r["verdict"].to_string())).collect();
+        eprintln!("=== CASE verdicts {verdicts:?}");
         eprintln!("=== CASE {tag}: Leap at {leapt_s:.1} s, escapes {starts:?}, flown {:?}", game.flown_from.iter().map(|f| f.0).collect::<Vec<_>>());
     }
 }
