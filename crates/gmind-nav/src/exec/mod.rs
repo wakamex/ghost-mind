@@ -142,6 +142,8 @@ pub struct ExecContext<'a> {
     pub lookout: Option<Lookout>,
     /// The lasers that a harvest wants lit on the way to its rock, as soon as they reach it.
     pub early_beams: Option<EarlyBeams>,
+    /// If set, a flight toward a rock's shade point stops early within this distance once mild sunlight is observed.
+    pub stop_in_mild_sun_m: Option<f64>,
     /// If set, multi-hop point travel stops short as soon as this player `pilot_id` appears in `list_ships`.
     pub stop_on_pilot: Option<u64>,
     /// When the step last [read](Self::read) how the ship is.
@@ -187,6 +189,7 @@ impl<'a> ExecContext<'a> {
             drop: options.overlay.drop.clone(),
             lookout: None,
             early_beams: None,
+            stop_in_mild_sun_m: None,
             stop_on_pilot: None,
             looked: Instant::now(),
             seen: None,
@@ -443,6 +446,12 @@ impl<'a> ExecContext<'a> {
 
     pub fn has_early_beams_lit(&self) -> bool {
         self.early_beams.as_ref().is_some_and(|beams| !beams.lit.is_empty())
+    }
+
+    /// Whether the ship is in mild sunlight and already within the optional mild-sun stop distance.
+    pub fn stops_in_mild_sun(&self, snap: &SafetySnapshot, dist_m: f64) -> bool {
+        self.stop_in_mild_sun_m
+            .is_some_and(|gap_m| dist_m <= gap_m && snap.is_in_mild_sun(self.limits.sunlit_k))
     }
 
     /// Lets the [early beams](Self::early_beams) be lit on the flight that was just ordered.

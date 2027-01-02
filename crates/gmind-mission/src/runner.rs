@@ -1036,9 +1036,9 @@ async fn run_step(
         }
         Step::Undock {} if !docked(client).await => json!({"docked": false}),
         Step::Undock {} => json!({"result": undock(client, options).await?}),
-        Step::BoardShip { target } => {
+        Step::BoardShip { target, allow_no_hatch } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
-            on_heap(|| crate::exec::dock::execute_board_ship(client, target, &mut ctx)).await?
+            on_heap(|| crate::exec::dock::execute_board_ship(client, target, *allow_no_hatch, &mut ctx)).await?
         }
         Step::CutShip {
             target,

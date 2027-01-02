@@ -25,7 +25,7 @@ use crate::exec::nav::{
     travel_point_multihop,
 };
 use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, up_to, wait_out};
-use crate::exec::pickup::{BeatPickup, pick_up_with_beat};
+use crate::exec::pickup::{BeatPickup, REACH_M as PICKUP_REACH_M, pick_up_with_beat};
 use crate::fuel::tank_fuel_kg;
 use crate::guard::HOP_M;
 use crate::resolve::{
@@ -1517,6 +1517,7 @@ impl NextRock<'_> {
 }
 
 /// Brings the ship to where it can cut `rock` and take what the cut breaks off, or fails with [`NoWay`].
+/// Returns whether it went for the shaded side (the sun was not known to be mild).
 async fn get_into_reach(
     client: &mut impl GhostClient,
     rock: &Value,
@@ -1524,7 +1525,7 @@ async fn get_into_reach(
     lasers: &[Value],
     stand_m: Option<f64>,
     ctx: &mut ExecContext<'_>,
-) -> Result<()> {
+) -> Result<bool> {
     let is_debris = is_debris(rock);
     let (max_reach_m, arrive_range_m, fly_gap_m) = if is_debris {
         (DEBRIS_REACH_M, DEBRIS_REACH_M, 180.0)
@@ -1534,7 +1535,7 @@ async fn get_into_reach(
     };
     let mut left_m = rock["distance"].as_f64().unwrap_or(0.0);
     if left_m <= arrive_range_m {
-        return Ok(());
+        return Ok(false);
     }
     let sunlit_k = ctx.limits.sunlit_k;
     let snap = ctx.look(client, "choosing a side of the rock").await?;
@@ -1544,6 +1545,7 @@ async fn get_into_reach(
     } else {
         compute_anti_sun_shade_point(client, ball_id, ROCK_CLEARANCE_M).await.ok()
     };
+    let went_for_shade = shade.is_some();
     let mut early_beams = if !lasers.is_empty() && !is_debris {
         Rock::see(client, ball_id, &snap).await.map(|rock| EarlyBeams {
             lasers: lasers.to_vec(),
@@ -1567,16 +1569,11 @@ async fn get_into_reach(
             // is enough to have the rock in reach.
             let behind_m = norm(sub(point, place.target_centre)) - place.target_radius_m;
             let in_reach_m = max_reach_m - behind_m - 2.0 * POINT_GAP_M;
-            let gaps_m = [in_reach_m, 150.0].into_iter().skip(usize::from(!snap.is_shaded(sunlit_k)));
-            for gap_m in gaps_m {
-                if gap_m <= 150.0 {
-                    ctx.early_beams = early_beams.take();
-                }
-                let flown = fly_into_shade(client, place.clone(), ROCK_CLEARANCE_M, gap_m, ctx).await?;
-                if flown["shaded"] == true {
-                    break;
-                }
-            }
+            ctx.early_beams = early_beams.take();
+            ctx.stop_in_mild_sun_m = snap.is_shaded(sunlit_k).then_some(in_reach_m);
+            let res = fly_into_shade(client, place, ROCK_CLEARANCE_M, 150.0, ctx).await;
+            ctx.stop_in_mild_sun_m = None;
+            res?;
         }
         let way = client.call("get_direction", json!({"ball_id": ball_id})).await;
         left_m = way.ok().and_then(|way| way["distance"].as_f64()).unwrap_or(left_m);
@@ -1597,13 +1594,13 @@ async fn get_into_reach(
                     .unwrap_or(left_m)
                     <= max_reach_m;
                 if in_reach {
-                    return Ok(());
+                    return Ok(went_for_shade);
                 }
             }
             return Err(err);
         }
     }
-    Ok(())
+    Ok(went_for_shade)
 }
 
 /// How far a harvest has come. An extract only keeps what its way back needs.
@@ -1780,6 +1777,7 @@ pub async fn execute_harvest(
     let mut last_cut_why: Option<String> = None;
     let mut dropped_other_ore: Vec<String> = Vec::new();
     let mut last_ball_id = String::new();
+    let mut shaded_rock_id: Option<String> = None;
     let cut_duration = params.cut_s.unwrap_or(DEFAULT_CUT_S).max(1);
     let mut belt_scanned = false;
     let mut last_scan_summary = BeltScanSummary::default();
@@ -1856,7 +1854,10 @@ pub async fn execute_harvest(
         let rock_in_cut_reach = pick
             .as_ref()
             .is_some_and(|t| t["distance"].as_f64().is_some_and(|d| d <= LOOSE_ORE_REACH_M));
-        if !is_debris_harvest_kind(params.kind) && !rock_in_cut_reach {
+        if !is_debris_harvest_kind(params.kind)
+            && !rock_in_cut_reach
+            && !(pick.is_none() && haul.cuts == 0 && !left_out.is_empty())
+        {
             let swept = sweep_nearby_loose_ore(
                 client,
                 &nearby,
@@ -2050,22 +2051,29 @@ pub async fn execute_harvest(
             )
             .await?;
         }
-        let early_lasers: &[Value] = if params.light_early { &laser_ids } else { &[] };
-        if let Err(err) =
-            on_heap(|| get_into_reach(client, &target_obj, &ball_id, early_lasers, params.stand_m, ctx))
-                .await
-        {
-            ctx.drop_early_beams(client, err.is::<Interrupted>()).await;
-            let Some(why) = err.downcast_ref::<NoWay>().map(NoWay::to_string) else {
-                return Err(err);
-            };
-            if let Some(ref sink) = ctx.options.log {
-                sink.write("decision", "rock_left_out", json!({"ball_id": ball_id, "why": why}));
-            }
-            left_out.push(why);
-            skipped_unreachable.insert(ball_id);
-            continue;
+        if shaded_rock_id.as_deref() != Some(ball_id.as_str()) {
+            shaded_rock_id = None;
         }
+        let early_lasers: &[Value] = if params.light_early { &laser_ids } else { &[] };
+        match on_heap(|| get_into_reach(client, &target_obj, &ball_id, early_lasers, params.stand_m, ctx))
+            .await
+        {
+            Ok(true) => shaded_rock_id = Some(ball_id.clone()),
+            Ok(false) => {}
+            Err(err) => {
+                ctx.drop_early_beams(client, err.is::<Interrupted>()).await;
+                let Some(why) = err.downcast_ref::<NoWay>().map(NoWay::to_string) else {
+                    return Err(err);
+                };
+                if let Some(ref sink) = ctx.options.log {
+                    sink.write("decision", "rock_left_out", json!({"ball_id": ball_id, "why": why}));
+                }
+                left_out.push(why);
+                skipped_unreachable.insert(ball_id);
+                continue;
+            }
+        }
+        let went_for_shade = shaded_rock_id.as_deref() == Some(ball_id.as_str());
 
         let mut snap = match read_safety_snapshot(client, &ctx.limits).await {
             Ok(snap) => snap,
@@ -2161,14 +2169,29 @@ pub async fn execute_harvest(
         cuts_this_run += 1;
         haul.cut_seconds += cut.seconds.max(0.0);
 
+        let stay_in_shade = went_for_shade
+            && snap.is_shaded(ctx.limits.sunlit_k)
+            && !snap.is_in_mild_sun(ctx.limits.sunlit_k);
+        let in_shade_reach = |object: &Value| {
+            !stay_in_shade || object["distance"].as_f64().is_some_and(|d| d <= PICKUP_REACH_M)
+        };
+        let is_ore_piece = |object: &Value| {
+            parse_id_string(&object["ball_id"]).as_deref() != Some(ball_id.as_str())
+                && object["type_name"].as_str().is_some_and(|name| {
+                    effective_yields.contains_key(name)
+                        || ghost_world::chemistry::is_known_regolith(name)
+                })
+        };
         let is_wanted_piece = |object: &Value| {
             parse_id_string(&object["ball_id"]).as_deref() != Some(ball_id.as_str())
+                && in_shade_reach(object)
                 && object["type_name"]
                     .as_str()
                     .is_some_and(|name| effective_yields.contains_key(name))
         };
         let is_other_ore_piece = |object: &Value| {
             parse_id_string(&object["ball_id"]).as_deref() != Some(ball_id.as_str())
+                && in_shade_reach(object)
                 && object["type_name"].as_str().is_some_and(|name| {
                     !effective_yields.contains_key(name)
                         && ghost_world::chemistry::is_known_regolith(name)
@@ -2180,6 +2203,25 @@ pub async fn execute_harvest(
         if let Some(why) = cut.hold_full {
             hold_full = Some(why);
         } else {
+            if stay_in_shade
+                && let Ok(nearby) = client
+                    .call("list_nearby", json!({"distance": 4_000.0, "skip_category_ids": [2]}))
+                    .await
+            {
+                for object in nearby["objects"].as_array().into_iter().flatten() {
+                    if !is_ore_piece(object) || in_shade_reach(object) {
+                        continue;
+                    }
+                    if let Some(id) = parse_id_string(&object["ball_id"]) {
+                        let dist_m = object["distance"].as_f64().unwrap_or(0.0);
+                        missed.entry(id).or_insert_with(|| {
+                            format!(
+                                "out of reach from shade ({dist_m:.0} m > {PICKUP_REACH_M:.0} m)"
+                            )
+                        });
+                    }
+                }
+            }
             let mut picked = if !effective_yields.is_empty() {
                 pick_up_with_beat(client, is_wanted_piece, &mut missed, beat_state.as_mut(), ctx).await?
             } else {
@@ -2462,7 +2504,7 @@ pub async fn execute_harvest(
     {
         bail!("harvest of \"{}\" brought nothing aboard in {cuts} cut(s): {full}", params.kind);
     }
-    if cuts == 0 && gained == 0.0 && !is_low_on_fuel {
+    if cuts == 0 && (gained == 0.0 || !left_out.is_empty()) && !is_low_on_fuel {
         let seen_summary = if last_rocks_by_type.is_empty() {
             "none".to_owned()
         } else {

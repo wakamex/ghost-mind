@@ -2414,12 +2414,128 @@ async fn already_aboard_target(
     matches.then(|| (cur_ball, cur_name.to_owned()))
 }
 
-/// Executes `Step::BoardShip`: resolves the target Assembly by name / `ship_item_id` / type,
-/// approaches within boarding range if needed, checks in-flight safety, and calls `board_ship`.
-/// Succeeds immediately as a no-op when the pilot is already aboard the requested ship.
+/// Result of checking whether the ship being left has a Hatch linked to a command module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HatchCheck {
+    /// A Hatch is linked to a command module on the current ship.
+    Linked,
+    /// The current ship is missing a Hatch or its Hatch is not linked to a command module.
+    Missing(String),
+    /// The module or link data does not say whether a Hatch is linked to a command module.
+    Unknown(String),
+}
+
+/// How the error begins with which a ship that nobody could board again is not left. Another try ends the same way.
+pub const REFUSED_TO_LEAVE: &str = "refused to leave current ship:";
+/// What the game says of a ship that nobody can board, as no Hatch is linked to its command module.
+pub const CANT_BOARD_NO_HATCH: &str = "CantBoardNoHatch";
+
+const HATCH_CURE: &str = "install_exterior Hatch, link_modules Hatch to the Command Pod";
+
+fn module_label(m: &Value) -> &str {
+    m["type_name"]
+        .as_str()
+        .or_else(|| m["name"].as_str())
+        .or_else(|| m["group_name"].as_str())
+        .unwrap_or("")
+}
+
+fn is_hatch_module(m: &Value) -> bool {
+    module_label(m).to_ascii_lowercase().contains("hatch")
+}
+
+fn is_command_module(m: &Value) -> bool {
+    let label = module_label(m).to_ascii_lowercase();
+    label.contains("command pod") || label.contains("command module")
+}
+
+/// Checks whether the ship being left has a Hatch linked to a command module using
+/// `list_modules` and `list_module_links`.
+pub async fn check_leaving_hull_hatch(client: &mut impl GhostClient) -> HatchCheck {
+    let Ok(mods_val) = client.call("list_modules", json!({})).await else {
+        return HatchCheck::Unknown(
+            "list_modules did not answer; cannot tell whether the ship being left has a linked Hatch".into(),
+        );
+    };
+    let Some(mods) = mods_val["modules"].as_array() else {
+        return HatchCheck::Unknown(
+            "list_modules did not return a modules list; cannot tell whether the ship being left has a linked Hatch".into(),
+        );
+    };
+    if mods.is_empty() {
+        return HatchCheck::Unknown(
+            "list_modules returned no modules; cannot tell whether the ship being left has a linked Hatch".into(),
+        );
+    }
+
+    let hatch_mods: Vec<&Value> = mods.iter().filter(|m| is_hatch_module(m)).collect();
+    if hatch_mods.is_empty() {
+        return HatchCheck::Missing(format!(
+            "{REFUSED_TO_LEAVE} no Hatch is fitted, so nobody can board it again ({HATCH_CURE}; or set allow_no_hatch: true to give it up)"
+        ));
+    }
+    let hatches: Vec<u64> = hatch_mods
+        .iter()
+        .filter_map(|m| m["module_id"].as_u64())
+        .collect();
+    if hatches.is_empty() {
+        return HatchCheck::Unknown(
+            "Hatch in list_modules has no module_id; cannot tell whether it is linked to a Command Pod".into(),
+        );
+    }
+
+    let command_modules: HashSet<u64> = mods
+        .iter()
+        .filter(|m| is_command_module(m))
+        .filter_map(|m| m["module_id"].as_u64())
+        .collect();
+    if command_modules.is_empty() {
+        return HatchCheck::Unknown(
+            "no Command Pod or command module found in list_modules; cannot tell whether the Hatch is linked".into(),
+        );
+    }
+
+    let mut saw_unknown = false;
+    for hatch_id in hatches {
+        let Ok(links_val) = client
+            .call("list_module_links", json!({"source_id": hatch_id}))
+            .await
+        else {
+            saw_unknown = true;
+            continue;
+        };
+        let has_entries = links_val["modules"].is_array()
+            || links_val["links"].is_array()
+            || links_val.is_array();
+        if !has_entries {
+            saw_unknown = true;
+            continue;
+        }
+        let linked = crate::exec::leap::linked_target_ids(&links_val, hatch_id);
+        if linked.iter().any(|id| command_modules.contains(id)) {
+            return HatchCheck::Linked;
+        }
+    }
+
+    if saw_unknown {
+        HatchCheck::Unknown(
+            "list_module_links did not report link state; cannot tell whether the Hatch is linked to a Command Pod".into(),
+        )
+    } else {
+        HatchCheck::Missing(format!(
+            "{REFUSED_TO_LEAVE} Hatch is not linked to a Command Pod, so nobody can board it again ({HATCH_CURE}; or set allow_no_hatch: true to give it up)"
+        ))
+    }
+}
+
+/// Executes `Step::BoardShip`: checks that the ship being left has a Hatch linked to a command
+/// module (unless `allow_no_hatch` is true), resolves the target Assembly by name / `ship_item_id`
+/// / type, approaches within boarding range if needed, checks in-flight safety, and calls
+/// `board_ship`. Succeeds immediately as a no-op when the pilot is already aboard the requested ship.
 pub async fn execute_board_ship(
     client: &mut impl GhostClient,
     target: &Target,
+    allow_no_hatch: bool,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
     if let Some((ball_id, name)) = already_aboard_target(client, target).await {
@@ -2431,6 +2547,16 @@ pub async fn execute_board_ship(
         }));
     }
 
+    let hatch_note = if allow_no_hatch {
+        None
+    } else {
+        match check_leaving_hull_hatch(client).await {
+            HatchCheck::Linked => None,
+            HatchCheck::Unknown(note) => Some(note),
+            HatchCheck::Missing(why) => bail!("{why}"),
+        }
+    };
+
     let resolved = resolve_target_settling(client, target, ctx).await?;
     let bid_val = ball_id_json_value(&resolved.ball_id);
     if resolved.distance_m > BOARD_SHIP_APPROACH_LIMIT_M {
@@ -2441,19 +2567,33 @@ pub async fn execute_board_ship(
     }
 
     ctx.look(client, "going aboard").await?;
-    let res = client
-        .call("board_ship", json!({"ball_id": bid_val}))
-        .await
-        .context("board_ship failed")?;
+    let res = match client.call("board_ship", json!({"ball_id": bid_val})).await {
+        Ok(val) => val,
+        Err(err) => {
+            let text = format!("{err:#}");
+            if text.contains(CANT_BOARD_NO_HATCH) {
+                bail!(
+                    "target {} ({}) refused board_ship with {CANT_BOARD_NO_HATCH}: no Hatch is linked to its command module ({HATCH_CURE}): {text}",
+                    resolved.name,
+                    resolved.ball_id,
+                );
+            }
+            return Err(err).context("board_ship failed");
+        }
+    };
     if let Some(mut kept) = client.kept() {
         kept.note_other_ship();
     }
 
-    Ok(json!({
+    let mut out = json!({
         "target_ball_id": resolved.ball_id,
         "target_name": resolved.name,
         "result": res,
-    }))
+    });
+    if let Some(note) = hatch_note {
+        out["hatch_note"] = json!(note);
+    }
+    Ok(out)
 }
 
 /// Executes `Step::SetAssemblyPower`: resolves the Assembly's live `ball_id`, checks

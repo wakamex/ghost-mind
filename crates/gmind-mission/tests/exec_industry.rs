@@ -175,6 +175,85 @@ mod beam_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn approach_from_shade_to_shade_eight_km_lights_early_and_ends_in_shade() {
+        let here = add(CENTRE, [0.0, 8_000.0, 0.0]);
+        let place = add(CENTRE, [RADIUS_M + 1_200.0, 0.0, 0.0]);
+        let mut game = LeapGame::new(here, CENTRE, 0.0);
+        game.others.push(("hulk", add(here, [-1_000.0, 0.0, 0.0]), 500.0));
+        game.rock = Some((CENTRE, RADIUS_M));
+        game.cruise_mps = 60.0;
+        game.sun_k = 300.0;
+        game.sunny_k = 200.0;
+        assert!(game.shaded(), "test ship must start in shade");
+        let opts = RunOptions { flight_economy: 1.0, ..RunOptions::default() };
+        let out = harvest(&mut game, &opts, 1, 20).await.unwrap();
+        assert_eq!(out["cuts"], 1);
+        assert_eq!(game.beams_started.len(), 1, "lit once: {:?}", game.beams_started);
+        assert_eq!(game.active_beams(), 0);
+        assert!(game.shaded(), "ship must end in shade: {:?}", game.position);
+        let off_m = norm(sub(place, game.position));
+        assert!(off_m < 210.0, "expected arrival at shade place, ended {off_m:.0} m off");
+        let longest_s = game.cuts_s.iter().copied().fold(0.0, f64::max);
+        assert!(longest_s > 60.0, "expected early light during 60 m/s shade-to-shade approach, got {longest_s:.1} s");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_last_leg_on_engines_after_a_short_leap_lights_early_and_ends_in_shade() {
+        let here = add(CENTRE, [-60_000.0, 0.0, 0.0]);
+        let place = add(CENTRE, [RADIUS_M + 1_200.0, 0.0, 0.0]);
+        let mut game = LeapGame::new(here, CENTRE, 0.0);
+        game.rock = Some((CENTRE, RADIUS_M));
+        game.cruise_mps = 60.0;
+        game.sun_k = 300.0;
+        game.sunny_k = 200.0;
+        let out = harvest(&mut game, &RunOptions::default(), 1, 20).await.unwrap();
+        assert_eq!(out["cuts"], 1);
+        assert!(!game.engaged.is_empty(), "expected a Leap leg before the engine finish");
+        assert_eq!(game.beams_started.len(), 1, "lit once: {:?}", game.beams_started);
+        assert_eq!(game.active_beams(), 0);
+        assert!(game.shaded(), "ship must end in shade: {:?}", game.position);
+        let off_m = norm(sub(place, game.position));
+        assert!(off_m < 210.0, "expected arrival at shade place, ended {off_m:.0} m off");
+        let longest_s = game.cuts_s.iter().copied().fold(0.0, f64::max);
+        assert!(longest_s > 25.0, "expected early light on final engine leg after Leap, got {longest_s:.1} s");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_piece_out_of_reach_from_shade_is_left_and_reported_as_missed() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("harvest.ndjson");
+        let sink = gmind_mission::telemetry::LogSink::spawn(&log_path, "gmind-test").unwrap();
+        let here = add(CENTRE, [-8_000.0, 0.0, 0.0]);
+        let place = add(CENTRE, [RADIUS_M + 1_200.0, 0.0, 0.0]);
+        let mut game = LeapGame::new(here, CENTRE, 0.0);
+        game.rock = Some((CENTRE, RADIUS_M));
+        game.cruise_mps = 60.0;
+        game.sun_k = 300.0;
+        game.sunny_k = 200.0;
+        // More than 2,400 m (and within 4,000 m) from the shade point on the sunny side.
+        game.loose.push(("far-piece".to_owned(), 10.0, add(CENTRE, [-1_600.0, 0.0, 0.0])));
+        let opts = RunOptions { flight_economy: 1.0, log: Some(sink.clone()), ..RunOptions::default() };
+        let out = harvest(&mut game, &opts, 1, 20).await.unwrap();
+        sink.flush();
+        assert_eq!(out["cuts"], 1);
+        assert!(game.shaded(), "ship must stay in shade: {:?}", game.position);
+        let off_m = norm(sub(place, game.position));
+        assert!(off_m < 210.0, "expected ship to stay at shade place, ended {off_m:.0} m off");
+        assert!(game.loose.iter().any(|(id, _, _)| id == "far-piece"), "out-of-reach piece must stay");
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        let rows: Vec<Value> = log.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+        let cycle = rows
+            .iter()
+            .find(|row| row["name"] == "mining_cycle")
+            .map(|row| &row["payload"])
+            .expect("expected mining_cycle log entry");
+        let why = cycle["pieces_missed"]["far-piece"]
+            .as_str()
+            .expect("expected far-piece in mining_cycle pieces_missed");
+        assert!(why.contains("shade"), "expected shade reason, got: {why}");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn three_lasers_with_one_lens_starts_only_the_lensed_one() {
         struct EmptyUnknownCharges {
             inner: LeapGame,
@@ -4458,7 +4537,7 @@ mod fit_tests {
             let step = if is_raw {
                 json!([{"do": "call", "command": "board_ship", "arguments": {"ball_id": 2}}])
             } else {
-                json!([{"do": "board_ship", "target": "2"}])
+                json!([{"do": "board_ship", "target": "2", "allow_no_hatch": true}])
             };
             run_mission(&mut game, &parse_mission_str(&step.to_string()).unwrap(), &options).await.unwrap();
             assert_eq!(game.ship.ship.item_id, 2, "raw: {is_raw}");

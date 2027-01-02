@@ -1726,6 +1726,13 @@ async fn monitor_guided_flight_outcome(
                 (distance_m, line.map(|((here, line), far_m)| add(here, scale(line, far_m))))
             }
         };
+        if let Some(ctx) = ctx.as_deref()
+            && let Some(dist_m) = distance_m
+            && ctx.stops_in_mild_sun(&snap, dist_m)
+        {
+            let _ = client.call("stop", json!({})).await;
+            return Ok(GuidedOutcome::StoppedCloseEnough(snap));
+        }
         // Look-back 656 Fix 1: in-flight SunEdgeGuard for guided flights (points, objects, docks).
         // Remembers the last shaded position; after 5 s in overheating sun checks whether the
         // remaining leg is feasible via check_sun_edge_infeasible_opts, emits loss_forecast ONLY

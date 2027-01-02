@@ -186,7 +186,7 @@ pub fn leap_shortest_push_m(leap_mps: f64, release_delay_s: f64) -> f64 {
 }
 
 /// Extracts module IDs explicitly linked to `source_id` from a `list_module_links` reply.
-fn linked_target_ids(links_val: &Value, source_id: u64) -> Vec<u64> {
+pub(crate) fn linked_target_ids(links_val: &Value, source_id: u64) -> Vec<u64> {
     let mut linked = Vec::new();
     let entries = links_val["modules"]
         .as_array()

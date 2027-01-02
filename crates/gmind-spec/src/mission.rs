@@ -750,7 +750,13 @@ pub fn describe_step(step: &Step) -> String {
             )
         }
         Step::Undock {} => "Undock from current structure".into(),
-        Step::BoardShip { target } => format!("Board empty Assembly {}", target.describe()),
+        Step::BoardShip { target, allow_no_hatch } => {
+            if *allow_no_hatch {
+                format!("Board empty Assembly {} (allow_no_hatch)", target.describe())
+            } else {
+                format!("Board empty Assembly {}", target.describe())
+            }
+        }
         Step::CutShip { target, until, least_hull, .. } => {
             let until_word = match until {
                 crate::step::CutUntil::Piece => "piece",

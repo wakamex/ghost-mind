@@ -2066,7 +2066,7 @@ async fn resolve_assembly_by_name_and_ship_item_id_wires_dock_board_panel_steps_
             {"do": "flight", "to": "dock", "target": {"assembly": "Depot Hull"}, "stay": false},
             {"do": "set_assembly_power", "target": {"ship_item_id": 1000000000889}, "on": true},
             {"do": "set_assembly_module_online", "target": {"assembly": "Depot Hull"}, "module": "Mass Displacement Shield", "online": true},
-            {"do": "board_ship", "target": {"assembly": "Depot Hull"}}
+            {"do": "board_ship", "target": {"assembly": "Depot Hull"}, "allow_no_hatch": true}
         ]"#,
     )
     .unwrap();

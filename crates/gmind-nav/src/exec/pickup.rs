@@ -20,7 +20,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 /// `take` reaches 2.5 km.
-const REACH_M: f64 = 2_400.0;
+pub const REACH_M: f64 = 2_400.0;
 /// Time between looks at a piece on its way, and how many there are at most, which is some 30 s.
 const REEL_LOOK: Duration = Duration::from_millis(500);
 const REEL_LOOKS: usize = 50;
