@@ -5,6 +5,7 @@ pub mod atlas;
 pub mod cast;
 pub mod chemistry;
 pub mod circle;
+pub mod clear_way;
 pub mod decision_replay;
 pub mod flight;
 pub mod hunter;

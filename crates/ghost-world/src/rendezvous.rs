@@ -7,6 +7,7 @@
 //! no internal state and makes no RPC calls so live missions and closed-loop physics tests run the
 //! exact same control law.
 
+use crate::clear_way::{ClearWay, stop_beside};
 use crate::flight::Flyer;
 use crate::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
 
@@ -82,11 +83,19 @@ pub struct RendezvousOrder {
     pub leap: bool,
     /// True once within `ready_m` with relative velocity within `settle_mps` and Leap off.
     pub arrived: bool,
+    /// The direction of the way where it leads past other ships or to another side of the target, to hand back in at the next look.
+    pub past: Option<Vec3>,
 }
 
 impl Rendezvous {
     /// Computes the next real-time manual flight order from `look`.
     pub fn order(&self, look: &RendezvousLook) -> RendezvousOrder {
+        self.order_past(look, &[], None)
+    }
+
+    /// The same past other ships and to a place beside the target that is clear of them, each with its centre as seen from ours and how near the centres are when the hulls touch. `before` is
+    /// the `past` of the last order.
+    pub fn order_past(&self, look: &RendezvousLook, others: &[(Vec3, f64)], before: Option<Vec3>) -> RendezvousOrder {
         let Flyer { leap_mps, engine_mps, tau_s, drag_aside, .. } = self.ship;
         let tau = tau_s.max(0.5);
         let rel_vel = sub(look.velocity, look.target_velocity);
@@ -102,17 +111,37 @@ impl Rendezvous {
                 throttle: 0.0,
                 leap: false,
                 arrived: true,
+                past: None,
             };
         }
 
         let centre_m = norm(look.to_target).max(1.0);
-        let line = normalize(look.to_target).unwrap_or(look.nose);
+        let mut line = normalize(look.to_target).unwrap_or(look.nose);
         let err_m = surface_gap - self.gap_m;
+        let (mut stop, mut way_m, mut is_detour, mut past) = (scale(line, err_m.max(0.0)), err_m, false, None);
+        let mut clear = ClearWay::new(others.iter().copied(), stop);
+        if err_m > 0.0 && !others.is_empty() {
+            let touch_m = centre_m - surface_gap;
+            let beside = stop_beside(look.to_target, touch_m + self.gap_m, others, before);
+            let is_aside = norm(sub(beside, stop)) > 1.0;
+            if is_aside {
+                (stop, way_m) = (beside, norm(beside));
+                // (the way there must not lead through the target, nor so near to it that this would count as having arrived)
+                clear = ClearWay::new(others.iter().copied(), stop).and(look.to_target, touch_m, (self.gap_m - 5.0).max(0.5 * self.gap_m));
+            }
+            let heading = clear.heading(stop, before);
+            is_detour = heading.is_detour;
+            if is_detour || is_aside {
+                (line, past) = (heading.towards, Some(heading.towards));
+            }
+        }
 
         // Line-of-sight rotation rate for Flyer::keys feed-forward.
         let raw_omega = scale(cross(line, sub(look.target_velocity, look.velocity)), 1.0 / centre_m);
         let omega_mag = norm(raw_omega);
-        let turns = if omega_mag > MAX_LOS_TURNS_RAD_S {
+        let turns = if past.is_some() {
+            [0.0; 3]
+        } else if omega_mag > MAX_LOS_TURNS_RAD_S {
             scale(raw_omega, MAX_LOS_TURNS_RAD_S / omega_mag)
         } else {
             raw_omega
@@ -121,7 +150,7 @@ impl Rendezvous {
         // Braking-enveloped desired radial closing speed.
         let max_speed = leap_mps.max(engine_mps).max(1.0);
         let v_close = if err_m > 0.0 {
-            (err_m / (tau * BRAKE_MARGIN)).min(max_speed)
+            (way_m / (tau * BRAKE_MARGIN)).min(max_speed).min(clear.most_mps(look.velocity, tau))
         } else if err_m < -BACK_OFF_M {
             (err_m / (tau * 1.5)).max(-0.5 * engine_mps.max(1.0))
         } else {
@@ -138,7 +167,7 @@ impl Rendezvous {
             && rel_closing > v_close
             && target_speed < 5.0
             && rel_lateral <= engine_mps.max(15.0) * 0.5
-            && rel_closing * tau <= err_m + 20.0
+            && rel_closing * tau <= way_m + 20.0
         {
             return RendezvousOrder {
                 heading: Some(line),
@@ -146,6 +175,7 @@ impl Rendezvous {
                 throttle: 0.0,
                 leap: false,
                 arrived: false,
+                past,
             };
         }
 
@@ -158,7 +188,8 @@ impl Rendezvous {
 
         // Far-range braking-enveloped Leap gating.
         let cap_s = if look.leaping { LEAP_HOLD_CAP_S } else { LEAP_START_CAP_S };
-        let may_leap = leap_mps > engine_mps * 1.5
+        let may_leap = !is_detour
+            && leap_mps > engine_mps * 1.5
             && look.charge_mj - self.keeps_mj >= self.leap_mw * cap_s;
         let leap_min_m = (engine_mps * tau * 2.5).max(1_500.0);
         let step_s = self.step_s.max(0.05);
@@ -168,13 +199,15 @@ impl Rendezvous {
         let coast_after_leap_m = closing_after * (tau * 1.15 + step_s);
         let within_rad = if look.leaping { LEAP_HOLD_RAD } else { LEAP_START_RAD };
         let leap = may_leap
-            && err_m > leap_min_m
-            && err_m > coast_after_leap_m + LEAP_COAST_BUFFER_M
+            && way_m > leap_min_m
+            && way_m > coast_after_leap_m + LEAP_COAST_BUFFER_M
             && push_mps > engine_mps * 1.5
             && dot(ahead, look.nose) > within_rad.cos();
 
         let throttle = if leap {
             1.0
+        } else if clear.faces_hull(look.nose) {
+            0.0
         } else if engine_mps > 0.0 && push_mps > 1.0 {
             let align = dot(ahead, look.nose);
             if align > THROTTLE_ALIGN_COS {
@@ -195,7 +228,7 @@ impl Rendezvous {
             None
         };
 
-        RendezvousOrder { heading, turns, throttle, leap, arrived }
+        RendezvousOrder { heading, turns, throttle, leap, arrived, past }
     }
 }
 
@@ -305,6 +338,138 @@ mod tests {
         assert!(leaps >= 2, "must use Leap from 40 km (leaps={leaps})");
         assert!(final_surf <= 55.0 && min_surf >= 10.0, "final={final_surf:.1}, min={min_surf:.1}");
         assert!(final_rel <= 12.0, "final_rel={final_rel:.1}");
+    }
+
+    /// Flies from rest past parked ships, each a centre and how near the centres are when the hulls touch. Returns whether it arrives
+    /// beside the target, after how long, and the least gap to any of them, the target too.
+    fn fly_past(target: Vec3, nose: Vec3, others: &[(Vec3, f64)], looks_out: bool) -> (bool, f64, f64) {
+        let ship = Flyer { engine_mps: 61.0, leap_mps: 2_078.0, tau_s: 3.7, ..SHIP };
+        let ctrl = Rendezvous { ship, gap_m: 70.0, ready_m: 85.0, settle_mps: 10.5, leap_mw: 2.0, keeps_mj: 20.0, step_s: 0.25 };
+        let mut moving = Moving { at: [0.0; 3], velocity: [0.0; 3], nose, up: crate::flight::UP, turns: [0.0; 2] };
+        let (mut held, mut throttle, mut past, mut least_m) = (Held::default(), 0.0, None, f64::INFINITY);
+        for look in 0..480 {
+            let then = ship.flies_at(&moving, &held, throttle, 0.2);
+            let to_target = sub(target, then.at);
+            let seen = RendezvousLook {
+                to_target,
+                surface_gap_m: (norm(to_target) - 52.0).max(0.0),
+                velocity: then.velocity,
+                target_velocity: [0.0; 3],
+                nose: then.nose,
+                charge_mj: 250.0,
+                leaping: held.leap,
+            };
+            let around: Vec<(Vec3, f64)> = others.iter().map(|&(at, touch_m)| (sub(at, then.at), touch_m)).collect();
+            let order = if looks_out { ctrl.order_past(&seen, &around, past) } else { ctrl.order(&seen) };
+            if order.arrived {
+                return (true, look as f64 * 0.25, least_m);
+            }
+            past = order.past;
+            let keys = order.heading.map_or(Keys::default(), |heading| ship.keys(&then, heading, order.turns, order.leap, 0.25));
+            held = Held { keys, leap: order.leap, engines: order.throttle > 0.0, strafe: [0.0; 3] };
+            throttle = order.throttle;
+            moving = ship.flies_at(&then, &held, throttle, 0.05);
+            least_m = others.iter().chain([&(target, 52.0)]).map(|(at, touch_m)| norm(sub(*at, moving.at)) - touch_m).fold(least_m, f64::min);
+        }
+        (false, 120.0, least_m)
+    }
+
+    /// The layout of a recorded approach that hit the ship beside it, and at the next try one on the way.
+    const PARKED: [(Vec3, f64); 6] = [
+        ([30.0, -55.0, 60.0], 50.0),
+        ([35.0, 125.0, -30.0], 50.0),
+        ([-495.0, 290.0, 105.0], 50.0),
+        ([525.0, 35.0, 790.0], 52.0),
+        ([675.0, -20.0, 890.0], 54.0),
+        ([895.0, -40.0, 1_160.0], 54.0),
+    ];
+    const BEHIND_THEM: Vec3 = [640.0, -60.0, 1_050.0];
+
+    #[test]
+    fn goes_round_ships_parked_close_together() {
+        for nose in [[0.1, -1.0, 0.1], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [-0.5, 0.5, 0.7]] {
+            let nose = normalize(nose).unwrap();
+            for target in [BEHIND_THEM, PARKED[5].0, PARKED[4].0, PARKED[3].0] {
+                let others: Vec<(Vec3, f64)> = PARKED.into_iter().filter(|(at, _)| *at != target).collect();
+                let (arrived, took_s, least_m) = fly_past(target, nose, &others, true);
+                assert!(arrived && took_s < 45.0 && least_m > 20.0, "to {target:?} from {nose:?}: arrived {arrived} after {took_s} s, {least_m:.0} m from a hull");
+            }
+        }
+    }
+
+    /// So that the test above shows something.
+    #[test]
+    fn flying_straight_there_hits_some_of_them() {
+        let (_, _, least_m) = fly_past(PARKED[5].0, [0.0, 0.0, 1.0], &PARKED[..5], false);
+        assert!(least_m < 0.0, "{least_m:.0} m");
+    }
+
+    #[test]
+    fn stops_elsewhere_beside_a_target_that_has_another_ship_on_the_near_side() {
+        let target = [800.0, 0.0, 0.0];
+        for beside in [vec![[713.0, 0.0, 0.0]], vec![[678.0, 0.0, 0.0]], vec![[740.0, 65.0, 0.0], [740.0, -65.0, 0.0]], vec![[720.0, 20.0, 30.0], [800.0, 90.0, 0.0], [800.0, -90.0, 0.0]]] {
+            let others: Vec<(Vec3, f64)> = beside.into_iter().map(|at| (at, 52.0)).collect();
+            let (arrived, took_s, least_m) = fly_past(target, [1.0, 0.0, 0.0], &others, true);
+            assert!(arrived && took_s < 45.0 && least_m > 20.0, "{others:?}: arrived {arrived} after {took_s} s, {least_m:.0} m from a hull");
+        }
+    }
+
+    #[test]
+    fn arrives_in_a_crowd_wherever_the_others_are_parked() {
+        let mut seed = 7_u64;
+        let mut next = |from: f64, to: f64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            from + (to - from) * (seed >> 40) as f64 / (1_u64 << 24) as f64
+        };
+        let mut wrong = Vec::new();
+        for layout in 0..300 {
+            let target = [next(500.0, 1_200.0), next(-300.0, 300.0), next(-300.0, 300.0)];
+            let mut others: Vec<(Vec3, f64)> = Vec::new();
+            while others.len() < 7 {
+                // (every other time most stand close around the ship, at the other times around the target)
+                let (beside_target, near_m) = if layout % 2 == 0 { (5, 200.0) } else { (3, 110.0) };
+                let (centre, far_m) = if others.len() < beside_target { (target, next(60.0, 220.0)) } else { ([0.0; 3], next(53.0, near_m)) };
+                let Some(aside) = normalize([next(-1.0, 1.0), next(-1.0, 1.0), next(-1.0, 1.0)]) else { continue };
+                let at = add(centre, scale(aside, far_m));
+                if others.iter().all(|(other, _)| norm(sub(*other, at)) > 55.0) {
+                    others.push((at, 50.0));
+                }
+            }
+            let nose = normalize([next(-1.0, 1.0), next(-1.0, 1.0), next(-1.0, 1.0)]).unwrap();
+            let (arrived, took_s, least_m) = fly_past(target, nose, &others, true);
+            if !arrived || took_s > 60.0 || least_m < 1.5 {
+                wrong.push(format!("{layout}: arrived {arrived} after {took_s} s, {least_m:.1} m, to {target:.0?} past {others:.0?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{} of 300:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// It held its thrust for good between two ships: the way out led past one of them, and away from one was towards the other.
+    #[test]
+    fn gets_out_from_between_ships() {
+        let between = [
+            ([1_148.0, 238.0, 8.0], [[-66.0, 0.0, -6.0], [18.0, 43.0, -56.0]]),
+            ([1_146.0, 102.0, -294.0], [[42.0, 57.0, -36.0], [-25.0, 51.0, 46.0]]),
+            ([707.0, -248.0, 73.0], [[39.0, 5.0, -76.0], [-1.0, -15.0, 59.0]]),
+        ];
+        for (target, beside) in between {
+            let others = beside.map(|at| (at, 50.0));
+            for nose in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [-0.6, 0.5, 0.62]] {
+                let (arrived, took_s, least_m) = fly_past(target, normalize(nose).unwrap(), &others, true);
+                assert!(arrived && took_s < 60.0 && least_m > 2.0, "to {target:?} from {nose:?}: arrived {arrived} after {took_s} s, {least_m:.1} m");
+            }
+        }
+    }
+
+    #[test]
+    fn leaves_a_hull_that_it_touches() {
+        for beside in [[50.0, 0.0, 0.0], [-20.0, 40.0, 0.0], [0.0, 30.0, 35.0]] {
+            let others = [(beside, 52.0)];
+            for target in [[900.0, 0.0, 0.0], [-900.0, 0.0, 0.0], [0.0, 900.0, 0.0], [0.0, -900.0, 0.0], [0.0, 0.0, 900.0], [0.0, 0.0, -900.0]] {
+                let (arrived, took_s, least_m) = fly_past(target, [1.0, 0.0, 0.0], &others, true);
+                assert!(arrived && least_m > norm(beside) - 54.0, "{beside:?} to {target:?}: {arrived} after {took_s} s, {least_m:.0} m");
+            }
+        }
     }
 
     #[test]

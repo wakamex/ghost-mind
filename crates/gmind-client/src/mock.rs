@@ -26,7 +26,7 @@ pub struct MockClient {
     defaults: HashMap<String, Value>,
     history: Vec<MockCallRecord>,
     wait_calls: Vec<Duration>,
-    waits: HashMap<String, VecDeque<bool>>,
+    waits: HashMap<String, VecDeque<Option<Value>>>,
 }
 
 impl MockClient {
@@ -85,7 +85,13 @@ impl MockClient {
 
     /// Scripts whether the next wait for `event` ends with it. Other waits run out.
     pub fn push_wait(&mut self, event: impl Into<String>, arrives: bool) -> &mut Self {
-        self.waits.entry(event.into()).or_default().push_back(arrives);
+        self.waits.entry(event.into()).or_default().push_back(arrives.then(|| json!({})));
+        self
+    }
+
+    /// Scripts that the next wait for `event` ends with it, and what it tells.
+    pub fn push_event(&mut self, event: impl Into<String>, payload: Value) -> &mut Self {
+        self.waits.entry(event.into()).or_default().push_back(Some(payload));
         self
     }
 
@@ -408,10 +414,8 @@ impl GhostClient for MockClient {
 
     async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {
         self.wait_calls.push(timeout);
-        let arrived = names.iter().find(|&&name| {
-            self.waits.get_mut(name).and_then(VecDeque::pop_front) == Some(true)
-        });
-        Ok(arrived.map(|name| json!({"event": name, "payload": {}})))
+        let arrived = names.iter().find_map(|&name| Some((name, self.waits.get_mut(name)?.pop_front()??)));
+        Ok(arrived.map(|(name, payload)| json!({"event": name, "payload": payload})))
     }
 }
 

@@ -25,7 +25,7 @@ use anyhow::{Context, Result, ensure};
 use ghost_world::flight::{Held, Keys, Moving, UP};
 use ghost_world::leap::Stretch;
 use ghost_world::rendezvous::{Rendezvous, RendezvousLook};
-use ghost_world::shapes::{Vec3, cross, dot, normalize};
+use ghost_world::shapes::{Vec3, cross, dot, normalize, parse_id_string};
 use ghost_world::wire::parse_fitted_modules;
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
@@ -374,6 +374,63 @@ struct ManualFlightState {
     /// manual-flight release-and-retake retries, plus retry count.
     rotation_stall: Option<(Instant, Vec3, Vec3)>,
     rotation_resets: u32,
+    /// The ball and the item of our own ship, and the ball and the name of the one that it flies to.
+    own_ids: Vec<String>,
+    target: (String, String),
+    around: Vec<Neighbour>,
+    /// The way past them that the last order took.
+    past: Option<Vec3>,
+    touches: u32,
+}
+
+/// Another ship near the way.
+struct Neighbour {
+    ball_id: String,
+    name: String,
+    /// Its centre, and how near the centres of the two ships are when the hulls touch. `None` until the next look.
+    place: Option<(Vec3, f64)>,
+}
+
+/// How near (m) another ship is for the way to lead round it.
+const AROUND_M: f64 = 2_000.0;
+/// So many ships are looked at, the nearest ones: together with the other six calls of a look a batch may hold 16.
+const MOST_AROUND: usize = 10;
+/// A ship that sets off among others that stand hull to hull can brush against one. After more than this it gives up.
+const MOST_TOUCHES: u32 = 4;
+
+/// Takes the ships around from a `list_ships` reply, without the target, our own and those berthed to ours, which move along with it.
+/// The places that are known stay.
+fn note_ships_around(state: &mut ManualFlightState, listed: &Value) {
+    let ManualFlightState { own_ids, target, around, .. } = state;
+    let ships = listed["ships"].as_array().into_iter().flatten();
+    if let Some(name) = ships.clone().find(|ship| object_ball_id(ship).as_ref() == Some(&target.0)).and_then(|ship| ship["name"].as_str()) {
+        name.clone_into(&mut target.1);
+    }
+    let mut near: Vec<(f64, String, String)> = ships
+        .filter_map(|ship| {
+            let (ball_id, gap_m) = (object_ball_id(ship)?, ship["distance"].as_f64()?);
+            let is_berthed = parse_id_string(&ship["berth_host_id"]).is_some_and(|host| own_ids.contains(&host));
+            let is_other = ball_id != target.0 && !own_ids.contains(&ball_id) && !is_berthed && gap_m <= AROUND_M;
+            is_other.then(|| (gap_m, ball_id, ship["name"].as_str().unwrap_or("a ship").to_owned()))
+        })
+        .collect();
+    near.sort_by(|a, b| a.0.total_cmp(&b.0));
+    near.truncate(MOST_AROUND);
+    let mut known = std::mem::take(around);
+    *around = near
+        .into_iter()
+        .map(|(_, ball_id, name)| {
+            let place = known.iter_mut().find(|ship| ship.ball_id == ball_id).and_then(|ship| ship.place.take());
+            Neighbour { ball_id, name, place }
+        })
+        .collect();
+}
+
+/// The centre of a ship, and how near it is to ours when the hulls touch, from a `get_direction` reply at `here`.
+fn place_in(way: &Value, here: Vec3) -> Option<(Vec3, f64)> {
+    let centre_m = way["centre_distance"].as_f64().filter(|m| m.is_finite() && *m > 0.0)?;
+    let gap_m = way["distance"].as_f64()?.max(0.0);
+    Some((add(here, scale(parse_vec3(&way["direction"])?, centre_m)), (centre_m - gap_m).max(0.0)))
 }
 
 /// How long manual rendezvous or guided align may command pitch/yaw with zero measurable attitude
@@ -648,7 +705,11 @@ async fn rendezvous_with_ship_inner(
         step_s: HELM_LOOK.as_secs_f64(),
     };
 
-    let mut flight_state = ManualFlightState::default();
+    let mut flight_state = ManualFlightState {
+        own_ids: ship_ball_id.iter().cloned().chain(parse_id_string(&ship_state["ship_item_id"])).collect(),
+        target: (ball_id.to_owned(), String::new()),
+        ..ManualFlightState::default()
+    };
     let result = rendezvous_loop(
         client,
         ball_id,
@@ -699,6 +760,9 @@ async fn rendezvous_loop(
     let mut partner_closing_ticks: u32 = 0;
     const LEAP_REFUSAL_BACKOFF: Duration = Duration::from_secs(5);
     let mut leap_retry_after: Option<Instant> = None;
+    if let Ok(listed) = client.call("list_ships", json!({})).await {
+        note_ships_around(state, &listed);
+    }
 
     loop {
         check_signals(client, options, &options.limits, "rendezvous", true).await?;
@@ -713,11 +777,12 @@ async fn rendezvous_loop(
             .is_none_or(|(at, _)| now.saturating_duration_since(*at) >= RENDEZVOUS_SAFETY_EVERY);
 
         let (ship_state, way, input) = if need_safety {
-            let extra = [
+            let mut extra = vec![
                 ("get_direction", json!({"ball_id": ball_id})),
                 ("get_flight_input", json!({})),
             ];
-            let (snap, [ship, _ships], mut replies) =
+            extra.extend(state.around.iter().map(|ship| ("get_direction", json!({"ball_id": ship.ball_id}))));
+            let (snap, [ship, ships], mut replies) =
                 read_safety_snapshot_with(client, &options.limits, &extra).await?;
             verify_snapshot(
                 client,
@@ -739,6 +804,12 @@ async fn rendezvous_loop(
                 }
             };
             let input = replies.remove(0).unwrap_or_default();
+            if let Some(here) = parse_vec3(&ship["position"]) {
+                for (around, way) in state.around.iter_mut().zip(replies) {
+                    around.place = way.ok().and_then(|way| place_in(&way, here));
+                }
+            }
+            note_ships_around(state, &ships);
             (ship, way, input)
         } else {
             let calls = [
@@ -830,12 +901,15 @@ async fn rendezvous_loop(
         let to_target_then = sub(target_then, then.at);
         let surface_gap_then = (norm(to_target_then) - radius_sum_m).max(0.0);
 
+        let others: Vec<(Vec3, f64)> =
+            state.around.iter().filter_map(|ship| ship.place).map(|(at, touch_m)| (sub(at, then.at), touch_m)).collect();
+
         let leap_cooling_back = leap_retry_after.is_some_and(|until| now < until);
         let on_engines = engines_from_m.is_some_and(|far_m| surface_gap_m <= 1.1 * far_m);
         let mut order = if (leap_cooling_back || on_engines) && !state.held.leap {
             let mut sublight = *ctrl;
             sublight.ship.leap_mps = sublight.ship.engine_mps;
-            sublight.order(&RendezvousLook {
+            sublight.order_past(&RendezvousLook {
                 to_target: to_target_then,
                 surface_gap_m: surface_gap_then,
                 velocity: then.velocity,
@@ -843,9 +917,9 @@ async fn rendezvous_loop(
                 nose: then.nose,
                 charge_mj: est_charge,
                 leaping: false,
-            })
+            }, &others, state.past)
         } else {
-            ctrl.order(&RendezvousLook {
+            ctrl.order_past(&RendezvousLook {
                 to_target: to_target_then,
                 surface_gap_m: surface_gap_then,
                 velocity: then.velocity,
@@ -853,9 +927,10 @@ async fn rendezvous_loop(
                 nose: then.nose,
                 charge_mj: est_charge,
                 leaping: state.held.leap,
-            })
+            }, &others, state.past)
         };
 
+        state.past = order.past;
         if order.arrived && surface_gap_m <= ctrl.ready_m + 5.0 {
             let snap = match last_safety {
                 Some((_, snap)) => snap,
@@ -919,7 +994,7 @@ async fn rendezvous_loop(
             release_manual_flight(client, leap_id.as_ref(), state, false).await;
             (state.still_nose, model) = (StillNose::default(), None);
             // The game needs a moment in Assisted Flight before manual flight counts as begun anew.
-            wait_for_collision(client, HELM_LOOK).await?;
+            wait_for_collision(client, HELM_LOOK, state, options).await?;
             continue;
         }
 
@@ -951,7 +1026,7 @@ async fn rendezvous_loop(
                                         "reason": format!("Leap refused permanently: {err_text}"),
                                     }),
                                 );
-                                order = ctrl.order(&RendezvousLook {
+                                order = ctrl.order_past(&RendezvousLook {
                                     to_target: to_target_then,
                                     surface_gap_m: surface_gap_then,
                                     velocity: then.velocity,
@@ -959,12 +1034,12 @@ async fn rendezvous_loop(
                                     nose: then.nose,
                                     charge_mj: est_charge,
                                     leaping: false,
-                                });
+                                }, &others, state.past);
                             } else {
                                 leap_retry_after = Some(now + LEAP_REFUSAL_BACKOFF);
                                 let mut sublight = *ctrl;
                                 sublight.ship.leap_mps = sublight.ship.engine_mps;
-                                order = sublight.order(&RendezvousLook {
+                                order = sublight.order_past(&RendezvousLook {
                                     to_target: to_target_then,
                                     surface_gap_m: surface_gap_then,
                                     velocity: then.velocity,
@@ -972,7 +1047,7 @@ async fn rendezvous_loop(
                                     nose: then.nose,
                                     charge_mj: est_charge,
                                     leaping: false,
-                                });
+                                }, &others, state.past);
                             }
                         }
                     }
@@ -1004,19 +1079,56 @@ async fn rendezvous_loop(
         }
 
         let elapsed = asked.elapsed();
-        wait_for_collision(client, HELM_LOOK.saturating_sub(elapsed)).await?;
+        wait_for_collision(client, HELM_LOOK.saturating_sub(elapsed), state, options).await?;
     }
 }
 
-/// Waits for so long, and fails at once when the ship collides.
-async fn wait_for_collision(client: &mut impl GhostClient, wait: Duration) -> Result<()> {
-    if !wait.is_zero()
-        && let Ok(Some(ev)) = client.wait_event(&["collision"], wait).await
-        && ev["event"] == "collision"
-    {
-        return Err(NoWay("collision event during rendezvous".into()).into());
+/// What the list of the objects that a ship can collide with calls this one.
+async fn named_near(client: &mut impl GhostClient, ball_id: &str) -> Option<String> {
+    let listed = client.call("list_collision_objects", json!({"reach": 500.0})).await.ok()?;
+    let hit = listed["objects"].as_array()?.iter().find(|object| object_ball_id(object).as_deref() == Some(ball_id))?;
+    name_or_type(hit)
+}
+
+fn name_or_type(object: &Value) -> Option<String> {
+    ["name", "type_name"].into_iter().filter_map(|key| object[key].as_str()).find(|name| !name.is_empty()).map(str::to_owned)
+}
+
+/// Waits for so long. Where the ship only brushes against one of the ships around, whose places it knows, it flies on, away from that
+/// hull first; it fails when that goes on, or when it hits something else.
+async fn wait_for_collision(
+    client: &mut impl GhostClient,
+    wait: Duration,
+    state: &mut ManualFlightState,
+    options: &RunOptions,
+) -> Result<()> {
+    if wait.is_zero() {
+        return Ok(());
     }
-    Ok(())
+    let Ok(Some(ev)) = client.wait_event(&["collision"], wait).await else { return Ok(()) };
+    if ev["event"] != "collision" {
+        return Ok(());
+    }
+    let hit_id = object_ball_id(&ev["payload"]).unwrap_or_default();
+    let hit = state.around.iter().find(|ship| ship.ball_id == hit_id);
+    let payload = &ev["payload"];
+    let name = match hit {
+        Some(ship) => ship.name.clone(),
+        None if hit_id == state.target.0 => format!("the target {}", state.target.1).trim_end().to_owned(),
+        None => match name_or_type(payload) {
+            Some(name) => name,
+            None => named_near(client, &hit_id).await.unwrap_or_else(|| "an unknown object".to_owned()),
+        },
+    };
+    state.touches += 1;
+    options.log_decision(
+        "rendezvous_touched",
+        json!({"ball_id": hit_id, "name": name, "intensity": ev["payload"]["intensity"], "touches": state.touches}),
+    );
+    if hit.is_some() && state.touches <= MOST_TOUCHES {
+        return Ok(());
+    }
+    Err(NoWay(format!("collision with {name} ({hit_id}) during rendezvous")).into())
 }
 
 /// Flies to `gap_m` from an object, most of a long way by Leap, and returns once the ship is there.
@@ -1830,3 +1942,74 @@ async fn monitor_guided_flight_outcome(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gmind_client::MockClient;
+
+    fn listed(ships: &[(&str, f64)]) -> Value {
+        let ships: Vec<Value> = ships.iter().map(|(id, gap_m)| json!({"ball_id": id, "name": format!("Hull {id}"), "distance": gap_m})).collect();
+        json!({"ships": ships})
+    }
+
+    fn on_the_way_to_target() -> ManualFlightState {
+        ManualFlightState { own_ids: vec!["own".into(), "own item".into()], target: ("target".into(), String::new()), ..Default::default() }
+    }
+
+    #[test]
+    fn the_nearest_ships_around_are_noted_without_the_target_and_our_own() {
+        let mut state = on_the_way_to_target();
+        let mut ships = listed(&[("target", 900.0), ("far", 5_000.0), ("b", 40.0), ("own", 0.0), ("a", 0.0), ("berthed", 0.0), ("berthed too", 0.0), ("berthed to b", 45.0)]);
+        for (n, host) in [(5, "own item"), (6, "own"), (7, "b")] {
+            ships["ships"][n]["berth_host_id"] = json!(host);
+        }
+        note_ships_around(&mut state, &ships);
+        let ids: Vec<&str> = state.around.iter().map(|ship| ship.ball_id.as_str()).collect();
+        assert_eq!((ids.as_slice(), state.target.1.as_str()), (["a", "b", "berthed to b"].as_slice(), "Hull target"));
+        let way = json!({"centre_distance": 60.0, "distance": 8.0, "direction": [0.0, 1.0, 0.0]});
+        state.around[1].place = place_in(&way, [10.0, 0.0, 0.0]);
+        assert_eq!(state.around[1].place, Some(([10.0, 60.0, 0.0], 52.0)));
+        // A ship that stays keeps its place, and a batch never holds more calls than it may.
+        let many: Vec<String> = (0..30).map(|n| format!("n{n}")).collect();
+        let mut more: Vec<(&str, f64)> = many.iter().map(|id| (id.as_str(), 500.0)).collect();
+        more.push(("b", 41.0));
+        note_ships_around(&mut state, &listed(&more));
+        assert!(state.around[0].ball_id == "b" && state.around[0].place.is_some());
+        assert!(state.around.len() + 6 <= gmind_client::MAX_BATCH_CALLS);
+    }
+
+    #[tokio::test]
+    async fn a_brush_with_a_ship_around_does_not_end_the_way_but_goes_on_only_so_often() {
+        let (wait, options) = (Duration::from_millis(1), RunOptions::default());
+        let mut client = MockClient::new();
+        let mut state = on_the_way_to_target();
+        note_ships_around(&mut state, &listed(&[("a", 0.0)]));
+        for _ in 0..MOST_TOUCHES {
+            client.push_event("collision", json!({"ball_id": "a", "intensity": 0.6}));
+            wait_for_collision(&mut client, wait, &mut state, &options).await.unwrap();
+        }
+        client.push_event("collision", json!({"ball_id": "a", "intensity": 0.6}));
+        let why = wait_for_collision(&mut client, wait, &mut state, &options).await.unwrap_err();
+        assert!(why.to_string().contains("collision with Hull a (a)"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_hit_on_anything_else_ends_the_way_at_once_and_says_on_what() {
+        let (wait, options) = (Duration::from_millis(1), RunOptions::default());
+        let mut client = MockClient::new();
+        client.set_default("list_collision_objects", json!({"objects": [{"ball_id": "rock", "name": "", "type_name": "Asteroid"}]}));
+        let ships = listed(&[("target", 30.0), ("a", 0.0)]);
+        for (payload, says) in [
+            (json!({"ball_id": "target"}), "collision with the target Hull target (target)"),
+            (json!({"ball_id": "piece", "name": "Loose Section"}), "collision with Loose Section (piece)"),
+            (json!({"ball_id": "rock"}), "collision with Asteroid (rock)"),
+            (json!({"ball_id": "gone"}), "collision with an unknown object (gone)"),
+        ] {
+            let mut state = on_the_way_to_target();
+            note_ships_around(&mut state, &ships);
+            client.push_event("collision", payload);
+            let why = wait_for_collision(&mut client, wait, &mut state, &options).await.unwrap_err();
+            assert!(why.downcast_ref::<NoWay>().is_some() && why.to_string().contains(says), "{why}");
+        }
+    }
+}

@@ -106,7 +106,7 @@ const OPERATIONS: [&str; 12] = [
 /// displacing event/decision `NEWS`.
 const LATEST_DECISIONS: [&str; 2] = ["power_off", "trip_heat_ship"];
 /// What happens to the ship, and what gmind decides. Messages of the game's chat are not among it.
-const NEWS: [&str; 147] = [
+const NEWS: [&str; 148] = [
     "arbiter",
     "cast_quote",
     "client_recovery",
@@ -226,6 +226,7 @@ const NEWS: [&str; 147] = [
     "pilot_ascended",
     "raid",
     "rendezvous_no_rotation_authority",
+    "rendezvous_touched",
     "repair",
     "reserve_low",
     "respawn_map",
