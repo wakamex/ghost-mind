@@ -3246,6 +3246,7 @@ mod creche_tests {
             fuel: json!({"fuel": 900.0, "fuel_capacity": 1500.0}),
             outfit_note: None,
             leave_off: None,
+            collect_report: None,
         });
         let out = execute_creche_exit(&mut game, true, false, false, true, &mut ExecContext::new(0.0, &opts))
             .await
@@ -3526,6 +3527,7 @@ mod creche_tests {
             fuel: json!({"fuel": 900.0, "fuel_capacity": 1500.0}),
             outfit_note: None,
             leave_off: Some(vec![post_off_id.to_string()]),
+            collect_report: None,
         });
         execute_creche_exit(&mut game_post, true, false, false, true, &mut ExecContext::new(0.0, &opts_post))
             .await
@@ -3541,6 +3543,131 @@ mod creche_tests {
                 .count(),
             0,
             "resumed post-outfit switch_on must send zero set_module_online calls for persisted leave_off"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn creche_exit_collect_stops_at_count_and_all_reports_limit_and_may_drop() {
+        let opts = options();
+
+        // 1. collect {"Leap": 2} with 3 Keeper Assemblies each holding 1 Leap:
+        //    merges the first 2, leaves keeper-3 untouched, and reports collected/aboard/left.
+        let mut game_count = wakes_up(vec![
+            assembly("keeper-1", "Keeper", BAY, vec![(LEAP, 1), (BOOSTER, 1)]),
+            assembly("keeper-2", "Keeper", [4_200.0, 0.0, 800.0], vec![(LEAP, 1), (BOOSTER, 1)]),
+            assembly("keeper-3", "Keeper", [4_800.0, 0.0, 800.0], vec![(LEAP, 1), (BOOSTER, 1)]),
+        ]);
+        game_count.ship.fuel_kg = 982.0;
+        let steps_count = parse_mission_str(r#"[{"do": "creche_exit", "collect": {"Leap": 2}}]"#).unwrap();
+        let outcomes = Box::pin(run_mission(&mut game_count, &steps_count, &opts)).await.unwrap();
+        assert!(is_out(&game_count), "ended {:?}", game_count.ship.position);
+        assert_eq!(game_count.outfit.as_ref().unwrap().merged, vec!["keeper-1", "keeper-2"]);
+        let out = &outcomes.steps[0].detail;
+        assert_eq!(out["collected"]["Leap"], json!(2), "{out}");
+        assert_eq!(out["aboard"]["Leap"], json!(2), "{out}");
+        assert_eq!(out["limit_reached"], json!("target_met"), "{out}");
+        let left = out["left"].as_array().expect("left array");
+        assert!(
+            left.iter().any(|entry| entry["id"] == "keeper-3" && entry["reason"] == "target_met"),
+            "keeper-3 must be listed as left with target_met: {left:?}"
+        );
+
+        // 2. collect {"Leap": "all"} at the exterior limit (15/15) without may_drop:
+        //    uninstalls zero modules, reports would_drop, and lists remaining Assemblies with reason.
+        let mut game_all = wakes_up(vec![
+            assembly("keeper-1", "Keeper", BAY, vec![(LEAP, 1), (BOOSTER, 1)]),
+        ]);
+        game_all.ship.position = there(BAY);
+        game_all.ship.fuel_kg = 982.0;
+        {
+            let outfit = game_all.outfit.as_mut().unwrap();
+            outfit.fit(LEAP, "", 0.0, 0.0);
+            outfit.fit("Thruster", "y-", 0.0, 0.0);
+            outfit.fit(BOOSTER, "y-", 0.0, 0.0);
+            for _ in 0..10 {
+                outfit.fit("Cutting Laser", "x+", 0.0, 0.0);
+            }
+            for _ in 0..3 {
+                outfit.fit("Spare Gun", "up", 0.0, f64::INFINITY);
+            }
+        }
+        let steps_all = parse_mission_str(r#"[{"do": "creche_exit", "collect": {"Leap": "all"}}]"#).unwrap();
+        let outcomes_all = Box::pin(run_mission(&mut game_all, &steps_all, &opts)).await.unwrap();
+        assert!(is_out(&game_all), "ended {:?}", game_all.ship.position);
+        assert!(
+            game_all
+                .ship
+                .mock
+                .history()
+                .iter()
+                .all(|c| c.command != "uninstall_module"),
+            "without may_drop, creche_exit must uninstall nothing on its own"
+        );
+        let out_all = &outcomes_all.steps[0].detail;
+        assert_eq!(out_all["limit_reached"], json!("exterior_limit"), "{out_all}");
+        assert!(
+            out_all["would_drop"].as_array().is_some_and(|a| !a.is_empty()),
+            "must report which modules would have to go: {out_all}"
+        );
+        let left_all = out_all["left"].as_array().expect("left array");
+        assert!(
+            left_all.iter().any(|entry| {
+                entry["id"] == "keeper-1"
+                    && entry["reason"].as_str().is_some_and(|r| r.contains("exterior_limit"))
+            }),
+            "keeper-1 must be left with exterior_limit reason: {left_all:?}"
+        );
+
+        // 3. collect {"Leap": "all"} with may_drop: ["Headlight"] drops online Headlight modules
+        //    to make room below the exterior limit, merges keeper-1, and exits.
+        let mut game_drop = wakes_up(vec![
+            assembly("keeper-1", "Keeper", BAY, vec![(LEAP, 1), (BOOSTER, 1)]),
+        ]);
+        game_drop.ship.fuel_kg = 982.0;
+        {
+            let outfit = game_drop.outfit.as_mut().unwrap();
+            outfit.fit(LEAP, "", 0.0, 0.0);
+            outfit.fit("Thruster", "y-", 0.0, 0.0);
+            outfit.fit(BOOSTER, "y-", 0.0, 0.0);
+            for _ in 0..8 {
+                outfit.fit("Cutting Laser", "x+", 0.0, 0.0);
+            }
+            for _ in 0..5 {
+                outfit.fit("Headlight", "up", 0.0, 0.0);
+            }
+        }
+        let steps_drop = parse_mission_str(
+            r#"[{"do": "creche_exit", "collect": {"Leap": "all"}, "may_drop": ["Headlight"]}]"#,
+        )
+        .unwrap();
+        let outcomes_drop = Box::pin(run_mission(&mut game_drop, &steps_drop, &opts)).await.unwrap();
+        assert!(is_out(&game_drop), "ended {:?}", game_drop.ship.position);
+        assert_eq!(game_drop.outfit.as_ref().unwrap().merged, vec!["keeper-1"]);
+        assert_eq!(outcomes_drop.steps[0].detail["collected"]["Leap"], json!(1), "{}", outcomes_drop.steps[0].detail);
+
+        // 4. Ship at 14/15 exterior modules without may_drop docking with an Assembly that adds 4
+        //    exterior modules (after = 18, limit = 15, excess = 3) reports 3 modules in would_drop.
+        let mut game_excess = wakes_up(vec![
+            assembly("keeper-1", "Keeper", BAY, vec![(LEAP, 1), (BOOSTER, 1)]),
+        ]);
+        game_excess.ship.fuel_kg = 982.0;
+        {
+            let outfit = game_excess.outfit.as_mut().unwrap();
+            outfit.fit(LEAP, "", 0.0, 0.0);
+            outfit.fit("Thruster", "y-", 0.0, 0.0);
+            outfit.fit(BOOSTER, "y-", 0.0, 0.0);
+            for _ in 0..12 {
+                outfit.fit("Cutting Laser", "x+", 0.0, 0.0);
+            }
+        }
+        let outcomes_excess = Box::pin(run_mission(&mut game_excess, &steps_all, &opts)).await.unwrap();
+        assert!(is_out(&game_excess), "ended {:?}", game_excess.ship.position);
+        let out_excess = &outcomes_excess.steps[0].detail;
+        assert_eq!(out_excess["limit_reached"], json!("exterior_limit"), "{out_excess}");
+        assert_eq!(
+            out_excess["would_drop"].as_array().map(Vec::len),
+            Some(3),
+            "must report all 3 modules required to clear excess=3: {out_excess}"
         );
     }
 

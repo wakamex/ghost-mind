@@ -1459,15 +1459,17 @@ async fn run_step(
             ))
             .await?
         }
-        Step::CrecheExit { outfit, require_leap, take_all, refuel } => {
+        Step::CrecheExit { outfit, require_leap, take_all, collect, may_drop, refuel } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             let refuel = refuel.unwrap_or(crate::step::CrecheRefuel::Enabled(true));
             on_heap(|| {
-                crate::exec::creche::execute_creche_exit_with_refuel(
+                crate::exec::creche::execute_creche_exit_with_collect(
                     client,
                     outfit.unwrap_or(true),
                     require_leap.unwrap_or(false),
                     take_all.unwrap_or(false),
+                    collect.as_ref(),
+                    may_drop.as_deref(),
                     refuel,
                     &mut ctx,
                 )

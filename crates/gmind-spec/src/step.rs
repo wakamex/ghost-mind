@@ -342,6 +342,41 @@ pub struct HuntPack {
     pub job_id: Option<String>,
 }
 
+/// Desired count for one module type in `creche_exit.collect`: a positive integer count or `"all"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum CollectTarget {
+    Count(u64),
+    All(CollectAll),
+}
+
+/// Sentinel string `"all"` for [`CollectTarget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum CollectAll {
+    All,
+}
+
+impl CollectTarget {
+    pub fn is_all(&self) -> bool {
+        matches!(self, Self::All(CollectAll::All))
+    }
+
+    pub fn count(&self) -> Option<usize> {
+        match self {
+            Self::Count(n) => Some(*n as usize),
+            Self::All(CollectAll::All) => None,
+        }
+    }
+
+    pub fn satisfied(&self, aboard: usize) -> bool {
+        match self {
+            Self::Count(n) => (aboard as u64) >= *n,
+            Self::All(CollectAll::All) => false,
+        }
+    }
+}
+
 /// Refuel setting for `creche_exit`: `true` fills the tank to full, `false` skips refueling,
 /// and a positive number fills up to that many kg.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -943,6 +978,17 @@ pub enum Step {
         /// allow and carrying the rest out in cargo.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         take_all: Option<bool>,
+        /// Module targets to collect as `{module_name: count_or_"all"}`. Merges with Keeper
+        /// Assemblies and loots containers until every requested count is aboard or a game limit
+        /// is reached (32 Sections, 200 modules, or exterior module limit), then refuels and
+        /// flies out. Without `collect`, `creche_exit` behaves as before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        collect: Option<BTreeMap<String, CollectTarget>>,
+        /// Module type names that `creche_exit` may uninstall when a module limit blocks
+        /// `collect`. When omitted or empty, no module aboard is removed automatically; the
+        /// result reports which modules would have to go.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        may_drop: Option<Vec<String>>,
         /// Whether to fill up at a Fueling Dock on the way out when the tank is less than half
         /// full (default `true`). Pass a positive number of kg to fill up to that amount instead,
         /// or `false` when the fuel aboard is enough for what comes next.
@@ -2393,8 +2439,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "creche_exit",
         executable: true,
-        fields: "outfit?, require_leap?, take_all?, refuel?",
-        summary: "Outfit from Keeper Assemblies and containers (all reachable with take_all: true), fit Leap(s) and boosters, refuel (unless refuel: false), and fly out (or leave under sublight if no Leap is found unless require_leap: true)",
+        fields: "outfit?, require_leap?, take_all?, collect?, may_drop?, refuel?",
+        summary: "Outfit from Keeper Assemblies and containers (all reachable with take_all: true, or until collect: {name: count | \"all\"} is met or a game limit is hit, dropping only types in may_drop), fit Leap(s) and boosters, refuel (unless refuel: false), and fly out (or leave under sublight if no Leap is found unless require_leap: true)",
     },
     StepDoc {
         kind: "creche_bay",
@@ -2911,6 +2957,24 @@ mod tests {
                 }
                 other => panic!("expected Step::CrecheExit with refuel, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn creche_exit_collect_and_may_drop_parse() {
+        let raw = json!({
+            "do": "creche_exit",
+            "collect": {"Leap": 2, "Thruster": "all"},
+            "may_drop": ["Headlight", "Spare Gun"],
+        });
+        let parsed = parse_mission_values(std::slice::from_ref(&raw)).unwrap();
+        match &parsed[0].step {
+            Step::CrecheExit { collect: Some(targets), may_drop: Some(drop_list), .. } => {
+                assert_eq!(targets.get("Leap"), Some(&CollectTarget::Count(2)));
+                assert_eq!(targets.get("Thruster"), Some(&CollectTarget::All(CollectAll::All)));
+                assert_eq!(drop_list, &vec!["Headlight".to_string(), "Spare Gun".to_string()]);
+            }
+            other => panic!("expected Step::CrecheExit with collect and may_drop, got {other:?}"),
         }
     }
 
