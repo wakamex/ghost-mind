@@ -2,7 +2,7 @@
 //! The heartbeat thread can only sample it, never advance it.
 use super::*;
 use crate::industry_types::{IndustryJobState, ResourceSlot};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8};
 
@@ -174,6 +174,56 @@ struct PlannedWaitEntry {
     max_ms: Option<u64>,
 }
 
+/// Breadcrumb naming the active goal, step, and computation inside the control loop.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoopBreadcrumb {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+    pub computation: String,
+}
+
+/// Marker written beside `daemon_state.json` when the heartbeat thread terminates a hung daemon.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HungStepMarker {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+    pub computation: String,
+    pub controller_age_ms: u64,
+    pub timeout_ms: u64,
+    pub ts_ms: u64,
+    pub pid: u32,
+}
+
+struct LoopWatchdog {
+    timeout: Duration,
+    marker_path: Option<PathBuf>,
+    exit_code: i32,
+    fired: AtomicBool,
+}
+
+pub fn write_hung_marker(path: &Path, marker: &HungStepMarker) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let body = serde_json::to_vec(marker)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, path)
+}
+
+pub fn take_hung_marker(path: &Path) -> Option<HungStepMarker> {
+    let raw = std::fs::read(path).ok()?;
+    let _ = std::fs::remove_file(path);
+    serde_json::from_slice(&raw).ok()
+}
+
 #[derive(Default)]
 pub struct Health {
     activity: Mutex<Activity>,
@@ -183,6 +233,9 @@ pub struct Health {
     connected: AtomicBool,
     ever_connected: AtomicBool,
     pub(super) controller_ms: AtomicU64,
+    last_pulse: Mutex<Option<std::time::Instant>>,
+    breadcrumb: Mutex<LoopBreadcrumb>,
+    watchdog: Mutex<Option<Arc<LoopWatchdog>>>,
     observation_us: AtomicU64,
     pub(super) action_us: AtomicU64,
     lease: AtomicU8,
@@ -589,6 +642,9 @@ impl LogSink {
         health.lease.store(0, Ordering::Relaxed);
         health.observation_us.store(0, Ordering::Relaxed);
         health.controller_ms.store(0, Ordering::Relaxed);
+        if let Ok(mut last_pulse) = health.last_pulse.lock() {
+            *last_pulse = None;
+        }
         health.connected.store(true, Ordering::Release);
         if let Ok(mut snapshot) = health.snapshot.try_lock() {
             *snapshot = None;
@@ -629,6 +685,109 @@ impl LogSink {
 
     pub fn pulse(&self) {
         self.source.health.controller_ms.store(now_ms(), Ordering::Relaxed);
+        if let Ok(mut last_pulse) = self.source.health.last_pulse.lock() {
+            *last_pulse = Some(std::time::Instant::now());
+        }
+    }
+
+    pub fn set_loop_computation(&self, computation: impl Into<String>) {
+        if let Ok(mut b) = self.source.health.breadcrumb.lock() {
+            b.goal_id = None;
+            b.step = None;
+            b.computation = computation.into();
+        }
+    }
+
+    pub fn set_loop_step(
+        &self,
+        goal_id: impl Into<String>,
+        step: impl Into<String>,
+        computation: impl Into<String>,
+    ) {
+        if let Ok(mut b) = self.source.health.breadcrumb.lock() {
+            b.goal_id = Some(goal_id.into());
+            b.step = Some(step.into());
+            b.computation = computation.into();
+        }
+    }
+
+    pub fn arm_loop_watchdog(
+        &self,
+        timeout: Duration,
+        marker_path: Option<PathBuf>,
+        exit_code: i32,
+    ) {
+        if let Ok(mut wd) = self.source.health.watchdog.lock() {
+            *wd = Some(Arc::new(LoopWatchdog {
+                timeout,
+                marker_path,
+                exit_code,
+                fired: AtomicBool::new(false),
+            }));
+        }
+    }
+
+    pub fn disarm_loop_watchdog(&self) {
+        if let Ok(mut wd) = self.source.health.watchdog.lock() {
+            *wd = None;
+        }
+    }
+
+    fn handle_control_loop_hang(
+        &self,
+        wd: &LoopWatchdog,
+        elapsed: Duration,
+        controller_age_ms: Option<u64>,
+    ) {
+        let crumb = self
+            .source
+            .health
+            .breadcrumb
+            .try_lock()
+            .ok()
+            .map(|b| b.clone())
+            .unwrap_or_default();
+        let age_ms = elapsed.as_millis() as u64;
+        let timeout_ms = wd.timeout.as_millis() as u64;
+        let marker = HungStepMarker {
+            goal_id: crumb.goal_id.clone(),
+            step: crumb.step.clone(),
+            computation: if crumb.computation.is_empty() {
+                "unknown".to_owned()
+            } else {
+                crumb.computation.clone()
+            },
+            controller_age_ms: controller_age_ms.unwrap_or(age_ms),
+            timeout_ms,
+            ts_ms: crate::daemon_core::wall_clock_ms(),
+            pid: std::process::id(),
+        };
+        if let Some(path) = &wd.marker_path {
+            let _ = write_hung_marker(path, &marker);
+        }
+        let step_label = marker.step.as_deref().unwrap_or("none");
+        let goal_label = marker.goal_id.as_deref().unwrap_or("none");
+        let _ = writeln!(
+            std::io::stderr(),
+            "control loop hung for {age_ms} ms (limit {timeout_ms} ms) in goal={goal_label} step={step_label} computation={}; exiting with code {}",
+            marker.computation,
+            wd.exit_code
+        );
+        self.write(
+            "decision",
+            "control_loop_hung",
+            json!({
+                "goal_id": marker.goal_id,
+                "step": marker.step,
+                "computation": marker.computation,
+                "controller_age_ms": marker.controller_age_ms,
+                "elapsed_ms": age_ms,
+                "timeout_ms": timeout_ms,
+                "exit_code": wd.exit_code,
+            }),
+        );
+        self.flush_within(Duration::from_secs(2));
+        std::process::exit(wd.exit_code);
     }
 
     pub(super) fn observed(&self, at: u64) {
@@ -719,6 +878,16 @@ impl LogSink {
             "in_flight":pending,"state":view,
         });
         self.send_at(at, "operation", "heartbeat", json!({"payload":payload}));
+        let wd = h.watchdog.lock().ok().and_then(|w| w.clone());
+        if let Some(wd) = wd {
+            let stalled = h.last_pulse.try_lock().ok().and_then(|p| *p).map(|t| t.elapsed());
+            if let Some(elapsed) = stalled
+                && elapsed >= wd.timeout
+                && !wd.fired.swap(true, Ordering::AcqRel)
+            {
+                self.handle_control_loop_hang(&wd, elapsed, age);
+            }
+        }
     }
 }
 

@@ -1013,3 +1013,89 @@ fn daemon_status_at_rest_defaults_false_and_roundtrips_json() {
     let parsed_legacy: DaemonStatus = serde_json::from_str(legacy).unwrap();
     assert!(!parsed_legacy.at_rest);
 }
+
+#[test]
+fn hung_control_loop_exits_and_fails_step_on_restart() {
+    if let Ok(child_dir) = std::env::var("GMIND_TEST_HANG_CHILD_DIR") {
+        let dir = PathBuf::from(child_dir);
+        let sink = LogSink::spawn(dir.join("watch.ndjson"), "hang-test").unwrap();
+        sink.pulse();
+        sink.set_loop_step("stuck-mission", "cast", "carry_out");
+        sink.arm_loop_watchdog(
+            Duration::from_millis(200),
+            Some(dir.join("daemon_hung.json")),
+            CONTROL_LOOP_HUNG_EXIT_CODE,
+        );
+        std::thread::sleep(Duration::from_secs(15));
+        panic!("watchdog did not end hung process");
+    }
+
+    let dir = temp_dir("loop_hang");
+    let state_path = dir.join("daemon_state.json");
+    let hung_path = dir.join("daemon_hung.json");
+    let log_path = dir.join("watch.ndjson");
+
+    let mission = crate::step::parse_mission_str(r#"[{"do": "undock"}]"#).unwrap();
+    let mut goal =
+        crate::arbiter::mission_to_active_goal("stuck-mission", 1, "abc123", &mission).unwrap();
+    goal.order_id = Some("ord-hung-1".to_owned());
+    let mut state =
+        crate::arbiter::ArbiterState { file: Some(state_path.clone()), ..Default::default() };
+    state.goals.push(goal);
+    state.save().unwrap();
+
+    let exe = std::env::current_exe().unwrap();
+    let started = Instant::now();
+    let status = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "daemon::tests::hung_control_loop_exits_and_fails_step_on_restart",
+            "--nocapture",
+        ])
+        .env("GMIND_TEST_HANG_CHILD_DIR", &dir)
+        .status()
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert_eq!(status.code(), Some(CONTROL_LOOP_HUNG_EXIT_CODE));
+    assert!(elapsed < Duration::from_secs(10), "hung process took {elapsed:?} to exit");
+
+    let watch = std::fs::read_to_string(&log_path).unwrap();
+    assert!(watch.contains("control_loop_hung"), "{watch}");
+    assert!(watch.contains(r#""step":"cast""#), "{watch}");
+    assert!(watch.contains(r#""computation":"carry_out""#), "{watch}");
+    assert!(watch.contains(r#""goal_id":"stuck-mission""#), "{watch}");
+    assert!(hung_path.exists(), "daemon_hung.json marker missing");
+
+    let marker = crate::telemetry::operations::take_hung_marker(&hung_path).unwrap();
+    assert!(!hung_path.exists(), "marker must be consumed on restart");
+    assert_eq!(marker.goal_id.as_deref(), Some("stuck-mission"));
+    assert_eq!(marker.step.as_deref(), Some("cast"));
+    assert_eq!(marker.computation, "carry_out");
+
+    let sink = LogSink::spawn(&log_path, "hang-recover").unwrap();
+    let mut restarted = crate::arbiter::ArbiterState {
+        file: Some(state_path.clone()),
+        ..crate::arbiter::ArbiterState::load(&state_path).unwrap()
+    };
+    assert!(crate::session::recover_hung_step(&mut restarted, &marker, Some(&sink)));
+    sink.flush();
+
+    assert!(restarted.goals.is_empty(), "hung goal must not be restarted");
+    assert_eq!(
+        restarted.failed_missions.get("stuck-mission:abc123").map(String::as_str),
+        Some(HUNG_STEP_REASON)
+    );
+    let outcome = restarted.order_outcomes.get("ord-hung-1").expect("script order outcome recorded");
+    assert_eq!(outcome.state, crate::script_ipc::OrderState::Failed);
+    assert_eq!(outcome.text, HUNG_STEP_REASON);
+
+    let reloaded = crate::arbiter::ArbiterState::load(&state_path).unwrap();
+    assert!(reloaded.goals.is_empty());
+    assert_eq!(
+        reloaded.failed_missions.get("stuck-mission:abc123").map(String::as_str),
+        Some(HUNG_STEP_REASON)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

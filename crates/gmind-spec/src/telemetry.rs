@@ -330,7 +330,7 @@ impl LogSink {
         let critical = match kind {
             "operation" => !matches!(name, "progress_changed" | "wait_entered" | "wait_exited" | "heartbeat"),
             "event" => matches!(name, "attacked_by" | "locked_by" | "hull_low" | "hull_critical" | "game_message"),
-            "decision" => matches!(name, "psf_calibration" | "psf_snapshot" | "combat_event" | "guard_escape" | "mode" | "step_mismatch"),
+            "decision" => matches!(name, "psf_calibration" | "psf_snapshot" | "combat_event" | "guard_escape" | "mode" | "step_mismatch" | "control_loop_hung"),
             _ => kind == "meta",
         };
         self.observe_flight_signal(ts_us / 1000, kind, name, &fields);

@@ -141,6 +141,69 @@ const SESSION_LOADING_MAX_PAUSE: Duration = Duration::from_secs(30);
 /// Maximum time after the first `WalletAddressMissing` refusal before it counts as an ordinary failure.
 const SESSION_LOADING_GRACE: Duration = Duration::from_secs(300);
 
+struct WatchdogGuard(Option<crate::telemetry::LogSink>);
+
+impl Drop for WatchdogGuard {
+    fn drop(&mut self) {
+        if let Some(log) = &self.0 {
+            log.disarm_loop_watchdog();
+        }
+    }
+}
+
+fn command_step_name(command: &ShipCommand) -> String {
+    match command {
+        ShipCommand::ExecuteStep { step, .. } => step.kind().to_owned(),
+        other => json!(other)["cmd"].as_str().unwrap_or("command").to_owned(),
+    }
+}
+
+pub(crate) fn recover_hung_step(
+    state: &mut ArbiterState,
+    hung: &gmind_spec::telemetry::operations::HungStepMarker,
+    log: Option<&crate::telemetry::LogSink>,
+) -> bool {
+    let mut failed = false;
+    if let Some(goal_id) = hung.goal_id.as_deref()
+        && let Some(pos) = state.goals.iter().position(|g| g.id == goal_id)
+    {
+        let dropped = state.goals.remove(pos);
+        state.remember_failed(dropped, crate::daemon::HUNG_STEP_REASON);
+        let _ = state.save();
+        failed = true;
+        if let Some(log) = log {
+            log.write(
+                "decision",
+                "goal_failed",
+                json!({
+                    "goal_id": goal_id,
+                    "attempts": 1,
+                    "error": crate::daemon::HUNG_STEP_REASON,
+                    "step": hung.step,
+                    "computation": hung.computation,
+                    "controller_age_ms": hung.controller_age_ms,
+                    "hung": true,
+                }),
+            );
+        }
+    }
+    if let Some(log) = log {
+        log.write(
+            "decision",
+            "daemon_hung_recovered",
+            json!({
+                "goal_id": hung.goal_id,
+                "step": hung.step,
+                "computation": hung.computation,
+                "controller_age_ms": hung.controller_age_ms,
+                "timeout_ms": hung.timeout_ms,
+                "failed_goal": failed,
+            }),
+        );
+    }
+    failed
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SessionLoadingWait {
     first_seen: Instant,
@@ -2101,6 +2164,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if let Some(daemon) = daemon {
             let file = daemon.status_file.with_file_name("daemon_state.json");
             state = ArbiterState { file: Some(file.clone()), ..ArbiterState::load(&file).unwrap_or_default() };
+            let hung_file = daemon.status_file.with_file_name("daemon_hung.json");
+            if let Some(hung) = gmind_spec::telemetry::operations::take_hung_marker(&hung_file) {
+                recover_hung_step(&mut state, &hung, options.log.as_ref());
+            }
             options.escape_memory.seed(&state.recent_escape_points);
             options.control_file.get_or_insert_with(|| daemon.control_file.clone());
             atlas = daemon.atlas_path.as_deref().and_then(|path| Atlas::load(path).ok());
@@ -2262,12 +2329,36 @@ impl<'a, G: GhostClient> Session<'a, G> {
         session
     }
 
+    fn note_computation(&self, computation: &str) {
+        if let Some(log) = &self.options.log {
+            log.set_loop_computation(computation);
+        }
+    }
+
+    fn note_step(&self, goal_id: &str, step: &str, computation: &str) {
+        if let Some(log) = &self.options.log {
+            log.set_loop_step(goal_id, step, computation);
+        }
+    }
+
     /// Goes on tick after tick until it is asked to stop or to hand over, or its mission is over. A lost connection or
     /// lease is an error.
     async fn run(&mut self) -> Result<DaemonReport> {
         let (under_way, signals, tick) = (Rc::clone(&self.under_way), Arc::clone(&self.signals), self.tick_interval);
         // Boxed, because the futures of a debug build overflow a small stack.
         let log = self.options.log.clone();
+        let _watchdog = if let (Some(daemon), Some(log)) = (self.daemon, log.as_ref()) {
+            log.pulse();
+            log.set_loop_computation("starting");
+            log.arm_loop_watchdog(
+                crate::daemon::CONTROL_LOOP_HANG_TIMEOUT,
+                Some(daemon.status_file.with_file_name("daemon_hung.json")),
+                crate::daemon::CONTROL_LOOP_HUNG_EXIT_CODE,
+            );
+            WatchdogGuard(Some(log.clone()))
+        } else {
+            WatchdogGuard(None)
+        };
         self.operations.sync(&mut self.state.goals, log.as_ref(), self.daemon.is_some());
         let ended = {
             let mut flight = Box::pin(self.go_on());
@@ -2306,12 +2397,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
     }
 
     async fn step_once(&mut self) -> Result<Option<DaemonReport>> {
+        self.note_computation("step_once");
         let answered = self.under_way.borrow_mut().take_if(|out| out.is_answered());
         if let Some(mut out) = answered {
+            self.note_step(&out.order.win.goal_id, &command_step_name(&out.order.win.command), "book_under_way");
             let answer = out.answer().await;
             gmind_spec::run_options::on_heap(|| self.book(&out.order, &out.world, answer)).await;
         }
         let tick_ends = Instant::now() + self.tick_interval;
+        self.note_computation("stop_if_asked");
         if let Some(report) = gmind_spec::run_options::on_heap(|| self.stop_if_asked()).await {
             return Ok(Some(report));
         }
@@ -2353,8 +2447,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.status.last_event = Some(format!("hand_back: {reason}"));
         }
         self.ticks += 1;
+        self.note_computation("reload_files");
         self.reload_files();
         self.maybe_clear_lease_taken_hold().await;
+        self.note_computation("observe");
         let Some(mut tick) = gmind_spec::run_options::on_heap(|| self.observe()).await? else {
             if let Some(ipc) = self.script_ipc.clone() {
                 if let Some(phase) = self.auto_respawn.current_phase().filter(|_| self.auto_respawn.is_ship_lost()) {
@@ -2394,6 +2490,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.watch_shield_stop();
         self.last_see_ship = Some(self.build_script_see_ship(&tick.world));
         let had_craft_before_ipc = self.state.goals.iter().any(|g| goal_contains_craft(&g.goal));
+        self.note_computation("service_script_ipc");
         gmind_spec::run_options::on_heap(|| self.service_script_ipc(&tick.world)).await;
         if !had_craft_before_ipc
             && self.ship.machines_tick == 0
@@ -2404,12 +2501,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
             tick.world.industry = self.ship.machines.clone();
         }
         self.flush_orphaned_script_failures();
+        self.note_computation("shield");
         gmind_spec::run_options::on_heap(|| self.shield(&mut tick)).await;
         self.watch_dodge(&mut tick);
         gmind_spec::run_options::on_heap(|| self.free_ship_for_escape(&tick)).await;
         if let Some(report) = gmind_spec::run_options::on_heap(|| self.hand_over_if_asked(Some(&tick))).await {
             return Ok(Some(report));
         }
+        self.note_computation("park");
         let is_parking = gmind_spec::run_options::on_heap(|| self.park(&mut tick)).await;
         self.note_power_off(&tick);
         let slug_print_active = self.watch_slugs(&mut tick);
@@ -2450,7 +2549,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         gmind_spec::run_options::on_heap(|| self.watch_check_in(&tick, is_parking)).await;
         gmind_spec::run_options::on_heap(|| self.watch_switch_pause(&tick)).await;
         if !is_parking && !feral_fighting && !orphan_cast_active && !rejoin_holding && !swap_pending_pre {
+            self.note_computation("check_requirements");
             gmind_spec::run_options::on_heap(|| self.check_requirements(&tick.world)).await;
+            self.note_computation("ask_goals");
             self.ask_goals(&mut tick);
         }
         gmind_spec::run_options::on_heap(|| self.hold_place(&mut tick)).await;
@@ -2504,11 +2605,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         let (speed_mps, stood_raiders, docked) =
             (tick.world.snap.speed, tick.world.snap.stands_raiders, tick.world.ws.docked);
+        self.note_computation("act");
         gmind_spec::run_options::on_heap(|| self.act(tick)).await?;
         // Raiders whom the ship has put up with for its mission may be a reason to leave once that is over.
         if !is_parking && !stood_raiders && self.is_mission_over(speed_mps, docked) {
             return Ok(Some(self.end("done", None)));
         }
+        self.note_computation("wait_until");
         self.wait_until(self.next_look(tick_ends)).await;
         Ok(None)
     }
@@ -11611,6 +11714,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     )
             ) || matches!(win.command, ShipCommand::Undock);
             let ok = self.execute(win, &mut tick).await;
+            self.note_computation("act");
             if !ok || changes_system_or_hull {
                 skip_chista_this_tick = true;
             }
@@ -11968,6 +12072,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// Gives one order. If the game takes long to answer it, it goes on beside the loop. Any other is seen through, and what
     /// comes of it is booked.
     async fn execute(&mut self, win: CommandProposal, tick: &mut Tick) -> bool {
+        let step_label = command_step_name(&win.command);
+        self.note_step(&win.goal_id, &step_label, "execute");
         let (takes_long, is_step) = (takes_long(&win), matches!(win.command, ShipCommand::ExecuteStep { .. }));
         // One such order at a time, and none beside a step from here: the loop books the answer, and a step keeps it from that.
         // The game's client would hold one to repair the hull back until then, and the loop with it.
@@ -12113,11 +12219,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.under_way.replace(Some(UnderWay::new(order, &tick.world, tick.base_hull, client)));
             return true;
         }
+        self.note_step(&order.win.goal_id, &step_label, "carry_out");
         let ended = self.carry_out(&order, tick).await;
         // By what the mission of this step says, which may be over now.
         self.take_kills(order.options.loot_kills());
         let ok = ended.is_ok();
         tick.is_out_of_date |= takes_long || is_step;
+        self.note_step(&order.win.goal_id, &step_label, "book");
         self.book(&order, &tick.world, ended).await;
         ok
     }

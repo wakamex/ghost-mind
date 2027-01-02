@@ -62,11 +62,13 @@ pub use arbiter::{
     mission_to_active_goal,
 };
 pub use daemon::{
-    AutoUpdateConfig, AutoUpdateFetcher, CHARACTER_SHEET_POLL_INTERVAL, CharacterSheetTracker,
+    AutoUpdateConfig, AutoUpdateFetcher, CHARACTER_SHEET_POLL_INTERVAL, CONTROL_LOOP_HANG_TIMEOUT,
+    CONTROL_LOOP_HUNG_EXIT_CODE, CharacterSheetTracker,
     DAEMON_ALREADY_RUNNING_EXIT_CODE, DAEMON_CONTROLLER_ID, DAEMON_LEASE_RENEW_S,
     DAEMON_LEASE_TTL_S, DEFAULT_AUTO_UPDATE_INTERVAL_S, DEFAULT_CLIENT_EXIT_AFTER_S,
     DEFAULT_CLIENT_EXIT_COOLDOWN_S, DEFAULT_DEADMAN_TIMEOUT_S, DaemonConfig, DaemonControl,
     DaemonHealth, DaemonInstanceLock, DaemonReport, DaemonStatus, EventSignals,
+    HUNG_STEP_REASON,
     LEASE_HEARTBEAT_MAX_AGE, LIGHT_SECOND_M, LIGHT_YEAR_M, LeaseHeartbeat, MIN_AUTO_UPDATE_INTERVAL_S,
     PluginHook, ReconnectState, SWAP_RELAUNCH_EXIT_CODE, ShadowConfig, ShadowReport, StagedAutoUpdate,
     SwapOptions, SwapReport, auto_update_path, canonical_daemon_lock_dir, check_daemon_health,

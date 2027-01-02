@@ -71,6 +71,14 @@ pub const SWAP_RELAUNCH_EXIT_CODE: i32 = 75;
 /// Exit code returned by `gmind daemon run` when another daemon already holds the instance lock
 /// for the same status file or game client PID (so external supervisors do not spin-restart it).
 pub const DAEMON_ALREADY_RUNNING_EXIT_CODE: i32 = 76;
+/// Exit code returned when the daemon control loop stops turning past
+/// [`CONTROL_LOOP_HANG_TIMEOUT`], so an external launcher starts a new daemon.
+pub const CONTROL_LOOP_HUNG_EXIT_CODE: i32 = 77;
+/// Maximum time the daemon control loop may go without turning before the heartbeat thread logs
+/// the active step and computation, writes the hung step marker, and exits.
+pub const CONTROL_LOOP_HANG_TIMEOUT: Duration = Duration::from_secs(30);
+/// Failure reason recorded when a restarted daemon fails a step that hung the previous loop.
+pub const HUNG_STEP_REASON: &str = "the daemon hung in this step";
 /// Default check interval (seconds) for opt-in rolling automatic updates (`gmind update --edge --auto`).
 pub const DEFAULT_AUTO_UPDATE_INTERVAL_S: u64 = 120;
 /// Minimum allowed check interval (seconds) for automatic updates.
