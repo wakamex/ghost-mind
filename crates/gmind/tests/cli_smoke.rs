@@ -59,6 +59,24 @@ fn help_prints_subcommands() {
 }
 
 #[test]
+fn steps_help_and_output_show_progress_dict_example() {
+    let help = Command::new(gmind_bin()).args(["steps", "--help"]).output().unwrap();
+    assert!(help.status.success());
+    let help_stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        help_stdout.contains("progress({\"engines\": 3})"),
+        "steps --help should show the progress dict example, got:\n{help_stdout}"
+    );
+    let out = Command::new(gmind_bin()).arg("steps").output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("progress({\"engines\": 3})"),
+        "gmind steps should show the progress dict example, got:\n{stdout}"
+    );
+}
+
+#[test]
 fn when_ends_with_what_a_log_shows_or_at_the_latest_when_its_time_is_up() {
     use std::io::Write;
     use std::process::Stdio;

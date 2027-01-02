@@ -21,7 +21,7 @@ use gmind_spec::resolve::parse_vec3;
 use gmind_spec::script_ipc::{
     ClaimMode, OrderOutcome, ScriptIpcPaths, ScriptRequest, ScriptResponse,
 };
-use gmind_spec::step::{MissionStep, Right, STEP_DOCS, Step};
+use gmind_spec::step::{MissionStep, Right, STEP_DOCS, Step, mission_json_schema};
 use anyhow::{Context, Result, anyhow, bail};
 use monty::{MontyRun, RunProgress};
 use monty_types::{
@@ -30,8 +30,9 @@ use monty_types::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Default per-turn CPU/wall compute budget between host calls (`fly` / `see` / `sleep`).
@@ -557,6 +558,7 @@ def see(what):
     return res
 
 def progress(counts=None, **kw):
+    """Report progress as a dict of name -> number, e.g. progress({"engines": 3})."""
     merged = {}
     if counts is not None:
         if not isinstance(counts, dict):
@@ -673,11 +675,14 @@ pub fn check_script_syntax(source: &str, filename: &str) -> Result<()> {
 }
 
 /// Verifies Python syntax, checks `sleep(...)` / `wait(...)` calls for explicit `reason` and
-/// `until` wait metadata, and points out scripts that have no `stuck(...)` check without judging
-/// the check's condition or thresholds.
+/// `until` wait metadata, reports calls to names that are neither host calls, builtins, nor
+/// names defined or imported in the script (with the `flight(...)` replacement for the old
+/// flight steps), checks the number and names of arguments of known host calls, and points out
+/// scripts that have no `stuck(...)` check without judging the check's condition or thresholds.
 pub fn lint_script(source: &str, filename: &str) -> Result<Vec<gmind_spec::lint::Diagnostic>> {
     check_script_syntax(source, filename)?;
     let mut diagnostics = lint_script_waits(source);
+    diagnostics.extend(lint_script_calls(source));
     if !script_has_stuck_call(source) {
         diagnostics.push(gmind_spec::lint::Diagnostic {
             severity: gmind_spec::lint::Severity::Warning,
@@ -854,6 +859,441 @@ fn lint_script_waits(source: &str) -> Vec<gmind_spec::lint::Diagnostic> {
     diagnostics
 }
 
+/// Builtins Monty provides, so lint accepts them without checking their arguments.
+const BUILTIN_NAMES: &[&str] = &[
+    "abs", "all", "any", "ascii", "bin", "bool", "bytes", "callable", "chr", "dict", "divmod",
+    "enumerate", "filter", "float", "format", "frozenset", "getattr", "hasattr", "hex", "id",
+    "int", "isinstance", "iter", "len", "list", "map", "max", "min", "next", "oct", "object",
+    "ord", "pow", "print", "range", "repr", "reversed", "round", "set", "slice", "sorted",
+    "str", "sum", "tuple", "type", "zip",
+    // Built-in exceptions, so `raise ValueError(...)` and friends lint clean.
+    "ArithmeticError", "AssertionError", "AttributeError", "BaseException", "BlockingIOError",
+    "ConnectionError", "EOFError", "Exception", "FileNotFoundError", "FloatingPointError",
+    "ImportError", "IndexError", "IndentationError", "IsADirectoryError", "KeyError", "LookupError",
+    "MemoryError", "ModuleNotFoundError", "NameError", "NotADirectoryError", "NotImplementedError",
+    "OSError", "OverflowError", "PermissionError", "RecursionError", "RuntimeError", "StopIteration",
+    "SyntaxError", "SystemError", "TimeoutError", "TypeError", "UnboundLocalError", "ValueError",
+    "ZeroDivisionError",
+];
+
+/// Python keywords that can be followed by `(` without being a call.
+const PY_KEYWORDS: &[&str] = &[
+    "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif",
+    "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda",
+    "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield",
+    "True", "False", "None",
+];
+
+/// `flight(...)` replacement for an old flight step name, or `None` when the name is not one.
+/// `kw_names` refines `travel` / `route`: a `target` goes to an object, `outside` to outside.
+fn flight_replacement_hint(name: &str, kw_names: &[String]) -> Option<String> {
+    let to = match name {
+        "travel" => {
+            if kw_names.iter().any(|k| k == "target") { "object" } else { "point" }
+        }
+        "route" => {
+            if kw_names.iter().any(|k| k == "outside") { "outside" }
+            else if kw_names.iter().any(|k| k == "target") { "object" }
+            else { "point" }
+        }
+        "shade" => "shade",
+        "dock" => "dock",
+        "home" | "go_home" => "home",
+        _ => return None,
+    };
+    Some(format!("flight(to=\"{to}\", ...)"))
+}
+
+#[derive(Clone, Debug)]
+struct ParamInfo {
+    name: String,
+    has_default: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CallSignature {
+    params: Vec<ParamInfo>,
+    var_args: bool,
+    var_kwargs: bool,
+}
+
+/// Signatures of the functions the runtime prelude defines, parsed from `build_prelude()` so
+/// lint and runtime cannot disagree about a host call's arguments.
+fn prelude_signatures() -> BTreeMap<String, CallSignature> {
+    let mut out = BTreeMap::new();
+    for line in build_prelude().lines() {
+        let Some(rest) = line.strip_prefix("def ") else { continue };
+        let Some(open) = rest.find('(') else { continue };
+        let name = &rest[..open];
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            continue;
+        }
+        let Some(close) = rest.rfind(')') else { continue };
+        let mut sig = CallSignature::default();
+        for raw in split_top_level_args(&rest[open + 1..close]) {
+            let param = raw.trim();
+            if param.is_empty() {
+                continue;
+            }
+            if param.starts_with("**") {
+                sig.var_kwargs = true;
+            } else if param.starts_with('*') {
+                sig.var_args = true;
+            } else {
+                let (pname, has_default) = match param.split_once('=') {
+                    Some((n, _)) => (n, true),
+                    None => (param, false),
+                };
+                let pname = pname.split(':').next().unwrap_or("").trim();
+                if !pname.is_empty() {
+                    sig.params.push(ParamInfo { name: pname.to_owned(), has_default });
+                }
+            }
+        }
+        out.insert(name.to_owned(), sig);
+    }
+    out
+}
+
+/// Names a script may call without lint complaining: prelude functions, classes and imports,
+/// the host functions the runtime supplies, step kinds, and builtins.
+fn known_script_names() -> BTreeSet<String> {
+    let mut names: BTreeSet<String> = prelude_signatures().keys().cloned().collect();
+    names.extend(HOST_FUNCTIONS.iter().map(|s| (*s).to_owned()));
+    names.extend(STEP_DOCS.iter().map(|d| d.kind.to_owned()));
+    names.extend(BUILTIN_NAMES.iter().map(|s| (*s).to_owned()));
+    for line in build_prelude().lines() {
+        if let Some(rest) = line.strip_prefix("import ") {
+            for part in rest.split(',') {
+                let part = part.trim();
+                let name = part.split(" as ").last().unwrap_or(part);
+                names.insert(name.split('.').next().unwrap_or("").to_owned());
+            }
+        } else if let Some(rest) = line.strip_prefix("class ") {
+            names.insert(rest.split([' ', '(', ':']).next().unwrap_or("").to_owned());
+        } else if let Some((name, _)) = line.split_once(" =")
+            && !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            names.insert(name.to_owned());
+        }
+    }
+    names
+}
+
+/// Field names a step builder accepts, from the JSON Schema the runtime types produce
+/// (the exact serde field set per kind, including common risk fields and `note`).
+fn step_field_names(kind: &str) -> BTreeSet<String> {
+    static CACHE: OnceLock<BTreeMap<String, BTreeSet<String>>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| {
+        let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        if let Some(kinds) = mission_json_schema()["$defs"]["Step"]["oneOf"].as_array() {
+            for entry in kinds {
+                if let Some(name) = entry["properties"]["do"]["const"].as_str() {
+                    let fields: BTreeSet<String> = entry["properties"]
+                        .as_object()
+                        .map(|props| props.keys().filter(|f| *f != "do").map(|f| f.to_owned()).collect())
+                        .unwrap_or_default();
+                    out.entry(name.to_owned()).or_default().extend(fields);
+                }
+            }
+        }
+        out
+    });
+    map.get(kind).cloned().unwrap_or_default()
+}
+
+/// Names the script itself defines: `def` / `class` names, their parameters, imports, `for`
+/// targets, `as` bindings, and assignment targets. Strings and comments are skipped.
+fn script_defined_names(source: &str) -> BTreeSet<String> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut names = BTreeSet::new();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut in_for_target = false;
+    let is_ident_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let next_ident = |from: usize| -> Option<(String, usize)> {
+        let mut j = from;
+        while j < len && matches!(bytes[j], b' ' | b'\t') { j += 1; }
+        let start = j;
+        while j < len && is_ident_char(bytes[j]) { j += 1; }
+        if j > start { Some((source[start..j].to_owned(), j)) } else { None }
+    };
+    while i < len {
+        match bytes[i] {
+            b'\n' => { in_for_target = false; i += 1; }
+            b'#' => { while i < len && bytes[i] != b'\n' { i += 1; } }
+            b'\'' | b'"' => { i = skip_py_string(bytes, i).0; }
+            b'(' | b'[' | b'{' => { depth += 1; i += 1; }
+            b')' | b']' | b'}' => { depth = depth.saturating_sub(1); i += 1; }
+            b'=' if (i + 1 >= len || bytes[i + 1] != b'=') && depth == 0 => {
+                // Assignment target(s) before `=`: walk back over `name, name`.
+                // Inside `()`/`[]`/`{}` an `=` is a keyword argument or dict entry, not an
+                // assignment, and `obj.name = ...` assigns an attribute, not a name.
+                let mut j = i;
+                loop {
+                    while j > 0 && matches!(bytes[j - 1], b' ' | b'\t') { j -= 1; }
+                    let end = j;
+                    while j > 0 && is_ident_char(bytes[j - 1]) { j -= 1; }
+                    if end == j { break; }
+                    // A name preceded by `.` or `]` is an attribute or subscript, not a target.
+                    if j == 0 || !matches!(bytes[j - 1], b'.' | b']') {
+                        names.insert(source[j..end].to_owned());
+                    }
+                    while j > 0 && matches!(bytes[j - 1], b' ' | b'\t') { j -= 1; }
+                    if j > 0 && bytes[j - 1] == b',' { j -= 1; continue; }
+                    break;
+                }
+                i += 1;
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                while i < len && is_ident_char(bytes[i]) { i += 1; }
+                let ident = &source[start..i];
+                if in_for_target {
+                    if ident == "in" { in_for_target = false; } else { names.insert(ident.to_owned()); }
+                    continue;
+                }
+                match ident {
+                    "def" | "class" => {
+                        if let Some((name, after)) = next_ident(i) {
+                            names.insert(name);
+                            if ident == "def" {
+                                let mut j = after;
+                                while j < len && matches!(bytes[j], b' ' | b'\t') { j += 1; }
+                                if j < len && bytes[j] == b'(' {
+                                    let (end, _) = find_matching_paren(bytes, j);
+                                    for raw in split_top_level_args(&source[j + 1..end]) {
+                                        let param = raw.trim().trim_start_matches("*").trim();
+                                        let pname = param.split('=').next().unwrap_or("")
+                                            .split(':').next().unwrap_or("").trim();
+                                        if !pname.is_empty() { names.insert(pname.to_owned()); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "import" => {
+                        let mut j = i;
+                        while j < len && bytes[j] != b'\n' {
+                            if bytes[j] == b',' || bytes[j] == b' ' || bytes[j] == b'\t' { j += 1; continue; }
+                            let s = j;
+                            while j < len && is_ident_char(bytes[j]) { j += 1; }
+                            if j == s { j += 1; continue; }
+                            // `import a.b as c` keeps only `c`; plain `a.b` keeps `a`.
+                            if j < len && bytes[j] == b'.' { while j < len && (is_ident_char(bytes[j]) || bytes[j] == b'.') { j += 1; } }
+                            if let Some((alias, after)) = next_ident(j) {
+                                if alias == "as" {
+                                    if let Some((name, _)) = next_ident(after) { names.insert(name); }
+                                } else { names.insert(source[s..j].split('.').next().unwrap_or("").to_owned()); }
+                            } else { names.insert(source[s..j].split('.').next().unwrap_or("").to_owned()); }
+                        }
+                        i = j;
+                    }
+                    "from" => {
+                        let mut j = i;
+                        while j < len && bytes[j] != b'\n' {
+                            if bytes[j] == b' ' || bytes[j] == b'\t' { j += 1; continue; }
+                            let s = j;
+                            while j < len && is_ident_char(bytes[j]) { j += 1; }
+                            if j == s { j += 1; continue; }
+                            if &source[s..j] == "import" {
+                                // Remaining tokens on the line are imported names.
+                                while j < len && bytes[j] != b'\n' {
+                                    if bytes[j] == b'#' {
+                                        while j < len && bytes[j] != b'\n' { j += 1; }
+                                        break;
+                                    }
+                                    if bytes[j] == b',' || bytes[j] == b' ' || bytes[j] == b'\t' || bytes[j] == b'\r' { j += 1; continue; }
+                                    let t = j;
+                                    while j < len && is_ident_char(bytes[j]) { j += 1; }
+                                    if j == t { j += 1; continue; }
+                                    if let Some((alias, after)) = next_ident(j) {
+                                        if alias == "as" {
+                                            if let Some((name, _)) = next_ident(after) { names.insert(name); }
+                                            j = after;
+                                        } else { names.insert(source[t..j].to_owned()); }
+                                    } else { names.insert(source[t..j].to_owned()); }
+                                }
+                                break;
+                            }
+                        }
+                        i = j;
+                    }
+                    "for" => in_for_target = true,
+                    "as" => {
+                        if let Some((name, _)) = next_ident(i) { names.insert(name); }
+                    }
+                    _ => {}
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    names
+}
+
+/// Scans for bare calls (not attribute accesses or `def` names), reports unknown names, and
+/// checks the arguments of known host calls against the prelude signature.
+fn lint_script_calls(source: &str) -> Vec<gmind_spec::lint::Diagnostic> {
+    let signatures = prelude_signatures();
+    let known = known_script_names();
+    let defined = script_defined_names(source);
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut diagnostics = Vec::new();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let is_ident_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    while i < len {
+        match bytes[i] {
+            b'\n' => { line += 1; i += 1; }
+            b'#' => { while i < len && bytes[i] != b'\n' { i += 1; } }
+            b'\'' | b'"' => { let (next, nl) = skip_py_string(bytes, i); i = next; line += nl; }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                while i < len && is_ident_char(bytes[i]) { i += 1; }
+                let name = &source[start..i];
+                if PY_KEYWORDS.contains(&name) { continue; }
+                let mut prev = start;
+                while prev > 0 && bytes[prev - 1].is_ascii_whitespace() { prev -= 1; }
+                if prev > 0 && bytes[prev - 1] == b'.' { continue; }
+                if prev >= 3 && &source[prev - 3..prev] == "def"
+                    && (prev == 3 || !is_ident_char(bytes[prev - 4])) { continue; }
+                let mut j = i;
+                while j < len && matches!(bytes[j], b' ' | b'\t') { j += 1; }
+                if j >= len || bytes[j] != b'(' { continue; }
+                let (args_end, _) = find_matching_paren(bytes, j);
+                check_call(name, &source[j + 1..args_end], line, &signatures, &known, &defined, &mut diagnostics);
+                // Step just past `(` so nested calls in the arguments are checked too.
+                i = j + 1;
+            }
+            _ => i += 1,
+        }
+    }
+    diagnostics
+}
+
+fn check_call(
+    name: &str,
+    inner: &str,
+    line: usize,
+    signatures: &BTreeMap<String, CallSignature>,
+    known: &BTreeSet<String>,
+    defined: &BTreeSet<String>,
+    diagnostics: &mut Vec<gmind_spec::lint::Diagnostic>,
+) {
+    use gmind_spec::lint::{Diagnostic, Severity};
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut kwargs: Vec<(String, &str)> = Vec::new();
+    let mut unpacked = false;
+    let cleaned: Vec<String> = split_top_level_args(inner).iter().map(|raw| strip_py_comment(raw)).collect();
+    for raw in &cleaned {
+        let arg = raw.trim();
+        if arg.is_empty() { continue; }
+        if arg.starts_with("**") || arg.starts_with('*') { unpacked = true; }
+        else if let Some((kw, val)) = split_kwarg(arg) { kwargs.push((kw.to_owned(), val)); }
+        else { positionals.push(arg); }
+    }
+    if !known.contains(name) && !defined.contains(name) {
+        let kw_names: Vec<String> = kwargs.iter().map(|(k, _)| k.clone()).collect();
+        let message = match flight_replacement_hint(name, &kw_names) {
+            Some(hint) => format!("line {line}: unknown host call `{name}`; use {hint} instead"),
+            None => format!("line {line}: unknown host call `{name}`"),
+        };
+        diagnostics.push(Diagnostic { severity: Severity::Error, step: Some(line), code: "unknown_host_call".into(), message });
+        return;
+    }
+    let Some(sig) = signatures.get(name) else { return };
+    if unpacked { return; }
+    check_call_arguments(name, &positionals, &kwargs, sig, line, diagnostics);
+}
+
+fn check_call_arguments(
+    name: &str,
+    positionals: &[&str],
+    kwargs: &[(String, &str)],
+    sig: &CallSignature,
+    line: usize,
+    diagnostics: &mut Vec<gmind_spec::lint::Diagnostic>,
+) {
+    use gmind_spec::lint::{Diagnostic, Severity};
+    let mut push = |code: &str, message: String| {
+        diagnostics.push(Diagnostic { severity: Severity::Error, step: Some(line), code: code.into(), message });
+    };
+    if name == "progress" {
+        if let Some(first) = positionals.first() {
+            let t = first.trim();
+            if !t.starts_with('{') && t != "None" {
+                push("invalid_progress_counts", format!(
+                    "line {line}: progress() first argument must be a dict of name -> number, e.g. progress({{\"engines\": 3}}) or progress(engines=3); got `{t}`"));
+            }
+        }
+        for (kw, val) in kwargs {
+            if kw == "counts" {
+                let t = val.trim();
+                if !t.starts_with('{') && t != "None" {
+                    push("invalid_progress_counts", format!(
+                        "line {line}: progress() counts must be a dict of name -> number, e.g. progress({{\"engines\": 3}}); got `{t}`"));
+                }
+            }
+        }
+    }
+    if !sig.var_args && positionals.len() > sig.params.len() {
+        let required = sig.params.iter().filter(|p| !p.has_default).count();
+        push("too_many_arguments", format!(
+            "line {line}: {name}() takes from {required} to {} positional arguments but {} were given",
+            sig.params.len(), positionals.len()));
+        return;
+    }
+    // Missing required parameters not supplied by keyword.
+    let kw_names: Vec<&str> = kwargs.iter().map(|(k, _)| k.as_str()).collect();
+    let mut missing: Vec<&str> = Vec::new();
+    for (idx, param) in sig.params.iter().enumerate() {
+        if !param.has_default && idx >= positionals.len() && !kw_names.contains(&param.name.as_str()) {
+            missing.push(param.name.as_str());
+        }
+    }
+    if !missing.is_empty() {
+        push("missing_argument", format!(
+            "line {line}: {name}() missing required argument(s): {}", missing.join(", ")));
+    }
+    // Keyword names and duplicates.
+    let mut seen: Vec<&str> = Vec::new();
+    for (kw, _) in kwargs {
+        if seen.contains(&kw.as_str()) {
+            push("duplicate_argument", format!("line {line}: {name}() got multiple values for argument `{kw}`"));
+            continue;
+        }
+        seen.push(kw.as_str());
+        if let Some(idx) = sig.params.iter().position(|p| p.name == *kw) {
+            if idx < positionals.len() {
+                push("duplicate_argument", format!("line {line}: {name}() got multiple values for argument `{kw}`"));
+            }
+            continue;
+        }
+        if sig.var_kwargs {
+            let allowed: Option<BTreeSet<String>> = match name {
+                "fly" => Some(FLY_OPTIONS.iter().map(|s| (*s).to_owned()).collect()),
+                _ if STEP_DOCS.iter().any(|d| d.kind == name) => {
+                    let mut fields = step_field_names(name);
+                    fields.insert("note".to_owned());
+                    Some(fields)
+                }
+                _ => None,
+            };
+            if let Some(allowed) = allowed && !allowed.contains(kw) {
+                let valid: Vec<&str> = allowed.iter().map(String::as_str).collect();
+                push("unknown_argument", format!(
+                    "line {line}: {name}() got an unexpected keyword argument `{kw}`; valid arguments: {}",
+                    valid.join(", ")));
+            }
+        } else {
+            push("unknown_argument", format!("line {line}: {name}() got an unexpected keyword argument `{kw}`"));
+        }
+    }
+}
+
 fn skip_py_string(bytes: &[u8], start: usize) -> (usize, usize) {
     let quote = bytes[start];
     let len = bytes.len();
@@ -881,6 +1321,28 @@ fn skip_py_string(bytes: &[u8], start: usize) -> (usize, usize) {
         i += 1;
     }
     (len, nl)
+}
+
+/// Drops `# ...` comments up to the end of each line, leaving `#` inside string literals
+/// untouched and keeping arguments on following lines in the same slice.
+fn strip_py_comment(arg: &str) -> String {
+    let bytes = arg.as_bytes();
+    let mut out = String::with_capacity(arg.len());
+    let mut seg = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'#' => {
+                out.push_str(&arg[seg..i]);
+                while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
+                seg = i;
+            }
+            b'\'' | b'"' => { i = skip_py_string(bytes, i).0; }
+            _ => i += 1,
+        }
+    }
+    out.push_str(&arg[seg..]);
+    out
 }
 
 fn find_matching_paren(bytes: &[u8], open: usize) -> (usize, usize) {
@@ -1340,7 +1802,10 @@ pub async fn run_script<T: ScriptTransport>(
                 }
             }
             other => {
-                report.error = Some(format!("unknown host call `{other}`"));
+                report.error = Some(match flight_replacement_hint(other, &[]) {
+                    Some(hint) => format!("unknown host call `{other}`; use {hint} instead"),
+                    None => format!("unknown host call `{other}`"),
+                });
                 break;
             }
         };
@@ -1356,6 +1821,14 @@ pub async fn run_script<T: ScriptTransport>(
     }
     Ok(report)
 }
+
+/// Keyword options `fly(...)` accepts, as `parse_fly_payload` validates them.
+const FLY_OPTIONS: &[&str] = &[
+    "requires", "when_attacked", "max_death_chance", "raider_outlook_s", "loot_kills",
+    "max_gear_loss_chance", "avoid_zones", "override_escape", "shield_on_failure",
+    "fuel_reserve_kg", "return_casts", "max_shell_injuries", "on_stranger", "on_escape",
+    "check_in_every_s", "stuck_after_check_ins", "switch_wait_s", "max_online_leaps",
+];
 
 fn parse_fly_payload(
     raw: &str,
@@ -1521,9 +1994,7 @@ fn parse_fly_payload(
             other => {
                 return Err((
                     "invalid_step",
-                    format!(
-                        "unknown fly() option `{other}`; valid options: requires, when_attacked, max_death_chance, raider_outlook_s, loot_kills, max_gear_loss_chance, avoid_zones, override_escape, shield_on_failure, fuel_reserve_kg, return_casts, max_shell_injuries, on_stranger, on_escape, check_in_every_s, stuck_after_check_ins, switch_wait_s, max_online_leaps"
-                    ),
+                    format!("unknown fly() option `{other}`; valid options: {}", FLY_OPTIONS.join(", ")),
                 ));
             }
         }
@@ -2124,6 +2595,211 @@ warn()
 "#;
         let diags_ok = lint_script(custom, "custom.py").unwrap();
         assert!(diags_ok.is_empty(), "expected no diagnostics with stuck() check: {diags_ok:?}");
+    }
+
+    #[test]
+    fn lint_script_flags_unknown_calls_with_line_and_flight_replacement() {
+        let top = "r = fly(route(point=[1, 2, 3]))\nstuck(\"x\")\n";
+        let diags = lint_script(top, "top.py").unwrap();
+        let unknown: Vec<_> = diags.iter().filter(|d| d.code == "unknown_host_call").collect();
+        assert_eq!(unknown.len(), 1, "{diags:?}");
+        assert_eq!(unknown[0].step, Some(1));
+        assert!(unknown[0].message.contains("line 1"), "{}", unknown[0].message);
+        assert!(unknown[0].message.contains("flight(to=\"point\", ...)"), "{}", unknown[0].message);
+
+        let nested = "def go():\n    return fly(route(point=[1, 2, 3]))\ngo()\nstuck(\"x\")\n";
+        let diags = lint_script(nested, "nested.py").unwrap();
+        let unknown: Vec<_> = diags.iter().filter(|d| d.code == "unknown_host_call").collect();
+        assert_eq!(unknown.len(), 1, "{diags:?}");
+        assert_eq!(unknown[0].step, Some(2));
+        assert!(unknown[0].message.contains("line 2"), "{}", unknown[0].message);
+        assert!(unknown[0].message.contains("flight(to=\"point\", ...)"), "{}", unknown[0].message);
+
+        // A call used only in a branch counts too.
+        let branched = "if args.get(\"go\", False):\n    fly(travel(target=\"x\"))\nstuck(\"x\")\n";
+        let diags = lint_script(branched, "branched.py").unwrap();
+        let unknown: Vec<_> = diags.iter().filter(|d| d.code == "unknown_host_call").collect();
+        assert_eq!(unknown.len(), 1, "{diags:?}");
+        assert_eq!(unknown[0].step, Some(2));
+        assert!(unknown[0].message.contains("flight(to=\"object\", ...)"), "{}", unknown[0].message);
+
+        let shade = "fly(shade())\nstuck(\"x\")\n";
+        let diags = lint_script(shade, "shade.py").unwrap();
+        assert!(diags.iter().any(|d| d.code == "unknown_host_call" && d.message.contains("flight(to=\"shade\", ...)" )), "{diags:?}");
+
+        let unknown_plain = "frobnicate(1)\nstuck(\"x\")\n";
+        let diags = lint_script(unknown_plain, "plain.py").unwrap();
+        assert!(diags.iter().any(|d| d.code == "unknown_host_call" && d.message.contains("`frobnicate`")), "{diags:?}");
+    }
+
+    #[test]
+    fn lint_script_accepts_defined_functions_builtins_and_flight() {
+        let src = r#"
+def helper(n):
+    return len([n])
+helper(1)
+import json as js
+js.dumps({"a": 1})
+print(str(int(2)))
+r = fly(flight(to="point", point=[1, 2, 3]))
+if not r.done:
+    stuck("x")
+"#;
+        let diags = lint_script(src, "ok.py").unwrap();
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn lint_script_checks_known_call_arguments() {
+        let too_many = "progress(\"text\", 2)\nstuck(\"x\")\n";
+        let diags = lint_script(too_many, "many.py").unwrap();
+        assert!(diags.iter().any(|d| d.code == "too_many_arguments" && d.message.contains("progress() takes from 0 to 1 positional arguments but 2 were given")), "{diags:?}");
+
+        let bad_kw = "see(\"ship\", bogus=1)\nstuck(\"x\")\n";
+        let diags = lint_script(bad_kw, "kw.py").unwrap();
+        assert!(diags.iter().any(|d| d.code == "unknown_argument" && d.message.contains("`bogus`")), "{diags:?}");
+
+        let missing = "see()\nstuck(\"x\")\n";
+        let diags = lint_script(missing, "missing.py").unwrap();
+        assert!(diags.iter().any(|d| d.code == "missing_argument" && d.message.contains("what")), "{diags:?}");
+
+        let bad_step_kw = "fly(flight(to=\"point\", pont=[1, 2, 3]))\nstuck(\"x\")\n";
+        let diags = lint_script(bad_step_kw, "stepkw.py").unwrap();
+        assert!(diags.iter().any(|d| d.code == "unknown_argument" && d.message.contains("`pont`")), "{diags:?}");
+
+        let bare_progress = "engines = 3\nprogress(engines)\nstuck(\"x\")\n";
+        let diags = lint_script(bare_progress, "bare_progress.py").unwrap();
+        let bad: Vec<_> = diags.iter().filter(|d| d.code == "invalid_progress_counts").collect();
+        assert_eq!(bad.len(), 1, "{diags:?}");
+        assert!(bad[0].message.contains("progress({\"engines\": 3})"), "{}", bad[0].message);
+
+        let sum_progress = "progress(1 + 2)\nstuck(\"x\")\n";
+        let diags = lint_script(sum_progress, "sum_progress.py").unwrap();
+        assert!(diags.iter().any(|d| d.code == "invalid_progress_counts"), "{diags:?}");
+
+        let good_progress = "progress({\"engines\": 3})\nprogress(engines=3)\nprogress()\nstuck(\"x\")\n";
+        let diags = lint_script(good_progress, "good_progress.py").unwrap();
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn lint_accepts_every_bundled_example_script() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent().unwrap().parent().unwrap().join("missions");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(&root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("py") { continue; }
+            let source = std::fs::read_to_string(&path).unwrap();
+            let diags = lint_script(&source, &path.display().to_string()).unwrap();
+            assert!(diags.is_empty(), "{}: {diags:?}", path.display());
+            checked += 1;
+        }
+        assert!(checked >= 5, "expected bundled example scripts, checked {checked}");
+    }
+
+    #[test]
+    fn lint_script_accepts_python_keywords_and_exception_builtins() {
+        let src = r#"
+if (args.get("a", 0) or args.get("b", 0)):
+    pass
+if args.get("mission") not in ("strip", "swap"):
+    pass
+x = not (1 and 2)
+y = 1 and (2 or 3)
+assert (x > 0)
+try:
+    raise RuntimeError("boom")
+except (ValueError, KeyError):
+    pass
+def pair():
+    return (1, 2)
+raise ValueError("bad")
+"#;
+        // `raise` after the try/except is unreachable in practice, but lint only needs the
+        // names to be known; the script still has a stuck check below.
+        let src = format!("{src}stuck(\"x\")\n");
+        let diags = lint_script(&src, "keywords.py").unwrap();
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn lint_script_accepts_inline_comments_in_multiline_calls() {
+        let src = r#"
+flight(
+    to="point",
+    point=[1, 2, 3], # safe spot
+)
+fly(flight(
+    to="object", # target kind
+    target={"category": "Asteroid"},
+))
+see("ship", # look around
+)
+fly(flight(to="point", point=[1, 2, 3], note="a # b"))
+stuck("x")
+"#;
+        let diags = lint_script(src, "comments.py").unwrap();
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn lint_script_keeps_arguments_after_comments() {
+        let src = "see(\n    # check ship state\n    \"ship\",\n)\nstuck(\"x\")\n";
+        let diags = lint_script(src, "see_comment.py").unwrap();
+        assert!(diags.is_empty(), "{diags:?}");
+
+        let src = "flight(\n    to=\"point\", # destination\n    pont=[1, 2, 3],\n)\nstuck(\"x\")\n";
+        let diags = lint_script(src, "pont_comment.py").unwrap();
+        assert!(
+            diags.iter().any(|d| d.code == "unknown_argument" && d.message.contains("`pont`")),
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn lint_script_handles_from_import_forms() {
+        for (label, src) in [
+            ("paren", "from math import (sqrt, floor)\nsqrt(4)\nstuck(\"x\")\n"),
+            ("comment", "from math import sqrt # note\nsqrt(4)\nstuck(\"x\")\n"),
+            ("crlf", "from math import sqrt\r\nsqrt(4)\r\nstuck(\"x\")\r\n"),
+            ("star", "from math import *\nstuck(\"x\")\n"),
+            ("alias", "from math import sqrt as s\ns(4)\nstuck(\"x\")\n"),
+            ("semicolon", "from math import sqrt; sqrt(4)\nstuck(\"x\")\n"),
+        ] {
+            let diags = lint_script(src, &format!("{label}.py")).unwrap();
+            assert!(diags.is_empty(), "{label}: {diags:?}");
+        }
+    }
+
+    #[test]
+    fn lint_script_keyword_arguments_do_not_hide_unknown_calls() {
+        let src = "r = fly(flight(to=\"object\", target={\"category\": \"Asteroid\"}, shade=True))\nfly(shade())\nstuck(\"x\")\n";
+        let diags = lint_script(src, "shade_kwarg.py").unwrap();
+        let unknown: Vec<_> = diags.iter().filter(|d| d.code == "unknown_host_call").collect();
+        assert_eq!(unknown.len(), 1, "{diags:?}");
+        assert!(unknown[0].message.contains("flight(to=\"shade\", ...)"), "{}", unknown[0].message);
+
+        let src = "obj.route = 1\nroute()\nstuck(\"x\")\n";
+        let diags = lint_script(src, "attr_assign.py").unwrap();
+        assert!(diags.iter().any(|d| d.code == "unknown_host_call" && d.message.contains("`route`")), "{diags:?}");
+    }
+
+    #[tokio::test]
+    async fn runtime_unknown_route_names_flight_replacement() {
+        let src = "r = fly(route(point=[1, 2, 3]))\n";
+        let cfg = ScriptRunConfig { script_id: "route-unit".into(), ..Default::default() };
+        let mut transport = StubTransport {
+            ship: json!({"solar_system_id": 100}),
+            flown: Vec::new(),
+            fly_opts: Vec::new(),
+            safe_point_replies: Default::default(),
+        };
+        let rep = run_script(src, &cfg, &mut transport).await.unwrap();
+        assert!(!rep.completed);
+        let err = rep.error.expect("runtime error");
+        assert!(err.contains("unknown host call `route`"), "{err}");
+        assert!(err.contains("flight(to=\"point\", ...)"), "{err}");
     }
 
     #[tokio::test]

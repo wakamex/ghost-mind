@@ -165,6 +165,8 @@ enum Command {
     },
 
     /// List supported typed mission step kinds and their fields.
+    ///
+    /// Scripts report progress with progress({"engines": 3}) (a dict of name -> number).
     Steps {
         /// Show only steps currently executed by `gmind run`.
         #[arg(long)]

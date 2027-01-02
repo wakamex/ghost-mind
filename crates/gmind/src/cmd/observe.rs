@@ -457,6 +457,7 @@ pub(crate) fn cmd_steps(executable_only: bool, schema: bool, as_json: bool) -> R
         println!("{:<18} [{}]  fields: {}", row.kind, mode, row.fields);
         println!("                           {}", row.summary);
     }
+    println!("\nScripts report progress with progress({{\"engines\": 3}}) (a dict of name -> number).");
     Ok(())
 }
 

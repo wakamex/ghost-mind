@@ -30,7 +30,7 @@ The same mission as a declarative JSON mission (`missions/nearest-asteroid-shade
 }
 ```
 
-Scripts have four host bindings (`fly`, `see`, `sleep`, and `args`) plus one builder function per step kind listed by `gmind steps`. Every `fly(...)` call carries a unique `order_id`, is stored in `daemon_state.json` before its first step, survives daemon restarts and swaps without flying a step twice, and returns a `Trip` with `state` (`"done"`, `"failed"`, or `"refused"`), `done`, `reason` (a comparable code such as `"nothing_to_harvest"`, `"hold_full"`, `"low_fuel"`, `"missing_right"`, or `"ship_claimed"`), `text`, `step`, and `order_id`.
+Scripts have host bindings (`fly`, `see`, `sleep`, `args`, `progress`, `stuck`, and `safe_point`) plus one builder function per step kind listed by `gmind steps`. `progress` takes a dict of name -> number or nothing, e.g. `progress({"engines": 3})` or `progress(engines=3)`. Every `fly(...)` call carries a unique `order_id`, is stored in `daemon_state.json` before its first step, survives daemon restarts and swaps without flying a step twice, and returns a `Trip` with `state` (`"done"`, `"failed"`, or `"refused"`), `done`, `reason` (a comparable code such as `"nothing_to_harvest"`, `"hold_full"`, `"low_fuel"`, `"missing_right"`, or `"ship_claimed"`), `text`, `step`, and `order_id`.
 
 Attacking a player requires passing `--allow attack-player` to `gmind run` (and an owner grant when running remotely with `--ship NAME`). Plain-text `.gmind` files, written `allow` blocks, `params`, mission-level `repeat`, and `if_below_kg` have been removed and are refused with a migration error.
 
