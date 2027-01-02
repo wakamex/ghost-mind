@@ -5046,7 +5046,7 @@ mod tests {
         for (off_m, goes) in [(30_000.0, true), (5_000.0, false)] {
             let mut game = LeapGame::new(start, place, 30.0);
             let beside = |x: f64| add(place, [x, off_m, 0.0]);
-            game.players = vec![("First", beside(0.0), [0.0; 3]), ("Second", beside(500.0), [0.0; 3])];
+            game.players = vec![("First", beside(0.0), [10.0, 0.0, 0.0]), ("Second", beside(500.0), [10.0, 0.0, 0.0])];
             let opts = RunOptions::default();
             let mut ctx = ExecContext::new(0.0, &opts);
             let went = travel_point_multihop(&mut game, place, 150.0, &mut ctx).await;
