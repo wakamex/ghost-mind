@@ -2313,7 +2313,7 @@ async fn failed_mission_raises_shield_only_when_mission_sets_shield_on_failure()
         "shield_on_failure": true,
         "steps": [
             {"do": "shield", "up": false},
-            {"do": "flight", "to": "point", "point": [500_000_000.0, 0.0, 0.0]}
+            {"do": "flight", "to": "point", "point": [500_000_000.0, 0.0, 0.0], "cast": false}
         ]
     })
     .to_string();
@@ -2415,7 +2415,7 @@ async fn post_failure_shield_raise_survives_resting_orders_and_clears_on_flight(
         "shield_on_failure": true,
         "steps": [
             {"do": "shield", "up": false},
-            {"do": "flight", "to": "point", "point": [500_000_000.0, 0.0, 0.0]}
+            {"do": "flight", "to": "point", "point": [500_000_000.0, 0.0, 0.0], "cast": false}
         ]
     })
     .to_string();

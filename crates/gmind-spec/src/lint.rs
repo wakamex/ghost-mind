@@ -417,7 +417,7 @@ fn lint_steps_with_system(
         }
 
         match &ms.step {
-            Step::Flight(FlightTo::Object { target, system, gap, shade, leap, economy, until }) => {
+            Step::Flight(FlightTo::Object { target, system, gap, shade, leap, economy, until, .. }) => {
                 check_system(system.as_deref(), "flight", idx, &mut diagnostics);
                 check_economy(*economy, idx, &mut diagnostics);
                 if until.is_some() && (gap.is_some() || *shade == Some(true) || *leap == Some(true)) {

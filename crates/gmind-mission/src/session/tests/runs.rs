@@ -226,7 +226,7 @@ async fn in_a_sun_without_shade_the_missions_keep_the_ship_until_it_gets_hot() {
             json!({"shell_points": 2.0, "shell_points_cap": 100.0, "heat": {"grace": 0.85, "triggered": false}}),
         );
     });
-    let mission = json!([{"do": "flight", "to": "point", "point": [501_505.0, 3_000.0, 0.0]}, {"do": "wait", "seconds": 30, "reason": "hold_in_shade", "until": "timer_elapsed"}]);
+    let mission = json!([{"do": "flight", "to": "point", "point": [501_505.0, 3_000.0, 0.0], "cast": false}, {"do": "wait", "seconds": 30, "reason": "hold_in_shade", "until": "timer_elapsed"}]);
     for (tag, later, can_cast, why) in [
         ("cool", vec![], false, None),
         ("cool, with cast gear", vec![], true, None),

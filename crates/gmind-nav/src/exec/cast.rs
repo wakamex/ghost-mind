@@ -3175,3 +3175,384 @@ pub async fn execute_cast_escape_sequence(
     }
 }
 
+/// Minimum distance (m) at which `flight` compares a cast against engines/Leap.
+pub const AUTO_CAST_MIN_DIST_M: f64 = 12_000.0;
+
+/// Post-cast settle time (s) before the ship can move again after landing.
+const AUTO_CAST_SETTLE_S: f64 = 20.0;
+
+/// Outcome of checking whether a same-system `flight` should cast instead of using engines/Leap.
+pub enum AutoCastOutcome {
+    /// Proceed with normal engines / Leap flight.
+    UseEngines,
+    /// Cast already ran and landed at (or beside) the target, with any final stretch flown when
+    /// `fly_final_leg` was requested.
+    Cast(Value),
+}
+
+/// Returns a human-readable description of missing online cast gear (`Torchlighter` and/or
+/// `Cast Torch`), or `None` when both are fitted and online.
+fn missing_cast_gear(modules_val: &Value) -> Option<&'static str> {
+    let root = modules_val.get("result").unwrap_or(modules_val);
+    let Some(arr) = root.get("modules").and_then(Value::as_array) else {
+        return Some("an online Torchlighter and Cast Torch");
+    };
+    let has_tl = arr
+        .iter()
+        .any(|m| m["online"].as_bool().unwrap_or(true) && is_torchlighter_module(m));
+    let has_torch = arr
+        .iter()
+        .any(|m| m["online"].as_bool().unwrap_or(true) && is_cast_torch_module(m));
+    match (has_tl, has_torch) {
+        (true, true) => None,
+        (false, true) => Some("an online Torchlighter"),
+        (true, false) => Some("an online Cast Torch"),
+        (false, false) => Some("an online Torchlighter and Cast Torch"),
+    }
+}
+
+fn count_salves_in_cargo(cargo: &Value) -> u32 {
+    let mut salves = 0u64;
+    for item in cargo["items"].as_array().into_iter().flatten() {
+        let name = item["type_name"].as_str().unwrap_or("");
+        if name.eq_ignore_ascii_case("Thermal Salve") {
+            salves = salves.saturating_add(item["quantity"].as_f64().unwrap_or(0.0).max(0.0) as u64);
+        }
+    }
+    u32::try_from(salves).unwrap_or(u32::MAX)
+}
+
+/// Decides whether a same-system `flight` to `point` should cast instead of flying on engines or
+/// Leap, comparing time, heat, fuel, and cast gear forecasts.
+///
+/// When `cast_allowed` is `false` (`cast: false`), returns [`AutoCastOutcome::UseEngines`] without
+/// issuing extra RPCs. When engines cannot make it (beyond `TRAVEL_MAX_M`, out of fuel, or failing
+/// Shell heat), refuses at once naming missing cast gear or fuel (or a cast refusal). When casting
+/// is chosen, runs [`execute_cast`] and, if `fly_final_leg` is true, flies any remaining stretch
+/// down to `gap_m`.
+#[allow(clippy::too_many_arguments)]
+pub async fn maybe_cast_for_flight(
+    client: &mut impl GhostClient,
+    point: Vec3,
+    gap_m: f64,
+    cast_allowed: bool,
+    cast_cost_s: Option<f64>,
+    fly_final_leg: bool,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+) -> Result<AutoCastOutcome> {
+    if !cast_allowed {
+        return Ok(AutoCastOutcome::UseEngines);
+    }
+    let Ok(ship) = client.call("get_ship_state", json!({})).await else {
+        return Ok(AutoCastOutcome::UseEngines);
+    };
+    let Some(here) = parse_vec3(&ship["position"]) else {
+        return Ok(AutoCastOutcome::UseEngines);
+    };
+    let dist_m = norm(sub(point, here));
+    if !dist_m.is_finite() || dist_m < AUTO_CAST_MIN_DIST_M {
+        return Ok(AutoCastOutcome::UseEngines);
+    }
+    let beyond_engines = dist_m > crate::exec::nav::TRAVEL_MAX_M;
+    let price_s = cast_cost_s.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
+
+    let modules_val = client.call("list_modules", json!({})).await.ok();
+    let fitted = modules_val
+        .as_ref()
+        .map(ghost_world::wire::parse_fitted_modules)
+        .unwrap_or_default();
+    let missing_gear = match modules_val.as_ref() {
+        Some(val) => missing_cast_gear(val),
+        None => Some("an online Torchlighter and Cast Torch"),
+    };
+
+    if beyond_engines
+        && let Some(what) = missing_gear
+    {
+        bail!(
+            "cannot cast to target ({:.0} km, beyond engine travel limit {:.0} km): missing {what}",
+            dist_m / 1_000.0,
+            crate::exec::nav::TRAVEL_MAX_M / 1_000.0
+        );
+    }
+
+    let mut check_ctx = ExecContext::new(baseline_hull_damage, options);
+    crate::exec::nav::check_far_point(client, point, &mut check_ctx).await?;
+    let snap = match check_ctx.seen.take() {
+        Some(s) => s,
+        None => read_safety_snapshot(client, &options.limits).await?,
+    };
+    let mut ship_params = snap
+        .to_world_state(options.effective_avoid_zones())
+        .ship_params;
+    if let Some(max_spd) = ship["max_speed"]
+        .as_f64()
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        ship_params.cruise_speed_mps = max_spd;
+    }
+    if fitted.has_online_leap && fitted.estimated_leap_speed_mps > 0.0 {
+        ship_params.has_online_leap = true;
+        ship_params.leap_speed_mps = fitted.estimated_leap_speed_mps;
+    }
+
+    let (engines_time_s, engines_fuel_kg) = if fitted.has_online_leap {
+        let sim = simulate_leap_leg(&ship_params, dist_m, gap_m, 1.0, false);
+        (sim.total_flight_s, sim.fuel_used_units)
+    } else {
+        (dist_m / ship_params.cruise_speed_mps.max(20.0), 0.0)
+    };
+
+    let cargo = client.call("list_cargo", json!({})).await.ok();
+    let salves = cargo.as_ref().map_or(0u32, count_salves_in_cargo);
+
+    let env_k = if snap.is_shaded(options.limits.sunlit_k) {
+        options
+            .atlas
+            .as_ref()
+            .and_then(|at| at.predicted_sunlit_k(snap.solar_system_id, point))
+    } else {
+        Some(snap.external_k)
+    };
+    let engines_fuel_unviable =
+        fitted.has_online_leap && snap.fuel.is_some_and(|bay| engines_fuel_kg > bay + 1e-6);
+    let engines_heat_unviable = if !beyond_engines
+        && env_k.is_some()
+        && snap.overheat_at_k > 0.0
+    {
+        let th_legs = ghost_world::thermal::point_flight_heat_legs(
+            &ship_params,
+            dist_m,
+            gap_m,
+            env_k,
+            fitted.has_online_leap,
+            if fitted.has_online_leap {
+                ghost_world::thermal::LEAP_INTO_RESIDUAL_TAIL_M
+            } else {
+                0.0
+            },
+            None,
+        );
+        let th_ship = ghost_world::thermal::TripHeatShip {
+            internal_k: snap.internal_k,
+            overheat_at_k: snap.overheat_at_k.max(100.0),
+            heat_grace: snap.heat_grace,
+            heat_triggered: snap.heat_triggered,
+            heat_immune: snap.heat_immune,
+            salve_immune_s: 0.0,
+            thermal: ghost_world::thermal::ThermalModel::default(),
+            salves,
+            salve_duration_s: 30.0,
+            shell_points: snap.shell_points,
+            shell_points_cap: snap.shell_points_cap.max(1.0),
+            shield_drop_s: 0.0,
+            cast_settle_s: 20.0,
+            cast_charge_s: FORMS_S,
+            has_cast_gear: missing_gear.is_none(),
+            cast_heat_margin_k: None,
+        };
+        let crit_ceiling =
+            ghost_world::safety_filter::SafetyCalibration::default().critical_temp_ceiling_k;
+        ghost_world::thermal::trip_heat(&th_ship, &th_legs)
+            .ok()
+            .is_some_and(|th| {
+                th.peak_k >= crit_ceiling
+                    || snap.shell_points + (th.predicted_shell_injuries as f64)
+                        >= snap.shell_points_cap - 1.0
+            })
+    } else {
+        false
+    };
+    let engines_unviable = beyond_engines || engines_fuel_unviable || engines_heat_unviable;
+
+    let unviable_why = || -> String {
+        if beyond_engines {
+            format!(
+                "beyond engine travel limit {:.0} km",
+                crate::exec::nav::TRAVEL_MAX_M / 1_000.0
+            )
+        } else if engines_fuel_unviable {
+            "engines would exceed available fuel".to_owned()
+        } else {
+            "engines would exceed Shell heat limit".to_owned()
+        }
+    };
+
+    if !engines_unviable && engines_time_s <= FORMS_S + AUTO_CAST_SETTLE_S + price_s {
+        return Ok(AutoCastOutcome::UseEngines);
+    }
+    if let Some(what) = missing_gear {
+        if engines_unviable {
+            let why = unviable_why();
+            bail!(
+                "cannot cast to target ({:.0} km, {why}): missing {what}",
+                dist_m / 1_000.0
+            );
+        }
+        return Ok(AutoCastOutcome::UseEngines);
+    }
+
+    let quote_args = json!({
+        "target_id": 0,
+        "x": point[0],
+        "y": point[1],
+        "z": point[2],
+        "distance": dist_m,
+    });
+    let quote_reply = client.call("get_cast_quote", quote_args).await;
+    let parsed = quote_reply.as_ref().ok().and_then(parse_cast_quote);
+    if let Some(ref q) = parsed
+        && !q.castable
+        && q.settle_left_s <= 0.0
+        && q.cooldown_s <= 0.0
+        && !q.fuel_short
+    {
+        if engines_unviable {
+            let reason = if !q.limit.is_empty() {
+                q.limit.clone()
+            } else if let Some(ref why_not) = q.why_not {
+                why_not.clone()
+            } else {
+                "cast unavailable".to_owned()
+            };
+            let why = unviable_why();
+            bail!(
+                "cannot cast to target ({:.0} km, {why}): {reason}",
+                dist_m / 1_000.0
+            );
+        }
+        return Ok(AutoCastOutcome::UseEngines);
+    }
+
+    let per_cast_kg = options.overlay.fuel.effective_per_cast_kg();
+    let cast_fuel_kg = parsed
+        .as_ref()
+        .and_then(|q| q.fuel_kg)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(per_cast_kg);
+    let fuel_err = if let Some(bay_kg) = snap.fuel.or_else(|| parsed.as_ref().and_then(|q| q.fuel_held_kg)) {
+        let headroom = compute_fuel_headroom(
+            bay_kg,
+            cargo.as_ref(),
+            per_cast_kg,
+            options.effective_return_casts(Some(snap.solar_system_id), Some(point)),
+            options.effective_fuel_reserve_kg(),
+        );
+        if headroom.ready_fuel_kg + 1e-6 < cast_fuel_kg {
+            Some(format!(
+                "insufficient fuel for cast: needs {cast_fuel_kg:.0} kg, but only {:.0} kg is ready in bays and cargo",
+                headroom.ready_fuel_kg
+            ))
+        } else {
+            let post_cast_total = headroom.total_fuel_kg - cast_fuel_kg - headroom.detached_kg;
+            if post_cast_total + 1e-6 < headroom.bingo_floor_kg {
+                Some(format!(
+                    "{BINGO_FUEL} cast to flight target needs {cast_fuel_kg:.0} kg, leaving {post_cast_total:.0} kg below bingo floor {:.0} kg",
+                    headroom.bingo_floor_kg
+                ))
+            } else {
+                None
+            }
+        }
+    } else if parsed.as_ref().is_some_and(|q| q.fuel_short) {
+        Some(format!(
+            "insufficient fuel for cast: needs {cast_fuel_kg:.0} kg"
+        ))
+    } else {
+        None
+    };
+    if let Some(ref msg) = fuel_err {
+        if engines_unviable {
+            let why = unviable_why();
+            bail!(
+                "cannot cast to target ({:.0} km, {why}): {msg}",
+                dist_m / 1_000.0
+            );
+        }
+        return Ok(AutoCastOutcome::UseEngines);
+    }
+
+    let cast_time_s = parsed.as_ref().map_or(FORMS_S + AUTO_CAST_SETTLE_S, |q| {
+        q.settle_left_s.max(q.cooldown_s).max(0.0)
+            + q.charge_s.unwrap_or(0.0).max(0.0)
+            + FORMS_S
+            + q.transit_s.unwrap_or(0.0).max(0.0)
+            + q.wait_after_s.max(AUTO_CAST_SETTLE_S)
+    }) + price_s;
+
+    if !engines_unviable {
+        if cast_time_s >= engines_time_s {
+            return Ok(AutoCastOutcome::UseEngines);
+        }
+        let (dest_k, dest_k_known) = options
+            .atlas
+            .as_ref()
+            .and_then(|at| at.predicted_sunlit_k(snap.solar_system_id, point))
+            .map(|k| (k, true))
+            .unwrap_or((snap.external_k, false));
+        let fitted_leap_mps = if dest_k >= snap.overheat_at_k {
+            (fitted.has_online_leap && fitted.estimated_leap_speed_mps > 0.0)
+                .then_some(fitted.estimated_leap_speed_mps)
+        } else {
+            None
+        };
+        let (cast_dec, cast_forecast) = snap.certify_cast_with_budget(
+            Some(point),
+            parsed.as_ref().map_or(0.0, |q| q.landing_spread_m),
+            dest_k,
+            dest_k_known,
+            salves,
+            options.effective_avoid_zones(),
+            options.atlas.as_ref(),
+            fitted_leap_mps,
+            Some(cast_fuel_kg),
+            options.effective_max_shell_injuries(),
+        );
+        if !matches!(cast_dec, SafetyDecision::Allow { .. }) || !cast_forecast.survives {
+            return Ok(AutoCastOutcome::UseEngines);
+        }
+    }
+
+    options.log_decision(
+        "flight_auto_cast",
+        json!({
+            "distance_m": dist_m.round(),
+            "engines_time_s": engines_time_s.round(),
+            "cast_time_s": cast_time_s.round(),
+            "cast_cost_s": price_s,
+            "cast_fuel_kg": cast_fuel_kg.round(),
+            "beyond_engines": beyond_engines,
+            "engines_unviable": engines_unviable,
+        }),
+    );
+
+    let mut cast = on_heap(|| {
+        cast_near(
+            client,
+            None,
+            Some(point),
+            None,
+            true,
+            baseline_hull_damage,
+            options,
+        )
+    })
+    .await?;
+
+    if fly_final_leg
+        && options.along.is_empty()
+        && let Ok(post_ship) = client.call("get_ship_state", json!({})).await
+        && let Some(post_pos) = parse_vec3(&post_ship["position"])
+    {
+        let left_m = norm(sub(point, post_pos));
+        if left_m > gap_m.max(POINT_GAP_M) {
+            let mut ctx = ExecContext::new(baseline_hull_damage, options);
+            cast["final_leg"] =
+                on_heap(|| travel_point_multihop(client, point, gap_m, &mut ctx)).await?;
+        }
+    }
+    cast["cast_used"] = json!(true);
+    Ok(AutoCastOutcome::Cast(cast))
+}
+

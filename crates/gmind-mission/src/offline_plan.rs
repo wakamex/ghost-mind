@@ -767,7 +767,7 @@ pub async fn plan_from_log(
         let mut notes: Vec<String> = Vec::new();
 
         match &ps.step {
-            Step::Flight(FlightTo::Point { point: pt, gap, leap, economy, .. }) => {
+            Step::Flight(FlightTo::Point { point: pt, gap, leap, economy, cast, .. }) => {
                 let req_leap = *leap == Some(true);
                 let label = format!(
                     "{step_kind} [{:.0}, {:.0}, {:.0}]",
@@ -813,12 +813,22 @@ pub async fn plan_from_log(
                     issues.push(msg);
                 }
 
+                let auto_cast_far = *cast != Some(false)
+                    && dist_m.is_some_and(|d| d > crate::exec::nav::TRAVEL_MAX_M);
                 if let Some(d) = dist_m
                     && let Err(range_err) = crate::exec::nav::ensure_within_travel(d)
                 {
-                    let msg = format!("step {}: {range_err:#}", ps.index);
-                    notes.push(msg.clone());
-                    issues.push(msg);
+                    if *cast == Some(false) {
+                        let msg = format!("step {}: {range_err:#}", ps.index);
+                        notes.push(msg.clone());
+                        issues.push(msg);
+                    } else {
+                        notes.push(format!(
+                            "step {}: {:.0} km exceeds engine travel limit; live flight will cast if gear and fuel allow",
+                            ps.index,
+                            d / 1_000.0
+                        ));
+                    }
                 }
 
                 let leg_sunlit_k = [
@@ -872,7 +882,14 @@ pub async fn plan_from_log(
 
                 let (mode, est_s, fuel_kg, offset_mode) = if let Some(d) = dist_m {
                     total_distance_m += d;
-                    if use_leap {
+                    if auto_cast_far {
+                        (
+                            "cast".to_owned(),
+                            Some(38.6),
+                            Some(DEFAULT_PER_CAST_FUEL_KG),
+                            HeatOffsetMode::Idle,
+                        )
+                    } else if use_leap {
                         let sim = simulate_leap_leg(&ship_params, d, 1_500.0, 0.8, false);
                         (
                             "leap".to_owned(),
@@ -919,7 +936,16 @@ pub async fn plan_from_log(
                         unresolved_steps.push(msg);
                     }
                     let step_gap_m = gap.unwrap_or(50.0).max(0.0);
-                    let th_legs = if let Some(d) = dist_m {
+                    let th_legs = if auto_cast_far {
+                        vec![TripHeatLeg {
+                            external_k: dest_ext_k.or(leg_ext_k),
+                            seconds: 20.0,
+                            offset: HeatOffsetMode::Idle,
+                            starts_cast: false,
+                            is_landing: true,
+                            label: Some(format!("{label} (cast landing)")),
+                        }]
+                    } else if let Some(d) = dist_m {
                         point_flight_heat_legs(
                             &ship_params,
                             d,

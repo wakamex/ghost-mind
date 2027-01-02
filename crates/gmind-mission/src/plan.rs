@@ -1578,6 +1578,8 @@ async fn resolve_step(
             leap,
             economy,
             until,
+            cast,
+            cast_cost_s,
         }) => {
             let resolved = resolve_target(client, target).await?;
             let concrete = Step::Flight(FlightTo::Object {
@@ -1588,6 +1590,8 @@ async fn resolve_step(
                 leap: *leap,
                 economy: *economy,
                 until: *until,
+                cast: *cast,
+                cast_cost_s: *cast_cost_s,
             });
             if *shade == Some(true) {
                 let geom = compute_anti_sun_shade_point(

@@ -10522,14 +10522,17 @@ impl<'a, G: GhostClient> Session<'a, G> {
                             break;
                         };
                         match step.as_ref() {
-                            Step::Flight(FlightTo::Point { point: dest, gap, leap, system: in_system, economy }) => {
+                            Step::Flight(FlightTo::Point { point: dest, gap, leap, system: in_system, economy, cast, .. }) => {
                                 let leg_m = norm(sub(*dest, pos));
                                 let gap_m = gap.unwrap_or(50.0);
                                 let is_first_move = first_dest.is_none();
-                                // Such a way needs a cast, whatever the heat on it. (the step itself refuses a
-                                // point in another system)
+                                // Refuse up front when casting is forbidden (`cast: false`) or
+                                // the ship lacks online cast gear. Otherwise `runner.rs` compares
+                                // engines/Leap against a cast and casts (or refuses naming missing
+                                // fuel/quote refusal).
                                 if is_first_move
                                     && !has_cast_leg
+                                    && (*cast == Some(false) || !self.polls.has_casting_gear())
                                     && let Err(too_far) = crate::exec::nav::ensure_within_travel(leg_m)
                                     && match in_system {
                                         None => true,
@@ -10544,8 +10547,62 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                         }
                                     }
                                 {
-                                    failed = Some((goal.id.clone(), format!("{too_far:#}")));
+                                    let msg = if *cast == Some(false) {
+                                        format!("{too_far:#}")
+                                    } else {
+                                        format!(
+                                            "cannot cast to target ({:.0} km, beyond engine travel limit {:.0} km): missing an online Torchlighter and Cast Torch",
+                                            leg_m / 1_000.0,
+                                            crate::exec::nav::TRAVEL_MAX_M / 1_000.0
+                                        )
+                                    };
+                                    failed = Some((goal.id.clone(), msg));
                                     break;
+                                }
+                                // When a far point will auto-cast, model it as a cast landing
+                                // instead of an engine/Leap leg so sunlit trip_heat does not
+                                // reject a 9 AU flight as years of sunlit sublight travel.
+                                if *cast != Some(false)
+                                    && *leap != Some(true)
+                                    && self.polls.has_casting_gear()
+                                    && leg_m > crate::exec::nav::TRAVEL_MAX_M
+                                {
+                                    let dest_is_known_shade = world
+                                        .ws
+                                        .atlas_shades
+                                        .iter()
+                                        .any(|&s| norm(sub(s, *dest)) <= 250.0)
+                                        || self.atlas.system(system).is_some_and(|sys| {
+                                            sys.shades
+                                                .iter()
+                                                .any(|s| norm(sub(s.point, *dest)) <= 250.0)
+                                        });
+                                    let landing_k = if dest_is_known_shade {
+                                        Ok(ghost_world::thermal::SHADOW_TEMP_K)
+                                    } else {
+                                        self.atlas.landing_external_k(system, *dest, 0.0)
+                                    };
+                                    if let Ok(landing_k) = landing_k {
+                                        if let Some(prev) = trip_legs.last_mut() {
+                                            prev.starts_cast = true;
+                                        }
+                                        trip_legs.push(ghost_world::thermal::TripHeatLeg {
+                                            external_k: Some(landing_k),
+                                            seconds: 20.0,
+                                            offset: ghost_world::thermal::HeatOffsetMode::Idle,
+                                            starts_cast: false,
+                                            is_landing: true,
+                                            label: Some("cast landing".to_owned()),
+                                        });
+                                        has_cast_leg = true;
+                                        cast_legs += 1;
+                                        first_dest.get_or_insert(*dest);
+                                        last_dest = Some(*dest);
+                                        pos = *dest;
+                                        continue;
+                                    } else {
+                                        break;
+                                    }
                                 }
                                 has_travel_leg = true;
                                 let lane_check = if is_first_move
@@ -10670,9 +10727,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                 let use_leap = (!is_first_move || world.ws.cap_mj >= ESCAPE_LEAP_MIN_CAP_MJ)
                                     && !blocked_indoors
                                     && (choice.leaps || (must_leap && choice.can_leap()));
+                                let mut modeled_as_cast = false;
                                 if let Some(ext_k) = env_k {
-                                    sunlit_k_for_sublight.get_or_insert(ext_k);
-                                    trip_legs.extend(ghost_world::thermal::point_flight_heat_legs(
+                                    let engine_legs = ghost_world::thermal::point_flight_heat_legs(
                                         &ship_params_for_check,
                                         leg_m,
                                         gap_m,
@@ -10680,9 +10737,74 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                         use_leap,
                                         ghost_world::thermal::LEAP_INTO_RESIDUAL_TAIL_M,
                                         Some(format!("travel leg {}", trip_legs.len() + 1)),
-                                    ));
+                                    );
+                                    let can_auto_cast_hot = *cast != Some(false)
+                                        && *leap != Some(true)
+                                        && self.polls.has_casting_gear()
+                                        && leg_m >= crate::exec::cast::AUTO_CAST_MIN_DIST_M
+                                        && world.snap.overheat_at_k > 0.0;
+                                    if can_auto_cast_hot {
+                                        let th_ship = ghost_world::thermal::TripHeatShip {
+                                            internal_k: world.snap.internal_k,
+                                            overheat_at_k: world.snap.overheat_at_k.max(100.0),
+                                            heat_grace: world.snap.heat_grace,
+                                            heat_triggered: world.snap.heat_triggered,
+                                            heat_immune: world.snap.heat_immune,
+                                            salve_immune_s: 0.0,
+                                            thermal: ghost_world::thermal::ThermalModel::default(),
+                                            salves: world.ws.thermal_salves,
+                                            salve_duration_s: 30.0,
+                                            shell_points: world.snap.shell_points,
+                                            shell_points_cap: world.snap.shell_points_cap.max(1.0),
+                                            shield_drop_s: 0.0,
+                                            cast_settle_s: 20.0,
+                                            cast_charge_s: 18.6,
+                                            has_cast_gear: true,
+                                            cast_heat_margin_k: None,
+                                        };
+                                        if ghost_world::thermal::trip_heat(&th_ship, &engine_legs)
+                                            .ok()
+                                            .is_some_and(|th| th.refused.is_some())
+                                        {
+                                            let dest_is_known_shade = world
+                                                .ws
+                                                .atlas_shades
+                                                .iter()
+                                                .any(|&s| norm(sub(s, *dest)) <= 250.0)
+                                                || self.atlas.system(system).is_some_and(|sys| {
+                                                    sys.shades
+                                                        .iter()
+                                                        .any(|s| norm(sub(s.point, *dest)) <= 250.0)
+                                                });
+                                            let landing_k = if dest_is_known_shade {
+                                                ghost_world::thermal::SHADOW_TEMP_K
+                                            } else {
+                                                self.atlas
+                                                    .landing_external_k(system, *dest, 0.0)
+                                                    .unwrap_or(ext_k)
+                                            };
+                                            if let Some(prev) = trip_legs.last_mut() {
+                                                prev.starts_cast = true;
+                                            }
+                                            trip_legs.push(ghost_world::thermal::TripHeatLeg {
+                                                external_k: Some(landing_k),
+                                                seconds: 20.0,
+                                                offset: ghost_world::thermal::HeatOffsetMode::Idle,
+                                                starts_cast: false,
+                                                is_landing: true,
+                                                label: Some("cast landing".to_owned()),
+                                            });
+                                            has_cast_leg = true;
+                                            cast_legs += 1;
+                                            modeled_as_cast = true;
+                                        }
+                                    }
+                                    if !modeled_as_cast {
+                                        sunlit_k_for_sublight.get_or_insert(ext_k);
+                                        trip_legs.extend(engine_legs);
+                                    }
                                 }
-                                if !use_leap {
+                                if !use_leap && !modeled_as_cast {
                                     total_sublight_m += leg_m;
                                     sublight_legs += 1;
                                 }

@@ -322,6 +322,7 @@ pub fn classify_reason(error: &str) -> &'static str {
         || lower.contains("cast split refused")
         || lower.contains("hidden base cast refused")
         || lower.contains("and travel covers ")
+        || lower.contains("beyond engine travel limit")
         || lower.contains("no path")
     {
         return "way_blocked";

@@ -389,6 +389,8 @@ async fn run_step(
             shade,
             leap,
             until,
+            cast,
+            cast_cost_s,
             ..
         }) => {
             let gap = until.map(|end| end.gap_m()).or(*gap);
@@ -411,6 +413,21 @@ async fn run_step(
                             .await?;
                             f["shade_point"] = json!(place.shade_point);
                             f
+                        } else if let crate::exec::cast::AutoCastOutcome::Cast(mut f) = on_heap(|| {
+                            crate::exec::cast::maybe_cast_for_flight(
+                                client,
+                                place.shade_point,
+                                POINT_GAP_M,
+                                *cast != Some(false),
+                                *cast_cost_s,
+                                true,
+                                baseline_hull_damage,
+                                options,
+                            )
+                        })
+                        .await? {
+                            f["shade_point"] = json!(place.shade_point);
+                            f
                         } else {
                             let flight = on_heap(|| {
                                 fly_into_shade(client, place, clearance_m, POINT_GAP_M, &mut ctx)
@@ -422,8 +439,42 @@ async fn run_step(
                         flown
                     } else {
                         on_heap(|| check_place(client, Destination::Object(&resolved.ball_id), &mut ctx)).await?;
+                        let cast_used = if *leap != Some(true)
+                            && *cast != Some(false)
+                            && resolved.distance_m >= crate::exec::cast::AUTO_CAST_MIN_DIST_M
+                            && let Ok(ship) = client.call("get_ship_state", json!({})).await
+                            && let Some(here) = crate::resolve::parse_vec3(&ship["position"])
+                            && let Some(dest_pos) = client
+                                .call("get_direction", json!({"ball_id": &resolved.ball_id}))
+                                .await
+                                .ok()
+                                .and_then(|w| crate::resolve::centre_told(&w, here))
+                        {
+                            matches!(
+                                on_heap(|| {
+                                    crate::exec::cast::maybe_cast_for_flight(
+                                        client,
+                                        dest_pos,
+                                        gap.unwrap_or(OBJECT_GAP_M),
+                                        true,
+                                        *cast_cost_s,
+                                        false,
+                                        baseline_hull_damage,
+                                        options,
+                                    )
+                                })
+                                .await?,
+                                crate::exec::cast::AutoCastOutcome::Cast(_)
+                            )
+                        } else {
+                            false
+                        };
                         let mut leapt_hot_object = false;
-                        if *leap == Some(true) {
+                        if cast_used {
+                            // Landed near the object; fall through to the object approach
+                            // (`fly_into_drill_reach` or `fly_object_guarded_checked`) for the
+                            // final stretch off the object's surface.
+                        } else if *leap == Some(true) {
                             let ship = client.call("get_ship_state", json!({})).await?;
                             let here = crate::resolve::parse_vec3(&ship["position"])
                                 .ok_or_else(|| anyhow::anyhow!("ship position unavailable"))?;
@@ -529,6 +580,7 @@ async fn run_step(
                             "target_type": resolved.type_name,
                             "external_k": arrival.external_k,
                             "leapt_hot_approach": leapt_hot_object,
+                            "cast_used": cast_used,
                         })
                     }
                 }
@@ -547,16 +599,34 @@ async fn run_step(
                     };
                     options.check_destination(sys_id, dest)?;
                     let gap_m = if *shade == Some(true) { POINT_GAP_M } else { gap.unwrap_or(OBJECT_GAP_M) };
-                    let mut flown = on_heap(|| {
-                        crate::exec::nav::fly_point_with_leap(
-                            client,
-                            dest,
-                            gap_m,
-                            *leap == Some(true),
-                            &mut ctx,
-                        )
-                    })
-                    .await?;
+                    let mut flown = if *leap != Some(true)
+                        && let crate::exec::cast::AutoCastOutcome::Cast(f) = on_heap(|| {
+                            crate::exec::cast::maybe_cast_for_flight(
+                                client,
+                                dest,
+                                gap_m,
+                                *cast != Some(false),
+                                *cast_cost_s,
+                                true,
+                                baseline_hull_damage,
+                                options,
+                            )
+                        })
+                        .await?
+                    {
+                        f
+                    } else {
+                        on_heap(|| {
+                            crate::exec::nav::fly_point_with_leap(
+                                client,
+                                dest,
+                                gap_m,
+                                *leap == Some(true),
+                                &mut ctx,
+                            )
+                        })
+                        .await?
+                    };
                     flown["source"] = json!("landmarks");
                     flown["landmark_kind"] = json!(lm.kind);
                     flown["landmark_name"] = json!(lm.name);
@@ -568,14 +638,34 @@ async fn run_step(
             point,
             gap,
             leap,
+            cast,
+            cast_cost_s,
             ..
         }) => {
-            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             let gap_m = gap.unwrap_or(POINT_GAP_M);
-            if *leap == Some(true) {
-                on_heap(|| crate::exec::nav::fly_point_with_leap(client, *point, gap_m, true, &mut ctx)).await?
+            if *leap != Some(true)
+                && let crate::exec::cast::AutoCastOutcome::Cast(flown) = on_heap(|| {
+                    crate::exec::cast::maybe_cast_for_flight(
+                        client,
+                        *point,
+                        gap_m,
+                        *cast != Some(false),
+                        *cast_cost_s,
+                        true,
+                        baseline_hull_damage,
+                        options,
+                    )
+                })
+                .await?
+            {
+                flown
             } else {
-                on_heap(|| fly_to_point(client, *point, gap_m, &mut ctx)).await?
+                let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+                if *leap == Some(true) {
+                    on_heap(|| crate::exec::nav::fly_point_with_leap(client, *point, gap_m, true, &mut ctx)).await?
+                } else {
+                    on_heap(|| fly_to_point(client, *point, gap_m, &mut ctx)).await?
+                }
             }
         }
         Step::Flight(FlightTo::Outside { gap, .. }) => {

@@ -847,7 +847,7 @@ async fn hot_cast_then_far_flight_logs_separate_cast_and_travel_rows() {
         "fuel_reserve_kg": 0,
         "steps": [
             {"do": "cast", "point": hot_dest, "refuel": false},
-            {"do": "flight", "to": "point", "point": far_goal}
+            {"do": "flight", "to": "point", "point": far_goal, "cast": false}
         ]
     });
     put_on_stack(&dir, &mission.to_string());
@@ -936,7 +936,7 @@ async fn flight_to_shade_then_cast_marks_travel_incomplete() {
         "return_casts": 0,
         "fuel_reserve_kg": 0,
         "steps": [
-            {"do": "flight", "to": "point", "point": shade_goal},
+            {"do": "flight", "to": "point", "point": shade_goal, "cast": false},
             {"do": "cast", "point": cool_dest, "refuel": false}
         ]
     });

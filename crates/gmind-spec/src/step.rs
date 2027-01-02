@@ -394,6 +394,16 @@ pub enum FlightTo {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(range(min = 0.0, max = 1.0))]
         economy: Option<f64>,
+        /// When `false`, forbids casting and keeps the flight on engines/Leap (refusing beyond
+        /// `TRAVEL_MAX_M`). When unset or `true`, compares engines/Leap against a cast and casts
+        /// when that gets there sooner and is safe (or when beyond `TRAVEL_MAX_M`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cast: Option<bool>,
+        /// Optional time penalty (seconds) added to a cast's forecast duration when comparing it
+        /// against engines/Leap (for example to price fuel or Torch wear).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(range(min = 0.0))]
+        cast_cost_s: Option<f64>,
     },
     /// An object that the game lists, or with `shade` the shade behind it.
     Object {
@@ -416,6 +426,13 @@ pub enum FlightTo {
         /// Ends the flight where the ship can do this, in place of a `gap`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         until: Option<FlightEnd>,
+        /// As for a point.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cast: Option<bool>,
+        /// As for a point.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(range(min = 0.0))]
+        cast_cost_s: Option<f64>,
     },
     /// The nearest shade.
     Shade {
@@ -2056,13 +2073,16 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "flight",
         executable: true,
-        fields: "to, and by it: point: point [x,y,z], system?, gap?, leap?, economy? | \
-            object: target ({type|category|ball_id}), system?, gap? or until?, shade?, leap?, economy? | \
+        fields: "to, and by it: point: point [x,y,z], system?, gap?, leap?, economy?, cast?, cast_cost_s? | \
+            object: target ({type|category|ball_id}), system?, gap? or until?, shade?, leap?, economy?, cast?, cast_cost_s? | \
             shade: radius?, clearance? | outside: system?, gap? | dock: target, take?, stay?, connect?, ship_port?, target_port? | \
             home: system_id? | system_name?, point?, refuel?, shade?",
         summary: "Fly the ship to a place, with the way, the Leaps and the stops in shade planned. `point`: a coordinate, round walls near \
             it. `object`: a target, or the shade behind it (shade: true); until: loot, take or hand_over ends the flight where the ship \
-            can do that, in place of a gap. `shade`: if sunlit, the nearest shade within `radius` (2,000 km), \
+            can do that, in place of a gap. For `point` and `object` in the same system, compares engines/Leap \
+            against a cast (time, heat, fuel, cast gear) and casts when that arrives sooner and is safe, landing beside the target if needed \
+            and flying the last stretch to `gap`; refuses at once naming missing cast gear or fuel when beyond engine range. `cast: false` \
+            keeps the flight on engines/Leap, and `cast_cost_s` adds a time price (seconds) to casting in the comparison. `shade`: if sunlit, the nearest shade within `radius` (2,000 km), \
             `clearance` (60 m) behind a body or where the atlas knows one, and on to the next when there is no way or no shade. \
             `outside`: out of an enclosing structure on the engines. `dock`: dock at a station or assembly; take: true empties its hold \
             into the cargo; undocks afterward unless stay: true; connect: true docks only at a connector, which merge_section needs; \

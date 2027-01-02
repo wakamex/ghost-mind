@@ -4928,7 +4928,7 @@ mod jump_tests {
             let mut game = LeapGame::new(start, [500_000.0, 3_000.0, 0.0], 140.0);
             // (hot, and without the charge for a Leap, so that the whole way counts as flown on the engines)
             (game.sun_k, game.ship.internal_k, game.capacitor_mj) = (666.0, 400.0, 0.0);
-            let mut step = json!({"do": "flight", "to": "point", "point": [1.4e12, 0.0, 0.0]});
+            let mut step = json!({"do": "flight", "to": "point", "point": [1.4e12, 0.0, 0.0], "cast": false});
             if let Some(system) = system {
                 step["system"] = json!(system);
             }
@@ -5689,6 +5689,84 @@ mod jump_tests {
             tiny.calls.get("cast_commit").copied().unwrap_or(0),
             0,
             "must never commit a cast when even minimal spread cannot fit"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn flight_to_far_point_casts_automatically() {
+        const HERE: Vec3 = [500_000.0, 0.0, 0.0];
+        // ~9 AU away (well beyond TRAVEL_MAX_M = 2,000 km).
+        const DEST: Vec3 = [500_000.0, 0.0, 1.35e12];
+        let mut game = LeapGame::new(HERE, DEST, 40.0);
+        game.fit_cast_gear();
+        game.fuel_kg = 900.0;
+        let step = json!([{"do": "flight", "to": "point", "point": DEST, "gap": 100.0}]).to_string();
+        let mission = parse_mission_str(&step).unwrap();
+        run_mission(&mut game, &mission, &RunOptions::default()).await.unwrap();
+        assert_eq!(game.casts.len(), 1, "far point must be reached by a cast");
+        let left_m = norm(sub(DEST, game.position));
+        assert!(left_m < 700.0, "ship should settle near target, {left_m:.0} m left");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn flight_to_near_point_stays_on_engines() {
+        let here: Vec3 = [500_000.0, 0.0, 0.0];
+        let dest = add(here, [0.0, 0.0, 50_000.0]);
+        let mut game = LeapGame::new(here, dest, 40.0);
+        game.fit_cast_gear();
+        game.fuel_kg = 900.0;
+        let step = json!([{"do": "flight", "to": "point", "point": dest, "gap": 100.0}]).to_string();
+        let mission = parse_mission_str(&step).unwrap();
+        run_mission(&mut game, &mission, &RunOptions::default()).await.unwrap();
+        assert!(game.casts.is_empty(), "near point must use engines/Leap without casting");
+        let left_m = norm(sub(dest, game.position));
+        assert!(left_m < 700.0, "ship should reach near point, {left_m:.0} m left");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn flight_with_cast_false_keeps_to_engines() {
+        let here: Vec3 = [500_000.0, 0.0, 0.0];
+        // Near point with cast: false flies on engines without casting.
+        let near = add(here, [0.0, 0.0, 50_000.0]);
+        let mut game_near = LeapGame::new(here, near, 40.0);
+        game_near.fit_cast_gear();
+        game_near.fuel_kg = 900.0;
+        let near_step = json!([{"do": "flight", "to": "point", "point": near, "gap": 100.0, "cast": false}]).to_string();
+        let near_mission = parse_mission_str(&near_step).unwrap();
+        run_mission(&mut game_near, &near_mission, &RunOptions::default()).await.unwrap();
+        assert!(game_near.casts.is_empty(), "cast: false must never cast");
+
+        // Far point (9 AU) with cast: false refuses instead of casting.
+        let far: Vec3 = [500_000.0, 0.0, 1.35e12];
+        let mut game_far = LeapGame::new(here, far, 40.0);
+        game_far.fit_cast_gear();
+        game_far.fuel_kg = 900.0;
+        let far_step = json!([{"do": "flight", "to": "point", "point": far, "gap": 100.0, "cast": false}]).to_string();
+        let far_mission = parse_mission_str(&far_step).unwrap();
+        let err = run_mission(&mut game_far, &far_mission, &RunOptions::default())
+            .await
+            .expect_err("cast: false must refuse a point beyond engine range");
+        assert!(game_far.casts.is_empty(), "cast: false must not commit a cast");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("travel covers"), "expected travel-limit refusal: {msg}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn flight_to_far_point_without_cast_gear_refuses_and_names_it() {
+        const HERE: Vec3 = [500_000.0, 0.0, 0.0];
+        const DEST: Vec3 = [500_000.0, 0.0, 1.35e12];
+        let mut game = LeapGame::new(HERE, DEST, 40.0);
+        game.fuel_kg = 900.0;
+        let step = json!([{"do": "flight", "to": "point", "point": DEST, "gap": 100.0}]).to_string();
+        let mission = parse_mission_str(&step).unwrap();
+        let err = run_mission(&mut game, &mission, &RunOptions::default())
+            .await
+            .expect_err("far point without cast gear must refuse at once");
+        assert!(game.casts.is_empty(), "must not attempt a cast without cast gear");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("Torchlighter") && msg.contains("Cast Torch"),
+            "refusal must name missing cast gear: {msg}"
         );
     }
 }
