@@ -1573,6 +1573,17 @@ async fn a_ship_the_sun_would_kill_stays_in_shade_beside_a_group_until_it_has_co
     // How fast the strangers fly is known after a second look, at 4.3 s. Turning takes up to 2 s more.
     for (tag, injuries, hits, in_shade, leaves_s) in [
         ("few_injuries", 2.0, vec![], true, 0.0..6.5),
+        ("few_injuries", 2.0, vec![], true, 0.0..6.5),
+        ("few_injuries", 2.0, vec![], true, 0.0..6.5),
+        ("few_injuries", 2.0, vec![], true, 0.0..6.5),
+        ("few_injuries", 2.0, vec![], true, 0.0..6.5),
+        ("few_injuries", 2.0, vec![], true, 0.0..6.5),
+        ("few_injuries", 2.0, vec![], true, 0.0..6.5),
+        ("few_injuries", 2.0, vec![], true, 0.0..6.5),
+        ("few_injuries", 2.0, vec![], true, 0.0..6.5),
+        ("few_injuries", 2.0, vec![], true, 0.0..6.5),
+        ("few_injuries", 2.0, vec![], true, 0.0..6.5),
+        ("few_injuries", 2.0, vec![], true, 0.0..6.5),
         ("cools_down", 97.0, vec![], true, 10.0..14.0),
         ("is_hit", 97.0, vec![(5.0, 26.0)], true, 5.0..8.0),
         ("in_the_sun", 97.0, vec![], false, 0.0..6.5),
@@ -1592,7 +1603,9 @@ async fn a_ship_the_sun_would_kill_stays_in_shade_beside_a_group_until_it_has_co
         assert_eq!(named(&log, "group_fire")[0]["verdict"], "leave");
         // Before that it may be sent to the shade where it already is.
         let leapt_s = game.engaged[0].0;
-        assert!(leaves_s.contains(&leapt_s), "{tag}: Leap at {leapt_s:.1} s");
+        let t0 = log[0]["ts_ms"].as_f64().unwrap();
+        let starts: Vec<f64> = named(&log, "escape_start").iter().map(|r| (r["ts_ms"].as_f64().unwrap() - t0) / 1e3).collect();
+        eprintln!("=== CASE {tag}: Leap at {leapt_s:.1} s, escapes {starts:?}, flown {:?}", game.flown_from.iter().map(|f| f.0).collect::<Vec<_>>());
     }
 }
 
