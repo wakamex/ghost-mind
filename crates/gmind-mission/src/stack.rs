@@ -467,6 +467,7 @@ pub(crate) fn step_resources(step: &Step) -> Vec<ResourceClaim> {
         Step::Flight(_)
         | Step::Undock {}
         | Step::BoardShip { .. }
+        | Step::Respawn { .. }
         | Step::Jump { .. }
         | Step::TakeNearby { .. }
         | Step::LootNearby { .. }

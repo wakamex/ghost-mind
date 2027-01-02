@@ -586,6 +586,7 @@ fn effects(steps: &[MissionStep], per_cast_kg: f64) -> String {
         ),
         (has(Step::leaves_system), "can leave the system".into()),
         (has(|step| matches!(step, Step::BoardShip { .. })), "changes to another ship and leaves this one there".into()),
+        (has(|step| matches!(step, Step::Respawn { .. })), "destroys the ship and wakes on a new one at a named respawn place".into()),
         (
             has(|step| matches!(step, Step::SetAssemblyPower { .. } | Step::SetAssemblyModuleOnline { .. })),
             "switches the power or modules of another ship".into(),
@@ -933,6 +934,10 @@ pub fn describe_step(step: &Step) -> String {
             format!("Load {what} into fitted \"{module}\"")
         }
         Step::RenameShip { name } => format!("Name the ship \"{name}\", which others see beside it"),
+        Step::Respawn { at, system, .. } => match system.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sys) => format!("Destroy the ship if only allowed modules and goods are aboard, then respawn at \"{at}\" in {sys}"),
+            None => format!("Destroy the ship if only allowed modules and goods are aboard, then respawn at \"{at}\""),
+        },
         Step::Shield { up: true, .. } => "Raise the Displacement Shield, which holds the ship still".into(),
         Step::Shield { up: false, beside_parked: Some(true) } => {
             "Lower the Displacement Shield (tolerating stationary non-attacking ships beyond 5 km)".into()

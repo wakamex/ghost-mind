@@ -3849,6 +3849,7 @@ pub(crate) fn step_is_non_idempotent(step: &Step) -> bool {
             | Step::MergeSection { .. }
             | Step::CreateCrown { .. }
             | Step::CrownShell { .. }
+            | Step::Respawn { .. }
     )
 }
 

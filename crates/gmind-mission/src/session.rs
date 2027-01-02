@@ -11796,6 +11796,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                             | Step::Flight(FlightTo::Home { .. })
                             | Step::Jump { .. }
                             | Step::BoardShip { .. }
+                            | Step::Respawn { .. }
                             | Step::Undock { .. }
                     )
             ) || matches!(win.command, ShipCommand::Undock);
@@ -13107,8 +13108,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 self.finish_completed_step(&win.goal_id, world);
             }
             ShipCommand::ExecuteStep { step, .. } => {
-                if matches!(step.as_ref(), Step::BoardShip { .. }) {
+                if matches!(step.as_ref(), Step::BoardShip { .. } | Step::Respawn { .. }) {
                     self.last_live_ship_item_id = None;
+                }
+                if matches!(step.as_ref(), Step::Respawn { .. }) {
+                    self.signals.clear_intentional_respawn();
                 }
                 if matches!(step.as_ref(), Step::Shield { up: false, .. }) {
                     self.escape.cast_backoff_until_ms = 0;
@@ -13185,6 +13189,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         | Step::DetachSection { .. }
                         | Step::CrecheExit { .. }
                         | Step::BoardShip { .. }
+                        | Step::Respawn { .. }
                         | Step::DeliverSection { .. }
                 ) || matches!(
                     step.as_ref(),

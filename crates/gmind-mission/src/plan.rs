@@ -704,7 +704,7 @@ fn note_step_cast_needs(
     needs: &mut CastEquipmentNeeds,
 ) {
     match step {
-        Step::CrecheExit { .. } | Step::BoardShip { .. } | Step::Call { .. } => {
+        Step::CrecheExit { .. } | Step::BoardShip { .. } | Step::Respawn { .. } | Step::Call { .. } => {
             *caster_may_change = true;
             *torches_may_change = true;
         }
@@ -1084,6 +1084,7 @@ fn collect_preflight_cast_checks<'a>(
         match step {
             Step::BoardShip { .. }
             | Step::CrecheExit { .. }
+            | Step::Respawn { .. }
             | Step::Install { .. }
             | Step::InstallExterior { .. }
             | Step::Uninstall { .. }

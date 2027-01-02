@@ -909,6 +909,60 @@ fn lint_steps_with_system(
                     });
                 }
             }
+            Step::Respawn {
+                at,
+                system,
+                modules,
+                cargo,
+                timeout_s,
+            } => {
+                if at.trim().is_empty() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "respawn_at".into(),
+                        message: "respawn step requires a non-empty destination title in `at`".into(),
+                    });
+                }
+                if system.as_deref().is_some_and(|s| s.trim().is_empty()) {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "respawn_system".into(),
+                        message: "respawn `system` must not be empty when set".into(),
+                    });
+                }
+                for name in modules.keys() {
+                    if name.trim().is_empty() {
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Error,
+                            step: Some(idx),
+                            code: "respawn_modules".into(),
+                            message: "respawn module names must not be empty".into(),
+                        });
+                    }
+                }
+                for (name, &qty) in cargo {
+                    if name.trim().is_empty() || !qty.is_finite() || qty < 0.0 {
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Error,
+                            step: Some(idx),
+                            code: "respawn_cargo".into(),
+                            message: format!(
+                                "respawn cargo entry {name:?}: {qty} must have a non-empty name and finite non-negative quantity"
+                            ),
+                        });
+                    }
+                }
+                if *timeout_s == Some(0) {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "respawn_timeout".into(),
+                        message: "respawn timeout_s must be at least 1".into(),
+                    });
+                }
+            }
             Step::Craft {
                 module,
                 module_id,

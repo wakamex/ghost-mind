@@ -3109,6 +3109,7 @@ async fn daemon_session_recovers_from_death_screen_via_emergency_shell_without_d
         "get_vitals",
         json!({"hull_hp": 1_000.0, "hull_damage": 0.0, "capacitor": 200.0, "capacitor_capacity": 200.0, "fuel": 500.0}),
     );
+    client.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
     client.set_default("list_ships", json!({"ships": []}));
     client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
     client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
@@ -3196,6 +3197,7 @@ async fn daemon_refuses_mission_before_step_one_when_craft_inputs_are_short() {
         "get_vitals",
         json!({"hull_hp": 1_000.0, "hull_damage": 0.0, "capacitor": 200.0, "capacitor_capacity": 200.0, "fuel": 500.0}),
     );
+    client.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
     client.set_default("list_ships", json!({"ships": []}));
     client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
     client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
@@ -4256,6 +4258,131 @@ async fn can_put_persists_last_can_ball_id_across_restart_and_defers_auto_update
         rep_after.and_then(|r| r.exit_code),
         Some(crate::daemon::SWAP_RELAUNCH_EXIT_CODE),
         "safe_only swap must proceed once the can handoff finishes"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn daemon_mission_survives_respawn_hull_change_and_runs_next_step() {
+    let dir = temp_dir("respawn_mission_survives");
+    let stack_path = dir.join("stack.toml");
+    let mission_path = dir.join("respawn_and_rename.json");
+    let log_path = dir.join("watch.ndjson");
+    let mission = r#"[
+        {"do": "respawn", "at": "Emergency Shell", "timeout_s": 5},
+        {"do": "rename_ship", "name": "Fresh-Shell"}
+    ]"#;
+    std::fs::write(&mission_path, mission).unwrap();
+    std::fs::write(
+        &stack_path,
+        format!(
+            "[[missions]]\nid = \"respawn-next\"\npriority = 2\npath = \"{}\"\n",
+            mission_path.display()
+        ),
+    )
+    .unwrap();
+
+    let mut client = MockClient::new();
+    // Initial observe tick on old ship 100, then execute_respawn reads 100, then wakes on 200.
+    client.push_reply(
+        "get_ship_state",
+        json!({"in_space": true, "solar_system_id": 1001, "ship_item_id": 100, "speed": 0.0, "position": [0.0, 0.0, 0.0]}),
+    );
+    client.push_reply(
+        "get_ship_state",
+        json!({"in_space": true, "solar_system_id": 1001, "ship_item_id": 100, "speed": 0.0, "position": [0.0, 0.0, 0.0]}),
+    );
+    client.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "solar_system_id": 1002, "ship_item_id": 200, "speed": 0.0, "position": [0.0, 0.0, 0.0]}),
+    );
+    client.set_default(
+        "get_temperature",
+        json!({"internal_temp_k": 290.0, "external_temp_k": 100.0, "in_shadow": true}),
+    );
+    client.set_default(
+        "get_vitals",
+        json!({"hull_hp": 1_000.0, "hull_damage": 0.0, "capacitor": 200.0, "capacitor_capacity": 200.0, "fuel": 500.0}),
+    );
+    client.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+    client.set_default("list_ships", json!({"ships": []}));
+    client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+    client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    client.set_default("list_abilities", json!({"ship_powered": true, "abilities": []}));
+    client.set_default("get_beam_state", json!({"firing": false}));
+    client.set_default("list_modules", json!({"modules": []}));
+    client.set_default("list_cargo", json!({"items": [], "containers": []}));
+    client.set_default("list_landmarks", json!({"landmarks": []}));
+    client.set_default("list_nearby", json!({"objects": []}));
+    client.set_default("list_industry", json!({"modules": []}));
+    client.set_default("self_destruct", json!({"outcome": "accepted", "asked": false}));
+    client.push_reply(
+        "get_respawn_state",
+        json!({
+            "phase": "choosing_location",
+            "locations": [
+                {
+                    "solar_system_id": 1002,
+                    "solar_system_name": "SYS-B",
+                    "title": "Emergency Shell",
+                    "method": "shell",
+                    "spawn_index": 0,
+                    "method_index": 1,
+                    "available": true
+                }
+            ]
+        }),
+    );
+    client.set_default("get_respawn_state", json!({"phase": "none", "locations": null}));
+    client.set_default("respawn_at", json!({"issued": true}));
+    client.set_default("rename_ship", json!({"ok": true}));
+
+    let mut cfg = DaemonConfig::with_defaults(stack_path).unwrap();
+    cfg.status_file = dir.join("status.json");
+    cfg.control_file = dir.join("control.json");
+    cfg.atlas_path = Some(dir.join("atlas.json"));
+    cfg.tick_interval = Duration::from_millis(10);
+    cfg.max_ticks = 6;
+
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+    let opts = RunOptions {
+        poll_interval: Duration::from_millis(10),
+        log: Some(sink.clone()),
+        ..RunOptions::by(LocalOverlay::default())
+    };
+    let signals = EventSignals::new();
+    let rep = run_arbiter_daemon_session(
+        &mut client,
+        &cfg,
+        &opts,
+        0,
+        signals,
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .expect("daemon session must complete post-respawn step");
+    assert!(rep.stopped_cleanly);
+    sink.flush();
+    drop(opts);
+    drop(sink);
+
+    assert_eq!(
+        client.history().iter().filter(|c| c.command == "self_destruct").count(),
+        1
+    );
+    assert_eq!(
+        client.history().iter().filter(|c| c.command == "respawn_at").count(),
+        1
+    );
+    let renames: Vec<_> = client
+        .history()
+        .iter()
+        .filter(|c| c.command == "rename_ship")
+        .collect();
+    assert_eq!(
+        renames.len(),
+        1,
+        "post-respawn rename_ship step must run instead of being cancelled by handle_ship_lost"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

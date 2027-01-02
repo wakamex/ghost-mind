@@ -359,6 +359,18 @@ impl EventSignals {
         }
     }
 
+    /// Clears Pipe 1 death/respawn flags recorded during an intentional `Step::Respawn` so the
+    /// next daemon observe tick does not mistake the planned ship loss for an unexpected death.
+    pub fn clear_intentional_respawn(&self) {
+        self.respawn_event.store(false, Ordering::Release);
+        if let Ok(mut pending) = self.pending_loss.lock() {
+            *pending = None;
+        }
+        if let Ok(mut confirmed) = self.confirmed_ship_lost.lock() {
+            *confirmed = None;
+        }
+    }
+
     /// True while a `ship_lost` / `death_screen` burst is awaiting Ascend-vs-loss confirmation.
     pub fn has_pending_loss(&self) -> bool {
         self.pending_loss

@@ -287,6 +287,14 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             })
         }
         Step::RenameShip { name } => json!({"action": "rename_ship", "name": name}),
+        Step::Respawn { at, system, modules, cargo, timeout_s } => json!({
+            "action": "respawn",
+            "at": at,
+            "system": system,
+            "modules": modules,
+            "cargo": cargo,
+            "timeout_s": timeout_s,
+        }),
         Step::Shield { up, beside_parked } => {
             json!({"action": "shield", "up": up, "beside_parked": beside_parked})
         }

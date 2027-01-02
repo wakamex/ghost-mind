@@ -24,7 +24,7 @@ use crate::exec::nav::{check_place, fly_into_shade};
 use crate::exec::pickup::{NOTHING_THERE, come_into_reach, left_at, lootable_within, matching_loot_targets, reel_in, wants_cargo_container};
 use crate::exec::route::{fly_to_point, place_of};
 use crate::exec::shade::seek_shade;
-use crate::exec::shell::{execute_create_crown, execute_crown_shell, use_item};
+use crate::exec::shell::{execute_create_crown, execute_crown_shell, execute_respawn, use_item};
 use crate::exec::shield::execute_shield;
 use crate::exec::ExecContext;
 use crate::lint::is_forbidden_raw_command;
@@ -888,6 +888,26 @@ async fn run_step(
             .await?
         }
         Step::RenameShip { name } => execute_rename_ship(client, name).await?,
+        Step::Respawn {
+            at,
+            system,
+            modules,
+            cargo,
+            timeout_s,
+        } => {
+            on_heap(|| {
+                execute_respawn(
+                    client,
+                    at,
+                    system.as_deref(),
+                    modules,
+                    cargo,
+                    *timeout_s,
+                    options,
+                )
+            })
+            .await?
+        }
         Step::Shield { up, beside_parked } => {
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
             if !*up && *beside_parked == Some(true) {

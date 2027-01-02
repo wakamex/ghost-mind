@@ -682,6 +682,27 @@ pub enum Step {
         #[schemars(length(min = 1, max = 20))]
         name: String,
     },
+    /// Destroys the current ship on purpose, waits for the respawn map, and wakes on a new ship
+    /// at the named location. Lists fitted modules and hold right before destroying and refuses if
+    /// either cannot be listed or if any unlisted module or good (or more than its allowed count)
+    /// is aboard.
+    Respawn {
+        /// Respawn destination title (for example `"Emergency Shell"` or `"Creche"`).
+        at: String,
+        /// Optional solar system name or numeric `solar_system_id` when several locations share `at`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system: Option<String>,
+        /// Fitted modules allowed to be lost with the ship, keyed by `type_name` to max count.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        modules: BTreeMap<String, u64>,
+        /// Cargo goods allowed to be lost with the ship, keyed by `type_name` to max quantity.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        cargo: BTreeMap<String, f64>,
+        /// Maximum seconds to wait for the respawn map and the new ship (default 180 s).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("minimum" = 1))]
+        timeout_s: Option<u64>,
+    },
     Shield {
         up: bool,
         /// When `true` on `up: false`, allow lowering the Displacement Shield despite stationary
@@ -1353,6 +1374,7 @@ impl Step {
         const OBS_CARGO: &[&str] = &["observe", "cargo"];
         const OBS_NAV: &[&str] = &["observe", "nav"];
         const OBS_SHIP: &[&str] = &["observe", "ship"];
+        const OBS_SHIP_CHAR: &[&str] = &["observe", "ship", "character"];
         const OBS_NAV_SHIP: &[&str] = &["observe", "nav", "ship"];
         const OBS_NAV_CARGO_SHIP: &[&str] = &["observe", "nav", "cargo", "ship"];
         const OBS_NAV_CARGO_IND: &[&str] = &["observe", "nav", "cargo", "industry"];
@@ -1428,6 +1450,9 @@ impl Step {
             Step::SetModuleOnline { .. } => base("set_module_online", OBS_SHIP, ShipSystem),
             Step::LoadCharge { .. } => base("load_charge", OBS_SHIP, ShipSystem),
             Step::RenameShip { .. } => base("rename_ship", OBS_SHIP, ShipSystem),
+            Step::Respawn { .. } => {
+                StepSpec { rights: LEAVE_SYS, goes_far: true, ..base("respawn", OBS_SHIP_CHAR, HullMotion) }
+            }
             // An escape leaves ShipSystem to a ship that its shield holds still.
             Step::Shield { .. } => StepSpec { rights: SHIELD, ..base("shield", OBS_SHIP, ShipSystem) },
             Step::Craft { fit: true, .. } => {
@@ -2212,6 +2237,12 @@ pub const STEP_DOCS: &[StepDoc] = &[
         summary: "Give the ship another name, of at most 20 characters, which others find in `list_ships`",
     },
     StepDoc {
+        kind: "respawn",
+        executable: true,
+        fields: "at, system?, modules?, cargo?, timeout_s?",
+        summary: "Destroy the ship only if modules and cargo match what may be lost, then wake on a new ship at the named respawn place",
+    },
+    StepDoc {
         kind: "shield",
         executable: true,
         fields: "up (true or false), beside_parked?",
@@ -2698,6 +2729,7 @@ mod tests {
                 {"do": "laid_cast", "system": "SYS-B"},
                 {"do": "static_cast", "target": {"type": "Torch"}},
                 {"do": "jump", "gate_to": "SYS-B"}, {"do": "flight", "to": "home"},
+                {"do": "respawn", "at": "Emergency Shell"},
             ])),
             (&[Right::OtherShips], json!([
                 {"do": "board_ship", "target": hull}, {"do": "set_assembly_power", "target": hull},
@@ -2865,6 +2897,7 @@ mod tests {
             json!({"do": "set_module_online", "module": "Thruster", "online": true}),
             json!({"do": "load_charge", "module": "Cutting Laser", "charge": "M-Lens"}),
             json!({"do": "rename_ship", "name": "Scout"}),
+            json!({"do": "respawn", "at": "Emergency Shell"}),
             json!({"do": "move_module", "module": "Fuel Bay", "section_id": 1001}),
             json!({"do": "deliver_section", "module": "Assembler"}),
             json!({"do": "detach_section", "section_id": 1001, "connector_id": 2, "expected_sections_leaving": 1}),

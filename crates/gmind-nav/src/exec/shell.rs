@@ -7,10 +7,10 @@ use crate::resolve::{find_cargo_item, resolve_module};
 use crate::runner::RunOptions;
 use crate::safety::{SafetyLimits, SafetySnapshot};
 use crate::step::ModuleTarget;
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use gmind_client::{GameError, GhostClient};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -367,6 +367,368 @@ pub fn pick_emergency_shell_location(respawn_state: &Value) -> Option<RespawnCho
                 .find(|loc| loc.title.to_ascii_lowercase().contains("emergency shell"))
         })
         .cloned()
+}
+
+/// Parses a single selectable respawn entry from `get_respawn_state["locations"]`.
+fn parse_respawn_location(loc: &Value) -> Option<RespawnChoice> {
+    if loc["available"].as_bool() != Some(true) {
+        return None;
+    }
+    let title = loc["title"].as_str()?.trim();
+    if title.is_empty() {
+        return None;
+    }
+    let solar_system_id = parse_u64_id(&loc["solar_system_id"])?;
+    let spawn_index = parse_u64_id(&loc["spawn_index"])?;
+    let method_index = parse_u64_id(&loc["method_index"])?;
+    Some(RespawnChoice {
+        solar_system_id,
+        solar_system_name: loc["solar_system_name"].as_str().unwrap_or("").trim().to_owned(),
+        title: title.to_owned(),
+        method: loc["method"].as_str().unwrap_or("").trim().to_owned(),
+        spawn_index,
+        method_index,
+    })
+}
+
+/// Picks the single available respawn destination matching `at` (case-insensitive title) and
+/// optional `system` (case-insensitive `solar_system_name` or numeric `solar_system_id`) from a
+/// `get_respawn_state` payload in `choosing_location` phase. Refuses when none matches or when
+/// more than one matches, naming what was offered.
+pub fn pick_respawn_location(
+    respawn_state: &Value,
+    at: &str,
+    system: Option<&str>,
+) -> Result<RespawnChoice> {
+    ensure!(
+        respawn_state["phase"].as_str() == Some("choosing_location"),
+        "respawn state is not in choosing_location phase"
+    );
+    let locations = respawn_state["locations"]
+        .as_array()
+        .context("get_respawn_state missing locations array")?;
+    let want_at = at.trim();
+    ensure!(!want_at.is_empty(), "respawn destination `at` must not be empty");
+    let want_system = system.map(str::trim).filter(|s| !s.is_empty());
+
+    let available: Vec<RespawnChoice> = locations.iter().filter_map(parse_respawn_location).collect();
+    let matches: Vec<RespawnChoice> = available
+        .iter()
+        .filter(|loc| loc.title.eq_ignore_ascii_case(want_at))
+        .filter(|loc| match want_system {
+            None => true,
+            Some(sys) => {
+                loc.solar_system_name.eq_ignore_ascii_case(sys)
+                    || loc.solar_system_id.to_string() == sys
+            }
+        })
+        .cloned()
+        .collect();
+
+    let format_choices = |choices: &[RespawnChoice]| -> String {
+        if choices.is_empty() {
+            return "none".to_owned();
+        }
+        choices
+            .iter()
+            .map(|c| {
+                if c.solar_system_name.is_empty() {
+                    format!("{} ({})", c.title, c.solar_system_id)
+                } else {
+                    format!("{} in {} ({})", c.title, c.solar_system_name, c.solar_system_id)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    if matches.is_empty() {
+        match want_system {
+            Some(sys) => bail!(
+                "no available respawn location matches \"{want_at}\" in {sys}; offered: {}",
+                format_choices(&available)
+            ),
+            None => bail!(
+                "no available respawn location matches \"{want_at}\"; offered: {}",
+                format_choices(&available)
+            ),
+        }
+    }
+    if matches.len() > 1 {
+        bail!(
+            "respawn destination \"{want_at}\" is ambiguous; matching locations: {}",
+            format_choices(&matches)
+        );
+    }
+    Ok(matches.into_iter().next().unwrap())
+}
+
+fn parse_finite_non_neg_qty(val: &Value) -> Option<f64> {
+    let q = val
+        .as_f64()
+        .or_else(|| val.as_str().and_then(|s| s.trim().parse::<f64>().ok()))?;
+    (q.is_finite() && q >= 0.0).then_some(q)
+}
+
+/// Checks `list_modules` and `list_cargo` replies before destroying a ship. Refuses when either
+/// reply cannot be read, when any entry lacks a name or has an unknown/invalid quantity, when any
+/// unlisted module or good is aboard, or when a listed module or good exceeds its allowed count.
+pub fn check_expendable_loadout(
+    modules_reply: &Value,
+    cargo_reply: &Value,
+    allowed_modules: &BTreeMap<String, u64>,
+    allowed_cargo: &BTreeMap<String, f64>,
+) -> Result<()> {
+    for (name, &qty) in allowed_cargo {
+        ensure!(
+            !name.trim().is_empty() && qty.is_finite() && qty >= 0.0,
+            "invalid allowed cargo entry {name:?}: {qty}"
+        );
+    }
+
+    let modules = modules_reply["modules"]
+        .as_array()
+        .context("refused to destroy ship: cannot list modules (missing `modules` array)")?;
+    let mut seen_modules: BTreeMap<String, (String, u64)> = BTreeMap::new();
+    for entry in modules {
+        let name = entry["type_name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("refused to destroy ship: module entry missing type_name")?;
+        let key = name.to_ascii_lowercase();
+        let slot = seen_modules.entry(key).or_insert_with(|| (name.to_owned(), 0));
+        slot.1 += 1;
+    }
+    for (key, (display_name, count)) in &seen_modules {
+        let allowed = allowed_modules
+            .iter()
+            .find(|(k, _)| k.trim().to_ascii_lowercase() == *key)
+            .map(|(_, &v)| v);
+        match allowed {
+            None => bail!(
+                "refused to destroy ship: unlisted module \"{display_name}\" (count {count}) is aboard"
+            ),
+            Some(max) if *count > max => bail!(
+                "refused to destroy ship: module \"{display_name}\" count {count} exceeds allowed {max}"
+            ),
+            Some(_) => {}
+        }
+    }
+
+    let items = cargo_reply["items"]
+        .as_array()
+        .context("refused to destroy ship: cannot list cargo hold (missing `items` array)")?;
+    let mut seen_cargo: BTreeMap<String, (String, f64)> = BTreeMap::new();
+    for entry in items {
+        let name = entry["type_name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("refused to destroy ship: cargo entry missing type_name")?;
+        let qty = parse_finite_non_neg_qty(&entry["quantity"]).with_context(|| {
+            format!("refused to destroy ship: unknown quantity for cargo item \"{name}\"")
+        })?;
+        let key = name.to_ascii_lowercase();
+        let slot = seen_cargo.entry(key).or_insert_with(|| (name.to_owned(), 0.0));
+        slot.1 += qty;
+    }
+    for (key, (display_name, total)) in &seen_cargo {
+        if *total == 0.0 {
+            continue;
+        }
+        let allowed = allowed_cargo
+            .iter()
+            .find(|(k, _)| k.trim().to_ascii_lowercase() == *key)
+            .map(|(_, &v)| v);
+        match allowed {
+            None => bail!(
+                "refused to destroy ship: unlisted cargo \"{display_name}\" (quantity {total}) is aboard"
+            ),
+            Some(max) if *total > max + 1e-9 => bail!(
+                "refused to destroy ship: cargo \"{display_name}\" quantity {total} exceeds allowed {max}"
+            ),
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Default timeout while waiting for the respawn map and a new ship after `self_destruct`.
+const RESPAWN_DEFAULT_TIMEOUT_S: u64 = 180;
+
+/// Executes `Step::Respawn`: verifies the current ship ID, lists modules and cargo hold right
+/// before destroying, refuses if either cannot be listed or anything unlisted (or over its
+/// allowed count) is aboard, then calls `self_destruct`, waits for `choosing_location`, calls
+/// `respawn_at` for the named destination, and completes only once `get_ship_state` reports a
+/// different `ship_item_id`.
+pub async fn execute_respawn(
+    client: &mut impl GhostClient,
+    at: &str,
+    system: Option<&str>,
+    allowed_modules: &BTreeMap<String, u64>,
+    allowed_cargo: &BTreeMap<String, f64>,
+    timeout_s: Option<u64>,
+    options: &RunOptions,
+) -> Result<Value> {
+    execute_respawn_with_poll(
+        client,
+        at,
+        system,
+        allowed_modules,
+        allowed_cargo,
+        timeout_s,
+        Duration::from_secs(2),
+        options,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_respawn_with_poll(
+    client: &mut impl GhostClient,
+    at: &str,
+    system: Option<&str>,
+    allowed_modules: &BTreeMap<String, u64>,
+    allowed_cargo: &BTreeMap<String, f64>,
+    timeout_s: Option<u64>,
+    poll_interval: Duration,
+    options: &RunOptions,
+) -> Result<Value> {
+    let want_at = at.trim();
+    ensure!(!want_at.is_empty(), "respawn destination `at` must not be empty");
+    let timeout = timeout_s.unwrap_or(RESPAWN_DEFAULT_TIMEOUT_S);
+    ensure!(timeout >= 1, "respawn timeout_s must be at least 1");
+
+    let ship_state = client
+        .call("get_ship_state", json!({}))
+        .await
+        .context("refused to destroy ship: cannot read current ship state")?;
+    let old_ship_id = parse_u64_id(&ship_state["ship_item_id"])
+        .filter(|&id| id > 0)
+        .context("refused to destroy ship: current ship_item_id is unknown")?;
+
+    let modules_reply = client
+        .call("list_modules", json!({}))
+        .await
+        .context("refused to destroy ship: cannot list modules")?;
+    let cargo_reply = client
+        .call("list_cargo", json!({}))
+        .await
+        .context("refused to destroy ship: cannot list cargo hold")?;
+    check_expendable_loadout(&modules_reply, &cargo_reply, allowed_modules, allowed_cargo)?;
+
+    let sd_reply = client
+        .call("self_destruct", json!({"confirm": true}))
+        .await
+        .context("self_destruct failed")?;
+    let outcome = sd_reply["outcome"].as_str().unwrap_or("");
+    ensure!(
+        outcome == "accepted",
+        "self_destruct not accepted (outcome: {outcome:?})"
+    );
+    options.log_decision(
+        "respawn_self_destruct",
+        json!({
+            "old_ship_id": old_ship_id,
+            "at": want_at,
+            "system": system,
+        }),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(timeout);
+    let mut last_sever: Option<Instant> = None;
+    let mut last_phase = String::new();
+    let mut last_ship_id = Some(old_ship_id);
+    let mut chosen: Option<RespawnChoice> = None;
+
+    loop {
+        if Instant::now() >= deadline {
+            match chosen {
+                Some(choice) => bail!(
+                    "timed out waiting for a new ship after respawn_at \"{}\" (old_ship_id {old_ship_id}, last_ship_id {last_ship_id:?})",
+                    choice.title
+                ),
+                None => bail!(
+                    "timed out waiting for respawn map after self_destruct (old_ship_id {old_ship_id}, last_phase {last_phase:?})"
+                ),
+            }
+        }
+
+        if let Some(ref choice) = chosen {
+            if let Ok(state) = client.call("get_ship_state", json!({})).await
+                && let Some(new_id) = parse_u64_id(&state["ship_item_id"]).filter(|&id| id > 0)
+            {
+                last_ship_id = Some(new_id);
+                if new_id != old_ship_id {
+                    return Ok(json!({
+                        "old_ship_id": old_ship_id,
+                        "new_ship_id": new_id,
+                        "at": choice.title,
+                        "method": choice.method,
+                        "solar_system_id": choice.solar_system_id,
+                        "solar_system_name": choice.solar_system_name,
+                        "spawn_index": choice.spawn_index,
+                        "method_index": choice.method_index,
+                    }));
+                }
+            }
+            tokio::time::sleep(poll_interval).await;
+            continue;
+        }
+
+        if let Ok(state) = client.call("get_respawn_state", json!({})).await {
+            let phase = state["phase"].as_str().unwrap_or("");
+            last_phase = phase.to_owned();
+            match phase {
+                "death_screen" => {
+                    let ready = last_sever
+                        .is_none_or(|at| at.elapsed() >= AUTO_RESPAWN_COOLDOWN);
+                    if ready {
+                        match client.call("sever_connection", json!({})).await {
+                            Ok(_) => last_sever = Some(Instant::now()),
+                            Err(err) if is_respawn_transition_err(&err, "no_death_screen") => {}
+                            Err(err) => return Err(err).context("sever_connection failed"),
+                        }
+                    }
+                }
+                "choosing_location" => {
+                    let choice = pick_respawn_location(&state, want_at, system)?;
+                    let args = json!({
+                        "solar_system_id": choice.solar_system_id,
+                        "spawn_index": choice.spawn_index,
+                        "method_index": choice.method_index,
+                    });
+                    match client.call("respawn_at", args).await {
+                        Ok(reply) => {
+                            if let Some(mut kept) = client.kept() {
+                                kept.note_other_ship();
+                            }
+                            options.log_decision(
+                                "respawn_chosen",
+                                json!({
+                                    "old_ship_id": old_ship_id,
+                                    "title": choice.title,
+                                    "method": choice.method,
+                                    "solar_system_id": choice.solar_system_id,
+                                    "solar_system_name": choice.solar_system_name,
+                                    "spawn_index": choice.spawn_index,
+                                    "method_index": choice.method_index,
+                                    "reply": reply,
+                                }),
+                            );
+                            chosen = Some(choice);
+                            continue;
+                        }
+                        Err(err) if is_respawn_transition_err(&err, "not_choosing") => {}
+                        Err(err) => return Err(err).context("respawn_at failed"),
+                    }
+                }
+                _ => {}
+            }
+        }
+        tokio::time::sleep(poll_interval).await;
+    }
 }
 
 /// Picks a character to enter from a `list_characters` payload when `in_game` is null.
@@ -1403,5 +1765,283 @@ mod tests {
             Some(json!({"state": "in_game"}))
         );
         assert!(tracker.update(json!({"state": "in_game"}), t0 + Duration::from_secs(140)).is_none());
+    }
+
+    #[tokio::test]
+    async fn respawn_refuses_unlisted_or_unknown_loadout_without_self_destruct() {
+        let opts = RunOptions::default();
+
+        // 1. Unlisted module is named in the refusal and self_destruct is not called.
+        let mut client = MockClient::new();
+        client.set_default("get_ship_state", json!({"in_space": true, "ship_item_id": 100}));
+        client.set_default(
+            "list_modules",
+            json!({"modules": [{"type_name": "Mining Laser"}]}),
+        );
+        client.set_default("list_cargo", json!({"items": []}));
+        let err = execute_respawn_with_poll(
+            &mut client,
+            "Emergency Shell",
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            Some(5),
+            Duration::from_millis(1),
+            &opts,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("Mining Laser"), "unexpected error: {err}");
+        assert!(client.history().iter().all(|c| c.command != "self_destruct"));
+
+        // 2. Module count above allowed count is refused.
+        let mut client = MockClient::new();
+        client.set_default("get_ship_state", json!({"in_space": true, "ship_item_id": 100}));
+        client.set_default(
+            "list_modules",
+            json!({"modules": [{"type_name": "Thruster"}, {"type_name": "Thruster"}]}),
+        );
+        client.set_default("list_cargo", json!({"items": []}));
+        let allowed_mods = BTreeMap::from([("Thruster".to_owned(), 1)]);
+        let err = execute_respawn_with_poll(
+            &mut client,
+            "Emergency Shell",
+            None,
+            &allowed_mods,
+            &BTreeMap::new(),
+            Some(5),
+            Duration::from_millis(1),
+            &opts,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("Thruster"), "unexpected error: {err}");
+        assert!(client.history().iter().all(|c| c.command != "self_destruct"));
+
+        // 3. Unlisted cargo good is named in the refusal and self_destruct is not called.
+        let mut client = MockClient::new();
+        client.set_default("get_ship_state", json!({"in_space": true, "ship_item_id": 100}));
+        client.set_default("list_modules", json!({"modules": []}));
+        client.set_default(
+            "list_cargo",
+            json!({"items": [{"type_name": "Salvage Crate", "quantity": 2.0}]}),
+        );
+        let err = execute_respawn_with_poll(
+            &mut client,
+            "Emergency Shell",
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            Some(5),
+            Duration::from_millis(1),
+            &opts,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("Salvage Crate"), "unexpected error: {err}");
+        assert!(client.history().iter().all(|c| c.command != "self_destruct"));
+
+        // 4. Unknown cargo quantity is not treated as zero.
+        let mut client = MockClient::new();
+        client.set_default("get_ship_state", json!({"in_space": true, "ship_item_id": 100}));
+        client.set_default("list_modules", json!({"modules": []}));
+        client.set_default(
+            "list_cargo",
+            json!({"items": [{"type_name": "D-Fuel", "quantity": null}]}),
+        );
+        let allowed_cargo = BTreeMap::from([("D-Fuel".to_owned(), 100.0)]);
+        let err = execute_respawn_with_poll(
+            &mut client,
+            "Emergency Shell",
+            None,
+            &BTreeMap::new(),
+            &allowed_cargo,
+            Some(5),
+            Duration::from_millis(1),
+            &opts,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("D-Fuel"), "unexpected error: {err}");
+        assert!(client.history().iter().all(|c| c.command != "self_destruct"));
+
+        // 5. Failure to list modules or cargo refuses before self_destruct.
+        let mut client = MockClient::new();
+        client.set_default("get_ship_state", json!({"in_space": true, "ship_item_id": 100}));
+        client.push_error("list_modules", GameError::new(-32000, "unavailable", "modules unavailable"));
+        client.set_default("list_cargo", json!({"items": []}));
+        let err = execute_respawn_with_poll(
+            &mut client,
+            "Emergency Shell",
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            Some(5),
+            Duration::from_millis(1),
+            &opts,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("modules"), "unexpected error: {err}");
+        assert!(client.history().iter().all(|c| c.command != "self_destruct"));
+
+        let mut client = MockClient::new();
+        client.set_default("get_ship_state", json!({"in_space": true, "ship_item_id": 100}));
+        client.set_default("list_modules", json!({"modules": []}));
+        client.push_error("list_cargo", GameError::new(-32000, "unavailable", "cargo unavailable"));
+        let err = execute_respawn_with_poll(
+            &mut client,
+            "Emergency Shell",
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            Some(5),
+            Duration::from_millis(1),
+            &opts,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("cargo"), "unexpected error: {err}");
+        assert!(client.history().iter().all(|c| c.command != "self_destruct"));
+
+        // 6. Missing `items` array in list_cargo reply is refused.
+        let mut client = MockClient::new();
+        client.set_default("get_ship_state", json!({"in_space": true, "ship_item_id": 100}));
+        client.set_default("list_modules", json!({"modules": []}));
+        client.set_default("list_cargo", json!({}));
+        assert!(
+            execute_respawn_with_poll(
+                &mut client,
+                "Emergency Shell",
+                None,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                Some(5),
+                Duration::from_millis(1),
+                &opts,
+            )
+            .await
+            .is_err()
+        );
+        assert!(client.history().iter().all(|c| c.command != "self_destruct"));
+    }
+
+    #[tokio::test]
+    async fn respawn_destroys_waits_for_map_wakes_and_requires_new_ship_id() {
+        let opts = RunOptions::default();
+        let mut client = MockClient::new();
+        client.push_reply("get_ship_state", json!({"in_space": true, "ship_item_id": 100}));
+        client.push_reply("get_ship_state", json!({"in_space": true, "ship_item_id": 100}));
+        client.push_reply("get_ship_state", json!({"in_space": true, "ship_item_id": 0}));
+        client.set_default("get_ship_state", json!({"in_space": true, "ship_item_id": 200}));
+        client.set_default(
+            "list_modules",
+            json!({"modules": [{"type_name": "Thruster"}]}),
+        );
+        client.set_default(
+            "list_cargo",
+            json!({"items": [{"type_name": "D-Fuel", "quantity": 5.0}]}),
+        );
+        client.set_default("self_destruct", json!({"outcome": "accepted", "asked": false}));
+        client.push_reply("get_respawn_state", json!({"phase": "dying", "locations": null}));
+        client.push_reply("get_respawn_state", json!({"phase": "death_screen", "locations": null}));
+        client.set_default("sever_connection", json!({"issued": true}));
+        client.push_reply(
+            "get_respawn_state",
+            json!({
+                "phase": "choosing_location",
+                "locations": [
+                    {
+                        "solar_system_id": 1001,
+                        "solar_system_name": "SYS-A",
+                        "title": "Creche",
+                        "method": "creche",
+                        "spawn_index": 0,
+                        "method_index": 0,
+                        "available": true
+                    },
+                    {
+                        "solar_system_id": 1002,
+                        "solar_system_name": "SYS-B",
+                        "title": "Emergency Shell",
+                        "method": "shell",
+                        "spawn_index": 1,
+                        "method_index": 2,
+                        "available": true
+                    }
+                ]
+            }),
+        );
+        client.set_default("respawn_at", json!({"issued": true}));
+
+        let allowed_mods = BTreeMap::from([("Thruster".to_owned(), 1)]);
+        let allowed_cargo = BTreeMap::from([("D-Fuel".to_owned(), 5.0)]);
+        let result = execute_respawn_with_poll(
+            &mut client,
+            "Emergency Shell",
+            Some("SYS-B"),
+            &allowed_mods,
+            &allowed_cargo,
+            Some(5),
+            Duration::from_millis(1),
+            &opts,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result["old_ship_id"], 100);
+        assert_eq!(result["new_ship_id"], 200);
+        assert_eq!(result["solar_system_id"], 1002);
+        assert_eq!(result["spawn_index"], 1);
+        assert_eq!(result["method_index"], 2);
+
+        let history: Vec<&str> = client.history().iter().map(|c| c.command.as_str()).collect();
+        let sd_pos = history.iter().position(|&c| c == "self_destruct").unwrap();
+        let sev_pos = history.iter().position(|&c| c == "sever_connection").unwrap();
+        let resp_pos = history.iter().position(|&c| c == "respawn_at").unwrap();
+        assert!(sd_pos < sev_pos && sev_pos < resp_pos, "unexpected order: {history:?}");
+
+        let sd_call = client.history().iter().find(|c| c.command == "self_destruct").unwrap();
+        assert_eq!(sd_call.arguments, json!({"confirm": true}));
+        let resp_call = client.history().iter().find(|c| c.command == "respawn_at").unwrap();
+        assert_eq!(
+            resp_call.arguments,
+            json!({
+                "solar_system_id": 1002,
+                "spawn_index": 1,
+                "method_index": 2,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn respawn_fails_immediately_when_self_destruct_is_refused() {
+        let opts = RunOptions::default();
+        let mut client = MockClient::new();
+        client.set_default("get_ship_state", json!({"in_space": true, "ship_item_id": 100}));
+        client.set_default("list_modules", json!({"modules": []}));
+        client.set_default("list_cargo", json!({"items": []}));
+        client.set_default("self_destruct", json!({"outcome": "refused", "asked": true}));
+
+        let err = execute_respawn_with_poll(
+            &mut client,
+            "Emergency Shell",
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            Some(5),
+            Duration::from_millis(1),
+            &opts,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("refused"), "unexpected error: {err}");
+        assert!(client.history().iter().all(|c| c.command != "get_respawn_state"));
+        assert!(client.history().iter().all(|c| c.command != "respawn_at"));
+    }
+
+    #[test]
+    fn raw_self_destruct_remains_refused() {
+        assert!(crate::lint::is_forbidden_raw_command("self_destruct"));
     }
 }
