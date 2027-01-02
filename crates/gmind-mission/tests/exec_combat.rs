@@ -7037,7 +7037,8 @@ mod wreck_tests {
     async fn wreck_round_goes_on_after_a_wreck_it_does_not_get_to() {
         let here = [500_000.0, 0.0, 0.0];
         let beside = |km: f64| add(here, [0.0, 1_000.0 * km, 0.0]);
-        let players = vec![("First", beside(31.0), [0.0; 3]), ("Second", beside(32.0), [0.0; 3])];
+        // (they move, as somebody who is seen to stay in place hardly counts)
+        let players = vec![("First", beside(31.0), [10.0, 0.0, 0.0]), ("Second", beside(32.0), [10.0, 0.0, 0.0])];
         // It goes back to the first once it sees the way there free. How many of its first flights end where they began.
         for (km, players, blocked, looted, why) in [
             (30.0, players, 0, &["free"][..], Some("Miner Wreck: other players are too close to it")),
