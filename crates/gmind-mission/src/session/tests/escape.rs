@@ -426,7 +426,7 @@ async fn an_unarmed_ship_is_on_its_way_out_before_the_first_hit_of_raiders_who_c
 async fn a_ship_leaves_the_same_raiders_the_later_the_more_risk_its_mission_accepts() {
     const HERE: Vec3 = [600_000.0, 0.0, 0.0];
     // It flies all the while, because a ship at rest with so little hull left leaves whoever attacks it at once.
-    let flight = json!({"do": "flight", "to": "point", "point": add(HERE, [-6_400.0, 0.0, 0.0]), "gap": 100});
+    let flight = json!({"do": "flight", "to": "point", "point": add(HERE, [-6_400.0, 0.0, 0.0]), "gap": 100, "economy": 1.0});
     let mut left_s = Vec::new();
     for (tag, limit) in [("careful", Some(0.02)), ("usual", None), ("bold", Some(0.5))] {
         // Here it is not to leave before they open fire.
