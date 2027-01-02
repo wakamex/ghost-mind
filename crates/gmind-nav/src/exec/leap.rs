@@ -79,10 +79,8 @@ pub const RELEASE_DELAY_S: f64 = ghost_world::leap::DEFAULT_LEAP_RELEASE_DELAY_S
 /// Extra release delay (s) per additional online Leap module beyond the first (merged multi-section
 /// ships step through each online Leap sequentially on release).
 pub const EXTRA_LEAP_RELEASE_S: f64 = ghost_world::leap::EXTRA_LEAP_RELEASE_S;
-/// Upper sanity bound (s) on a measured Leap release delay stored in `Kept`.
-const MAX_MEASURED_RELEASE_S: f64 = 10.0;
-/// So long after a release was due to take effect, a Leap that still takes the ship away from its target is let go of
-/// again: the order was lost. The slowest release so far took 2.5 s.
+/// A Leap that still runs so long after its release should have taken effect is let go of again: the order was lost. The
+/// slowest release so far took 2.5 s.
 const RELEASE_LOST_S: f64 = 3.0;
 /// A push shorter than this is timed from that answer. For up to a second the ship still reports its sublight limit, so
 /// looks would end it too late.
@@ -143,24 +141,37 @@ pub fn leap_release_delay_s(client: &mut impl GhostClient, ship_ball_id: Option<
         && measured.is_finite()
         && measured > 0.0
     {
-        return measured.clamp(RELEASE_DELAY_S, MAX_MEASURED_RELEASE_S);
+        drop(kept);
+        return measured.clamp(RELEASE_DELAY_S, release_lost_s(client, ship_ball_id));
     }
-    let online_leaps = kept
-        .online_leaps
-        .as_ref()
-        .filter(|(id, _)| matches_ship(id))
-        .map_or(1, |(_, ids)| ids.len());
-    estimate_release_delay_s(online_leaps)
+    drop(kept);
+    expected_release_s(client, ship_ball_id)
+}
+
+/// The release delay (s) to expect from how many Leap modules the ship has online, without what was measured.
+fn expected_release_s(client: &mut impl GhostClient, ship_ball_id: Option<&str>) -> f64 {
+    let online_leaps = client.kept().and_then(|kept| {
+        let (id, ids) = kept.online_leaps.as_ref()?;
+        ship_ball_id.is_none_or(|want| want == id).then_some(ids.len())
+    });
+    estimate_release_delay_s(online_leaps.unwrap_or(1))
+}
+
+/// The time (s) after which a release that shows no effect counts as lost. No delay or answer is stored as longer than that,
+/// so one that goes wrong does not make the next Leaps longer or forbid the short ones.
+fn release_lost_s(client: &mut impl GhostClient, ship_ball_id: Option<&str>) -> f64 {
+    expected_release_s(client, ship_ball_id) + RELEASE_LOST_S
 }
 
 /// How long the game took to answer the ship's last release of a Leap, and at least the usual delay. A Leap may push on for
 /// that long.
 pub fn leap_reply_delay_s(client: &mut impl GhostClient, ship_ball_id: Option<&str>) -> f64 {
+    let most_s = release_lost_s(client, ship_ball_id);
     client
         .kept()
         .and_then(|kept| kept.leap_reply_s.clone())
         .filter(|(id, reply_s)| ship_ball_id.is_none_or(|want| want == id) && reply_s.is_finite() && *reply_s > 0.0)
-        .map_or(RELEASE_DELAY_S, |(_, reply_s)| reply_s.clamp(RELEASE_DELAY_S, MAX_MEASURED_RELEASE_S))
+        .map_or(RELEASE_DELAY_S, |(_, reply_s)| reply_s.clamp(RELEASE_DELAY_S, most_s))
 }
 
 /// Shortest effective Leap push duration (s) given `release_delay_s`.
@@ -1198,39 +1209,35 @@ impl LeapLeg {
             Phase::Coast => {
                 let leaping_threshold_mps = (self.sublight_max_mps * 1.5).max(LEAPING_MPS);
                 let max_speed = ship["max_speed"].as_f64().unwrap_or(0.0);
-                let velocity = parse_vec3(&ship["velocity"]).unwrap_or_default();
-                let is_lost = |at: Instant| at.elapsed().as_secs_f64() >= self.release_delay_s + RELEASE_LOST_S;
-                if max_speed >= leaping_threshold_mps
-                    && dot(velocity, to_target) < 0.0
-                    && self.last_release.is_some_and(is_lost)
-                {
-                    // (how long this one took tells nothing of how long a release takes)
-                    (self.release_ordered_at, self.release_last_leaping_s, self.release_reply_s) = (None, None, None);
-                    self.order_release(client).await;
-                }
-                if let Some(ordered_at) = self.release_ordered_at {
-                    let elapsed_s = ordered_at.elapsed().as_secs_f64();
-                    if max_speed >= leaping_threshold_mps
-                        && speed >= AT_REST_MPS
-                        && elapsed_s < MAX_MEASURED_RELEASE_S
-                    {
-                        if let (Some(mut kept), Some(id)) = (client.kept(), ship["ball_id"].as_str()) {
-                            kept.leap = Some((id.to_owned(), max_speed));
-                            self.leap_mps = Some(max_speed);
-                            self.leap_mps_measured = true;
-                        }
-                        self.release_last_leaping_s = Some(elapsed_s);
-                        return Ok(LegState::Coasting(FIRST_LOOK));
+                let ordered_s = self.release_ordered_at.map(|at| at.elapsed().as_secs_f64());
+                // The leg goes on until the Leap has ended, wherever the ship is by then: one that runs on takes the ship
+                // along, and the game takes no flight while it does.
+                if max_speed >= leaping_threshold_mps && speed >= AT_REST_MPS {
+                    if let (Some(mut kept), Some(id)) = (client.kept(), ship["ball_id"].as_str()) {
+                        kept.leap = Some((id.to_owned(), max_speed));
+                        self.leap_mps = Some(max_speed);
+                        self.leap_mps_measured = true;
                     }
+                    let lost_s = release_lost_s(client, ship["ball_id"].as_str());
+                    if self.last_release.is_none_or(|at| at.elapsed().as_secs_f64() >= lost_s) {
+                        // (how long this one took tells nothing of how long a release takes)
+                        (self.release_ordered_at, self.release_reply_s) = (None, None);
+                        self.order_release(client).await;
+                    }
+                    self.release_last_leaping_s = self.release_ordered_at.and(ordered_s);
+                    return Ok(LegState::Coasting(FIRST_LOOK));
+                }
+                if let Some(elapsed_s) = ordered_s {
                     self.release_ordered_at = None;
                     let reply_s = self.release_reply_s.take();
                     if let Some(id) = ship["ball_id"].as_str()
                         && let Some(r) = reply_s.filter(|&r| r.is_finite() && r > 0.0)
+                        && let most_s = release_lost_s(client, Some(id))
                         && let Some(mut kept) = client.kept()
                     {
                         if r > RELEASE_DELAY_S + 0.03 {
                             kept.leap_reply_s =
-                                Some((id.to_owned(), r.clamp(RELEASE_DELAY_S, MAX_MEASURED_RELEASE_S)));
+                                Some((id.to_owned(), r.clamp(RELEASE_DELAY_S, most_s)));
                         } else if kept
                             .leap_reply_s
                             .as_ref()
@@ -1240,8 +1247,8 @@ impl LeapLeg {
                         }
                     }
                     if let Some(last_leaping_s) = self.release_last_leaping_s.take() {
-                        let measured_s = ((last_leaping_s + elapsed_s) / 2.0)
-                            .clamp(RELEASE_DELAY_S, MAX_MEASURED_RELEASE_S);
+                        let most_s = release_lost_s(client, ship["ball_id"].as_str());
+                        let measured_s = ((last_leaping_s + elapsed_s) / 2.0).clamp(RELEASE_DELAY_S, most_s);
                         self.release_delay_s = measured_s;
                         if let (Some(mut kept), Some(id)) = (client.kept(), ship["ball_id"].as_str()) {
                             kept.leap_release_s = Some((id.to_owned(), measured_s));
@@ -1402,7 +1409,8 @@ impl LeapLeg {
                 let probe_reply_s = probe_at.elapsed().as_secs_f64();
                 let mut extra_release_s = 0.0;
                 if probe_reply_s.is_finite() && probe_reply_s > RELEASE_DELAY_S + 0.03 {
-                    let seeded_s = probe_reply_s.clamp(RELEASE_DELAY_S, MAX_MEASURED_RELEASE_S);
+                    let most_s = release_lost_s(client, now_ship["ball_id"].as_str());
+                    let seeded_s = probe_reply_s.clamp(RELEASE_DELAY_S, most_s);
                     if let (Some(mut kept), Some(id)) = (client.kept(), now_ship["ball_id"].as_str()) {
                         let prev = kept
                             .leap_reply_s
@@ -1779,9 +1787,31 @@ mod tests {
         order_flight(&mut game, flight).await.unwrap();
         assert!(into(&mut game, target).await.fly(&mut game, false).await);
         assert_eq!(game.released.len(), 1, "the Leap goes on for good");
-        // At 7 km/s that is less than two ticks.
         let past_m = game.released[0].1[1] - target[1];
         assert!((0.0..14_000.0).contains(&past_m), "released {past_m:.0} m past the target");
+        let kept_s = game.kept().unwrap().leap_release_s.as_ref().map(|(_, s)| *s);
+        assert_eq!(kept_s, None, "a release that had to be repeated tells no delay");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_release_is_repeated_on_the_way_to_the_target_too() {
+        let (start, target) = ([500_000.0, 0.0, 0.0], [500_000.0, 200_000.0, 0.0]);
+        let mut game = LeapGame::new(start, target, 0.0);
+        game.lost_releases = 2;
+        let flight = json!({"ball_id": 0, "x": target[0], "y": target[1], "z": target[2], "distance": 50.0, "go_around": false});
+        order_flight(&mut game, flight).await.unwrap();
+        // Let go by the caller, far before the target.
+        let mut leg = into(&mut game, target).await;
+        while leg.phase != Phase::Hold {
+            let Ok(LegState::Flying(wait) | LegState::Coasting(wait)) = leg.look(&mut game).await else { panic!("no Leap") };
+            wait_out(&mut game, wait).await;
+        }
+        assert!(leg.release(&mut game).await);
+        while let Ok(LegState::Flying(wait) | LegState::Coasting(wait)) = leg.look(&mut game).await {
+            wait_out(&mut game, wait).await;
+        }
+        assert_eq!(game.released.len(), 1, "the leg ended and its Leap runs on");
+        assert!(game.released[0].1[1] < target[1] / 2.0, "released only at {:?}", game.released[0].1);
     }
 
     #[tokio::test(start_paused = true)]

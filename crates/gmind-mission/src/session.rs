@@ -13305,6 +13305,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if matches!(win.command, ShipCommand::EscapeCast) {
             self.escape.note_cast_failed(world.now_ms);
         }
+        // A flight that the game did not take is not under way, and must not count as if it were.
+        if win.goal_id == "P0:safety" && matches!(win.command, ShipCommand::FlyToPoint { .. }) {
+            self.escape.clear_escape_fly();
+        }
         if crate::telemetry::operations::failure_code(error) == "docked" {
             self.polls.forget_dock_status();
             if win.goal_id == "P0:safety" {

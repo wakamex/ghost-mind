@@ -317,8 +317,8 @@ pub fn leap_resume_cap_mj_with_drain(
 ///
 /// The game takes none (`FlightKeysHeld`) while an axis of the flight input is off zero. Its own
 /// steering can leave one a little off, and then every flight is refused for up to a minute, an escape
-/// too, so the axes are set back. An order also waits, for up to 15 s, while the lease is claimed again
-/// after a freeze of the game.
+/// too, so the axes are set back. Nor does it take one while a Leap runs, so a Leap that was not let go of
+/// is stopped. An order also waits, for up to 15 s, while the lease is claimed again after a freeze of the game.
 pub async fn order_flight(client: &mut impl GhostClient, args: Value) -> Result<Value> {
     let mut tries = 0;
     let mut shield_waits = 0usize;
@@ -346,9 +346,10 @@ pub async fn order_flight(client: &mut impl GhostClient, args: Value) -> Result<
             }
         }
         let held = why.contains("FlightKeysHeld");
+        let leaping = why.contains("The Leap is engaged");
         let most = if why.contains("control_required") {
             50
-        } else if held {
+        } else if held || leaping {
             4
         } else {
             0
@@ -363,7 +364,11 @@ pub async fn order_flight(client: &mut impl GhostClient, args: Value) -> Result<
             });
             let _ = client.call("set_flight_input", zero).await;
         }
-        let _ = client.wait_event(&[], SOON).await;
+        if leaping {
+            let _ = client.call("stop", json!({})).await;
+        }
+        // (the game takes one `stop` a second)
+        let _ = client.wait_event(&[], if leaping { Duration::from_secs(1) } else { SOON }).await;
     }
 }
 
@@ -5231,6 +5236,13 @@ mod tests {
         let mut ctx = ExecContext::new(0.0, &opts);
         travel_point_multihop(&mut game, target, 500.0, &mut ctx).await.unwrap();
         assert_eq!((game.refused_flights, game.pitch), (1, 0.0));
+
+        // Nor does it take one while a Leap runs, and the first order to end that one is lost.
+        let mut game = LeapGame::new(start, target, 0.0);
+        game.call("activate_module", json!({"module_id": crate::exec::leap_game::LEAP_ID})).await.unwrap();
+        game.lost_releases = 1;
+        order_flight(&mut game, json!({"ball_id": 0, "x": target[0], "y": target[1], "z": target[2], "distance": 50.0})).await.unwrap();
+        assert_eq!((game.refused_flights, game.released.len()), (2, 1));
 
         // Somebody who goes on holding a key keeps the ship.
         let mut client = MockClient::new();
