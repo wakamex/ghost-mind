@@ -612,6 +612,7 @@ async fn lay(
 ) -> Result<(SafetySnapshot, bool, Instant, f64, f64, bool)> {
     let label = &goal.label;
     let mut left: Vec<Vec3> = Vec::new();
+    let mut left_structure = false;
     let mut torch_budget: Option<(usize, f64)> = None;
     let (order, all_berthed, forecast, chance, spare_torches) = loop {
         let ready =
@@ -629,6 +630,13 @@ async fn lay(
         let (order, is_clear, all_berthed, forecast, chance, spare_torches) = ready?;
         if is_clear {
             break (order, all_berthed, forecast, chance, spare_torches);
+        }
+        if !left_structure {
+            left_structure = true;
+            if crate::exec::outside::leave_structure_for_cast(client, ctx).await? {
+                from = come_to_rest(client, ctx).await?;
+                continue;
+            }
         }
         if !along.is_empty() {
             bail!(

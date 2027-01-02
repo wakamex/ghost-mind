@@ -106,7 +106,7 @@ fn parts(object: &Value) -> u64 {
 }
 
 /// Whether the hook has to know the shape of an object, because the ship may have to fly through it.
-fn has_inside(object: &Value) -> bool {
+pub(crate) fn has_inside(object: &Value) -> bool {
     let is_near_hollow = object["boxes"].as_u64().is_some_and(|boxes| boxes >= HOLLOW_BOXES)
         && object["radius"].as_f64().is_some_and(|radius_m| radius_m >= HOLLOW_RADIUS_M)
         && object["gap"].as_f64().is_some_and(|gap_m| gap_m <= HOLLOW_GAP_M);
