@@ -502,7 +502,7 @@ mod dock_tests {
             client.set_default("list_ships", json!({"ships": if attacked { vec![stranger] } else { vec![] }}));
             let opts = fast_opts();
             let mut ctx = ExecContext::new(0.0, &opts);
-            let aboard = execute_board_ship(&mut client, &Target::ByBallId("77".into()), &mut ctx).await;
+            let aboard = execute_board_ship(&mut client, &Target::ByBallId("77".into()), false, &mut ctx).await;
             let ordered = client.history().iter().any(|call| call.command == "board_ship");
             assert_eq!((aboard.is_ok(), ordered), (!attacked, !attacked), "{aboard:?}");
         }
@@ -521,7 +521,7 @@ mod dock_tests {
             let opts = fast_opts();
             let mut ctx = ExecContext::new(0.0, &opts);
             let target = Target::ByBallId("77".into());
-            let aboard = execute_board_ship(&mut client, &target, &mut ctx);
+            let aboard = execute_board_ship(&mut client, &target, false, &mut ctx);
             // The mock's hull never comes closer, so an approach does not end by itself.
             let _ = tokio::time::timeout(std::time::Duration::from_millis(500), aboard).await;
             let ordered = client.history().iter().any(|call| call.command == "board_ship");
@@ -554,7 +554,7 @@ mod dock_tests {
             ship_item_id: None,
             max_distance: None,
         });
-        let out = execute_board_ship(&mut client, &by_name, &mut ctx).await.unwrap();
+        let out = execute_board_ship(&mut client, &by_name, false, &mut ctx).await.unwrap();
         assert_eq!(out["already_aboard"], true);
         assert_eq!(out["skipped"], true);
         assert_eq!(out["target_name"], "Hauler 5");
@@ -566,7 +566,203 @@ mod dock_tests {
             ship_item_id: Some(9999),
             max_distance: None,
         });
-        assert!(execute_board_ship(&mut client, &wrong_id, &mut ctx).await.is_err());
+        assert!(execute_board_ship(&mut client, &wrong_id, false, &mut ctx).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn board_ship_checks_leaving_hull_hatch_and_reports_cant_board_no_hatch() {
+        let setup_target = |client: &mut MockClient| {
+            seed_clean(client);
+            let hull = json!({"ball_id": "77", "name": "Barge 1", "type_name": "Assembly", "distance": 500.0});
+            client.set_default("list_nearby", json!({"objects": [hull]}));
+            client.set_default("list_overview", json!({"objects": [hull]}));
+            client.set_default("list_ships", json!({"ships": []}));
+            client.set_default("board_ship", json!({"settled": true}));
+        };
+        let target = Target::ByBallId("77".into());
+        let opts = fast_opts();
+
+        // 1. Refused without a Hatch; no board_ship call is sent.
+        let mut no_hatch = MockClient::new();
+        setup_target(&mut no_hatch);
+        no_hatch.set_default(
+            "list_modules",
+            json!({"modules": [{"module_id": 10, "type_name": "Command Pod"}]}),
+        );
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = execute_board_ship(&mut no_hatch, &target, false, &mut ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("no Hatch")
+                && err.contains("install_exterior Hatch")
+                && err.contains("link_modules"),
+            "unexpected error: {err}"
+        );
+        assert!(!no_hatch.history().iter().any(|c| c.command == "board_ship"));
+
+        // 2. Refused with a Hatch that is not linked to a Command Pod; no board_ship call is sent.
+        let mut unlinked = MockClient::new();
+        setup_target(&mut unlinked);
+        unlinked.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 10, "type_name": "Command Pod"},
+                {"module_id": 20, "type_name": "Hatch"}
+            ]}),
+        );
+        unlinked.set_default(
+            "list_module_links",
+            json!({"modules": [{"module_id": 10, "role": "free"}]}),
+        );
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = execute_board_ship(&mut unlinked, &target, false, &mut ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("not linked")
+                && err.contains("install_exterior Hatch")
+                && err.contains("link_modules"),
+            "unexpected error: {err}"
+        );
+        assert!(!unlinked.history().iter().any(|c| c.command == "board_ship"));
+
+        // 3. Goes with a linked Hatch.
+        let mut linked = MockClient::new();
+        setup_target(&mut linked);
+        linked.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 10, "type_name": "Command Pod"},
+                {"module_id": 20, "type_name": "Hatch"}
+            ]}),
+        );
+        linked.set_default(
+            "list_module_links",
+            json!({"modules": [{"module_id": 10, "role": "linked"}]}),
+        );
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let out = execute_board_ship(&mut linked, &target, false, &mut ctx).await.unwrap();
+        assert!(out.get("hatch_note").is_none());
+        assert!(linked.history().iter().any(|c| c.command == "board_ship"));
+
+        // 4. Goes with allow_no_hatch: true even without a Hatch.
+        let mut allowed = MockClient::new();
+        setup_target(&mut allowed);
+        allowed.set_default(
+            "list_modules",
+            json!({"modules": [{"module_id": 10, "type_name": "Command Pod"}]}),
+        );
+        let mut ctx = ExecContext::new(0.0, &opts);
+        execute_board_ship(&mut allowed, &target, true, &mut ctx).await.unwrap();
+        assert!(allowed.history().iter().any(|c| c.command == "board_ship"));
+
+        // 5. Goes with a note when links are unknown.
+        let mut unknown = MockClient::new();
+        setup_target(&mut unknown);
+        unknown.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 10, "type_name": "Command Pod"},
+                {"module_id": 20, "type_name": "Hatch"}
+            ]}),
+        );
+        unknown.push_error(
+            "list_module_links",
+            GameError::new(-32000, "game_error", "unavailable"),
+        );
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let out = execute_board_ship(&mut unknown, &target, false, &mut ctx).await.unwrap();
+        assert!(out["hatch_note"].as_str().is_some_and(|s| !s.is_empty()), "got {out}");
+        assert!(unknown.history().iter().any(|c| c.command == "board_ship"));
+
+        // 6. Dry run says the same: refuses without Hatch, goes with a note when links are unknown.
+        let dry_opts = RunOptions { dry_run: true, ..fast_opts() };
+        let steps = parse_mission_str(r#"[{"do": "board_ship", "target": "77"}]"#).unwrap();
+        let mut dry_no_hatch = MockClient::new();
+        setup_target(&mut dry_no_hatch);
+        dry_no_hatch.set_default(
+            "list_modules",
+            json!({"modules": [{"module_id": 10, "type_name": "Command Pod"}]}),
+        );
+        let dry_err = gmind_mission::runner::run_mission(&mut dry_no_hatch, &steps, &dry_opts)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(dry_err.contains("no Hatch") && dry_err.contains("link_modules"), "got: {dry_err}");
+
+        let mut dry_unknown = MockClient::new();
+        setup_target(&mut dry_unknown);
+        dry_unknown.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 10, "type_name": "Command Pod"},
+                {"module_id": 20, "type_name": "Hatch"}
+            ]}),
+        );
+        dry_unknown.push_error(
+            "list_module_links",
+            GameError::new(-32000, "game_error", "unavailable"),
+        );
+        let dry_report = gmind_mission::runner::run_mission(&mut dry_unknown, &steps, &dry_opts)
+            .await
+            .unwrap();
+        assert!(
+            dry_report.steps[0].detail["hatch_note"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "got: {:?}",
+            dry_report.steps[0].detail
+        );
+
+        // A mission gives up at the first refusal: another try ends the same way.
+        let mut flown = MockClient::new();
+        setup_target(&mut flown);
+        flown.set_default(
+            "list_modules",
+            json!({"modules": [{"module_id": 10, "type_name": "Command Pod"}]}),
+        );
+        let err = gmind_mission::runner::run_mission(&mut flown, &steps, &opts).await.unwrap_err().to_string();
+        assert!(err.contains("no Hatch"), "got: {err}");
+        assert!(!flown.history().iter().any(|c| c.command == "board_ship"));
+
+        // 7. Target refused with CantBoardNoHatch is reported with the cure and not retried.
+        let mut target_no_hatch = MockClient::new();
+        setup_target(&mut target_no_hatch);
+        target_no_hatch.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 10, "type_name": "Command Pod"},
+                {"module_id": 20, "type_name": "Hatch"}
+            ]}),
+        );
+        target_no_hatch.set_default(
+            "list_module_links",
+            json!({"modules": [{"module_id": 10, "role": "linked"}]}),
+        );
+        target_no_hatch.push_error(
+            "board_ship",
+            GameError::new(-32000, "refused", "CantBoardNoHatch"),
+        );
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = execute_board_ship(&mut target_no_hatch, &target, false, &mut ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("CantBoardNoHatch")
+                && err.contains("install_exterior Hatch")
+                && err.contains("link_modules"),
+            "unexpected error: {err}"
+        );
+        let board_calls = target_no_hatch
+            .history()
+            .iter()
+            .filter(|c| c.command == "board_ship")
+            .count();
+        assert_eq!(board_calls, 1, "CantBoardNoHatch must not be retried");
     }
 
     #[tokio::test]

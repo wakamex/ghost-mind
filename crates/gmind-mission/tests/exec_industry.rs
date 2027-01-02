@@ -4458,7 +4458,7 @@ mod fit_tests {
             let step = if is_raw {
                 json!([{"do": "call", "command": "board_ship", "arguments": {"ball_id": 2}}])
             } else {
-                json!([{"do": "board_ship", "target": "2"}])
+                json!([{"do": "board_ship", "target": "2", "allow_no_hatch": true}])
             };
             run_mission(&mut game, &parse_mission_str(&step.to_string()).unwrap(), &options).await.unwrap();
             assert_eq!(game.ship.ship.item_id, 2, "raw: {is_raw}");

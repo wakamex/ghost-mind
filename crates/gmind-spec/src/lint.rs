@@ -552,7 +552,7 @@ fn lint_steps_with_system(
                     });
                 }
             }
-            Step::BoardShip { target }
+            Step::BoardShip { target, .. }
             | Step::SetAssemblyPower { target, .. }
             | Step::StaticCast { target } => {
                 if target.is_hardcoded_id() {

@@ -613,6 +613,8 @@ pub enum Step {
     Undock {},
     BoardShip {
         target: Target,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_no_hatch: bool,
     },
     SetAssemblyPower {
         target: Target,
@@ -2273,8 +2275,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "board_ship",
         executable: true,
-        fields: "target ({assembly} | {ship_item_id} | {type})",
-        summary: "Resolve an empty Assembly/ship by name or ship_item_id, approach within boarding range, and board it",
+        fields: "target ({assembly} | {ship_item_id} | {type}), allow_no_hatch?",
+        summary: "Resolve an empty Assembly/ship by name or ship_item_id, approach within boarding range, and board it (refuses leaving a ship without a linked Hatch unless allow_no_hatch is true)",
     },
     StepDoc {
         kind: "set_assembly_power",

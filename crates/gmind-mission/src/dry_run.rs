@@ -255,13 +255,30 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             out
         }
         Step::Undock {} => json!({"action": "undock"}),
-        Step::BoardShip { target } => {
+        Step::BoardShip { target, allow_no_hatch } => {
             let resolved = resolve_target(client, target).await?;
-            json!({
+            let mut out = json!({
                 "action": "board_ship",
                 "target_ball_id": resolved.ball_id,
                 "target_name": resolved.name,
-            })
+            });
+            if *allow_no_hatch {
+                out["allow_no_hatch"] = json!(true);
+            } else {
+                match crate::exec::dock::check_leaving_hull_hatch(client).await {
+                    crate::exec::dock::HatchCheck::Linked => {
+                        out["hatch_check"] = json!("linked");
+                    }
+                    crate::exec::dock::HatchCheck::Unknown(note) => {
+                        out["hatch_check"] = json!("unknown");
+                        out["hatch_note"] = json!(note);
+                    }
+                    crate::exec::dock::HatchCheck::Missing(why) => {
+                        bail!("{why}");
+                    }
+                }
+            }
+            out
         }
         Step::CutShip {
             target,

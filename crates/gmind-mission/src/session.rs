@@ -13874,6 +13874,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 "no cargo container aboard accepts",
                 "has no cargo container that accepts",
                 "changed ship",
+                crate::exec::dock::REFUSED_TO_LEAVE,
+                crate::exec::dock::CANT_BOARD_NO_HATCH,
                 "no assembly ",
                 "no ship_item_id ",
                 "could not locate ball_id",
