@@ -29,6 +29,103 @@ pub const DEFAULT_PIECE_LEAST_HULL: f64 = 0.05;
 /// Maximum consecutive `list_targets` polls without a hull reading while `least_hull` applies.
 const MAX_UNKNOWN_HULL_POLLS: u32 = 5;
 
+/// Maximum consecutive `poll_interval` polls without hull damage before giving up.
+const MAX_NO_DAMAGE_POLLS: u32 = 5;
+
+/// Tracks measured damage rate, shortest damaging burst, and no-damage burst backoff.
+#[derive(Default)]
+struct BurstTracker {
+    total_damage: f64,
+    total_firing_s: f64,
+    next_burst: Option<Duration>,
+    min_damage_burst: Option<Duration>,
+    worst_damage_per_burst: f64,
+    no_damage_polls: u32,
+    burst_started: Option<Instant>,
+}
+
+impl BurstTracker {
+    fn record_damage(&mut self, damage: f64, elapsed: Duration) {
+        let elapsed_s = elapsed.as_secs_f64();
+        if elapsed_s > 0.0 {
+            self.total_damage += damage;
+            self.total_firing_s += elapsed_s;
+        }
+        self.next_burst = None;
+        self.no_damage_polls = 0;
+        match self.min_damage_burst {
+            None => {
+                self.min_damage_burst = Some(elapsed);
+                self.worst_damage_per_burst = damage;
+            }
+            Some(best) if elapsed < best => {
+                self.min_damage_burst = Some(elapsed);
+                if best <= elapsed.saturating_mul(2) {
+                    self.worst_damage_per_burst = self.worst_damage_per_burst.max(damage);
+                } else {
+                    self.worst_damage_per_burst = damage;
+                }
+            }
+            Some(best) if elapsed <= best.saturating_mul(2) => {
+                self.worst_damage_per_burst = self.worst_damage_per_burst.max(damage);
+            }
+            Some(_) => {}
+        }
+    }
+
+    fn record_no_damage_short(&mut self, elapsed: Duration, poll_interval: Duration) {
+        let base = match self.next_burst {
+            Some(prev) => prev.max(elapsed),
+            None => elapsed,
+        };
+        let next = if base.is_zero() {
+            Duration::from_millis(1)
+        } else {
+            base.saturating_mul(2)
+        };
+        self.next_burst = Some(next.min(poll_interval));
+    }
+
+    fn record_no_damage_poll(&mut self) -> bool {
+        self.no_damage_polls += 1;
+        self.no_damage_polls >= MAX_NO_DAMAGE_POLLS
+    }
+
+    fn next_wait(
+        &self,
+        least_hull: Option<f64>,
+        hull_now: Option<f64>,
+        poll_interval: Duration,
+    ) -> (Duration, bool) {
+        let Some((floor, curr)) = least_hull.zip(hull_now) else {
+            return (poll_interval, false);
+        };
+        let derived = if self.total_damage > 0.0 && self.total_firing_s > 0.0 {
+            let dps = self.total_damage / self.total_firing_s;
+            let remaining = (curr - floor).max(0.0);
+            let est_s = remaining / dps;
+            let est = Duration::from_secs_f64((est_s * 0.5).max(0.0));
+            match (self.next_burst, self.min_damage_burst) {
+                (Some(b), Some(m)) => est.max(b).max(m),
+                (Some(b), None) => est.max(b),
+                (None, Some(m)) => est.max(m),
+                (None, None) => est,
+            }
+        } else {
+            self.next_burst.unwrap_or(Duration::ZERO)
+        };
+        if derived < poll_interval {
+            (derived, true)
+        } else {
+            (poll_interval, false)
+        }
+    }
+
+    fn would_reach_floor(&self, floor: f64, hull: f64) -> bool {
+        self.min_damage_burst.is_some() && hull - self.worst_damage_per_burst <= floor
+    }
+}
+
 /// Parameters for executing a `cut_ship` step.
 #[derive(Debug, Clone)]
 pub struct CutShipParams {
@@ -681,9 +778,7 @@ pub async fn execute_cut_ship(
     let mut guard = TriggerGuard::new(Arc::clone(&ctx.options.pending_weapon_stops));
     let mut notes: Vec<String> = Vec::new();
     let mut last_hull = init_hull;
-    let mut total_damage = 0.0_f64;
-    let mut total_firing_s = 0.0_f64;
-    let mut burst_started: Option<Instant> = None;
+    let mut bursts = BurstTracker::default();
     let mut unknown_hull_polls: u32 = 0;
     let mut last_seq: u64 = 0;
 
@@ -770,7 +865,7 @@ pub async fn execute_cut_ship(
         }
         if effective_least_hull.is_some() && hull_now.is_none() {
             guard.release_all(client).await;
-            burst_started = None;
+            bursts.burst_started = None;
             unknown_hull_polls += 1;
             if unknown_hull_polls >= MAX_UNKNOWN_HULL_POLLS {
                 bail!("stopped cutting {target_name}: target hull is unknown");
@@ -780,13 +875,14 @@ pub async fn execute_cut_ship(
         }
         unknown_hull_polls = 0;
 
-        if let (Some(prev), Some(curr), Some(t0)) = (last_hull, hull_now, burst_started.take())
-            && curr < prev
+        if let (Some(prev), Some(curr), Some(t0)) =
+            (last_hull, hull_now, bursts.burst_started.take())
         {
-            let elapsed = t0.elapsed().as_secs_f64();
-            if elapsed > 0.0 {
-                total_damage += prev - curr;
-                total_firing_s += elapsed;
+            if curr < prev {
+                bursts.record_damage(prev - curr, t0.elapsed());
+            } else if bursts.record_no_damage_poll() {
+                guard.release_all(client).await;
+                bail!("stopped cutting {target_name}: the beams do nothing to the target");
             }
         }
         if let Some(curr) = hull_now {
@@ -804,6 +900,23 @@ pub async fn execute_cut_ship(
                     "least_hull": floor,
                     "notes": notes,
                     "message": format!("stopped at least_hull ({curr:.3} <= {floor:.3}): no piece came off"),
+                });
+            }
+            if let Some(floor) = effective_least_hull
+                && bursts.would_reach_floor(floor, curr)
+            {
+                guard.release_all(client).await;
+                break json!({
+                    "action": "cut_ship",
+                    "target_ball_id": target_ball,
+                    "target_name": target_name,
+                    "outcome": "least_hull",
+                    "hull": curr,
+                    "least_hull": floor,
+                    "notes": notes,
+                    "message": format!(
+                        "stopped at least_hull ({curr:.3}, next burst would drop below {floor:.3}): no piece came off"
+                    ),
                 });
             }
         }
@@ -835,6 +948,7 @@ pub async fn execute_cut_ship(
             bail!("stopped cutting {target_name}: another ship is on the line of fire ({blocker})");
         }
 
+        let fire_t0 = Instant::now();
         let mut any_fired = false;
         let mut any_cooling = false;
         let mut last_fire_err: Option<String> = None;
@@ -899,7 +1013,7 @@ pub async fn execute_cut_ship(
         if !any_fired && !guard.any_held() {
             if any_cooling {
                 notes.push("the beam overheated; waiting to cool".to_owned());
-                burst_started = None;
+                bursts.burst_started = None;
                 let ids: Vec<Value> = beams.iter().map(|b| b.module_id.clone()).collect();
                 wait_for_beam_cool(client, &ids, ctx).await?;
                 let _ = client.wait_event(&[], ctx.options.poll_interval).await;
@@ -911,29 +1025,11 @@ pub async fn execute_cut_ship(
         }
 
         // Derive burst length from measured damage rate when approaching least_hull.
-        // Before the rate is measured, release after the shortest burst so hull is checked right away.
-        let mut short_burst = false;
-        let wait_dur = if let (Some(floor), Some(curr)) = (effective_least_hull, hull_now) {
-            if total_damage > 0.0 && total_firing_s > 0.0 {
-                let dps = total_damage / total_firing_s;
-                let remaining = (curr - floor).max(0.0);
-                let est_s = remaining / dps;
-                let derived = Duration::from_secs_f64((est_s * 0.5).max(0.0));
-                if derived < ctx.options.poll_interval {
-                    short_burst = true;
-                    derived
-                } else {
-                    ctx.options.poll_interval
-                }
-            } else {
-                short_burst = true;
-                Duration::ZERO
-            }
-        } else {
-            ctx.options.poll_interval
-        };
+        // Before the rate is measured, start at Duration::ZERO and double after no-damage bursts.
+        let (wait_dur, short_burst) =
+            bursts.next_wait(effective_least_hull, hull_now, ctx.options.poll_interval);
 
-        burst_started = Some(Instant::now());
+        bursts.burst_started = Some(fire_t0);
         if let Ok(Some(ev)) = client.wait_event(&["beam_failed", "module_empty"], wait_dur).await {
             let ev_name = ev.get("event").and_then(Value::as_str).unwrap_or("");
             let payload = ev.get("payload").unwrap_or(&ev);
@@ -963,7 +1059,7 @@ pub async fn execute_cut_ship(
             }
             if kind == "the beam overheated" {
                 notes.push(format!("the beam overheated ({reason}); waiting to cool"));
-                burst_started = None;
+                bursts.burst_started = None;
                 let ids: Vec<Value> = guard.held.clone();
                 guard.release_all(client).await;
                 wait_for_beam_cool(client, &ids, ctx).await?;
@@ -982,22 +1078,22 @@ pub async fn execute_cut_ship(
         )
         .await?;
         if !overheated_ids.is_empty() && !guard.any_held() {
-            burst_started = None;
+            bursts.burst_started = None;
             wait_for_beam_cool(client, &overheated_ids, ctx).await?;
             continue;
         }
 
         if short_burst {
-            let elapsed_s = burst_started.take().map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
             guard.release_all(client).await;
+            let elapsed = bursts.burst_started.take().map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
             let targets_after = client.call("list_targets", json!({})).await.unwrap_or_default();
             let (_, hull_after) = target_health(&targets_after, &target_ball);
-            if let (Some(prev), Some(curr)) = (last_hull, hull_after)
-                && curr < prev
-                && elapsed_s > 0.0
-            {
-                total_damage += prev - curr;
-                total_firing_s += elapsed_s;
+            if let (Some(prev), Some(curr)) = (last_hull, hull_after) {
+                if curr < prev {
+                    bursts.record_damage(prev - curr, elapsed);
+                } else {
+                    bursts.record_no_damage_short(elapsed, ctx.options.poll_interval);
+                }
             }
             last_hull = hull_after.or(last_hull);
             if let (Some(floor), Some(curr)) = (effective_least_hull, hull_after)
@@ -1638,5 +1734,173 @@ mod tests {
             2,
             "must stop before the next list_ships look"
         );
+    }
+
+    struct SteppedBeamClient {
+        inner: MockClient,
+        hull: f64,
+        step_damage: f64,
+        step_interval: Duration,
+        call_latency: Duration,
+        firing_since: Option<Instant>,
+        fire_count: usize,
+        stop_count: usize,
+    }
+
+    impl SteppedBeamClient {
+        fn new(hull: f64, step_damage: f64, step_interval: Duration) -> Self {
+            Self {
+                inner: base_mock(),
+                hull,
+                step_damage,
+                step_interval,
+                call_latency: Duration::from_millis(10),
+                firing_since: None,
+                fire_count: 0,
+                stop_count: 0,
+            }
+        }
+
+        fn apply_damage(&mut self) {
+            if self.step_damage <= 0.0 {
+                return;
+            }
+            let Some(mut since) = self.firing_since else {
+                return;
+            };
+            let now = Instant::now();
+            while now.duration_since(since) >= self.step_interval {
+                self.hull = (self.hull - self.step_damage).max(0.0);
+                since += self.step_interval;
+            }
+            self.firing_since = Some(since);
+        }
+    }
+
+    impl GhostClient for SteppedBeamClient {
+        type Beside = <MockClient as GhostClient>::Beside;
+
+        async fn beside(&self) -> Result<Self::Beside> {
+            self.inner.beside().await
+        }
+
+        fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+            self.inner.kept()
+        }
+
+        fn since_landing(&self) -> Option<Duration> {
+            self.inner.since_landing()
+        }
+
+        fn recent_events(&self, name: &str, within: Duration) -> Option<Vec<Value>> {
+            self.inner.recent_events(name, within)
+        }
+
+        fn set_harmless(&self, ball_ids: HashSet<String>) {
+            self.inner.set_harmless(ball_ids)
+        }
+
+        fn is_in_front(&self) -> Option<bool> {
+            self.inner.is_in_front()
+        }
+
+        async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+            match command {
+                "fire_weapon" => {
+                    self.fire_count += 1;
+                    tokio::time::advance(self.call_latency).await;
+                    if self.firing_since.is_none() {
+                        self.firing_since = Some(Instant::now());
+                    }
+                    self.inner.call(command, arguments).await
+                }
+                "stop_weapon" => {
+                    self.stop_count += 1;
+                    self.apply_damage();
+                    tokio::time::advance(self.call_latency).await;
+                    self.firing_since = None;
+                    self.inner.call(command, arguments).await
+                }
+                "get_beam_state" => {
+                    tokio::time::advance(self.call_latency).await;
+                    self.inner.call(command, arguments).await
+                }
+                "list_targets" => Ok(json!({
+                    "locked": [20],
+                    "health": {"20": {"shield": 0.0, "hull": self.hull}},
+                })),
+                _ => self.inner.call(command, arguments).await,
+            }
+        }
+
+        fn holds_lease(&self) -> bool {
+            self.inner.holds_lease()
+        }
+
+        async fn try_claim(&mut self, controller_id: &str, ttl_seconds: u32) -> Result<Value> {
+            self.inner.try_claim(controller_id, ttl_seconds).await
+        }
+
+        async fn release(&mut self) -> Result<()> {
+            self.inner.release().await
+        }
+
+        async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {
+            tokio::time::advance(timeout).await;
+            self.apply_damage();
+            self.inner.wait_event(names, timeout).await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stepped_beam_reaches_least_hull_without_going_below_in_bounded_bursts() {
+        let mut client = SteppedBeamClient::new(0.4, 0.1, Duration::from_secs(1));
+        let opts = RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let out = execute_cut_ship(&mut client, &default_params(CutUntil::Piece), &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(out["outcome"], "least_hull");
+        let hull = out["hull"].as_f64().unwrap();
+        assert!(
+            hull >= DEFAULT_PIECE_LEAST_HULL,
+            "hull ({hull}) must not drop below least_hull ({DEFAULT_PIECE_LEAST_HULL})"
+        );
+        assert!(client.fire_count <= 20, "expected bounded bursts, got {}", client.fire_count);
+        assert!(client.stop_count > 0, "must release weapon trigger");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fails_when_target_takes_no_damage() {
+        let mut client = SteppedBeamClient::new(0.4, 0.0, Duration::from_secs(1));
+        let opts = RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = execute_cut_ship(&mut client, &default_params(CutUntil::Piece), &mut ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("do nothing to the target"),
+            "unexpected error: {err}"
+        );
+        assert!(client.fire_count <= 20, "expected bounded bursts, got {}", client.fire_count);
+        assert!(client.stop_count > 0, "must release weapon trigger before failing");
+    }
+
+    #[test]
+    fn jittered_faster_burst_keeps_worst_damage_for_floor_check() {
+        let mut tracker = BurstTracker::default();
+        tracker.record_damage(0.20, Duration::from_millis(2080));
+        // Slightly faster burst with fewer damage ticks must not discard the 0.20 worst case.
+        tracker.record_damage(0.10, Duration::from_millis(2040));
+        assert_eq!(tracker.min_damage_burst, Some(Duration::from_millis(2040)));
+        assert!((tracker.worst_damage_per_burst - 0.20).abs() < 1e-12);
+        assert!(tracker.would_reach_floor(0.05, 0.20));
+
+        // A genuinely much shorter burst (< best / 2) resets worst_damage_per_burst to its own damage.
+        tracker.record_damage(0.05, Duration::from_millis(900));
+        assert_eq!(tracker.min_damage_burst, Some(Duration::from_millis(900)));
+        assert!((tracker.worst_damage_per_burst - 0.05).abs() < 1e-12);
+        assert!(!tracker.would_reach_floor(0.05, 0.20));
     }
 }
