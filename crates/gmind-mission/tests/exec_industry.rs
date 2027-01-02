@@ -7490,6 +7490,8 @@ mod harvest_tests {
                 ("First", [500_000.0, 1_500.0, 18_000.0], [10.0, 0.0, 0.0]),
                 ("Second", [500_000.0, -1_500.0, 18_000.0], [10.0, 0.0, 0.0]),
             ];
+            // (two looks at each of them tell that they move, on top of what the start of a harvest asks)
+            game.may_wait_s = 4.0;
             let is_only_one = others.is_empty();
             game.others = others;
             let cut = cut_one(&mut game).await;
