@@ -342,6 +342,31 @@ pub struct HuntPack {
     pub job_id: Option<String>,
 }
 
+/// Refuel setting for `creche_exit`: `true` fills the tank to full, `false` skips refueling,
+/// and a positive number fills up to that many kg.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum CrecheRefuel {
+    Enabled(bool),
+    ToKg(f64),
+}
+
+impl CrecheRefuel {
+    pub fn enabled(self) -> bool {
+        match self {
+            Self::Enabled(on) => on,
+            Self::ToKg(kg) => kg.is_finite() && kg > 0.0,
+        }
+    }
+
+    pub fn target_kg(self) -> Option<f64> {
+        match self {
+            Self::ToKg(kg) if kg.is_finite() && kg > 0.0 => Some(kg),
+            _ => None,
+        }
+    }
+}
+
 /// What the ship is to do with the object that a `flight` takes it to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -919,10 +944,10 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         take_all: Option<bool>,
         /// Whether to fill up at a Fueling Dock on the way out when the tank is less than half
-        /// full (default `true`). The detour takes minutes, so set `false` when the fuel aboard is
-        /// enough for what comes next.
+        /// full (default `true`). Pass a positive number of kg to fill up to that amount instead,
+        /// or `false` when the fuel aboard is enough for what comes next.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        refuel: Option<bool>,
+        refuel: Option<CrecheRefuel>,
     },
     /// Power on, undock if needed, and fly from a creche respawn pocket along the known `way_in`
     /// until at least one Keeper Assembly is in sight, then stop there without docking or leaving.
@@ -2867,6 +2892,25 @@ mod tests {
         ] {
             assert!(parse_mission_values(std::slice::from_ref(&bad)).is_err(), "{bad}");
             assert!(serde_json::from_value::<MissionStep>(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn creche_exit_refuel_accepts_bool_and_kg() {
+        for (raw, enabled, target_kg) in [
+            (json!({"do": "creche_exit", "refuel": true}), true, None),
+            (json!({"do": "creche_exit", "refuel": false}), false, None),
+            (json!({"do": "creche_exit", "refuel": 1200}), true, Some(1200.0)),
+            (json!({"do": "creche_exit", "refuel": 950.5}), true, Some(950.5)),
+        ] {
+            let parsed = parse_mission_values(std::slice::from_ref(&raw)).unwrap();
+            match &parsed[0].step {
+                Step::CrecheExit { refuel: Some(r), .. } => {
+                    assert_eq!(r.enabled(), enabled, "{raw}");
+                    assert_eq!(r.target_kg(), target_kg, "{raw}");
+                }
+                other => panic!("expected Step::CrecheExit with refuel, got {other:?}"),
+            }
         }
     }
 

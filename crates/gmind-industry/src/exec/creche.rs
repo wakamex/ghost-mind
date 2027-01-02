@@ -5,7 +5,9 @@
 //! what is done already, so that it can run again after a failure.
 
 use crate::exec::ExecContext;
-use crate::exec::dock::{BESIDE_M, Docking, NO_CONNECTOR_FITS, dock_at, docked, undock};
+use crate::exec::dock::{
+    BESIDE_M, Docking, NO_CONNECTOR_FITS, dock_at, docked, refuel_at_dock_until, undock,
+};
 use crate::exec::fit::{
     LEAP_BOOSTER as BOOSTER, LEAP_TWIN_BOOSTER as TWIN_BOOSTER, SectionFacing, fit_inside,
     install_exterior_aligned, is_aft_facing_refusal, is_exterior_ceiling_error, is_held_back_aft,
@@ -19,6 +21,7 @@ use crate::exec::pace::{Patience, wait_out};
 use crate::exec::route::{fly_near, place_of};
 use crate::fuel::tank_fuel_kg;
 use crate::resolve::find_cargo_item;
+use crate::step::CrecheRefuel;
 use anyhow::{Context, Result, bail};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
@@ -92,10 +95,31 @@ pub async fn execute_creche_exit(
     fills_up: bool,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
+    execute_creche_exit_with_refuel(
+        client,
+        outfit_enabled,
+        require_leap,
+        take_all,
+        CrecheRefuel::Enabled(fills_up),
+        ctx,
+    )
+    .await
+}
+
+/// Executes `Step::CrecheExit` with an explicit [`CrecheRefuel`] setting (`Enabled(true)` fills
+/// the tank to full, `Enabled(false)` skips refueling, `ToKg(kg)` fills up to `kg`).
+pub async fn execute_creche_exit_with_refuel(
+    client: &mut impl GhostClient,
+    outfit_enabled: bool,
+    require_leap: bool,
+    take_all: bool,
+    refuel_mode: CrecheRefuel,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
     note(
         ctx,
         "enter",
-        json!({"outfit": outfit_enabled, "require_leap": require_leap, "take_all": take_all, "refuel": fills_up}),
+        json!({"outfit": outfit_enabled, "require_leap": require_leap, "take_all": take_all, "refuel": refuel_mode}),
         "Starting creche exit.",
     );
     ensure_ship_powered(client, ctx).await?;
@@ -217,8 +241,8 @@ pub async fn execute_creche_exit(
             );
         }
 
-        let fuel = if has_leap && fills_up {
-            let fuel = refuel(client, &ways, ctx).await?;
+        let fuel = if has_leap && refuel_mode.enabled() {
+            let fuel = refuel(client, &ways, refuel_mode.target_kg(), ctx).await?;
             let [held_kg, room_kg] = ["fuel", "fuel_capacity"].map(|part| fuel[part].as_f64().unwrap_or_default());
             note(ctx, "fuel", fuel.clone(), &format!("The tank holds {held_kg:.0} of {room_kg:.0} kg."));
             fuel
@@ -1405,14 +1429,25 @@ async fn modules_when(
     }
 }
 
-/// Fills up at a Fueling Dock when more than half of the fuel is missing. Decks stand between the docks and
-/// the Assemblies, so the ship goes by the way out as far as its point nearest to the dock. A structure can
-/// block the way in to one, so the ship tries all that are marked, or all in sight when none is. When one
-/// has the ship in its berth and gives nothing, the others are not tried: they refuse for the same reason.
-async fn refuel(client: &mut impl GhostClient, ways: &Ways, ctx: &mut ExecContext<'_>) -> Result<Value> {
+/// Fills up at a Fueling Dock when more than half of the fuel is missing (or below `to_kg` when
+/// given). Decks stand between the docks and the Assemblies, so the ship goes by the way out as far
+/// as its point nearest to the dock. A structure can block the way in to one, so the ship tries all
+/// that are marked, or all in sight when none is. When one has the ship in its berth and gives
+/// nothing, the others are not tried: they refuse for the same reason.
+async fn refuel(
+    client: &mut impl GhostClient,
+    ways: &Ways,
+    to_kg: Option<f64>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
     let vitals = client.call("get_vitals", json!({})).await?;
     let (fuel, room) = (tank_fuel_kg(&vitals), vitals["fuel_capacity"].as_f64());
-    if fuel.zip(room).is_some_and(|(fuel, room)| room <= 0.0 || fuel > room / 2.0) {
+    let already_enough = match (fuel, room, to_kg) {
+        (Some(fuel), _, Some(goal)) => fuel >= goal,
+        (Some(fuel), Some(room), None) => room <= 0.0 || fuel > room / 2.0,
+        _ => false,
+    };
+    if already_enough {
         return Ok(json!({"fuel": fuel, "fuel_capacity": room}));
     }
     let mut docks = marked(client, "Fueling Dock").await?;
@@ -1436,15 +1471,21 @@ async fn refuel(client: &mut impl GhostClient, ways: &Ways, ctx: &mut ExecContex
         let is_docked;
         (is_docked, refused) = match dock_at(client, &dock, false, ctx).await? {
             Ok(()) => {
-                // This waits up to 25 s for the ship to settle in the berth.
-                let mut filled = client.call("refuel_at_dock", json!({})).await;
-                if filled.as_ref().is_err_and(|why| why.to_string().contains("not_settled")) {
-                    filled = client.call("refuel_at_dock", json!({})).await;
-                }
+                let poll = ctx.options.poll_interval;
+                let vitals = client.call("get_vitals", json!({})).await.unwrap_or_default();
+                let filled = refuel_at_dock_until(client, vitals, to_kg, None, poll, Some(ctx)).await?;
                 undock(client, ctx.options).await?;
                 match filled {
-                    Ok(fuel) => return Ok(fuel),
-                    Err(why) => (true, why.to_string()),
+                    Ok((_, fuel, fresh)) => {
+                        if fuel.is_null() {
+                            return Ok(json!({
+                                "fuel": tank_fuel_kg(&fresh),
+                                "fuel_capacity": fresh["fuel_capacity"],
+                            }));
+                        }
+                        return Ok(fuel);
+                    }
+                    Err(why) => (true, why),
                 }
             }
             Err(why) => (false, why),

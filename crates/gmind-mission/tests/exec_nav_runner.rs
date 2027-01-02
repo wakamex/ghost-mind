@@ -351,7 +351,7 @@ mod dock_tests {
     use std::time::Duration;
     use tokio::time::Instant;
     use gmind_mission::exec::dock::*;
-    use gmind_testgame::creche_game::{CrecheGame, Dock};
+    use gmind_testgame::creche_game::{CrecheGame, Dock, Outfit};
     use gmind_testgame::leap_game::LeapGame;
     use ghost_world::shapes::{norm, sub};
     use gmind_client::{GameError, MockClient};
@@ -912,8 +912,8 @@ mod dock_tests {
         let opts = RunOptions::default();
         for (closes, asked) in [
             ((|pair| pair.is_none()) as fn(Option<[u64; 2]>) -> bool, vec![None]),
-            (|pair| pair == Some([0, 1]), vec![None, Some([0, 0]), Some([0, 1])]),
-            (|_| false, vec![None, Some([0, 0]), Some([0, 1]), Some([1, 0])]),
+            (|pair| pair == Some([0, 1]), vec![None, Some([0, 0]), Some([1, 1]), Some([0, 1])]),
+            (|_| false, vec![None, Some([0, 0]), Some([1, 1]), Some([0, 1])]),
         ] {
             let mut game = ship_at_a_dock(100.0, Dock {
                 id: "assembly-1",
@@ -1129,6 +1129,109 @@ mod dock_tests {
         let docking = dock_at(&mut game, "dock-1", false, &mut ExecContext::new(0.0, &RunOptions::default())).await.unwrap();
         assert_eq!((docking.is_ok(), game.is_docked(), game.asked.len()), (true, true, 2));
         assert!(game.asked[1].0 - game.asked[0].0 < 25.0, "{:?}", game.asked);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_that_the_magnet_lost_while_moving_stops_and_docks_on_the_second_try_without_leaving() {
+        let mut game = ship_at_a_dock(100.0, quay(|_| true));
+        game.lets_go = 1;
+        game.slips_velocity = Some([10.0, 0.0, 0.0]);
+        let opts = RunOptions::default();
+        let docking = dock_at(&mut game, "dock-1", false, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+        assert_eq!((docking.is_ok(), game.is_docked(), game.asked.len()), (true, true, 2));
+        assert_eq!(game.asked[0].1, game.asked[1].1, "must retry with the same ports");
+        assert_eq!(game.ship.flown_from.len(), 1, "must not fly away for a new run-in");
+        assert!(game.ship.stops >= 1, "must stop the moving ship before retrying");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_multi_section_hull_docks_with_the_port_hull_reaches_past_least() {
+        let dock = Dock {
+            id: "dock-1",
+            place: PLACE,
+            lane: "dock",
+            ready: [2, 1],
+            closes: |pair| pair == Some([1, 0]),
+            hold: vec![],
+        };
+        let mut game = ship_at_a_dock(100.0, dock);
+        game.ship_ports = Some(vec![
+            json!({"port": [7, 0], "mark": "ready", "facing": "x+", "position": [0.0, 0.0, 0.0]}),
+            json!({"port": [7, 1], "mark": "ready", "facing": "y-", "position": [0.0, 0.0, -20.0]}),
+            json!({"port": [9, 0], "mark": "offline", "facing": "x-", "position": [24.0, 0.0, 0.0]}),
+        ]);
+        let opts = RunOptions::default();
+        let docking = dock_at(&mut game, "dock-1", false, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+        assert_eq!((docking.is_ok(), game.is_docked()), (true, true));
+        let asked: Vec<_> = game.asked.iter().map(|(_, p)| *p).collect();
+        assert_eq!(asked, vec![Some([1, 0])], "must pick the clear port first");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopped_short_at_one_port_a_docking_tries_the_next_free_port() {
+        let dock = Dock {
+            id: "dock-1",
+            place: PLACE,
+            lane: "dock",
+            ready: [2, 4],
+            closes: |pair| pair.is_some_and(|p| p[0] == 1),
+            hold: vec![],
+        };
+        let mut game = ship_at_a_dock(100.0, dock);
+        game.ship_ports = Some(vec![
+            json!({"port": [7, 0], "mark": "ready", "facing": "x+", "position": [0.0, 0.0, 0.0]}),
+            json!({"port": [7, 1], "mark": "ready", "facing": "x-", "position": [0.0, 0.0, 0.0]}),
+            json!({"port": [9, 0], "mark": "offline", "facing": "x-", "position": [3.2, 0.0, 0.0]}),
+            json!({"port": [10, 0], "mark": "offline", "facing": "x+", "position": [-24.0, 0.0, 0.0]}),
+        ]);
+        let opts = RunOptions::default();
+        let docking = dock_at(&mut game, "dock-1", false, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+        assert_eq!((docking.is_ok(), game.is_docked()), (true, true));
+        let asked: Vec<_> = game.asked.iter().map(|(_, p)| *p).collect();
+        assert_eq!(asked, vec![Some([0, 0]), Some([1, 1])], "must switch ship port on next try even with multiple target ports");
+
+        // Equal measured overhang on both ship ports with 4 target ports: still interleaves
+        // across ship ports so s1 is tried before exhausting all 4 target ports on s0.
+        let equal_dock = Dock {
+            id: "dock-1",
+            place: PLACE,
+            lane: "dock",
+            ready: [2, 4],
+            closes: |pair| pair.is_some_and(|p| p[0] == 1),
+            hold: vec![],
+        };
+        let mut equal_game = ship_at_a_dock(100.0, equal_dock);
+        equal_game.ship_ports = Some(vec![
+            json!({"port": [7, 0], "mark": "ready", "facing": "x+", "position": [0.0, 0.0, 0.0]}),
+            json!({"port": [7, 1], "mark": "ready", "facing": "x-", "position": [0.0, 0.0, 0.0]}),
+        ]);
+        let docking = dock_at(&mut equal_game, "dock-1", false, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+        assert_eq!((docking.is_ok(), equal_game.is_docked()), (true, true));
+        let asked_equal: Vec<_> = equal_game.asked.iter().map(|(_, p)| *p).collect();
+        assert_eq!(asked_equal, vec![None, Some([0, 0]), Some([1, 1])]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_multi_bay_tank_is_filled_to_to_kg_at_a_dock() {
+        let mut outfit = Outfit::new(vec![]);
+        outfit.fuel_docks = vec!["dock-1"];
+        outfit.fuel_bay_kg = Some(499.0);
+        outfit.fuel_capacity_kg = Some(1_497.0);
+        let mut game = ship_at_a_dock(10.0, quay(|_| true)).with_outfit(outfit);
+        game.ship.fuel_kg = 0.0;
+        game.set_docked(Some(0));
+        let opts = RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let out = execute_refuel(
+            &mut game,
+            FuelWanted { to_kg: Some(1_200.0), ..FuelWanted::default() },
+            &opts,
+            Some(&mut ctx),
+        )
+        .await
+        .unwrap();
+        assert_eq!(game.ship.calls.get("refuel_at_dock").copied().unwrap_or(0), 3);
+        assert!(game.ship.fuel_kg >= 1_200.0, "fuel_kg={} out={out}", game.ship.fuel_kg);
     }
 
     #[tokio::test(start_paused = true)]

@@ -1461,13 +1461,14 @@ async fn run_step(
         }
         Step::CrecheExit { outfit, require_leap, take_all, refuel } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            let refuel = refuel.unwrap_or(crate::step::CrecheRefuel::Enabled(true));
             on_heap(|| {
-                crate::exec::creche::execute_creche_exit(
+                crate::exec::creche::execute_creche_exit_with_refuel(
                     client,
                     outfit.unwrap_or(true),
                     require_leap.unwrap_or(false),
                     take_all.unwrap_or(false),
-                    refuel.unwrap_or(true),
+                    refuel,
                     &mut ctx,
                 )
             })

@@ -1247,9 +1247,9 @@ fn stack_is_spent(reply: &Value) -> bool {
 async fn wait_for_fuel(
     client: &mut impl GhostClient,
     before_kg: f64,
-    options: &crate::runner::RunOptions,
+    poll_interval: Duration,
 ) {
-    let poll = options.poll_interval.min(std::time::Duration::from_secs(1));
+    let poll = poll_interval.min(Duration::from_secs(1));
     if poll.is_zero() {
         return;
     }
@@ -1261,6 +1261,72 @@ async fn wait_for_fuel(
             return;
         }
     }
+}
+
+/// Calls `refuel_at_dock` repeatedly (since the game fills one Fuel Bay per call) until `to_kg`
+/// (or full capacity when `to_kg` is `None`) is reached, or nothing more goes in.
+pub async fn refuel_at_dock_until(
+    client: &mut impl GhostClient,
+    mut vitals: Value,
+    to_kg: Option<f64>,
+    soft_cap_kg: Option<f64>,
+    poll_interval: Duration,
+    mut ctx: Option<&mut ExecContext<'_>>,
+) -> Result<std::result::Result<(u64, Value, Value), String>> {
+    const DOING: &str = "refuelling";
+    let mut fuel_kg = tank_fuel_kg(&vitals).unwrap_or(0.0);
+    let mut loads = 0u64;
+    let mut last = Value::Null;
+    for _ in 0..MOST_LOADS {
+        if fuel_bays_full(&vitals)
+            || to_kg.is_some_and(|goal| fuel_kg >= goal)
+            || soft_cap_kg.is_some_and(|cap| fuel_kg >= cap)
+        {
+            break;
+        }
+        let before_kg = fuel_kg;
+        let mut dock_try = match &mut ctx {
+            Some(ctx) => ctx.order(client, "refuel_at_dock", json!({}), DOING).await?,
+            None => client.call("refuel_at_dock", json!({})).await,
+        };
+        if dock_try.as_ref().is_err_and(|why| why.to_string().contains("not_settled")) {
+            dock_try = match &mut ctx {
+                Some(ctx) => ctx.order(client, "refuel_at_dock", json!({}), DOING).await?,
+                None => client.call("refuel_at_dock", json!({})).await,
+            };
+        }
+        match dock_try {
+            Ok(reply) => {
+                loads += reply["loads"].as_u64().unwrap_or(1).max(1);
+                if reply["pending"] == true {
+                    wait_for_fuel(client, before_kg, poll_interval).await;
+                }
+                last = reply;
+                vitals = client.call("get_vitals", json!({})).await.unwrap_or_default();
+                let after_kg = tank_fuel_kg(&vitals)
+                    .or_else(|| last["fuel"].as_f64())
+                    .unwrap_or(before_kg);
+                fuel_kg = after_kg;
+                // Stop when nothing more went into the tank.
+                if after_kg <= before_kg + 0.5 {
+                    break;
+                }
+                if let Some(cap) = last["fuel_capacity"].as_f64()
+                    && cap > 0.0
+                    && fuel_kg >= cap * 0.98
+                {
+                    break;
+                }
+            }
+            Err(err) => {
+                if loads > 0 {
+                    break;
+                }
+                return Ok(Err(format!("{err:#}")));
+            }
+        }
+    }
+    Ok(Ok((loads, last, vitals)))
 }
 
 /// What a refuelling is to load. By default it fills the bays with the best fuel in the hold that they take.
@@ -1351,7 +1417,7 @@ pub async fn execute_refuel(
         };
         loads += reply["loads"].as_u64().unwrap_or(0);
         if reply["pending"] == true {
-            wait_for_fuel(client, fuel_kg, options).await;
+            wait_for_fuel(client, fuel_kg, options.poll_interval).await;
         } else if stack_is_spent(&reply) {
             skipped.insert(stack);
         }
@@ -1361,27 +1427,24 @@ pub async fn execute_refuel(
         }
     }
 
-    let mut vitals = client.call("get_vitals", json!({})).await.unwrap_or_default();
+    let vitals = client.call("get_vitals", json!({})).await.unwrap_or_default();
     fuel_kg = tank_fuel_kg(&vitals).unwrap_or(fuel_kg);
     let mut dock_refusal: Option<String> = None;
     let is_docked = vitals.get("docked_point_id").is_some_and(|v| !v.is_null());
-    if loads == 0 && is_docked && to_kg.is_none_or(|goal| fuel_kg < goal) && !fuel_bays_full(&vitals) {
-        let dock_try = match &mut ctx {
-            Some(ctx) => ctx.order(client, "refuel_at_dock", json!({}), DOING).await?,
-            None => client.call("refuel_at_dock", json!({})).await,
-        };
-        match dock_try {
-            Ok(reply) => {
-                loads += reply["loads"].as_u64().unwrap_or(1).max(1);
-                if reply["pending"] == true {
-                    wait_for_fuel(client, fuel_kg, options).await;
-                }
+    if is_docked
+        && !(amount.is_some() && loads > 0)
+        && to_kg.is_none_or(|goal| fuel_kg < goal)
+        && soft_cap_kg.is_none_or(|cap| fuel_kg < cap)
+        && !fuel_bays_full(&vitals)
+    {
+        match refuel_at_dock_until(client, vitals, to_kg, soft_cap_kg, options.poll_interval, ctx).await? {
+            Ok((dock_loads, reply, fresh_vitals)) => {
+                loads += dock_loads;
                 last = reply;
-                vitals = client.call("get_vitals", json!({})).await.unwrap_or(vitals);
-                fuel_kg = tank_fuel_kg(&vitals).unwrap_or(fuel_kg);
+                fuel_kg = tank_fuel_kg(&fresh_vitals).unwrap_or(fuel_kg);
             }
-            Err(err) => {
-                dock_refusal = Some(format!("{err:#}"));
+            Err(why) => {
+                dock_refusal = Some(why);
             }
         }
     }
@@ -1461,18 +1524,81 @@ fn middle_of(ports: &[&Value]) -> Vec3 {
     scale(sum, 1.0 / ports.len().max(1) as f64)
 }
 
+fn facing_axis(facing: Option<&str>) -> Option<(usize, f64)> {
+    match facing {
+        Some("x+") => Some((0, 1.0)),
+        Some("x-") => Some((0, -1.0)),
+        Some("up") => Some((1, 1.0)),
+        Some("down") => Some((1, -1.0)),
+        Some("y+") => Some((2, 1.0)),
+        Some("y-") => Some((2, -1.0)),
+        _ => None,
+    }
+}
+
+fn port_pos(port: &Value) -> Option<Vec3> {
+    let arr = port["position"].as_array()?;
+    if arr.len() < 3 {
+        return None;
+    }
+    Some([arr[0].as_f64()?, arr[1].as_f64()?, arr[2].as_f64()?])
+}
+
+fn all_ship_ports(ports: &Value) -> Vec<&Value> {
+    ports["lanes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|lane| lane["ship_ports"].as_array().into_iter().flatten())
+        .collect()
+}
+
+/// How far other hull reaches past `port`'s tip along its facing direction, in metres (clamped at 0).
+/// Uses positions of all ship ports from `list_dock_ports` (across every lane and mark) and any
+/// section positions or boxes present in `sections`. Returns `None` when `port` lacks a position
+/// or facing.
+pub fn hull_overhang(port: &Value, ship_ports: &[&Value], sections: &[Value]) -> Option<f64> {
+    let (axis, sign) = facing_axis(port["facing"].as_str())?;
+    let tip = port_pos(port)?;
+    let mut max_past = 0.0_f64;
+    for other in ship_ports {
+        if let Some(pos) = port_pos(other) {
+            max_past = max_past.max(sign * (pos[axis] - tip[axis]));
+        }
+    }
+    for section in sections {
+        if let Some(pos) = port_pos(section) {
+            let ext = section["radius"].as_f64().unwrap_or(0.0).max(0.0);
+            max_past = max_past.max(sign * (pos[axis] - tip[axis]) + ext);
+        }
+        for b in section["boxes"].as_array().into_iter().flatten() {
+            if let Some(arr) = b.as_array()
+                && arr.len() >= 4
+                && let (Some(c), Some(a0), Some(a1), Some(a2)) = (
+                    arr[0].as_array(),
+                    arr[1].as_array(),
+                    arr[2].as_array(),
+                    arr[3].as_array(),
+                )
+                && let (Some(ca), Some(e0), Some(e1), Some(e2)) = (
+                    c.get(axis).and_then(Value::as_f64),
+                    a0.get(axis).and_then(Value::as_f64),
+                    a1.get(axis).and_then(Value::as_f64),
+                    a2.get(axis).and_then(Value::as_f64),
+                )
+            {
+                let ext = e0.abs() + e1.abs() + e2.abs();
+                max_past = max_past.max(sign * (ca - tip[axis]) + ext);
+            }
+        }
+    }
+    Some(if max_past <= 0.0 { 0.0 } else { max_past })
+}
+
 /// How far a port lies from the middle of the ship's ports in the direction that it faces, in metres. What is merged
 /// at a port that faces away from the ship leaves the other connectors free; between other Sections it walls them in.
 fn outwardness(port: &Value, middle: Vec3) -> f64 {
-    let (axis, sign) = match port["facing"].as_str() {
-        Some("x+") => (0, 1.0),
-        Some("x-") => (0, -1.0),
-        Some("up") => (1, 1.0),
-        Some("down") => (1, -1.0),
-        Some("y+") => (2, 1.0),
-        Some("y-") => (2, -1.0),
-        _ => return 0.0,
-    };
+    let Some((axis, sign)) = facing_axis(port["facing"].as_str()) else { return 0.0 };
     sign * (place_of_port(port)[axis] - middle[axis])
 }
 
@@ -1663,9 +1789,34 @@ pub fn ready_pairs(ports: &Value, connect: bool) -> Vec<(Value, Value)> {
 /// [`ready_pairs`], for a merge with the joints that can take the most first. `rooms` is by Section, as
 /// [`section_rooms`].
 fn roomiest_pairs(ports: &Value, connect: bool, rooms: &HashMap<u64, f64>) -> Vec<(Value, Value)> {
+    ranked_pairs_inner(ports, connect, rooms, &[], false).0
+}
+
+/// Like [`ready_pairs`], ranking connect lanes by `rooms` and outwardness, and non-connect lanes
+/// by ascending [`hull_overhang`]. Returns `(pairs, prefer_named)` where `prefer_named` is true
+/// when ready ship ports have differing measured overhang so the clearest port should be requested
+/// by name rather than letting the game choose.
+fn ranked_pairs(
+    ports: &Value,
+    connect: bool,
+    rooms: &HashMap<u64, f64>,
+    sections: &[Value],
+) -> (Vec<(Value, Value)>, bool) {
+    ranked_pairs_inner(ports, connect, rooms, sections, !connect)
+}
+
+fn ranked_pairs_inner(
+    ports: &Value,
+    connect: bool,
+    rooms: &HashMap<u64, f64>,
+    sections: &[Value],
+    rank_overhang: bool,
+) -> (Vec<(Value, Value)>, bool) {
     // A port names its Section first. One of an unknown Section comes after even an overloaded one.
     let room = |port: &Value| parse_u64_id(&port[0]).and_then(|id| rooms.get(&id)).copied().unwrap_or(f64::NEG_INFINITY);
-    let ready = |lane: &Value, side: &str| -> Vec<Value> {
+    let every_ship_port = if rank_overhang { all_ship_ports(ports) } else { Vec::new() };
+    let mut prefer_named = false;
+    let ready = |lane: &Value, side: &str, prefer_named: &mut bool| -> Vec<Value> {
         let mut ports: Vec<&Value> = lane[side].as_array().into_iter().flatten().collect();
         if connect && side == "ship_ports" {
             let middle = middle_of(&ports);
@@ -1673,6 +1824,33 @@ fn roomiest_pairs(ports: &Value, connect: bool, rooms: &HashMap<u64, f64>) -> Ve
                 let roomier = room(&b["port"]).total_cmp(&room(&a["port"]));
                 roomier.then_with(|| outwardness(b, middle).total_cmp(&outwardness(a, middle)))
             });
+        } else if rank_overhang && side == "ship_ports" {
+            let ready_only: Vec<&Value> = ports.into_iter().filter(|port| port["mark"] == "ready").collect();
+            let overhangs: Vec<Option<f64>> = ready_only
+                .iter()
+                .map(|port| hull_overhang(port, &every_ship_port, sections))
+                .collect();
+            let mut min_oh = f64::INFINITY;
+            let mut max_oh = f64::NEG_INFINITY;
+            for oh in overhangs.iter().flatten() {
+                min_oh = min_oh.min(*oh);
+                max_oh = max_oh.max(*oh);
+            }
+            if min_oh.is_finite() && max_oh - min_oh > 1e-6 {
+                *prefer_named = true;
+            }
+            let mut indexed: Vec<(usize, &Value, Option<f64>)> = ready_only
+                .into_iter()
+                .zip(overhangs)
+                .enumerate()
+                .map(|(i, (p, oh))| (i, p, oh))
+                .collect();
+            indexed.sort_by(|a, b| {
+                a.2.unwrap_or(f64::INFINITY)
+                    .total_cmp(&b.2.unwrap_or(f64::INFINITY))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            return indexed.into_iter().map(|(_, port, _)| port["port"].clone()).collect();
         }
         ports.into_iter().filter(|port| port["mark"] == "ready").map(|port| port["port"].clone()).collect()
     };
@@ -1681,14 +1859,14 @@ fn roomiest_pairs(ports: &Value, connect: bool, rooms: &HashMap<u64, f64>) -> Ve
     lanes.sort_by_key(|lane| ["quay", "dock"].iter().position(|kind| lane["kind"] == *kind).unwrap_or(2));
     let mut pairs = Vec::new();
     for lane in lanes {
-        let ship_ports = ready(lane, "ship_ports");
-        let target_ports = ready(lane, "target_ports");
+        let ship_ports = ready(lane, "ship_ports", &mut prefer_named);
+        let target_ports = ready(lane, "target_ports", &mut prefer_named);
         if ship_ports.is_empty() || target_ports.is_empty() {
             continue;
         }
-        if connect {
-            // Interleave across ship and target connectors so consecutive tries switch ship
-            // connectors rather than exhausting every target connector on ship connector 0 first.
+        if connect || rank_overhang {
+            // Interleave across ship and target ports so consecutive tries switch ship ports
+            // rather than exhausting every target port on the first ship port.
             let t_len = target_ports.len();
             for t_offset in 0..t_len {
                 for (s_idx, ship_port) in ship_ports.iter().enumerate() {
@@ -1721,7 +1899,7 @@ fn roomiest_pairs(ports: &Value, connect: bool, rooms: &HashMap<u64, f64>) -> Ve
         ranked.sort_by(|(a_round, a), (b_round, b)| a_round.cmp(b_round).then_with(|| room(&b.0).total_cmp(&room(&a.0))));
         pairs = ranked.into_iter().map(|(_, pair)| pair).collect();
     }
-    pairs
+    (pairs, prefer_named)
 }
 
 /// The pair of ports to ask for when `asked` pairs did not work, or `None` for the game to choose.
@@ -1816,6 +1994,11 @@ pub async fn dock_at_ports(
     let mut pair_refusals: Vec<String> = Vec::new();
     let mut docking = Err(String::new());
     let rooms = if connect && pinned.is_none() { section_rooms(client, ctx).await? } else { HashMap::new() };
+    let kept_sections = if !connect && pinned.is_none() {
+        client.kept().map(|kept| kept.sections.clone()).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     for _ in 0..DOCK_TRIES {
         wait_for_flight_unsuppressed(client, options).await;
         if let Some((_, want_target)) = pinned {
@@ -1911,7 +2094,7 @@ pub async fn dock_at_ports(
                 }
             }
         }
-        let pairs = roomiest_pairs(&ports, connect, &rooms);
+        let (pairs, prefer_named) = ranked_pairs(&ports, connect, &rooms, &kept_sections);
         let mut order = json!({"ball_id": ball});
         if connect && ports["lanes"].is_array() {
             let remaining_pairs: Vec<(Value, Value)> = pairs
@@ -1999,17 +2182,29 @@ pub async fn dock_at_ports(
             }
             continue;
         }
-        if let Some((ship_port, target_port)) = ports_to_ask(pairs, asked) {
+        let chosen_pair = if prefer_named {
+            pairs.get(asked).cloned()
+        } else {
+            ports_to_ask(pairs, asked)
+        };
+        if let Some((ship_port, target_port)) = chosen_pair {
             order["ship_port"] = ship_port;
             order["target_port"] = target_port;
         }
-        asked += 1;
         let ended = match client.call("dock", order.clone()).await {
             Ok(chosen) if connect && is_docking_module(&ports, &chosen) => {
+                asked += 1;
                 Ok(Err("the game chose a Docking Module, where nothing can be merged".into()))
             }
-            Ok(_) => docking_ended(client, order, ctx).await,
-            Err(err) if again(&err.to_string()) => Ok(Err(err.to_string())),
+            Ok(_) => {
+                asked += 1;
+                docking_ended(client, order, ctx).await
+            }
+            Err(err) if distance_retry(&err.to_string()) => Ok(Err(err.to_string())),
+            Err(err) if again(&err.to_string()) => {
+                asked += 1;
+                Ok(Err(err.to_string()))
+            }
             Err(err) => return Ok(Err(err.to_string())),
         };
         if let Ok(Ok(())) = ended {
@@ -2022,22 +2217,46 @@ pub async fn dock_at_ports(
     Ok(docking)
 }
 
+enum WayInOutcome {
+    Docked,
+    MagnetLost,
+    Failed(String),
+}
+
 /// Waits until the docking that `order` began has ended. The flight up to the port can still be on when the ship
 /// begins to dock, and as it ends it cancels the docking. The ports are not at fault then, so the same order goes out
-/// once more.
+/// once more. When the magnet catches and loses the ship, stops the ship and retries the same order from there
+/// without flying away for a new run-in.
 async fn docking_ended(client: &mut impl GhostClient, order: Value, ctx: &mut ExecContext<'_>) -> Result<Docking> {
-    let docking = way_in_ended(client, ctx).await?;
-    if !docking.as_ref().is_err_and(|why| why.ends_with(": cancelled")) {
-        return Ok(docking);
-    }
-    let _ = client.call("cancel_docking", json!({})).await;
-    match client.call("dock", order).await {
-        Ok(_) => way_in_ended(client, ctx).await,
-        Err(err) => Ok(Err(err.to_string())),
+    let mut cancel_retried = false;
+    let mut lost_retried = false;
+    loop {
+        match way_in_ended(client, ctx).await? {
+            WayInOutcome::Docked => return Ok(Ok(())),
+            WayInOutcome::Failed(why) if !cancel_retried && why.ends_with(": cancelled") => {
+                cancel_retried = true;
+                let _ = client.call("cancel_docking", json!({})).await;
+                if let Err(err) = client.call("dock", order.clone()).await {
+                    return Ok(Err(err.to_string()));
+                }
+            }
+            WayInOutcome::MagnetLost if !lost_retried => {
+                lost_retried = true;
+                let _ = client.call("cancel_docking", json!({})).await;
+                crate::exec::route::come_to_rest(client, ctx).await?;
+                if let Err(err) = client.call("dock", order.clone()).await {
+                    return Ok(Err(err.to_string()));
+                }
+            }
+            WayInOutcome::MagnetLost => {
+                return Ok(Err("the way in to the port ended: captured".into()));
+            }
+            WayInOutcome::Failed(why) => return Ok(Err(why)),
+        }
     }
 }
 
-async fn way_in_ended(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<Docking> {
+async fn way_in_ended(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<WayInOutcome> {
     let poll = ctx.options.poll_interval;
     let mut patience = Patience::new(60, poll);
     // The least gap since the way in ended with no magnet pulling, and when it was seen.
@@ -2046,7 +2265,7 @@ async fn way_in_ended(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) 
         ctx.look(client, "docking").await?;
         let status = client.call("get_dock_status", json!({})).await?;
         if status["docked"] == true {
-            return Ok(Ok(()));
+            return Ok(WayInOutcome::Docked);
         }
         // The magnet can go on pulling at a ship that hangs in front of a port and never comes closer.
         let approach = &status["approach"];
@@ -2055,8 +2274,11 @@ async fn way_in_ended(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) 
         let is_wider = status["gap"].as_f64().zip(approach["gap"].as_f64()).is_some_and(|(now_m, then_m)| now_m > then_m);
         let has_let_go = state == "captured" && status["magnet"].is_null() && is_wider;
         let is_shut = !matches!(state, "captured" | "docked") && status["magnet"] != "captured";
-        if approach["ended"] == true && (is_shut || has_let_go) {
-            return Ok(Err(format!("the way in to the port ended: {state}")));
+        if approach["ended"] == true && has_let_go {
+            return Ok(WayInOutcome::MagnetLost);
+        }
+        if approach["ended"] == true && is_shut {
+            return Ok(WayInOutcome::Failed(format!("the way in to the port ended: {state}")));
         }
         // Hulls that touch hold the ship off its port, and the gap then stays as it is.
         if approach["ended"] == true && status["magnet"].is_null() {
@@ -2064,7 +2286,7 @@ async fn way_in_ended(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) 
             match least {
                 Some((least_m, since)) if gap_m > least_m - SHRUNK_M => {
                     if since.elapsed() >= STUCK_FOR {
-                        return Ok(Err(format!("the way in to the port ended short of it with no magnet pulling: {state}")));
+                        return Ok(WayInOutcome::Failed(format!("the way in to the port ended short of it with no magnet pulling: {state}")));
                     }
                 }
                 _ => least = Some((gap_m, Instant::now())),
@@ -2073,7 +2295,7 @@ async fn way_in_ended(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) 
             least = None;
         }
     }
-    Ok(Err("the ship was still on its way in after two minutes".into()))
+    Ok(WayInOutcome::Failed("the ship was still on its way in after two minutes".into()))
 }
 
 /// Undocks and returns once the ship is off the port.

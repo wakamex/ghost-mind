@@ -118,6 +118,11 @@ pub struct Outfit {
     pub fuel_docks: Vec<&'static str>,
     /// Whether every Fueling Dock takes the ship into its berth and gives it no fuel.
     pub gives_no_fuel: bool,
+    /// Optional per-call Fuel Bay fill step (kg) for `refuel_at_dock` (simulates a multi-bay tank
+    /// where each call fills one bay up to `fuel_capacity_kg`).
+    pub fuel_bay_kg: Option<f64>,
+    /// Optional tank capacity (kg) returned by `get_vitals` and `refuel_at_dock` (defaults to 1498 kg).
+    pub fuel_capacity_kg: Option<f64>,
     /// Whether no module fits into the hold any more.
     pub hold_is_full: bool,
     /// Whether the server refuses an install inside the ship, by how many were ordered before it.
@@ -170,6 +175,8 @@ impl Outfit {
             aft: "y-",
             fuel_docks: Vec::new(),
             gives_no_fuel: false,
+            fuel_bay_kg: None,
+            fuel_capacity_kg: None,
             hold_is_full: false,
             refuses_install: |_| false,
             beacons: Vec::new(),
@@ -550,8 +557,13 @@ impl Outfit {
             }
             "refuel_at_dock" if dock.is_some() && self.gives_no_fuel => return Some(Err(refused("CustomNotify"))),
             "refuel_at_dock" if dock.is_some_and(|id| self.fuel_docks.contains(&id)) => {
-                ship.fuel_kg = 982.0;
-                json!({"fuel": 982.0, "fuel_capacity": 1_498.0})
+                let cap = self.fuel_capacity_kg.unwrap_or(1_498.0);
+                if let Some(step) = self.fuel_bay_kg {
+                    ship.fuel_kg = (ship.fuel_kg + step).min(cap);
+                } else {
+                    ship.fuel_kg = 982.0;
+                }
+                json!({"fuel": ship.fuel_kg, "fuel_capacity": cap})
             }
             "refuel_at_dock" => return Some(Err(refused("not_docked"))),
             _ => return None,
@@ -590,6 +602,9 @@ pub struct CrecheGame {
     pub dock_refusal: Option<DockRefusalFn>,
     /// Optional numeric section_id used for `target_ports` in `list_dock_ports` (defaults to `dock.id`).
     pub target_section_id: Option<u64>,
+    /// Optional custom `ship_ports` list returned by `list_dock_ports` (e.g. with `position` and
+    /// `facing` for testing overhang-based port selection).
+    pub ship_ports: Option<Vec<Value>>,
     /// Whether the large structure stands around the ship, and its type.
     pub inside: bool,
     pub hull_type: &'static str,
@@ -610,6 +625,9 @@ pub struct CrecheGame {
     docked: Option<(usize, f64)>,
     /// Whether the magnet lets go of the ship on this way in.
     slips: bool,
+    /// Optional velocity imparted once when the magnet loses the ship (simulating a moving run-in).
+    pub slips_velocity: Option<Vec3>,
+    slip_moved: bool,
     /// Whether a flight is on.
     flies: bool,
     /// How the last way in ended.
@@ -645,6 +663,7 @@ impl CrecheGame {
             extra_dock_lane: false,
             dock_refusal: None,
             target_section_id: None,
+            ship_ports: None,
             inside: true,
             hull_type: "Old Hull",
             outfit: None,
@@ -656,6 +675,8 @@ impl CrecheGame {
             way_in: None,
             docked: None,
             slips: false,
+            slips_velocity: None,
+            slip_moved: false,
             flies: false,
             ended: Value::Null,
             undocked_s: f64::NEG_INFINITY,
@@ -697,12 +718,15 @@ impl CrecheGame {
 
     /// Adds to a reading of the ship what only its outfit tells.
     fn complete(&self, command: &str, reading: &mut Value) {
-        if command == "get_vitals"
-            && let Some(outfit) = &self.outfit
-        {
-            let output_mw = json!((outfit.generator)(self.ship.time_s));
-            reading["fuel_capacity"] = json!(1_498.0);
-            (reading["power_load"], reading["power_output"]) = (output_mw.clone(), output_mw);
+        if command == "get_vitals" {
+            if let Some((idx, _)) = self.docked {
+                reading["docked_point_id"] = json!(self.docks[idx].id);
+            }
+            if let Some(outfit) = &self.outfit {
+                let output_mw = json!((outfit.generator)(self.ship.time_s));
+                reading["fuel_capacity"] = json!(outfit.fuel_capacity_kg.unwrap_or(1_498.0));
+                (reading["power_load"], reading["power_output"]) = (output_mw.clone(), output_mw);
+            }
         }
     }
 
@@ -713,6 +737,16 @@ impl CrecheGame {
             let (now_s, works) = (self.ship.time_s, outfit.working(self.ship.time_s));
             let (draws, gives) = (works.iter().map(|m| draw_mw(m.0)).sum::<f64>(), (outfit.generator)(now_s));
             assert!(gives <= 0.0 || draws <= gives, "the main breaker tripped: {draws} of {gives} MW at {now_s} s");
+        }
+        if let Some((_, since, _)) = self.way_in
+            && self.slips
+            && !self.slip_moved
+            && self.ship.time_s >= since + CAPTURED_S
+        {
+            self.slip_moved = true;
+            if let Some(vel) = self.slips_velocity {
+                self.ship.velocity = vel;
+            }
         }
         if let Some((dock, _, _)) =
             self.way_in.take_if(|(_, since, closes)| *closes && self.ship.time_s >= *since + DOCKED_S)
@@ -793,9 +827,13 @@ impl CrecheGame {
                 let target_sec = self
                     .target_section_id
                     .map_or_else(|| json!(dock.id), |sec| json!(sec));
+                let ship_ports = self
+                    .ship_ports
+                    .clone()
+                    .unwrap_or_else(|| side(json!(7), dock.ready[0]));
                 let mut lanes = vec![json!({
                     "kind": dock.lane,
-                    "ship_ports": side(json!(7), dock.ready[0]),
+                    "ship_ports": ship_ports,
                     "target_ports": side(target_sec.clone(), dock.ready[1])
                 })];
                 if self.extra_dock_lane {
@@ -826,6 +864,7 @@ impl CrecheGame {
                 }
                 let away_m = norm(sub(self.docks[dock].place, self.ship.position));
                 self.slips = self.lets_go > 0;
+                self.slip_moved = false;
                 self.lets_go = self.lets_go.saturating_sub(1);
                 self.hung = self.hangs > 0;
                 self.hangs = self.hangs.saturating_sub(1);

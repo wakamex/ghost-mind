@@ -618,7 +618,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
                 "outfit": outfit.unwrap_or(true),
                 "require_leap": require_leap.unwrap_or(false),
                 "take_all": take_all.unwrap_or(false),
-                "refuel": refuel.unwrap_or(true),
+                "refuel": refuel.unwrap_or(crate::step::CrecheRefuel::Enabled(true)),
             })
         }
         Step::CrecheBay {} => json!({"action": "creche_bay"}),
