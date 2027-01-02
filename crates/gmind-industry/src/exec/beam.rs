@@ -296,6 +296,21 @@ fn not_activated(event: &Value) -> Option<String> {
     (event["event"] == "beam_failed" && is_cannot_activate(why)).then(|| why.to_owned())
 }
 
+fn is_manual_turret_busy(reason: &str) -> bool {
+    let low = reason.to_ascii_lowercase();
+    low.contains("manualturretbusy") || low.contains("manual turret busy")
+}
+
+/// If `event` is a `beam_failed` reporting `ManualTurretBusy`, returns its `module_id`.
+fn manual_turret_busy_module(event: &Value) -> Option<Value> {
+    if event["event"] != "beam_failed" {
+        return None;
+    }
+    let payload = &event["payload"];
+    let why = payload["reason"].as_str()?;
+    is_manual_turret_busy(why).then(|| payload.get("module_id").cloned()).flatten()
+}
+
 fn is_shield_sealed(why: &str) -> bool {
     why.contains("displacementshieldsealed") || why.contains("displacement shield")
 }
@@ -873,6 +888,24 @@ impl Beam<'_> {
         elsewhere || state["hitting"] == false
     }
 
+    fn refuse_manual_turret_busy(&mut self, module_id: &Value, ctx: &ExecContext<'_>) {
+        let wanted_id = parse_id_string(module_id);
+        if let Some(idx) = self.lasers.iter().position(|laser| {
+            laser == module_id || (wanted_id.is_some() && parse_id_string(laser) == wanted_id)
+        })
+            && !self.refused[idx]
+        {
+            self.refused[idx] = true;
+            self.lit[idx] = false;
+            self.lit_since[idx] = None;
+            self.next_retry[idx] = None;
+            ctx.options.log_decision(
+                "harvest_laser_refused",
+                json!({"module_id": self.lasers[idx], "error": "ManualTurretBusy"}),
+            );
+        }
+    }
+
     async fn hold(
         &mut self,
         client: &mut impl GhostClient,
@@ -921,16 +954,22 @@ impl Beam<'_> {
                 continue;
             }
             refused = event.as_ref().and_then(not_activated).or(refused);
+            if let Some(module_id) = event.as_ref().and_then(manual_turret_busy_module) {
+                self.refuse_manual_turret_busy(&module_id, ctx);
+            }
+            while let Ok(Some(queued)) = client.wait_event(&["beam_failed"], Duration::ZERO).await {
+                if let Some(module_id) = manual_turret_busy_module(&queued) {
+                    self.refuse_manual_turret_busy(&module_id, ctx);
+                } else if refused.is_none() {
+                    refused = not_activated(&queued);
+                }
+            }
             let look = self.look(client, None, ctx).await?;
             // A beam that the game would not activate has cut nothing, which says nothing about the rock.
-            if !look.any_firing && !cut.hit && cut.pieces_taken == 0 {
-                if refused.is_none() {
-                    let queued = client.wait_event(&["beam_failed"], Duration::ZERO).await;
-                    refused = queued.ok().flatten().as_ref().and_then(not_activated);
-                }
-                if let Some(why) = &refused {
-                    bail!("beam_failed: {why}");
-                }
+            if !look.any_firing && !cut.hit && cut.pieces_taken == 0
+                && let Some(why) = &refused
+            {
+                bail!("beam_failed: {why}");
             }
             if !look.hot_lit.is_empty() {
                 let now = Instant::now();
@@ -963,7 +1002,7 @@ impl Beam<'_> {
                 for idx in look.dark_lit {
                     self.lit[idx] = false;
                     self.lit_since[idx] = None;
-                    if self.next_retry[idx].is_none() {
+                    if !self.refused[idx] && self.next_retry[idx].is_none() {
                         self.next_retry[idx] = Some(now + RETRY_COOLDOWN);
                     }
                 }

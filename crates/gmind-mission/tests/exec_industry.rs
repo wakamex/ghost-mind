@@ -41,7 +41,7 @@ mod beam_tests {
     }
 
     async fn harvest(
-        game: &mut LeapGame,
+        game: &mut impl GhostClient,
         opts: &RunOptions,
         max_cuts: usize,
         cut_s: u64,
@@ -153,6 +153,130 @@ mod beam_tests {
         };
         let (early_s, late_s) = (cut("").await, cut(r#", "light_early": false"#).await);
         assert!(late_s > 15.0 && late_s < 25.0 && early_s > late_s + 5.0, "{early_s:.1} s and {late_s:.1} s of light");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_approach_to_shade_from_eight_km_lights_the_laser_before_the_stop() {
+        let mut game = LeapGame::new(add(CENTRE, [-8_000.0, 0.0, 0.0]), CENTRE, 0.0);
+        game.rock = Some((CENTRE, RADIUS_M));
+        game.cruise_mps = 60.0;
+        // Hot enough to take the shade branch (`fly_into_shade`), cool enough not to abort.
+        game.sun_k = 300.0;
+        game.sunny_k = 200.0;
+        let opts = RunOptions { flight_economy: 1.0, ..RunOptions::default() };
+        let out = harvest(&mut game, &opts, 1, 20).await.unwrap();
+        assert_eq!(out["cuts"], 1);
+        assert_eq!(game.beams_started.len(), 1, "lit once: {:?}", game.beams_started);
+        assert_eq!(game.active_beams(), 0);
+        let longest_s = game.cuts_s.iter().copied().fold(0.0, f64::max);
+        assert!(longest_s > 60.0, "expected early light during 60 m/s approach, got {longest_s:.1} s");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn three_lasers_with_one_lens_starts_only_the_lensed_one() {
+        struct EmptyUnknownCharges {
+            inner: LeapGame,
+            empty_ids: HashSet<u64>,
+        }
+        impl GhostClient for EmptyUnknownCharges {
+            type Beside = <LeapGame as GhostClient>::Beside;
+            async fn call(&mut self, command: &str, arguments: Value) -> anyhow::Result<Value> {
+                if command == "list_charges"
+                    && arguments["module_id"].as_u64().is_some_and(|id| self.empty_ids.contains(&id))
+                {
+                    return Ok(json!({}));
+                }
+                self.inner.call(command, arguments).await
+            }
+            async fn beside(&self) -> anyhow::Result<Self::Beside> { self.inner.beside().await }
+            fn holds_lease(&self) -> bool { self.inner.holds_lease() }
+            async fn try_claim(&mut self, controller_id: &str, ttl_seconds: u32) -> anyhow::Result<Value> {
+                self.inner.try_claim(controller_id, ttl_seconds).await
+            }
+            async fn release(&mut self) -> anyhow::Result<()> { self.inner.release().await }
+            async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> anyhow::Result<Option<Value>> {
+                self.inner.wait_event(names, timeout).await
+            }
+            fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> { self.inner.kept() }
+            fn since_landing(&self) -> Option<Duration> { self.inner.since_landing() }
+            fn recent_events(&self, name: &str, within: Duration) -> Option<Vec<Value>> {
+                self.inner.recent_events(name, within)
+            }
+            fn set_harmless(&self, ships: HashSet<String>) { self.inner.set_harmless(ships); }
+            fn is_in_front(&self) -> Option<bool> { self.inner.is_in_front() }
+        }
+
+        let mut inner = asteroid(1_505.0);
+        inner.fit_lasers(&[106, 201, 202]);
+        // 106 explicitly reports no lens; 201 returns empty `{}` from list_charges; only 202 has a lens.
+        inner.lensless_lasers.insert(106);
+        let mut game = EmptyUnknownCharges { inner, empty_ids: HashSet::from([201]) };
+        let out = harvest(&mut game, &RunOptions::default(), 1, 20).await.unwrap();
+        assert_eq!(out["cuts"], 1);
+        assert_eq!(out["lasers_ready"], 1);
+        let started_ids: Vec<u64> = game.inner.beams_started.iter().map(|(id, _, _)| *id).collect();
+        assert_eq!(started_ids, vec![202], "must start only lensed laser 202: {started_ids:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn second_unlinked_laser_refused_with_manual_turret_busy_is_not_retried() {
+        struct ManualTurretBusyGame {
+            inner: LeapGame,
+            busy_id: u64,
+            busy_starts: usize,
+            pending: std::collections::VecDeque<Value>,
+        }
+        impl GhostClient for ManualTurretBusyGame {
+            type Beside = <LeapGame as GhostClient>::Beside;
+            async fn call(&mut self, command: &str, arguments: Value) -> anyhow::Result<Value> {
+                if command == "start_mining" && arguments["module_id"].as_u64() == Some(self.busy_id) {
+                    self.busy_starts += 1;
+                    self.pending.push_back(json!({
+                        "event": "beam_failed",
+                        "payload": {"reason": "ManualTurretBusy", "module_id": self.busy_id, "cause": ""},
+                    }));
+                    return Ok(json!({"issued": true}));
+                }
+                if command == "get_beam_state" && arguments["module_id"].as_u64() == Some(self.busy_id) {
+                    return Ok(json!({"firing": false, "hitting": false, "range": 12_000.0}));
+                }
+                self.inner.call(command, arguments).await
+            }
+            async fn beside(&self) -> anyhow::Result<Self::Beside> { self.inner.beside().await }
+            fn holds_lease(&self) -> bool { self.inner.holds_lease() }
+            async fn try_claim(&mut self, controller_id: &str, ttl_seconds: u32) -> anyhow::Result<Value> {
+                self.inner.try_claim(controller_id, ttl_seconds).await
+            }
+            async fn release(&mut self) -> anyhow::Result<()> { self.inner.release().await }
+            async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> anyhow::Result<Option<Value>> {
+                if names.contains(&"beam_failed")
+                    && let Some(ev) = self.pending.pop_front()
+                {
+                    return Ok(Some(ev));
+                }
+                self.inner.wait_event(names, timeout).await
+            }
+            fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> { self.inner.kept() }
+            fn since_landing(&self) -> Option<Duration> { self.inner.since_landing() }
+            fn recent_events(&self, name: &str, within: Duration) -> Option<Vec<Value>> {
+                self.inner.recent_events(name, within)
+            }
+            fn set_harmless(&self, ships: HashSet<String>) { self.inner.set_harmless(ships); }
+            fn is_in_front(&self) -> Option<bool> { self.inner.is_in_front() }
+        }
+
+        let mut inner = asteroid(1_505.0);
+        inner.fit_lasers(&[106, 201]);
+        let mut game = ManualTurretBusyGame {
+            inner,
+            busy_id: 201,
+            busy_starts: 0,
+            pending: std::collections::VecDeque::new(),
+        };
+        let out = harvest(&mut game, &RunOptions::default(), 1, 30).await.unwrap();
+        assert_eq!(out["cuts"], 1);
+        assert_eq!(game.busy_starts, 1, "laser 201 refused with ManualTurretBusy must not be retried");
+        assert_eq!(game.inner.active_beams(), 0);
     }
 
     #[tokio::test(start_paused = true)]

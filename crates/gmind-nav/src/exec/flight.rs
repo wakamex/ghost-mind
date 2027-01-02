@@ -217,6 +217,27 @@ pub async fn fly_point_guarded(
     baseline_hull_damage: f64,
     options: &RunOptions,
 ) -> Result<SafetySnapshot> {
+    fly_point_guarded_inner(client, point, gap_m, baseline_hull_damage, options, None).await
+}
+
+pub(crate) async fn fly_point_guarded_with_ctx(
+    client: &mut impl GhostClient,
+    point: [f64; 3],
+    gap_m: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<SafetySnapshot> {
+    let (hull_damage, options) = (ctx.baseline_hull_damage, ctx.options);
+    fly_point_guarded_inner(client, point, gap_m, hull_damage, options, Some(ctx)).await
+}
+
+async fn fly_point_guarded_inner(
+    client: &mut impl GhostClient,
+    point: [f64; 3],
+    gap_m: f64,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+    mut ctx: Option<&mut ExecContext<'_>>,
+) -> Result<SafetySnapshot> {
     wait_for_flight_unsuppressed(client, options).await;
     let flight = json!({
         "ball_id": 0,
@@ -230,8 +251,23 @@ pub async fn fly_point_guarded(
     let mut cleared_overlap = false;
     let mut throttle_retries = 0u8;
     loop {
+        if let Some(ctx) = ctx.as_deref_mut() {
+            ctx.darken_early_beams(client).await;
+        }
         order_flight(client, flight.clone()).await.context("fly_to point failed")?;
-        match monitor_guided_flight_outcome(client, to, gap_m, baseline_hull_damage, options).await? {
+        if let Some(ctx) = ctx.as_deref_mut() {
+            ctx.allow_early_beams();
+        }
+        match monitor_guided_flight_outcome(
+            client,
+            to,
+            gap_m,
+            baseline_hull_damage,
+            options,
+            ctx.as_deref_mut(),
+        )
+        .await?
+        {
             GuidedOutcome::Finished(snap) => {
                 let end = flight_end(client).await.unwrap_or_default();
                 if is_held_throttle_end(&end) && throttle_retries < 2 {
@@ -249,6 +285,9 @@ pub async fn fly_point_guarded(
             GuidedOutcome::DetourStalled(err) => {
                 if !cleared_overlap {
                     cleared_overlap = true;
+                    if let Some(ctx) = ctx.as_deref_mut() {
+                        ctx.darken_early_beams(client).await;
+                    }
                     match try_clear_overlapping_obstacle(client, to, baseline_hull_damage, options).await? {
                         OverlapClear::Cleared => continue,
                         OverlapClear::NoOverlap => return Err(err.into()),
@@ -1294,7 +1333,7 @@ async fn steer_to_object_inner(
         order_flight(client, flight).await.context("fly_to target failed")?;
         let to = Destination::Object(ball_id);
         let (snap, stopped_close_enough) =
-            match monitor_guided_flight_outcome(client, to, gap_m, baseline_hull_damage, options).await? {
+            match monitor_guided_flight_outcome(client, to, gap_m, baseline_hull_damage, options, None).await? {
                 GuidedOutcome::Finished(snap) => (snap, false),
                 GuidedOutcome::StoppedCloseEnough(snap) => (snap, true),
                 GuidedOutcome::DetourStalled(err) => {
@@ -1633,7 +1672,7 @@ pub async fn monitor_guided_flight(
     baseline_hull_damage: f64,
     options: &RunOptions,
 ) -> Result<SafetySnapshot> {
-    match monitor_guided_flight_outcome(client, to, gap_m, baseline_hull_damage, options).await? {
+    match monitor_guided_flight_outcome(client, to, gap_m, baseline_hull_damage, options, None).await? {
         GuidedOutcome::Finished(snap) | GuidedOutcome::StoppedCloseEnough(snap) => Ok(snap),
         GuidedOutcome::DetourStalled(err) => Err(err.into()),
     }
@@ -1645,6 +1684,7 @@ async fn monitor_guided_flight_outcome(
     gap_m: f64,
     baseline_hull_damage: f64,
     options: &RunOptions,
+    mut ctx: Option<&mut ExecContext<'_>>,
 ) -> Result<GuidedOutcome> {
     let poll = options.poll_interval;
     let mut patience = Patience::new(options.max_flight_polls, poll);
@@ -1667,6 +1707,9 @@ async fn monitor_guided_flight_outcome(
         let snap = read_safety_snapshot(client, &options.limits).await?;
         verify_snapshot(client, &snap, baseline_hull_damage, &options.limits, options, "aborted flight for safety").await?;
         look_after(client, &snap, options).await;
+        if let Some(ctx) = ctx.as_deref_mut() {
+            ctx.tend_early_beams(client, &snap).await;
+        }
         if !snap.is_shaded(options.limits.sunlit_k) && snap.external_k.is_finite() {
             options.note_sunlit_temp(snap.solar_system_id, snap.position, snap.external_k);
         }
@@ -1725,6 +1768,9 @@ async fn monitor_guided_flight_outcome(
                     {
                         if let Ok(mut tracker) = options.loss_forecast.lock() {
                             tracker.update_step_heat(&snap, options);
+                        }
+                        if let Some(ctx) = ctx.as_deref_mut() {
+                            ctx.darken_early_beams(client).await;
                         }
                         let _ = client.call("stop", json!({})).await;
                         let retreat_started = Instant::now();

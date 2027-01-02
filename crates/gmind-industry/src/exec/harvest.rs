@@ -234,7 +234,7 @@ async fn maybe_swap_worn_lens(
     low_lens_warned: &mut HashSet<String>,
     options: Option<&crate::runner::RunOptions>,
 ) -> Option<(Option<String>, Option<f64>)> {
-    let loaded = charges.get("loaded").filter(|v| !v.is_null());
+    let loaded = has_loaded_lens(charges).then(|| &charges["loaded"]);
     let loaded_name = loaded
         .and_then(|l| l["type_name"].as_str().or_else(|| l["name"].as_str()))
         .map(str::to_owned);
@@ -298,7 +298,7 @@ async fn maybe_swap_worn_lens(
         {
             Ok(after) if after.as_object().is_some_and(|m| !m.is_empty()) => {
                 saw_list_charges = true;
-                if let Some(obj) = after.get("loaded").filter(|v| !v.is_null()) {
+                if let Some(obj) = has_loaded_lens(&after).then(|| &after["loaded"]) {
                     saw_loaded_obj = true;
                     let name = obj["type_name"]
                         .as_str()
@@ -431,7 +431,7 @@ async fn refresh_harvest_lenses(
                     kept.push(module_id.clone());
                     continue;
                 }
-                let loaded = charges.get("loaded").filter(|v| !v.is_null());
+                let loaded = has_loaded_lens(&charges).then(|| &charges["loaded"]);
                 if let Some(loaded_obj) = loaded {
                     let name = loaded_obj["type_name"]
                         .as_str()
@@ -549,6 +549,13 @@ async fn sweep_nearby_loose_ore(
     }
 }
 
+fn has_loaded_lens(charges: &Value) -> bool {
+    charges
+        .get("loaded")
+        .and_then(Value::as_object)
+        .is_some_and(|obj| obj.values().any(|v| !v.is_null()))
+}
+
 /// Selects every online Cutting Laser / mining module that has a loaded lens (ordered by highest
 /// lens health first). When a loaded lens is worn below [`LENS_SWAP_HEALTH`] (10%) and a spare is
 /// in cargo, swaps it via `load_charge` before cutting. When no laser has a loaded lens, falls
@@ -602,7 +609,7 @@ async fn select_mining_modules_with_lens_tracked(
             .await
         {
             Ok(charges) if charges.as_object().is_some_and(|m| !m.is_empty()) => {
-                let loaded = !charges["loaded"].is_null();
+                let loaded = has_loaded_lens(&charges);
                 let spare = charges["available"]
                     .as_array()
                     .is_some_and(|a| !a.is_empty());
@@ -663,7 +670,7 @@ async fn select_mining_modules_with_lens_tracked(
     if usable.iter().any(|u| u.rank == 0) {
         let mut kept = Vec::with_capacity(usable.len());
         for item in usable {
-            if item.rank == 1 {
+            if item.rank != 0 {
                 skipped.push(item.module.module_id);
             } else {
                 kept.push(item);
@@ -755,7 +762,7 @@ pub async fn require_lens(client: &mut impl GhostClient, laser_module_id: &Value
     let spare = charges["available"]
         .as_array()
         .is_some_and(|a| !a.is_empty());
-    let loaded = !charges["loaded"].is_null();
+    let loaded = has_loaded_lens(&charges);
     if !spare && !loaded {
         bail!("Cutting Laser has no loaded lens and no spare lens in cargo");
     }
@@ -1523,9 +1530,21 @@ async fn get_into_reach(
     } else {
         compute_anti_sun_shade_point(client, ball_id, ROCK_CLEARANCE_M).await.ok()
     };
-    let mut is_straight = true;
+    let mut early_beams = if !lasers.is_empty() && !is_debris {
+        Rock::see(client, ball_id, &snap).await.map(|rock| EarlyBeams {
+            lasers: lasers.to_vec(),
+            ball_id: ball_id.to_owned(),
+            centre: rock.centre,
+            radius_m: rock.radius_m,
+            aim: ctx.options.faces.of(&rock),
+            is_last_flight: false,
+            lit: Vec::new(),
+            tried: false,
+        })
+    } else {
+        None
+    };
     if let Some(place) = shade.filter(|place| place.distance_from_ship_m > 300.0) {
-        is_straight = false;
         let point = place.shade_point;
         if !go_beside(client, ball_id, |_, _| point, arrive_range_m, ctx).await? {
             // A ship in some other shadow cannot tell how hot the sun is here. When it turns out to be mild, it
@@ -1534,6 +1553,9 @@ async fn get_into_reach(
             let in_reach_m = arrive_range_m - behind_m - 2.0 * POINT_GAP_M;
             let gaps_m = [in_reach_m, 150.0].into_iter().skip(usize::from(!snap.is_shaded(sunlit_k)));
             for gap_m in gaps_m {
+                if gap_m <= 150.0 {
+                    ctx.early_beams = early_beams.take();
+                }
                 let flown = fly_into_shade(client, place.clone(), ROCK_CLEARANCE_M, gap_m, ctx).await?;
                 if flown["shaded"] == true {
                     break;
@@ -1544,18 +1566,8 @@ async fn get_into_reach(
         left_m = way.ok().and_then(|way| way["distance"].as_f64()).unwrap_or(left_m);
     }
     if left_m > arrive_range_m {
-        // Only on the straight way to the rock. One into the shade or off other players ends with more flight orders.
-        if !lasers.is_empty() && is_straight && !is_debris && let Some(rock) = Rock::see(client, ball_id, &snap).await {
-            ctx.early_beams = Some(EarlyBeams {
-                lasers: lasers.to_vec(),
-                ball_id: ball_id.to_owned(),
-                centre: rock.centre,
-                radius_m: rock.radius_m,
-                aim: ctx.options.faces.of(&rock),
-                is_last_flight: false,
-                lit: Vec::new(),
-                tried: false,
-            });
+        if ctx.early_beams.is_none() {
+            ctx.early_beams = early_beams;
         }
         on_heap(|| approach_object_for_harvest(client, ball_id, fly_gap_m, arrive_range_m, ctx)).await?;
     }

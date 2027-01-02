@@ -542,6 +542,7 @@ pub async fn approach_object_for_harvest(
         add(body.center, scale(safe_unit_toward(body.center, here), body.radius + fly_gap_m))
     };
     // A flight off other players keeps the lasers dark.
+    ctx.darken_early_beams(client).await;
     let early_beams = ctx.early_beams.take();
     if on_heap(|| go_beside(client, ball_id, near_side, arrive_range_m, ctx)).await? {
         return Ok(());

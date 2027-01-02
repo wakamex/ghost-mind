@@ -7,7 +7,9 @@ use crate::exec::cast::{FORMS_S, surroundings_listed, watch_cast};
 use crate::exec::dock::{FuelWanted, execute_refuel, see_emptied};
 use crate::exec::escape::break_off;
 use crate::exec::gate::{check_signals, check_step_snapshot, pending_signal, verify_snapshot};
-use crate::exec::flight::{Destination, fly_object_guarded, fly_point_guarded, wait_for_flight_unsuppressed};
+use crate::exec::flight::{
+    Destination, fly_object_guarded, fly_point_guarded_with_ctx, wait_for_flight_unsuppressed,
+};
 use crate::exec::laid_cast::{keeps_away, ships_near, too_near};
 use crate::exec::leap::{
     Around, LONGEST_LOOK_M, LeapLeg, LegState, RELEASE_DELAY_S, RELEASE_SPARE_S, coast_tau_s,
@@ -1234,8 +1236,8 @@ async fn fly_point_direct(
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
     check_place(client, Destination::Point(point), ctx).await?;
-    let (hull_damage, options) = (ctx.baseline_hull_damage, ctx.options);
-    let arrival = fly_point_guarded(client, point, gap_m, hull_damage, options).await?;
+    let options = ctx.options;
+    let arrival = fly_point_guarded_with_ctx(client, point, gap_m, ctx).await?;
     let shaded = arrival.is_shaded(options.limits.sunlit_k);
     Ok(json!({"point": point, "external_k": arrival.external_k, "shaded": shaded}))
 }
@@ -1714,7 +1716,11 @@ pub async fn fly_into_shade(
     if far_m >= gmind_spec::solids::REACH_M
         || stretch.leap_m > 0.0 && leaps_there(client, stretch, place.shade_point, ctx).await?
     {
-        travel(client, &spot(place.shade_point), gap_m, None, Some(&body), ctx).await?;
+        ctx.darken_early_beams(client).await;
+        let early_beams = ctx.early_beams.take();
+        let res = travel(client, &spot(place.shade_point), gap_m, None, Some(&body), ctx).await;
+        ctx.early_beams = early_beams;
+        res?;
         // What was read in flight is off by how far the ship had flown meanwhile.
         place = compute_anti_sun_shade_point(client, &place.target_ball_id, clearance_m).await?;
     }
@@ -4104,6 +4110,7 @@ pub fn safe_unit_toward(from: Vec3, to: Vec3) -> Vec3 {
 mod tests {
     use super::*;
     use crate::exec::Lookout;
+    use crate::exec::flight::fly_point_guarded;
     use crate::exec::leap_game::LeapGame;
     use crate::overlay::LocalOverlay;
     use crate::safety::list_ships;
