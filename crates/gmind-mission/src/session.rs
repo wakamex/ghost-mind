@@ -6205,10 +6205,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     leap_active,
                 ))
                 .await;
-                self.options.keep_ship_speeds(samples);
                 if updated || beside_parked || (snap.thermal_model.is_some() && !snap.all_players.is_empty()) {
                     crate::safety::rejudge_company(&mut snap, &limits);
                 }
+                if !leap_active {
+                    crate::safety::wait_for_speeds(&mut snap, &limits, &samples);
+                }
+                self.options.keep_ship_speeds(samples);
             } else if beside_parked || (snap.thermal_model.is_some() && !snap.all_players.is_empty()) {
                 crate::safety::rejudge_company(&mut snap, &limits);
             }

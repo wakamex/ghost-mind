@@ -6797,9 +6797,9 @@ async fn travel_past_resting_unarmed_player_completes_without_phantom_speed_esca
                 done, 1,
                 "{tag}: travel past a resting player must complete; events={events:#?}"
             );
-            // The ship leaves somebody who may be armed until it has seen them stay in place.
+            // Somebody who may be armed is no reason to leave either, before it is told that they stay in place.
             let left_them = named(&log, "escape_start").iter().any(|escape| escape["contact"] == "Company");
-            assert_eq!(left_them, weapons == unknown, "{tag}: events={events:#?}");
+            assert!(!left_them, "{tag}: events={events:#?}");
         } else {
             assert_eq!(
                 done, 0,

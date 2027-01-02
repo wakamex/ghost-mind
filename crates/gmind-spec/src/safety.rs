@@ -2110,8 +2110,7 @@ pub async fn observe_unknown_player_speeds(
             let radial_moving = ((delta.abs() - own_move) / dt).max(0.0) >= CRAFT_PARKED_SPEED_MPS;
             if !prev.verified {
                 // (sooner, the error of the two places could hide that they move)
-                let clear_s = (2.0 * prev.pos_err_m / CRAFT_PARKED_SPEED_MPS).max(0.5);
-                if !radial_moving && elapsed.as_secs_f64() >= clear_s {
+                if !radial_moving && elapsed.as_secs_f64() >= clear_after_s(&prev) {
                     probe_ids.push(p.ball_id.clone());
                 }
             } else if !radial_moving && prev.speed_mps < CRAFT_PARKED_SPEED_MPS {
@@ -2131,8 +2130,11 @@ pub async fn observe_unknown_player_speeds(
     }
 
     // Cap to at most one `get_direction` probe per look so passive speed observation never crowds
-    // out Leap or combat RPCs.
-    probe_ids.truncate(1);
+    // out Leap or combat RPCs, except for those on whom a decision to leave rests.
+    let must_be_told = |id: &String| snap.danger.as_ref().is_some_and(|danger| danger.must_leave() && danger.counts(id));
+    probe_ids.sort_by_key(|id| !must_be_told(id));
+    let told_now = probe_ids.iter().filter(|id| must_be_told(id)).count();
+    probe_ids.truncate(told_now.max(1));
 
     let cur_positions = if !probe_ids.is_empty() {
         Box::pin(sample_positions_batched(client, snap, &probe_ids, false)).await
@@ -4195,6 +4197,35 @@ pub fn rejudge_company(snapshot: &mut SafetySnapshot, limits: &SafetyLimits) {
     };
 }
 
+/// How long after the first look at somebody the error of the two places can no longer hide that they move.
+fn clear_after_s(first: &ObservedShipSample) -> f64 {
+    (2.0 * first.pos_err_m / CRAFT_PARKED_SPEED_MPS).max(0.5)
+}
+
+/// Puts a decision to leave off to a next look where it rests only on players who may be parked and were first seen so
+/// lately that nobody can tell yet. Whoever attacks, locks, closes in or is known to be hostile counts at once, and so does
+/// somebody whose place the game did not tell.
+pub fn wait_for_speeds(snap: &mut SafetySnapshot, limits: &SafetyLimits, samples: &HashMap<String, ObservedShipSample>) {
+    if !snap.danger.as_ref().is_some_and(Exposure::must_leave) {
+        return;
+    }
+    let now = tokio::time::Instant::now();
+    // (twice as long, since the second place has an error too)
+    let is_open = |first: &ObservedShipSample| {
+        !first.verified && first.pos.is_some() && now.duration_since(first.at).as_secs_f64() < 2.0 * clear_after_s(first)
+    };
+    let mut if_parked = snap.clone();
+    for p in &mut if_parked.all_players {
+        if !p.speed_known && may_qualify_for_parked_odds(p, limits, snap.hull_hp) && samples.get(&p.ball_id).is_some_and(is_open) {
+            (p.speed_known, p.speed_mps) = (true, 0.0);
+        }
+    }
+    let danger = group_fire(&if_parked, limits);
+    if !danger.as_ref().is_some_and(Exposure::must_leave) {
+        snap.danger = danger;
+    }
+}
+
 /// Whether `player` is verified stationary (`speed_known && speed_mps < 5 m/s`), non-attacking,
 /// not locking us, and beyond the 5 km close-range floor.
 pub fn is_quiet_parked(player: &NearbyShipSummary) -> bool {
@@ -4430,7 +4461,8 @@ pub fn may_qualify_for_parked_odds(
     true
 }
 
-/// Estimated harm in `[0.0, 1.0]` from a Leap escape into the sun at `snapshot`.
+/// The chance that heat kills the ship on a Leap escape into the sun at `snapshot`: that its injuries fill the shell, or it
+/// gets too hot, before it is in shade again.
 /// Uses `snapshot.external_k` when sunlit, or `snapshot.thermal_model.sunlit_external_k` when in shade
 /// with known hot sunlight outside. Returns `0.0` when cold, mild, at post-landing sentinel temperature,
 /// or heat-immune.
@@ -4456,32 +4488,25 @@ pub fn escape_heat_harm(snapshot: &SafetySnapshot, sunlit_k: f64) -> f64 {
     } else {
         return 0.0;
     };
-    let eq_k = outside_k + ghost_world::thermal::DEFAULT_LEAP_HEAT_OFFSET_K;
-    if eq_k <= snapshot.overheat_at_k && snapshot.internal_k < snapshot.overheat_at_k {
-        return 0.0;
-    }
-    let tau_s = snapshot.tau_s.unwrap_or(ghost_world::thermal::DEFAULT_TAU_HEAT_S).max(1.0);
-    let escape_s = 20.0;
-    let peak_k = ghost_world::thermal::predict_temp_after(snapshot.internal_k, eq_k, escape_s, tau_s);
-    let grace_rate = ghost_world::thermal::grace_fill_rate_per_s(
-        peak_k,
+    // (how long the way to the next shade takes is not known, so it is taken as random with this mean)
+    const MEAN_ESCAPE_S: f64 = 20.0;
+    let loss = ghost_world::thermal::forecast_heat_loss(
+        snapshot.internal_k,
+        outside_k,
         snapshot.overheat_at_k,
-        ghost_world::thermal::HEAT_GRACE_FILL_S,
+        snapshot.heat_grace,
+        snapshot.heat_triggered,
+        0.0,
+        snapshot.shell_points,
+        snapshot.shell_points_cap,
+        snapshot.tau_s.unwrap_or(ghost_world::thermal::DEFAULT_TAU_HEAT_S),
+        ghost_world::thermal::DEFAULT_LEAP_HEAT_OFFSET_K,
+        0.0,
+        0.0,
+        false,
+        &SafetyCalibration::default(),
     );
-    let projected_grace = if snapshot.heat_triggered {
-        1.0
-    } else {
-        (snapshot.heat_grace.clamp(0.0, 1.0) + grace_rate * escape_s).clamp(0.0, 1.0)
-    };
-    let cap = snapshot.shell_points_cap.max(1.0);
-    let shell_fraction = (snapshot.shell_points / cap).clamp(0.0, 1.0);
-    let overheat_factor = ((peak_k - snapshot.overheat_at_k) / snapshot.overheat_at_k).clamp(0.0, 1.0);
-    let injury_risk = if snapshot.heat_triggered {
-        1.0
-    } else {
-        projected_grace.max(overheat_factor)
-    };
-    (injury_risk * (0.20 + 0.80 * shell_fraction)).clamp(0.0, 1.0)
+    loss.map_or(0.0, |loss| (-loss.death_s / MEAN_ESCAPE_S).exp())
 }
 
 fn fire_chances_for(
