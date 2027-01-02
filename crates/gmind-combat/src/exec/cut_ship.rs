@@ -26,6 +26,9 @@ use tokio::time::Instant;
 /// Pieces detach below 10% hull; keeping a 5% floor avoids destroying the hull on a retry.
 pub const DEFAULT_PIECE_LEAST_HULL: f64 = 0.05;
 
+/// Maximum consecutive `list_targets` polls without a hull reading while `least_hull` applies.
+const MAX_UNKNOWN_HULL_POLLS: u32 = 5;
+
 /// Parameters for executing a `cut_ship` step.
 #[derive(Debug, Clone)]
 pub struct CutShipParams {
@@ -636,7 +639,23 @@ pub async fn execute_cut_ship(
         None
     });
 
-    let (init_shield, init_hull) = target_health(&targets, &target_ball);
+    let (mut init_shield, mut init_hull) = target_health(&targets, &target_ball);
+    if effective_least_hull.is_some() && init_hull.is_none() {
+        for _ in 0..MAX_UNKNOWN_HULL_POLLS {
+            if let Some(reason) = stop_asked(ctx.options) {
+                bail!("cut_ship stopped cleanly: {reason}");
+            }
+            let _ = client.wait_event(&[], ctx.options.poll_interval).await;
+            targets = client.call("list_targets", json!({})).await.unwrap_or_default();
+            (init_shield, init_hull) = target_health(&targets, &target_ball);
+            if init_hull.is_some() {
+                break;
+            }
+        }
+        if init_hull.is_none() {
+            bail!("cannot cut {target_name}: target hull is unknown");
+        }
+    }
     if init_shield.is_some_and(|s| s > 0.0) {
         bail!("cannot cut {target_name}: the target's shield is up");
     }
@@ -665,6 +684,7 @@ pub async fn execute_cut_ship(
     let mut total_damage = 0.0_f64;
     let mut total_firing_s = 0.0_f64;
     let mut burst_started: Option<Instant> = None;
+    let mut unknown_hull_polls: u32 = 0;
     let mut last_seq: u64 = 0;
 
     let outcome = loop {
@@ -748,6 +768,17 @@ pub async fn execute_cut_ship(
             guard.release_all(client).await;
             bail!("stopped cutting {target_name}: the target's shield is up");
         }
+        if effective_least_hull.is_some() && hull_now.is_none() {
+            guard.release_all(client).await;
+            burst_started = None;
+            unknown_hull_polls += 1;
+            if unknown_hull_polls >= MAX_UNKNOWN_HULL_POLLS {
+                bail!("stopped cutting {target_name}: target hull is unknown");
+            }
+            let _ = client.wait_event(&[], ctx.options.poll_interval).await;
+            continue;
+        }
+        unknown_hull_polls = 0;
 
         if let (Some(prev), Some(curr), Some(t0)) = (last_hull, hull_now, burst_started.take())
             && curr < prev
@@ -880,20 +911,23 @@ pub async fn execute_cut_ship(
         }
 
         // Derive burst length from measured damage rate when approaching least_hull.
+        // Before the rate is measured, release after the shortest burst so hull is checked right away.
         let mut short_burst = false;
-        let wait_dur = if let (Some(floor), Some(curr)) = (effective_least_hull, hull_now)
-            && total_damage > 0.0
-            && total_firing_s > 0.0
-        {
-            let dps = total_damage / total_firing_s;
-            let remaining = (curr - floor).max(0.0);
-            let est_s = remaining / dps;
-            let derived = Duration::from_secs_f64((est_s * 0.5).max(0.0));
-            if derived < ctx.options.poll_interval {
-                short_burst = true;
-                derived
+        let wait_dur = if let (Some(floor), Some(curr)) = (effective_least_hull, hull_now) {
+            if total_damage > 0.0 && total_firing_s > 0.0 {
+                let dps = total_damage / total_firing_s;
+                let remaining = (curr - floor).max(0.0);
+                let est_s = remaining / dps;
+                let derived = Duration::from_secs_f64((est_s * 0.5).max(0.0));
+                if derived < ctx.options.poll_interval {
+                    short_burst = true;
+                    derived
+                } else {
+                    ctx.options.poll_interval
+                }
             } else {
-                ctx.options.poll_interval
+                short_burst = true;
+                Duration::ZERO
             }
         } else {
             ctx.options.poll_interval
@@ -1483,6 +1517,126 @@ mod tests {
                 .history()
                 .iter()
                 .any(|c| c.command == "stop_weapon" && c.arguments["module_id"] == 101)
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_without_firing_when_initial_hull_is_unknown() {
+        let mut client = base_mock();
+        client.set_default("list_targets", json!({"locked": [20], "health": {}}));
+        let opts = RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = execute_cut_ship(&mut client, &default_params(CutUntil::Piece), &mut ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("target hull is unknown"), "{err}");
+        assert!(
+            !client.history().iter().any(|c| c.command == "fire_weapon"),
+            "must not fire when initial hull is unknown"
+        );
+    }
+
+    #[tokio::test]
+    async fn releases_trigger_when_hull_goes_missing_mid_cut() {
+        let mut client = base_mock();
+        client.set_default("list_targets", json!({"locked": [20], "health": {}}));
+        // 1: before loop, 2: loop tick 1, 3: post-first-burst (tiny drop so tick 2 holds trigger),
+        // 4: loop tick 2; default empty health hits tick 3 while the beam is held.
+        client.push_reply(
+            "list_targets",
+            json!({"locked": [20], "health": {"20": {"shield": 0.0, "hull": 0.8}}}),
+        );
+        client.push_reply(
+            "list_targets",
+            json!({"locked": [20], "health": {"20": {"shield": 0.0, "hull": 0.8}}}),
+        );
+        client.push_reply(
+            "list_targets",
+            json!({"locked": [20], "health": {"20": {"shield": 0.0, "hull": 0.799999999}}}),
+        );
+        client.push_reply(
+            "list_targets",
+            json!({"locked": [20], "health": {"20": {"shield": 0.0, "hull": 0.799999999}}}),
+        );
+        let opts = RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = execute_cut_ship(&mut client, &default_params(CutUntil::Piece), &mut ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("target hull is unknown"), "{err}");
+        let hist = client.history();
+        let fires: Vec<usize> = hist
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| (c.command == "fire_weapon").then_some(i))
+            .collect();
+        let stops: Vec<usize> = hist
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| (c.command == "stop_weapon").then_some(i))
+            .collect();
+        let targets: Vec<usize> = hist
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| (c.command == "list_targets").then_some(i))
+            .collect();
+        assert_eq!(fires.len(), 2, "must fire on tick 1 and tick 2, then not again");
+        assert_eq!(stops.len(), 2, "must release after first burst and when hull goes missing");
+        assert!(
+            stops[1] > fires[1] && stops[1] > targets[4],
+            "second stop_weapon must follow tick 2 fire_weapon and tick 3 empty list_targets"
+        );
+    }
+
+    #[tokio::test]
+    async fn releases_first_burst_before_next_look_and_stops_at_least_hull() {
+        let mut client = base_mock();
+        let target_ship = json!({
+            "ships": [{"ball_id": 20, "ship_name": "Target Hull", "distance": 1000.0}]
+        });
+        // 1: baseline, 2: loop tick 1; default is wrecked (empty)
+        client.set_default("list_ships", json!({"ships": []}));
+        client.push_reply("list_ships", target_ship.clone());
+        client.push_reply("list_ships", target_ship);
+        // 1: before loop, 2: loop tick 1, 3: right after first burst; default is 0.0
+        client.set_default(
+            "list_targets",
+            json!({"locked": [20], "health": {"20": {"shield": 0.0, "hull": 0.0}}}),
+        );
+        client.push_reply(
+            "list_targets",
+            json!({"locked": [20], "health": {"20": {"shield": 0.0, "hull": 0.08}}}),
+        );
+        client.push_reply(
+            "list_targets",
+            json!({"locked": [20], "health": {"20": {"shield": 0.0, "hull": 0.08}}}),
+        );
+        client.push_reply(
+            "list_targets",
+            json!({"locked": [20], "health": {"20": {"shield": 0.0, "hull": 0.04}}}),
+        );
+        let opts = RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let out = execute_cut_ship(&mut client, &default_params(CutUntil::Piece), &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(out["outcome"], "least_hull");
+        assert_eq!(out["hull"], 0.04);
+        assert_eq!(client.wait_calls().first(), Some(&Duration::ZERO));
+        let hist = client.history();
+        let fire_pos = hist.iter().position(|c| c.command == "fire_weapon").unwrap();
+        let stop_pos = hist.iter().position(|c| c.command == "stop_weapon").unwrap();
+        let post_targets_pos = hist
+            .iter()
+            .rposition(|c| c.command == "list_targets")
+            .unwrap();
+        assert!(fire_pos < stop_pos && stop_pos < post_targets_pos);
+        assert_eq!(
+            hist.iter().filter(|c| c.command == "list_ships").count(),
+            2,
+            "must stop before the next list_ships look"
         );
     }
 }
