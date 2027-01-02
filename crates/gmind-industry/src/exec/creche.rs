@@ -1389,17 +1389,23 @@ async fn free_any_modules_for_merge(
         return Ok(0);
     }
     let all = modules(client).await?;
-    let mut candidates: Vec<(u8, Value)> = droppable_any(&all, allowed)
+    let mut candidates: Vec<(u8, &Value)> = droppable_any(&all, allowed)
         .into_iter()
-        .map(|m| (drop_rank(m), m["module_id"].clone()))
+        .map(|m| (drop_rank(m), m))
         .collect();
     candidates.sort_by_key(|(rank, _)| *rank);
+    let planned: Vec<&Value> = candidates.into_iter().take(needed).map(|(_, m)| m).collect();
+    if let Ok(cargo) = client.call("list_cargo", json!({})).await {
+        crate::exec::fit::ensure_uninstall_room(client, &cargo, &planned).await?;
+    }
     let mut removed = 0usize;
-    for (_, id) in candidates.into_iter().take(needed) {
-        match take_off(client, &id, ctx).await {
+    for module in planned {
+        let type_name = module["type_name"].as_str().unwrap_or("");
+        match take_off(client, &module["module_id"], type_name, ctx).await {
             Ok(()) => removed += 1,
             Err(err)
-                if err.is::<crate::exec::escape::Interrupted>()
+                if crate::exec::fit::is_unconfirmed_uninstall(&err)
+                    || err.is::<crate::exec::escape::Interrupted>()
                     || crate::exec::escape::stop_asked(ctx.options).is_some() =>
             {
                 return Err(err);
@@ -1433,10 +1439,10 @@ async fn free_exterior_modules_for_merge_opts(
         return Ok(0);
     }
     let all = modules(client).await?;
-    let mut candidates: Vec<(u8, Value)> = match allowed_drop {
+    let mut candidates: Vec<(u8, &Value)> = match allowed_drop {
         Some(allowed) => droppable_exterior(&all, allowed)
             .into_iter()
-            .map(|m| (drop_rank(m), m["module_id"].clone()))
+            .map(|m| (drop_rank(m), m))
             .collect(),
         None => trimmable(&all)
             .into_iter()
@@ -1454,18 +1460,24 @@ async fn free_exterior_modules_for_merge_opts(
                 } else {
                     1
                 };
-                Some((rank, m["module_id"].clone()))
+                Some((rank, m))
             })
             .collect(),
     };
     candidates.sort_by_key(|(rank, _)| *rank);
 
+    let planned: Vec<&Value> = candidates.into_iter().take(needed).map(|(_, m)| m).collect();
+    if let Ok(cargo) = client.call("list_cargo", json!({})).await {
+        crate::exec::fit::ensure_uninstall_room(client, &cargo, &planned).await?;
+    }
     let mut removed = 0usize;
-    for (_, id) in candidates.into_iter().take(needed) {
-        match take_off(client, &id, ctx).await {
+    for module in planned {
+        let type_name = module["type_name"].as_str().unwrap_or("");
+        match take_off(client, &module["module_id"], type_name, ctx).await {
             Ok(()) => removed += 1,
             Err(err)
-                if err.is::<crate::exec::escape::Interrupted>()
+                if crate::exec::fit::is_unconfirmed_uninstall(&err)
+                    || err.is::<crate::exec::escape::Interrupted>()
                     || crate::exec::escape::stop_asked(ctx.options).is_some() =>
             {
                 return Err(err);
@@ -1486,10 +1498,16 @@ async fn stow_spares(client: &mut impl GhostClient, wanted: usize, ctx: &mut Exe
         return Ok(0);
     }
     spares.sort_by_key(|module| is_booster_type(&module["type_name"]));
-    for (removed, spare) in spares[..wanted].iter().enumerate() {
-        match take_off(client, &spare["module_id"], ctx).await {
+    let planned: Vec<&Value> = spares[..wanted].iter().collect();
+    if let Ok(cargo) = client.call("list_cargo", json!({})).await {
+        crate::exec::fit::ensure_uninstall_room(client, &cargo, &planned).await?;
+    }
+    for (removed, spare) in planned.into_iter().enumerate() {
+        let type_name = spare["type_name"].as_str().unwrap_or("");
+        match take_off(client, &spare["module_id"], type_name, ctx).await {
             Err(err)
-                if err.is::<crate::exec::escape::Interrupted>()
+                if crate::exec::fit::is_unconfirmed_uninstall(&err)
+                    || err.is::<crate::exec::escape::Interrupted>()
                     || crate::exec::escape::stop_asked(ctx.options).is_some() =>
             {
                 return Err(err);
@@ -1834,8 +1852,13 @@ async fn ensure_aft_thrusters_with_drop(
             if allowed_drop.is_some_and(|allowed| !module_type_allowed(&module, allowed)) {
                 continue;
             }
-            if let Err(err) = take_off(client, &module["module_id"], ctx).await
-                && (err.is::<crate::exec::escape::Interrupted>()
+            if let Ok(cargo) = client.call("list_cargo", json!({})).await {
+                crate::exec::fit::ensure_uninstall_room(client, &cargo, &[&module]).await?;
+            }
+            let type_name = module["type_name"].as_str().unwrap_or("");
+            if let Err(err) = take_off(client, &module["module_id"], type_name, ctx).await
+                && (crate::exec::fit::is_unconfirmed_uninstall(&err)
+                    || err.is::<crate::exec::escape::Interrupted>()
                     || crate::exec::escape::stop_asked(ctx.options).is_some())
             {
                 return Err(err);
@@ -1947,7 +1970,12 @@ async fn fit_boosters_with_drop(
 }
 
 /// Takes a module off the ship into its hold. Right after a merge the game refuses that until it has saved the merge.
-pub(crate) async fn take_off(client: &mut impl GhostClient, id: &Value, ctx: &mut ExecContext<'_>) -> Result<()> {
+pub(crate) async fn take_off(
+    client: &mut impl GhostClient,
+    id: &Value,
+    type_name: &str,
+    ctx: &mut ExecContext<'_>,
+) -> Result<()> {
     let mut patience = Patience::new(MERGE_SAVED_IN.as_secs() as usize, LOOK);
     while let Err(err) = client.call("uninstall_module", json!({"module_id": id})).await {
         if !err.to_string().contains("Still syncing the last split or merge") || !patience.wait(client, &[], LOOK).await {
@@ -1956,7 +1984,9 @@ pub(crate) async fn take_off(client: &mut impl GhostClient, id: &Value, ctx: &mu
         ctx.look(client, "waiting for the game to save the last merge").await?;
     }
     let gone = |all: &[Value]| all.iter().all(|module| module["module_id"] != *id);
-    modules_when(client, 15, gone, ctx).await?.context("a module did not come off the ship")?;
+    if modules_when(client, 15, gone, ctx).await?.is_none() {
+        return Err(crate::exec::fit::unconfirmed_uninstall_err(type_name, id));
+    }
     Ok(())
 }
 

@@ -4412,6 +4412,19 @@ mod fit_tests {
         client.set_default("install_exterior_module", json!({"ok": true}));
 
         // Uninstall by module_id succeeds and rejects a mismatched type.
+        client.push_reply(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 42, "type_name": "Railgun", "group_name": "Weapon", "online": false, "power_draw": 0.0},
+                {"module_id": 43, "type_name": "Leap Twin Booster", "group_name": "Booster", "online": false, "power_draw": 0.0}
+            ]}),
+        );
+        client.push_reply(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 43, "type_name": "Leap Twin Booster", "group_name": "Booster", "online": false, "power_draw": 0.0}
+            ]}),
+        );
         let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
         let mut ctx = ExecContext::new(0.0, &opts);
         let out = execute_uninstall(&mut client, Some("Railgun"), Some(42), &mut ctx).await.unwrap();
