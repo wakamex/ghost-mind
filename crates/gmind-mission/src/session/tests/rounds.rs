@@ -2104,7 +2104,11 @@ async fn a_step_that_comes_farther_between_its_failures_is_not_given_up() {
     };
     game.later = (1..=8).flat_map(pulse).collect();
     let take = r#"[{"do": "take_nearby", "type": "Silicate Ore", "count": 12}]"#;
-    let (_, log) = watch_game(&mut game, "comes_farther", 300, Some(take)).await;
+    let dir = temp_dir("careful_pilot");
+    let careful = dir.join("overlay.toml");
+    std::fs::write(&careful, "max_shell_injuries = 30.0").unwrap();
+    let (_, log) = watch_game_with(&mut game, "comes_farther", 300, Some(take), Some(careful)).await;
+    let _ = std::fs::remove_dir_all(&dir);
     let count = |name| named(&log, name).len();
     assert!(count("goal_error") > 5, "{:?}", named(&log, "goal_error"));
     assert_eq!((count("goal_failed"), count("mission_done"), game.aboard), (0, 1, 36.0));

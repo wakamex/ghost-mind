@@ -2147,8 +2147,8 @@ async fn in_danger_a_step_only_stops_and_the_loop_gets_the_ship_away() {
             ],
             [1, 1, 1, 0, 0],
         ),
-        // Nothing that the ship could get away from.
-        ("injuries", DOWN_THE_SHADE, || game_at_rest().0, vec![(8.0, |game| shell(game, 65.0, 0.0))], [5, 0, 0, 1, 0]),
+        // A flight in the cold adds none.
+        ("injuries", DOWN_THE_SHADE, || game_at_rest().0, vec![(8.0, |game| shell(game, 65.0, 0.0))], [0, 0, 1, 0, 0]),
         ("raiders", MINE, || mine(BESIDE, [0.0; 3], true), vec![], [1, 1, 0, 1, 1]),
         ("raiders_come", MINE, || mine(COMING, [0.0, -3_000.0, 0.0], true), vec![], [1, 1, 0, 1, 1]),
         ("raiders_no_gear", MINE, || mine(BESIDE, [0.0; 3], false), vec![], [1, 1, 0, 1, 0]),

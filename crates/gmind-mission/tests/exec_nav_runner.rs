@@ -5,6 +5,7 @@ mod interrupted {
 
 use gmind_mission::exec::escape::Interrupted;
 use gmind_testgame::leap_game::{GameLink, LeapGame};
+use gmind_mission::overlay::LocalOverlay;
 use gmind_mission::runner::{RunOptions, execute_step};
 use gmind_mission::step::{Step, parse_mission_str};
 use ghost_world::shapes::{Vec3, add, norm, sub};
@@ -30,7 +31,9 @@ struct Scene {
 /// Flies a step to its end. Returns how often it was interrupted.
 async fn fly(game: &mut LeapGame, step: &Step, away: Vec3) -> usize {
     let signals = Some(Arc::clone(&game.signals));
-    let options = RunOptions { auto_escape: false, signals, ..RunOptions::default() };
+    // The danger that is no lock is a hurt pilot, who stops a step only above a limit of the pilot's own.
+    let careful = LocalOverlay { max_shell_injuries: Some(30.0), ..LocalOverlay::default() };
+    let options = RunOptions { auto_escape: false, signals, ..RunOptions::by(careful) };
     let mut interrupted = 0;
     let try_it = async |mut link: GameLink| Box::pin(execute_step(&mut link, step, 0.0, &options)).await;
     while let Err(error) = game.share(try_it).await {
