@@ -46,9 +46,10 @@ pub(crate) fn refining(
     for (machine_key, slot) in processors(slots) {
         let (command, reason) = match slot.state {
             IndustryJobState::Ready
-                if is_own(state, machine_key, slot)
-                    || (throws_out && is_salvage(slot))
-                    || (refines_ore && is_regolith_recipe(slot)) =>
+                if slot.started_by_you
+                    && (is_own(state, machine_key, slot)
+                        || (throws_out && is_salvage(slot))
+                        || (refines_ore && is_regolith_recipe(slot))) =>
             {
                 let recipe_id = slot.recipe_id.unwrap_or_default();
                 let take_out = ShipCommand::CollectCraft {
@@ -131,7 +132,10 @@ fn is_regolith_recipe(slot: &IndustrySlot) -> bool {
 fn is_own(state: &ArbiterState, machine_key: &str, slot: &IndustrySlot) -> bool {
     let is_put_in = state.active_jobs.get(machine_key) == slot.recipe_id.as_ref()
         && state.active_job_owners.get(machine_key).is_none_or(|owner| owner == REFINING);
-    (is_salvage(slot) || is_regolith_recipe(slot)) && slot.state != IndustryJobState::Idle && is_put_in
+    slot.started_by_you
+        && (is_salvage(slot) || is_regolith_recipe(slot))
+        && slot.state != IndustryJobState::Idle
+        && is_put_in
 }
 
 fn pieces(hold: &Value, name: &str) -> f64 {

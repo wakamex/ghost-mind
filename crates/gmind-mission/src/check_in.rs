@@ -831,6 +831,9 @@ fn running_industry_seconds_left(
             }
         }
         let job = &m["job"];
+        if job["started_by_you"].as_bool() == Some(false) {
+            continue;
+        }
         if !matches!(
             job["state"].as_str(),
             Some("running" | "active" | "in_progress")

@@ -1791,6 +1791,7 @@ async fn settle_salvage_refine(client: &mut impl GhostClient, ctx: &mut ExecCont
             if !key.starts_with("id:")
                 || !slot.is_refiner
                 || slot.state == IndustryJobState::Idle
+                || !slot.started_by_you
                 || !slot
                     .recipe_id
                     .is_some_and(|rid| gmind_spec::industry_types::SALVAGE.iter().any(|(_, id, _)| *id == rid))

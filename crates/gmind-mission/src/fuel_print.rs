@@ -87,7 +87,7 @@ fn own_booked_recipe(
     id_key: &str,
     slot: &IndustrySlot,
 ) -> Option<(String, u64)> {
-    if mission_owns_slot(state, slots, slot) {
+    if !slot.started_by_you || mission_owns_slot(state, slots, slot) {
         return None;
     }
     let is_owner = |key: &str| state.active_job_owners.get(key).is_none_or(|owner| owner == FUEL_PRINT);
@@ -153,6 +153,8 @@ fn fuel_printer_slot<'a>(
         .copied()
         .find(|(_, slot)| is_emergency_printer(slot) && slot.state == IndustryJobState::Idle)
         .or_else(|| candidates.iter().copied().find(|(_, slot)| is_full_printer(slot) && slot.state == IndustryJobState::Idle))
+        .or_else(|| candidates.iter().copied().find(|(_, slot)| is_emergency_printer(slot) && slot.started_by_you))
+        .or_else(|| candidates.iter().copied().find(|(_, slot)| is_full_printer(slot) && slot.started_by_you))
         .or_else(|| candidates.iter().copied().find(|(_, slot)| is_emergency_printer(slot)))
         .or_else(|| candidates.iter().copied().find(|(_, slot)| is_full_printer(slot)))
     {

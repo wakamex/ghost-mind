@@ -11376,6 +11376,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 }
                 None => goal.tick(&tick.world),
             };
+            crate::arbiter::log_other_character_finish_orders(goal, previous, &tick.world, &self.options);
             let resting = matches!(told, GoalTick::Propose(_)) && goal.takes_up(&self.state.next_rounds, system);
             self.operations.tick(goal, previous, &told, &tick.world);
             match told {

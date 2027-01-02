@@ -815,6 +815,8 @@ fn activity_changed_emits_at_start_names_waits_and_dates_back_unexplained_stops(
             recipe_id: Some(69),
             is_refiner: false,
             online: true,
+            started_by_you: true,
+            job_product: None,
         },
     );
     ops.sample(&log, "Rest", &world, false, false, false, 50.0);

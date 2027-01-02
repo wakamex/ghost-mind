@@ -444,6 +444,9 @@ pub enum GoalKind {
         /// Machines skipped because their finished output exceeds the largest cargo container aboard.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         skipped_machines: Vec<String>,
+        /// Machines whose other-character job has already been logged once by this step.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        logged_other_machines: Vec<String>,
     },
     /// Everything that takes the ship, which `runner::execute_step` sees through.
     DelegatedStep {
@@ -1025,6 +1028,7 @@ fn tick_goal_kind_inner(
                 *in_flight = false;
                 *recovered_in_flight = false;
                 if matches!(slot.state, IndustryJobState::Running | IndustryJobState::Ready)
+                    && slot.started_by_you
                     && slot.recipe_id.is_none_or(|r| r == *recipe_id)
                 {
                     // The game accepted `start_job` before the daemon died: adopt the live job
@@ -1044,6 +1048,17 @@ fn tick_goal_kind_inner(
             // Only what this goal has made is fitted, and not under a step that flies the ship.
             let fit = *fit && *batch_started;
             match slot.state {
+                IndustryJobState::Ready if !slot.started_by_you => {
+                    let product = slot
+                        .job_product
+                        .as_deref()
+                        .map(|p| format!(" ({p})"))
+                        .unwrap_or_default();
+                    GoalTick::Failed(format!(
+                        "cannot print on {} ({chosen_key}): machine holds a finished job{product} started by another character",
+                        slot.type_name
+                    ))
+                }
                 IndustryJobState::Ready if fit && world.ship_is_busy => {
                     GoalTick::Blocked("another goal's step has the ship".into())
                 }
@@ -1106,8 +1121,12 @@ fn tick_goal_kind_inner(
         GoalKind::FinishOrders {
             jettison_uncollectable,
             skipped_machines,
+            ..
         } => {
             let is_skipped = |k: &String, s: &IndustrySlot| {
+                if !s.started_by_you {
+                    return true;
+                }
                 let mid = s.module_id.to_string();
                 skipped_machines.iter().any(|sk| sk == k || sk == &mid)
             };
@@ -4048,6 +4067,7 @@ fn lift(step: &Step) -> GoalKind {
         Step::FinishOrders { jettison_uncollectable, .. } => GoalKind::FinishOrders {
             jettison_uncollectable: *jettison_uncollectable,
             skipped_machines: Vec::new(),
+            logged_other_machines: Vec::new(),
         },
         step => GoalKind::DelegatedStep {
             step: Box::new(step.clone()),
@@ -5504,6 +5524,10 @@ pub(crate) fn book_craft(
     for slot in slots.values_mut().filter(|slot| Some(&slot.module_id) == module.as_ref()) {
         slot.state = now_is.clone();
         slot.recipe_id = now_recipe;
+        slot.started_by_you = true;
+        if now_is == IndustryJobState::Idle {
+            slot.job_product = None;
+        }
     }
     if let Some(sink) = &options.log {
         sink.write("decision", what, told);
@@ -5531,6 +5555,7 @@ pub(crate) fn skip_oversized_finish_orders(
     let Some(GoalKind::FinishOrders {
         jettison_uncollectable: false,
         skipped_machines,
+        ..
     }) = current_step_mut(&mut goal.goal)
     else {
         return false;
@@ -5556,6 +5581,85 @@ pub(crate) fn skip_oversized_finish_orders(
         "{goal_id}: skipped oversized finished job on {machine_key} (use install with from_module or finish_orders with jettison_uncollectable: true to clear it): {error}"
     ));
     true
+}
+
+/// Logs once per machine any active (Ready or Running) job started by another character that any
+/// `FinishOrders` step entered or completed during the tick (`previous..=after`) is skipping.
+pub(crate) fn log_other_character_finish_orders(
+    goal: &mut ActiveGoal,
+    previous: usize,
+    world: &ArbiterWorld,
+    options: &RunOptions,
+) {
+    let goal_id = goal.id.clone();
+    let mut others: Vec<(&String, &IndustrySlot)> = world
+        .industry
+        .iter()
+        .filter(|(k, s)| k.starts_with("id:") && s.is_other_character_job())
+        .collect();
+    if others.is_empty() {
+        return;
+    }
+    others.sort_by_key(|(k, _)| *k);
+
+    let log_step = |step: &mut GoalKind| {
+        let GoalKind::FinishOrders {
+            logged_other_machines,
+            ..
+        } = step
+        else {
+            return;
+        };
+        for (key, slot) in &others {
+            let canonical = slot.slot_key();
+            if logged_other_machines
+                .iter()
+                .any(|seen| seen == &canonical || seen == *key)
+            {
+                continue;
+            }
+            logged_other_machines.push(canonical.clone());
+            let product = slot
+                .job_product
+                .clone()
+                .or_else(|| slot.recipe_id.map(|r| format!("recipe {r}")))
+                .unwrap_or_else(|| "unknown product".to_owned());
+            let state = match slot.state {
+                IndustryJobState::Ready => "ready",
+                IndustryJobState::Running => "running",
+                IndustryJobState::Idle => continue,
+            };
+            options.log_decision(
+                "finish_orders_skipped_other",
+                json!({
+                    "goal_id": goal_id,
+                    "machine": canonical,
+                    "type_name": slot.type_name,
+                    "product": product,
+                    "recipe_id": slot.recipe_id,
+                    "state": state,
+                }),
+            );
+            options.say(&format!(
+                "{goal_id}: skipping {state} job on {} ({canonical}) making {product}: started by another character",
+                slot.type_name
+            ));
+        }
+    };
+
+    match &mut goal.goal {
+        GoalKind::Sequence { steps, cursor } => {
+            if !steps.is_empty() {
+                let end = (*cursor).min(steps.len() - 1);
+                if previous <= end {
+                    for step in &mut steps[previous..=end] {
+                        log_step(step);
+                    }
+                }
+            }
+        }
+        other => log_step(other),
+    }
 }
 
 /// Counts the batch of a craft that is out of its machine, or goes on with the runs that its job could not take.
@@ -6187,6 +6291,8 @@ pub(crate) mod tests {
                 recipe_id: None,
                 is_refiner: false,
                 online: true,
+                started_by_you: true,
+                job_product: None,
             },
         );
         let snap = crate::safety::snapshot_from_values(
@@ -8907,6 +9013,8 @@ pub(crate) mod tests {
                 recipe_id: Some(9),
                 is_refiner: false,
                 online: true,
+                started_by_you: true,
+                job_product: None,
             },
         );
         let mut state = ArbiterState::default();
@@ -8946,6 +9054,286 @@ pub(crate) mod tests {
             tick_goal_kind("collect-all", 2, &mut state.goals[0].goal, &two_world),
             GoalTick::Done
         );
+    }
+
+    #[test]
+    fn finish_orders_skips_other_character_ready_job_and_advances() {
+        let mut world = world_of(ship_at_rest());
+        world.industry = parse_industry_slots(&json!({
+            "modules": [
+                {
+                    "module_id": 101,
+                    "name": "Printer",
+                    "online": true,
+                    "job": {
+                        "state": "ready",
+                        "recipe_id": 10,
+                        "started_by_you": false,
+                        "makes": [{"type_name": "Other Part", "quantity": 1.0}]
+                    }
+                },
+                {
+                    "module_id": 102,
+                    "name": "Printer",
+                    "online": true,
+                    "job": {
+                        "state": "ready",
+                        "recipe_id": 11,
+                        "started_by_you": true,
+                        "makes": [{"type_name": "Own Part", "quantity": 1.0}]
+                    }
+                }
+            ]
+        }));
+        let steps = crate::step::parse_mission_str(
+            r#"[{"do": "finish_orders"}, {"do": "undock"}]"#,
+        )
+        .unwrap();
+        let mut state = ArbiterState::default();
+        state
+            .goals
+            .push(mission_to_active_goal("collect-own", 2, "sha", &steps).unwrap());
+
+        let (log, mut rx) = crate::telemetry::test_paused_writer(256);
+        let opts = RunOptions { log: Some(log), ..RunOptions::default() };
+
+        let prev1 = state.goals[0].steps_done();
+        let tick1 = state.goals[0].tick(&world);
+        log_other_character_finish_orders(&mut state.goals[0], prev1, &world, &opts);
+        let GoalTick::Propose(orders1) = tick1 else {
+            panic!("expected CollectCraft for our own job, got {tick1:?}");
+        };
+        assert_eq!(orders1.len(), 1);
+        assert!(matches!(
+            &orders1[0].command,
+            ShipCommand::CollectCraft { machine_key, recipe_id: 11, .. }
+                if machine_key == "id:102" || machine_key == "type:printer"
+        ));
+
+        book_craft(&mut state, &mut world.industry, &orders1[0], &json!({}), &opts);
+
+        let prev2 = state.goals[0].steps_done();
+        let tick2 = state.goals[0].tick(&world);
+        // Logging again while the same other-character job is present does not emit a duplicate.
+        log_other_character_finish_orders(&mut state.goals[0], prev2, &world, &opts);
+        let GoalTick::Propose(orders2) = tick2 else {
+            panic!("expected next step (undock) after own job collected, got {tick2:?}");
+        };
+        assert!(
+            matches!(
+                &orders2[0].command,
+                ShipCommand::ExecuteStep { step, .. } if matches!(step.as_ref(), Step::Undock {})
+            ),
+            "expected undock step, got {orders2:?}"
+        );
+
+        let logged: Vec<_> = rx
+            .drain()
+            .into_iter()
+            .filter(|(k, n, _)| k == "decision" && n == "finish_orders_skipped_other")
+            .collect();
+        assert_eq!(logged.len(), 1, "expected exactly one skip log, got {logged:?}");
+        assert_eq!(logged[0].2["payload"]["machine"], json!("id:101"));
+        assert_eq!(logged[0].2["payload"]["product"], json!("Other Part"));
+    }
+
+    #[test]
+    fn finish_orders_does_not_wait_for_other_character_running_job_and_advances() {
+        let mut world = world_of(ship_at_rest());
+        world.industry = parse_industry_slots(&json!({
+            "modules": [
+                {
+                    "module_id": 201,
+                    "name": "Printer",
+                    "online": true,
+                    "job": {
+                        "state": "running",
+                        "recipe_id": 20,
+                        "started_by_you": false,
+                        "makes": [{"type_name": "Running Part", "quantity": 1.0}]
+                    }
+                },
+                {
+                    "module_id": 202,
+                    "name": "Printer",
+                    "online": true,
+                    "job": {
+                        "state": "ready",
+                        "recipe_id": 21,
+                        "makes": [{"type_name": "Own Part", "quantity": 1.0}]
+                    }
+                }
+            ]
+        }));
+        let steps = crate::step::parse_mission_str(
+            r#"[{"do": "finish_orders"}, {"do": "undock"}]"#,
+        )
+        .unwrap();
+        let mut state = ArbiterState::default();
+        state
+            .goals
+            .push(mission_to_active_goal("collect-own-running", 2, "sha", &steps).unwrap());
+
+        let (log, mut rx) = crate::telemetry::test_paused_writer(256);
+        let opts = RunOptions { log: Some(log), ..RunOptions::default() };
+
+        let prev1 = state.goals[0].steps_done();
+        let tick1 = state.goals[0].tick(&world);
+        log_other_character_finish_orders(&mut state.goals[0], prev1, &world, &opts);
+        let GoalTick::Propose(orders1) = tick1 else {
+            panic!("expected CollectCraft for our own job (missing started_by_you), got {tick1:?}");
+        };
+        assert_eq!(orders1.len(), 1);
+        assert!(matches!(
+            &orders1[0].command,
+            ShipCommand::CollectCraft { recipe_id: 21, .. }
+        ));
+
+        book_craft(&mut state, &mut world.industry, &orders1[0], &json!({}), &opts);
+        let prev2 = state.goals[0].steps_done();
+        let tick2 = state.goals[0].tick(&world);
+        log_other_character_finish_orders(&mut state.goals[0], prev2, &world, &opts);
+        let GoalTick::Propose(orders2) = tick2 else {
+            panic!("expected next step (undock) without waiting for other character's running job, got {tick2:?}");
+        };
+        assert!(
+            matches!(
+                &orders2[0].command,
+                ShipCommand::ExecuteStep { step, .. } if matches!(step.as_ref(), Step::Undock {})
+            ),
+            "expected undock step, got {orders2:?}"
+        );
+
+        let logged: Vec<_> = rx
+            .drain()
+            .into_iter()
+            .filter(|(k, n, _)| k == "decision" && n == "finish_orders_skipped_other")
+            .collect();
+        assert_eq!(logged.len(), 1, "expected exactly one skip log, got {logged:?}");
+        assert_eq!(logged[0].2["payload"]["machine"], json!("id:201"));
+        assert_eq!(logged[0].2["payload"]["product"], json!("Running Part"));
+    }
+
+    #[test]
+    fn finish_orders_after_completed_step_in_sequence_logs_other_character_job_in_same_tick() {
+        let mut world = world_of(ship_at_rest());
+        world.industry = parse_industry_slots(&json!({
+            "modules": [
+                {
+                    "module_id": 251,
+                    "name": "Printer",
+                    "online": true,
+                    "job": {
+                        "state": "ready",
+                        "recipe_id": 25,
+                        "started_by_you": false,
+                        "makes": [{"type_name": "Other Part", "quantity": 1.0}]
+                    }
+                }
+            ]
+        }));
+        let steps = crate::step::parse_mission_str(
+            r#"[{"do": "wait", "seconds": 0}, {"do": "finish_orders"}, {"do": "undock"}]"#,
+        )
+        .unwrap();
+        let mut goal = mission_to_active_goal("seq-finish", 2, "sha", &steps).unwrap();
+
+        let (log, mut rx) = crate::telemetry::test_paused_writer(256);
+        let opts = RunOptions { log: Some(log), ..RunOptions::default() };
+
+        // Step 0 (wait 0s) and step 1 (finish_orders with only another character's job) both
+        // complete in a single tick, advancing cursor from 0 to 2 (undock).
+        let previous = goal.steps_done();
+        assert_eq!(previous, 0);
+        let tick = goal.tick(&world);
+        log_other_character_finish_orders(&mut goal, previous, &world, &opts);
+
+        assert_eq!(goal.steps_done(), 2);
+        let GoalTick::Propose(orders) = tick else {
+            panic!("expected undock proposal after wait + finish_orders, got {tick:?}");
+        };
+        assert!(matches!(
+            &orders[0].command,
+            ShipCommand::ExecuteStep { step, .. } if matches!(step.as_ref(), Step::Undock {})
+        ));
+
+        let logged: Vec<_> = rx
+            .drain()
+            .into_iter()
+            .filter(|(k, n, _)| k == "decision" && n == "finish_orders_skipped_other")
+            .collect();
+        assert_eq!(logged.len(), 1, "expected exactly one skip log, got {logged:?}");
+        assert_eq!(logged[0].2["payload"]["machine"], json!("id:251"));
+        assert_eq!(logged[0].2["payload"]["product"], json!("Other Part"));
+    }
+
+    #[test]
+    fn craft_picks_free_machine_and_refuses_other_character_finished_job() {
+        let steps = crate::step::parse_mission_str(
+            r#"[{"do": "craft", "module": "Printer", "recipe_id": 30, "runs": 1}]"#,
+        )
+        .unwrap();
+
+        // Two Printers: one holds another character's finished job, one is Idle -> picks Idle.
+        let mut two = world_of(ship_at_rest());
+        two.industry = parse_industry_slots(&json!({
+            "modules": [
+                {
+                    "module_id": 301,
+                    "name": "Printer",
+                    "online": true,
+                    "job": {
+                        "state": "ready",
+                        "recipe_id": 99,
+                        "started_by_you": false,
+                        "makes": [{"type_name": "Other Part", "quantity": 1.0}]
+                    }
+                },
+                {
+                    "module_id": 302,
+                    "name": "Printer",
+                    "online": true,
+                    "job": null
+                }
+            ]
+        }));
+        let mut goal_two = mission_to_active_goal("print-two", 2, "sha", &steps).unwrap();
+        let GoalTick::Propose(orders) = goal_two.tick(&two) else {
+            panic!("expected StartCraft on free Printer");
+        };
+        assert!(matches!(
+            &orders[0].command,
+            ShipCommand::StartCraft { machine_key, recipe_id: 30, .. } if machine_key == "id:302"
+        ));
+
+        // Only one Printer and it holds another character's finished job -> refused with reason.
+        let mut one = world_of(ship_at_rest());
+        one.industry = parse_industry_slots(&json!({
+            "modules": [
+                {
+                    "module_id": 301,
+                    "name": "Printer",
+                    "online": true,
+                    "job": {
+                        "state": "ready",
+                        "recipe_id": 99,
+                        "started_by_you": false,
+                        "makes": [{"type_name": "Other Part", "quantity": 1.0}]
+                    }
+                }
+            ]
+        }));
+        let mut goal_one = mission_to_active_goal("print-one", 2, "sha", &steps).unwrap();
+        let tick = goal_one.tick(&one);
+        match tick {
+            GoalTick::Failed(why) => {
+                assert!(
+                    why.contains("another character") && why.contains("Other Part"),
+                    "refusal must explain why: {why}"
+                );
+            }
+            other => panic!("expected Failed refusal for other-character finished job, got {other:?}"),
+        }
     }
 
     #[test]
@@ -9197,6 +9585,8 @@ pub(crate) mod tests {
                     recipe_id: recipe,
                     is_refiner: ty.contains("Processor"),
                     online: true,
+                    started_by_you: true,
+                    job_product: None,
                 },
             );
         };

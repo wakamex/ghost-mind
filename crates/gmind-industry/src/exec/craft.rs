@@ -2290,6 +2290,7 @@ pub async fn check_mission_craft_inputs(
             .and_then(|slots| find_slot(slots, &entry.machine_key))
             .is_some_and(|slot| {
                 slot.state == gmind_spec::industry_types::IndustryJobState::Ready
+                    && slot.started_by_you
                     && slot.recipe_id == Some(entry.recipe_id)
             });
         let cache_key = (mid.to_string(), entry.recipe_id);

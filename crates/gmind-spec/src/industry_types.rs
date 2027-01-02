@@ -134,9 +134,19 @@ pub struct IndustrySlot {
     pub is_refiner: bool,
     /// Whether the module is online (`false` only when the game explicitly reports `"online": false`).
     pub online: bool,
+    /// Whether the job in the slot was started by this character (`false` only when the game
+    /// explicitly reports `"started_by_you": false`).
+    pub started_by_you: bool,
+    /// First output product name from `job.makes[0].type_name`, if reported.
+    pub job_product: Option<String>,
 }
 
 impl IndustrySlot {
+    /// Whether this slot holds an active (running or ready) job started by another character.
+    pub fn is_other_character_job(&self) -> bool {
+        self.state != IndustryJobState::Idle && !self.started_by_you
+    }
+
     /// What an order to this machine takes up, by whichever name it calls the machine.
     pub fn resource(&self) -> ResourceSlot {
         ResourceSlot::Printer { key: self.module_id.to_string() }
@@ -159,9 +169,9 @@ impl IndustrySlot {
 /// For type-based keys (`"type:assembler"` or `"assembler"`), prefers exact case-insensitive
 /// `type_name` matches before substring fallback (so `"Assembler"` never collides with
 /// `"Emergency Assembler"`), and ranks matching slots online before offline, then `Idle` ->
-/// `Ready` -> `Running` with a deterministic `module_id` tie-breaker so repeated `leave: true`
-/// crafts fan out cleanly across multi-machine hulls and skip offline machines when an online
-/// one is available.
+/// own `Ready` -> own `Running` -> other-character `Running` -> other-character `Ready` with a
+/// deterministic `module_id` tie-breaker so repeated `leave: true` crafts fan out cleanly across
+/// multi-machine hulls and skip offline or blocked machines when another is available.
 pub fn find_slot<'a>(slots: &'a HashMap<String, IndustrySlot>, machine_key: &str) -> Option<&'a IndustrySlot> {
     let lower = machine_key.to_ascii_lowercase();
     if !lower.starts_with("type:")
@@ -186,8 +196,10 @@ pub fn find_slot<'a>(slots: &'a HashMap<String, IndustrySlot>, machine_key: &str
         matches.sort_by(|a, b| {
             let rank = |s: &IndustrySlot| match s.state {
                 IndustryJobState::Idle => 0u8,
-                IndustryJobState::Ready => 1u8,
-                IndustryJobState::Running => 2u8,
+                IndustryJobState::Ready if s.started_by_you => 1u8,
+                IndustryJobState::Running if s.started_by_you => 2u8,
+                IndustryJobState::Running => 3u8,
+                IndustryJobState::Ready => 4u8,
             };
             (!a.online)
                 .cmp(&(!b.online))
@@ -230,6 +242,12 @@ pub fn parse_industry_slots(ind: &Value) -> HashMap<String, IndustrySlot> {
             "running" | "active" | "in_progress" => IndustryJobState::Running,
             _ => IndustryJobState::Idle,
         };
+        let started_by_you = m["job"]["started_by_you"].as_bool() != Some(false);
+        let job_product = m["job"]["makes"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|item| item["type_name"].as_str())
+            .map(str::to_owned);
         let slot = IndustrySlot {
             module_id: mid.clone(),
             type_name: type_name.clone(),
@@ -237,6 +255,8 @@ pub fn parse_industry_slots(ind: &Value) -> HashMap<String, IndustrySlot> {
             recipe_id: m["job"]["recipe_id"].as_u64(),
             is_refiner: m["kind"] == "processor" && m["online"] == true,
             online: m["online"] != false,
+            started_by_you,
+            job_product,
         };
         let type_key = format!("type:{}", type_name.to_ascii_lowercase());
         map.insert(type_key, slot.clone());
@@ -285,6 +305,69 @@ mod tests {
         assert_eq!(
             find_slot(&offline_only, "type:emergency printer").unwrap().module_id,
             json!(402u64)
+        );
+    }
+
+    #[test]
+    fn find_slot_skips_other_character_finished_job() {
+        let slots = parse_industry_slots(&json!({
+            "modules": [
+                {
+                    "module_id": 501u64,
+                    "name": "Printer",
+                    "online": true,
+                    "job": {
+                        "state": "ready",
+                        "recipe_id": 10,
+                        "started_by_you": false,
+                        "makes": [{"type_name": "Widget", "quantity": 1.0}]
+                    }
+                },
+                {
+                    "module_id": 502u64,
+                    "name": "Printer",
+                    "online": true,
+                    "job": {
+                        "state": "ready",
+                        "recipe_id": 11
+                    }
+                }
+            ]
+        }));
+        // Missing started_by_you counts as ours, so 502 is preferred over 501.
+        assert!(slots["id:502"].started_by_you);
+        assert!(!slots["id:501"].started_by_you);
+        assert_eq!(slots["id:501"].job_product.as_deref(), Some("Widget"));
+        assert!(slots["id:501"].is_other_character_job());
+        assert_eq!(
+            find_slot(&slots, "type:printer").unwrap().module_id,
+            json!(502u64)
+        );
+
+        let with_idle = parse_industry_slots(&json!({
+            "modules": [
+                {
+                    "module_id": 501u64,
+                    "name": "Printer",
+                    "online": true,
+                    "job": {
+                        "state": "ready",
+                        "recipe_id": 10,
+                        "started_by_you": false,
+                        "makes": [{"type_name": "Widget", "quantity": 1.0}]
+                    }
+                },
+                {
+                    "module_id": 503u64,
+                    "name": "Printer",
+                    "online": true,
+                    "job": null
+                }
+            ]
+        }));
+        assert_eq!(
+            find_slot(&with_idle, "type:printer").unwrap().module_id,
+            json!(503u64)
         );
     }
 }

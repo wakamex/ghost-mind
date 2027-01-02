@@ -8,7 +8,7 @@ use crate::arbiter::{
     ActiveGoal, ArbiterState, ArbiterWorld, CollectMode, GoalFailure, GoalKind, GoalTick,
     IndustryJobState, IndustrySlot, Outcome, ShipCommand, StackWatch, arbitrate, book_craft,
     book_jobs_gone, clear_goal_in_flight, current_step, ends_behind_shield, log_order, mark_goal_in_flight,
-    parse_industry_slots, retire, skip_oversized_finish_orders,
+    parse_industry_slots, retire, skip_oversized_finish_orders, log_other_character_finish_orders,
 };
 use crate::daemon::{DaemonStatus, EventSignals, now_ms};
 use crate::exec::dock::{free_room_m3, room_needed_m3};
@@ -1450,6 +1450,7 @@ impl MachineWork<'_> {
                     Some(outcome) => outcome.tick(goal, &world),
                     None => goal.tick(&world),
                 };
+                log_other_character_finish_orders(goal, previous, &world, options);
                 if goal.id != flying { operations.tick(goal, previous, &told, &world); }
                 match told {
                     GoalTick::Propose(wanted) => {

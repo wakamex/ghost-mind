@@ -120,7 +120,8 @@ fn own_booked_slug_recipe(
     machine_key: &str,
     slot: &IndustrySlot,
 ) -> Option<u64> {
-    if mission_owns_slot(state, slots, slot)
+    if !slot.started_by_you
+        || mission_owns_slot(state, slots, slot)
         || state.active_job_owners.get(machine_key).is_some_and(|owner| owner != SLUG_PRINT)
     {
         return None;
@@ -165,6 +166,7 @@ fn full_printer_status<'a>(
                     .find(|(k, s)| s.state == IndustryJobState::Running && own_booked_slug_recipe(state, slots, k, s).is_some())
             })
             .or_else(|| full_online.iter().copied().find(|(_, s)| s.state == IndustryJobState::Idle))
+            .or_else(|| full_online.iter().copied().find(|(_, s)| s.started_by_you))
             .unwrap_or(full_online[0]);
         return PrinterStatus::Available { machine_key: picked.0, slot: picked.1 };
     }
