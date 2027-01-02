@@ -666,7 +666,7 @@ async fn every_gun_goes_off_once_the_ship_has_rested_and_those_come_on_again_tog
             let offline_s = gun.as_ref().unwrap().offline_s;
             assert!((30.0..42.0).contains(&offline_s), "offline after {offline_s:.1} s");
         }
-        game.players = vec![("Raider", [500_000.0, 0.0, 22_000.0], [0.0; 3])];
+        game.players = vec![("Raider", [500_000.0, 0.0, 22_000.0], [10.0, 0.0, 0.0])];
     };
     game.later = vec![(60.0, comes)];
     let log = watch_fight(&mut game, "guns_rest", 3_600, 75).await;

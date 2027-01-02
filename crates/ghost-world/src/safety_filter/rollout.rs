@@ -367,8 +367,10 @@ pub(super) fn simulate_backup(
                 && !state.threats.known_hostile_evade
                 && !state.strain_active()
                 && !state.corruption_active();
-            // Never model a Leap while indoors inside an enclosing structure; match `escape_shade_uses_leap`.
+            // Never model a Leap while indoors inside an enclosing structure or when the shade
+            // Leap line at this place was found blocked on a pure shade escape; match `arbiter.rs`.
             let can_leap = *use_leap
+                && !(is_pure_shade && state.shade_leap_blocked)
                 && super::escape_shade_uses_leap(
                     state,
                     d,

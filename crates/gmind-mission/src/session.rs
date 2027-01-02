@@ -1101,6 +1101,9 @@ struct Session<'a, G: GhostClient> {
     /// True on this tick when the active mission's `on_stranger` policy chose `stay` or `fight`,
     /// suppressing built-in stranger/combat step cuts while keeping thermal checks active.
     policy_suppress_stranger_escape: bool,
+    /// Active script's last `on_stranger` / `on_escape` policy, held while that script keeps its
+    /// `script_claim` so a step finishing, aborting, or failing cannot drop the rule between steps.
+    script_policy_goal: Option<(String, ActiveGoal)>,
     /// Last logged `(goal_id, event, decision)` tuple to keep policy decision logs deduplicated.
     last_policy_log: Option<(String, String, String)>,
     /// When a step last changed the fit or switched a module, after which the game may stop the shield for lack of power.
@@ -2283,6 +2286,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             policy_cache: HashMap::new(),
             policy_override_escape: false,
             policy_suppress_stranger_escape: false,
+            script_policy_goal: None,
             last_policy_log: None,
             fit_changed: None,
             shield_stopped: None,
@@ -5839,7 +5843,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 self.escape.note_leap_refused(now_ms());
             } else {
                 if look.blocked {
-                    self.escape.note_shade_leap_blocked(now_ms());
+                    self.escape.note_shade_leap_blocked_at(now_ms(), look.blocked_line);
                 } else if self.ship.leap.is_none() {
                     self.escape.note_leap_usable();
                 }
@@ -6147,6 +6151,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
             .await;
         self.escape.indoors = physically_indoors;
         ws.indoors = physically_indoors;
+        ws.shade_leap_blocked = snap.is_shaded(limits.sunlit_k)
+            && self.escape.shade_leap_blocked_here(
+                now_ms(),
+                snap.position.unwrap_or(ws.pos),
+            );
         let modules_stranded = self
             .polls
             .cached_modules()
@@ -6159,7 +6168,19 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let beside_parked = active_step_beside_parked(&self.state.goals, snap.solar_system_id);
         if beside_parked {
             limits.beside_parked = true;
-            if snap.all_players.iter().any(|p| !p.speed_known) {
+        }
+        if !snap.stranded {
+            let active_threat = !snap.aggressors.is_empty()
+                || !snap.stronger.is_empty()
+                || snap.all_players.iter().any(|p| p.attacking_me || p.targeting_me);
+            let leap_active = self.ship.leap.is_some() || ws.leaping || self.escape.active;
+            let needs_active_verify =
+                beside_parked && snap.all_players.iter().any(|p| !p.speed_known);
+            let needs_passive_observe = !active_threat
+                && snap.all_players.iter().any(|p| {
+                    !p.speed_known && crate::safety::may_qualify_for_parked_odds(p, &limits, snap.hull_hp)
+                });
+            if needs_active_verify {
                 Box::pin(crate::safety::verify_unknown_player_speeds(
                     self.client,
                     &mut snap,
@@ -6167,8 +6188,22 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     Duration::from_secs(1),
                 ))
                 .await;
+                crate::safety::rejudge_company(&mut snap, &limits);
+            } else if needs_passive_observe {
+                let updated = Box::pin(crate::safety::observe_unknown_player_speeds(
+                    self.client,
+                    &mut snap,
+                    &mut self.observed_ship_samples,
+                    &limits,
+                    leap_active,
+                ))
+                .await;
+                if updated || beside_parked || (snap.thermal_model.is_some() && !snap.all_players.is_empty()) {
+                    crate::safety::rejudge_company(&mut snap, &limits);
+                }
+            } else if beside_parked || (snap.thermal_model.is_some() && !snap.all_players.is_empty()) {
+                crate::safety::rejudge_company(&mut snap, &limits);
             }
-            crate::safety::rejudge_company(&mut snap, &limits);
         }
         // Tick-1 defensive duel promotion: when a calm ship with defend/fight policy is attacked by an
         // opponent we would fight (not itself stronger than peacetime leave_on_sight_above) while a
@@ -6692,7 +6727,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
     async fn world_state(&mut self, snap: &mut SafetySnapshot, extras: &LiveTickExtras) -> WorldState {
         let mut ws =
             build_live_world_state_from_tick(self.client, snap, extras, &self.options.overlay, &mut self.polls).await;
-        snap.thermal_model = Some(ws.thermal_model());
         let system = snap.solar_system_id;
         self.options.no_shade.leave_out(system, &mut ws);
         if !ws.no_shade.is_empty() && self.atlas.system_mut(system).forget_shades(&ws) {
@@ -6758,6 +6792,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 self.position_forecast_active = true;
             }
         }
+        let mut model = ws.thermal_model();
+        if !ghost_world::thermal::is_sunlight(snap.external_k) {
+            model.sunlit_external_k = snap
+                .position
+                .and_then(|pos| crate::exec::route::estimate_sunlit_external_k(snap, pos, &self.options))
+                .or_else(|| snap.position.and_then(|pos| self.atlas.predicted_sunlit_k(system, pos)))
+                .unwrap_or(0.0);
+        }
+        snap.thermal_model = Some(model);
         ws.leaves_contacts = self.escape.active && self.escape.from_someone;
         // Modules that came back with the ship's power would count as offline for up to a minute.
         if !self.was_powered && ws.ship_powered {
@@ -7579,14 +7622,44 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         let options = self.effective_options(world.snap.solar_system_id);
 
-        let policy_goal = (!self.manual_owner_hold())
+        let live_script_id = self
+            .state
+            .script_claim
+            .as_ref()
+            .filter(|c| !c.is_lapsed(now_ms(), crate::script_ipc::CLAIM_LAPSE_MS))
+            .map(|c| c.script_id.as_str());
+        let active_ship_goal = (!self.manual_owner_hold())
             .then(|| {
                 want_ship(&self.state.goals, world.snap.solar_system_id)
                     .next()
-                    .filter(|g| !g.cancelling && (g.on_stranger.is_some() || g.on_escape.is_some()))
                     .cloned()
             })
             .flatten();
+        let policy_goal = match active_ship_goal.filter(|g| !g.cancelling) {
+            Some(goal) if goal.on_stranger.is_some() || goal.on_escape.is_some() => {
+                if let Some(sid) = goal.script_id.as_deref() {
+                    self.script_policy_goal = Some((sid.to_owned(), goal.clone()));
+                }
+                Some(goal)
+            }
+            Some(goal) => {
+                if goal.script_id.as_deref()
+                    == self.script_policy_goal.as_ref().map(|(s, _)| s.as_str())
+                {
+                    self.script_policy_goal = None;
+                }
+                None
+            }
+            None => {
+                if self.manual_owner_hold()
+                    || live_script_id
+                        != self.script_policy_goal.as_ref().map(|(s, _)| s.as_str())
+                {
+                    self.script_policy_goal = None;
+                }
+                self.script_policy_goal.as_ref().map(|(_, g)| g.clone())
+            }
+        };
 
         let mut policy_override = PolicyTickOverride::default();
         if let Some(goal) = policy_goal {
@@ -7595,6 +7668,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             if let Some(reason) = stop_reason {
                 // What the mission has said of an escape under way ends with it.
                 (self.escape.mission_names, self.escape.mission_goes_on) = (None, None);
+                self.script_policy_goal = None;
                 self.stop_goal_by_policy(&goal, &tick.world, &reason).await;
                 return;
             }
@@ -11972,7 +12046,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             if let Some(limit) = goal_limit
                 .or_else(|| (win.priority == 0).then(|| self.active_max_death_chance_override(world.snap.solar_system_id)).flatten())
             {
-                limits.max_death_chance = limit;
+                limits.accept_death_chance(limit);
             }
         }
         if let ShipCommand::ExecuteStep { step, .. } = &win.command
@@ -12010,9 +12084,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
         danger_meanwhile_detail(
             &active_players,
             &world.snap,
-            &limits.arms,
+            &limits,
             usual_s(win, self.polls.stacks()),
-            limits.max_death_chance,
         )
     }
 
@@ -13159,7 +13232,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     } else if look.refused {
                         self.escape.note_leap_refused(world.now_ms);
                     } else if look.blocked {
-                        self.escape.note_shade_leap_blocked(world.now_ms);
+                        let line = look
+                            .blocked_line
+                            .or_else(|| Some((world.snap.position.unwrap_or(world.ws.pos), *point)));
+                        self.escape.note_shade_leap_blocked_at(world.now_ms, line);
                     } else if self.ship.leap.is_none() {
                         self.escape.note_leap_usable();
                     }
@@ -13938,6 +14014,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         ongoing: leap,
                         refused: false,
                         blocked: false,
+                        blocked_line: None,
                         permanent_refusal: false,
                         state_only_ipc: false,
                         script_order_wake: actionable_ready && Instant::now() < tick_ends,
@@ -13958,7 +14035,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.escape.note_leap_refused(now_ms());
         } else {
             if look.blocked {
-                self.escape.note_shade_leap_blocked(now_ms());
+                self.escape.note_shade_leap_blocked_at(now_ms(), look.blocked_line);
             } else if self.ship.leap.is_none() {
                 self.escape.note_leap_usable();
             }
@@ -14129,6 +14206,7 @@ async fn wait_for_tick(
                 ongoing: leap_leg,
                 refused: false,
                 blocked: false,
+                blocked_line: None,
                 permanent_refusal: false,
                 state_only_ipc: !actionable_wake,
                 script_order_wake: actionable_wake && Instant::now() < tick_ends,
@@ -14156,6 +14234,7 @@ async fn wait_for_tick(
                 ongoing: leap_leg,
                 refused: false,
                 blocked: false,
+                blocked_line: None,
                 permanent_refusal: false,
                 state_only_ipc: false,
                 script_order_wake: false,
@@ -14167,6 +14246,7 @@ async fn wait_for_tick(
                 ongoing: leap_leg,
                 refused: false,
                 blocked: false,
+                blocked_line: None,
                 permanent_refusal: false,
                 state_only_ipc: !actionable_wake,
                 script_order_wake: actionable_wake && Instant::now() < tick_ends,
@@ -14217,6 +14297,8 @@ struct LeapLook {
     refused: bool,
     /// True when an escape Leap ended early because an obstacle stood in its path.
     blocked: bool,
+    /// `(from, to)` line of the blocked shade Leap, when known.
+    blocked_line: Option<(Vec3, Vec3)>,
     /// True when the refusal cannot clear on its own (e.g. `LeapNeedsBooster` / `no_booster`).
     permanent_refusal: bool,
     /// True when `wait_for_tick` returned early only to answer state-only script IPC (`Release`,
@@ -14254,6 +14336,7 @@ impl LeapUnderWay {
                 ongoing: Some(self),
                 refused: false,
                 blocked: false,
+                blocked_line: None,
                 permanent_refusal: false,
                 state_only_ipc: false,
                 script_order_wake: false,
@@ -14274,6 +14357,7 @@ impl LeapUnderWay {
                     ongoing: Some(self),
                     refused: false,
                     blocked: false,
+                    blocked_line: None,
                     permanent_refusal: false,
                     state_only_ipc: false,
                     script_order_wake: false,
@@ -14295,11 +14379,15 @@ impl LeapUnderWay {
                 }
                 let refused = ended.is_ok() && self.flees() && !self.leg.engaged();
                 let blocked = ended.is_ok() && self.flees() && self.leg.blocked();
+                let blocked_line = blocked
+                    .then(|| self.leg.start_pos().map(|from| (from, self.leg.target_pos())))
+                    .flatten();
                 self.leg.release(client).await;
                 LeapLook {
                     ongoing: None,
                     refused,
                     blocked,
+                    blocked_line,
                     permanent_refusal,
                     state_only_ipc: false,
                     script_order_wake: false,

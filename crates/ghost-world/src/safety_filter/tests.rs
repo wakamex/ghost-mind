@@ -2733,3 +2733,116 @@ fn pure_heat_escape_calm_sublight_gate_only_applies_to_fast_leap_mild_heat() {
         plans[0].primitive
     );
 }
+
+#[test]
+fn resting_in_shade_with_estimate_only_stays_when_open_way_injures_but_leaves_for_attacker() {
+    let cal = SafetyCalibration::default();
+    let here = [1.5e10, 0.0, 0.0];
+    let mut st = WorldState {
+        pos: here,
+        sun_pos: [0.0; 3],
+        external_k: 2.7,
+        sunlit_external_k: 666.0,
+        internal_k: 495.0,
+        overheat_at_k: 500.0,
+        heat_grace: 0.95,
+        cap_mj: 250.0,
+        cap_max_mj: 250.0,
+        thermal_salves: 0,
+        shell_points: 10.0,
+        shell_points_cap: 100.0,
+        shade_leap_blocked: true,
+        atlas_shades: vec![[1.5e10, 70_000.0, 0.0]],
+        threats: ThreatSnapshot {
+            known_hostile_evade: true,
+            leap_first: true,
+            estimate_only: true,
+            known_hostile_pos: Some([1.5e10, 1_600.0, 0.0]),
+            ..Default::default()
+        },
+        ..WorldState::default()
+    };
+    st.ship_params.has_online_leap = true;
+    st.ship_params.leap_speed_mps = 6_000.0;
+    st.ship_params.cruise_speed_mps = 143.0;
+
+    let idle_dec = evaluate_safety_filter(
+        &st,
+        &ProposedAction::PreemptibleStep { target_pos: None },
+        &cal,
+    );
+    match idle_dec {
+        SafetyDecision::PreemptForBackup { backup, .. } => assert!(
+            matches!(backup.primitive, BackupPrimitive::Hold),
+            "resting ship in shade over estimate alone must hold when the open way injures: {:?}",
+            backup.primitive
+        ),
+        other => panic!("expected Hold in shade over estimate alone, got {other:?}"),
+    }
+
+    st.threats.attacking_me = true;
+    st.threats.under_active_fire = true;
+    st.threats.estimate_only = false;
+    st.threats.attacker_pos = Some([1.5e10, 1_600.0, 0.0]);
+    let attack_dec = evaluate_safety_filter(
+        &st,
+        &ProposedAction::PreemptibleStep { target_pos: None },
+        &cal,
+    );
+    match attack_dec {
+        SafetyDecision::PreemptForBackup { backup, .. } => assert!(
+            !matches!(backup.primitive, BackupPrimitive::Hold),
+            "ship in shade must leave at once when under attack"
+        ),
+        other => panic!("expected PreemptForBackup under attack, got {other:?}"),
+    }
+}
+
+#[test]
+fn planned_flight_does_not_retreat_when_retreat_plus_restart_costs_more_than_continuing() {
+    let cal = SafetyCalibration::default();
+    let here = [1.5e10, 60_000.0, 0.0];
+    let goal = [1.5e10, 100_000.0, 0.0];
+    let mut st = WorldState {
+        pos: here,
+        sun_pos: [0.0; 3],
+        external_k: 515.0,
+        sunlit_external_k: 515.0,
+        internal_k: 510.0,
+        overheat_at_k: 500.0,
+        heat_grace: 0.85,
+        speed_mps: 143.0,
+        cap_mj: 250.0,
+        cap_max_mj: 250.0,
+        thermal_salves: 0,
+        shell_points: 0.0,
+        shell_points_cap: 100.0,
+        atlas_shades: vec![[1.5e10, 0.0, 0.0]],
+        planned_flight: Some(PlannedFlightPath {
+            goal,
+            goal_in_shade: true,
+            remaining_s: 280.0,
+            peak_internal_k: 550.0,
+            peak_grace: 1.0,
+            expected_shell_injuries: 10.0,
+            survives: true,
+            leap_speed_mps: 0.0,
+            max_shell_injuries: 50.0,
+            initial_shell_points: 0.0,
+            cap_recharge_mw: 0.0,
+        }),
+        ..WorldState::default()
+    };
+    st.ship_params.has_online_leap = false;
+    st.ship_params.cruise_speed_mps = 143.0;
+
+    let dec = evaluate_safety_filter(
+        &st,
+        &ProposedAction::PreemptibleStep { target_pos: Some(goal) },
+        &cal,
+    );
+    assert!(
+        matches!(dec, SafetyDecision::Allow { .. }),
+        "slow flight must continue when retreating plus restarting costs more than finishing: {dec:?}"
+    );
+}

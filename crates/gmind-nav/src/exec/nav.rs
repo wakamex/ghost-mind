@@ -4719,6 +4719,115 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn travel_goes_on_past_parked_weak_beginners_in_sunlight_and_refuses_active_or_strict() {
+        let arms: std::sync::Arc<crate::group_fire::Arms> = std::sync::Arc::new(
+            serde_json::from_str(
+                r#"{
+                    "pilots": {
+                        "BeginnerA": {"Cutting Laser": 1},
+                        "BeginnerB": {"Cutting Laser": 1},
+                        "BeginnerC": {"Cutting Laser": 1},
+                        "BeginnerD": {"Cutting Laser": 1},
+                        "BeginnerE": {"Cutting Laser": 1},
+                        "KillerOne": {"Cutting Laser": 4}
+                    }
+                }"#,
+            )
+            .unwrap(),
+        );
+        let policy = std::sync::Arc::new(
+            crate::duel::DuelPolicy::from_json_str(
+                r#"{
+                    "schema": "ghost.duel_policy.v1",
+                    "valid_until_utc": "2099-01-01T00:00:00Z",
+                    "us_hull_hp": 2100.0,
+                    "ships": {
+                        "BeginnerA": {"pilot": "BeginnerA", "loss_as_flown": 0.0},
+                        "BeginnerB": {"pilot": "BeginnerB", "loss_as_flown": 0.0},
+                        "BeginnerC": {"pilot": "BeginnerC", "loss_as_flown": 0.0},
+                        "BeginnerD": {"pilot": "BeginnerD", "loss_as_flown": 0.0},
+                        "BeginnerE": {"pilot": "BeginnerE", "loss_as_flown": 0.0},
+                        "KillerOne": {"pilot": "KillerOne", "loss_as_flown": 0.85}
+                    }
+                }"#,
+            )
+            .unwrap(),
+        );
+        let (start, goal) = ([500_000.0, 0.0, 0.0], [500_000.0, 0.0, 65_000.0]);
+        let beginners = || {
+            vec![
+                ("BeginnerA", add(goal, [2_000.0, 0.0, 0.0]), [0.0; 3]),
+                ("BeginnerB", add(goal, [5_000.0, 0.0, 0.0]), [0.0; 3]),
+                ("BeginnerC", add(goal, [8_000.0, 0.0, 0.0]), [0.0; 3]),
+                ("BeginnerD", add(goal, [11_000.0, 0.0, 0.0]), [0.0; 3]),
+                ("BeginnerE", add(goal, [17_000.0, 0.0, 0.0]), [0.0; 3]),
+            ]
+        };
+        let make_opts = |strict: Option<f64>| {
+            let mut limits = crate::safety::SafetyLimits {
+                arms: std::sync::Arc::clone(&arms),
+                duel_policy: Some(std::sync::Arc::clone(&policy)),
+                sunlit_k: 300.0,
+                ..crate::safety::SafetyLimits::default()
+            };
+            if let Some(limit) = strict {
+                limits.accept_death_chance(limit);
+            }
+            let opts = RunOptions { limits, ..RunOptions::default() };
+            opts.note_sunlit_temp(1, Some(goal), 511.0);
+            opts
+        };
+
+        // 1. Five parked beginners 2..17 km from goal, 2.7 K shade at start, 511 K sun outside,
+        //    list_ships omits speed: flight goes on and arrives.
+        let mut game = LeapGame::new(start, goal, 30.0);
+        game.players = beginners();
+        let opts = make_opts(None);
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let arrived = travel_point_multihop(&mut game, goal, 150.0, &mut ctx).await;
+        assert!(arrived.is_ok(), "parked weak beginners must not turn flight back: {arrived:?}");
+
+        // 2. With one of them attacking, it refuses immediately without a 1 s speed-verification stall.
+        let mut attacking = LeapGame::new(start, goal, 30.0);
+        attacking.players = beginners();
+        attacking.attackers.push("BeginnerA");
+        let opts = make_opts(None);
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = travel_point_multihop(&mut attacking, goal, 150.0, &mut ctx).await;
+        assert!(err.is_err(), "attacking beginner must abort flight");
+        assert!(attacking.time_s < 1.0, "must not stall 1 s verifying speeds on active attack: {:.2} s", attacking.time_s);
+
+        // 3. With a known killer among them, it refuses immediately without a 1 s speed-verification stall.
+        let mut with_killer = LeapGame::new(start, goal, 30.0);
+        with_killer.players = beginners();
+        with_killer.players[4].0 = "KillerOne";
+        let opts = make_opts(None);
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = travel_point_multihop(&mut with_killer, goal, 150.0, &mut ctx).await;
+        assert!(err.is_err(), "known killer must abort flight");
+        assert!(with_killer.time_s < 1.0, "must not stall 1 s verifying speeds on known killer: {:.2} s", with_killer.time_s);
+
+        // 4. With a mission whose max_death_chance is below the estimate, it turns back with NoWay.
+        let mut strict_game = LeapGame::new(start, goal, 30.0);
+        strict_game.players = beginners();
+        let opts = make_opts(Some(0.0));
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = travel_point_multihop(&mut strict_game, goal, 150.0, &mut ctx).await.unwrap_err();
+        assert!(err.is::<NoWay>(), "strict max_death_chance must turn back with NoWay: {err:#}");
+
+        // 5. Unlisted parked strangers when list_ships omits speed are verified parked and do not turn the flight back.
+        let mut unlisted_game = LeapGame::new(start, goal, 30.0);
+        unlisted_game.players = vec![
+            ("UnlistedA", add(goal, [5_000.0, 0.0, 0.0]), [0.0; 3]),
+            ("UnlistedB", add(goal, [9_000.0, 0.0, 0.0]), [0.0; 3]),
+        ];
+        let opts = make_opts(None);
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let arrived = travel_point_multihop(&mut unlisted_game, goal, 150.0, &mut ctx).await;
+        assert!(arrived.is_ok(), "unlisted parked strangers must not turn flight back: {arrived:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_leap_to_a_gate_ends_where_the_ship_can_jump() {
         let start = [500_000.0, 0.0, 0.0];
         for (surface_m, leap_mps, mass_kg) in [(20_000.0, 4_000.0, 1_750_000.0), (40_000.0, 4_000.0, 5_500_000.0)] {
