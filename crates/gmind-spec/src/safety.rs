@@ -4545,7 +4545,7 @@ pub async fn see_company(
 
 /// Whether the ship may not go to `place` only as long as nobody knows that some players, whose speed the game does not
 /// tell, are parked.
-pub fn is_free_if_parked(company: &Company, snap: &SafetySnapshot, limits: &SafetyLimits, place: Vec3) -> bool {
+pub fn is_free_if_parked(company: &Company, snap: &SafetySnapshot, limits: &SafetyLimits, place: [f64; 3]) -> bool {
     let mut players = players_for_limits(&snap.all_players, limits);
     if players.iter().any(|p| p.attacking_me || p.targeting_me) || !company.danger_at(place).must_leave() {
         return false;
