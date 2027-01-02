@@ -280,7 +280,16 @@ impl<'a> ExecContext<'a> {
     /// Reads how the ship and its company are.
     pub async fn read(&mut self, client: &mut impl GhostClient) -> Result<SafetySnapshot> {
         let mut snap = read_safety_snapshot(client, &self.limits).await?;
-        if self.limits.beside_parked && snap.all_players.iter().any(|p| !p.speed_known) {
+        let active_threat = !snap.aggressors.is_empty()
+            || !snap.stronger.is_empty()
+            || snap.all_players.iter().any(|p| p.attacking_me || p.targeting_me);
+        let needs_speed = (self.limits.beside_parked && snap.all_players.iter().any(|p| !p.speed_known))
+            || (!active_threat
+                && snap.all_players.iter().any(|p| {
+                    !p.speed_known && crate::safety::may_qualify_for_parked_odds(p, &self.limits, snap.hull_hp)
+                }));
+        let mut rejudge = false;
+        if needs_speed {
             Box::pin(crate::safety::verify_unknown_player_speeds(
                 client,
                 &mut snap,
@@ -288,11 +297,19 @@ impl<'a> ExecContext<'a> {
                 Duration::from_secs(1),
             ))
             .await;
-            crate::safety::rejudge_company(&mut snap, &self.limits);
+            rejudge = true;
         }
         if !snap.is_shaded(self.limits.sunlit_k) {
             self.options
                 .note_sunlit_temp(snap.solar_system_id, snap.position, snap.external_k);
+        } else if let Some(here) = snap.position
+            && let Some(sunlit_k) = crate::exec::route::estimate_sunlit_external_k(&snap, here, self.options)
+        {
+            snap.thermal_model = Some(snap.thermal_model_for(sunlit_k));
+            rejudge |= !snap.all_players.is_empty();
+        }
+        if rejudge {
+            crate::safety::rejudge_company(&mut snap, &self.limits);
         }
         if let Ok(mut lf) = self.options.loss_forecast.lock() {
             let mut dest_is_verified_shade = false;

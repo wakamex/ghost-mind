@@ -128,6 +128,8 @@ pub struct SafetyLimits {
     /// Maximum `group_fire` death chance tolerated before escaping (default `MAX_DEATH_CHANCE`, 0.10;
     /// raised up to `MAX_ORDER_DEATH_CHANCE`, 1.0, by `overlay.toml` or a `kite_drill` with `max_death_chance`).
     pub max_death_chance: f64,
+    /// True when a mission, step, or overlay explicitly set `max_death_chance`.
+    pub explicit_max_death_chance: bool,
     /// The `max_death_chance` of a mission or the overlay for raiders, in every judgement about them. Unlike the one for
     /// players it holds during an escape too. `None` stands for `MAX_DEATH_CHANCE`, 0.10, and for `PROBABLE_LOSS`, 0.50,
     /// where an unarmed ship asks whether to leave those who close in before they open fire.
@@ -158,6 +160,7 @@ impl SafetyLimits {
     /// Takes up a `max_death_chance` that somebody has set, for players and for raiders.
     pub fn accept_death_chance(&mut self, limit: f64) {
         (self.max_death_chance, self.max_raid_death_chance) = (limit, Some(limit));
+        self.explicit_max_death_chance = true;
     }
 
     /// Whether `ship` is the one that ours spars with.
@@ -206,6 +209,7 @@ impl Default for SafetyLimits {
             breaks_off_from: None,
             pilot_target: None,
             max_death_chance: crate::group_fire::MAX_DEATH_CHANCE,
+            explicit_max_death_chance: false,
             max_raid_death_chance: None,
             raider_outlook_s: raid::RAIDER_OUTLOOK_S,
             has_cast_gear: false,
@@ -3389,15 +3393,18 @@ fn non_unarmed_alone_forces_leave(snap: &SafetySnapshot, limits: &SafetyLimits) 
         } else {
             limits.max_death_chance
         };
-        let danger = Exposure::with_dodge(
+        let danger = Exposure::with_odds(
             &non_unarmed,
             &limits.arms,
             hull_left,
             leap_out_mps,
             0.0,
             snap.dodge_profile(),
+            |p| player_open_fire_chance(p, limits, snap.hull_hp),
         )
-        .with_max_death_chance(effective_max_death);
+        .with_max_death_chance(effective_max_death)
+        .with_explicit_max_death_chance(limits.explicit_max_death_chance)
+        .with_heat_death_chance(escape_heat_harm(snap, limits.sunlit_k));
         if danger.must_leave() {
             return true;
         }
@@ -3912,6 +3919,173 @@ pub fn stronger_in_view(snapshot: &SafetySnapshot, limits: &SafetyLimits) -> Vec
     odds.map(|_| Stronger::among(&active, limits)).unwrap_or_default()
 }
 
+/// Whether `player` is listed as an explicit hostile in `avoid_pilots` or a hostile tier in `pilot_profiles`.
+pub fn is_known_hostile_pilot(player: &NearbyShipSummary, limits: &SafetyLimits) -> bool {
+    limits
+        .avoid_pilots
+        .iter()
+        .any(|h| h.eq_ignore_ascii_case(&player.name))
+        || limits.pilot_profiles.iter().any(|p| {
+            p.name.eq_ignore_ascii_case(&player.name)
+                && !matches!(
+                    p.tier,
+                    crate::overlay::PilotThreatTier::Neutral
+                        | crate::overlay::PilotThreatTier::Friend
+                )
+        })
+}
+
+/// Probability in `[0.0, 1.0]` that `player` opens fire during a pass through their reach.
+/// Any attack, lock, movement, unverified speed, recorded shot, or known hostile counts as `1.0`.
+/// Verified parked, quiet players who have not shot use [`group_fire::PARKED_OPEN_FIRE_CHANCE`],
+/// scaled down by duel odds when a matching `duel_policy` knows the ship or pilot.
+pub fn player_open_fire_chance(
+    player: &NearbyShipSummary,
+    limits: &SafetyLimits,
+    hull_hp: f64,
+) -> f64 {
+    if player.attacking_me
+        || player.targeting_me
+        || player.closing
+        || !player.speed_known
+        || player.speed_mps >= CRAFT_PARKED_SPEED_MPS
+        || is_known_hostile_pilot(player, limits)
+        || limits
+            .sightings
+            .as_ref()
+            .and_then(|s| s.recent_shot_ms(&player.ball_id))
+            .is_some()
+    {
+        return 1.0;
+    }
+    let is_of_our_hull = |policy: &&Arc<DuelPolicy>| (policy.us_hull_hp - hull_hp).abs() < 0.5;
+    if let Some(loss) = limits
+        .duel_policy
+        .as_ref()
+        .filter(is_of_our_hull)
+        .and_then(|policy| policy.loss_to(&player.ship_name, &player.name))
+    {
+        let base = if limits.in_fight {
+            group_fire::PROBABLE_LOSS.max(limits.leave_on_sight_above)
+        } else {
+            limits.leave_on_sight_above
+        };
+        let ceiling = base.max(limits.max_death_chance);
+        if ceiling < 1.0 && loss > ceiling {
+            return 1.0;
+        }
+        return group_fire::PARKED_OPEN_FIRE_CHANCE * (0.5 + 0.5 * loss.clamp(0.0, 1.0));
+    }
+    if limits.arms.knows_pilot(player) {
+        return group_fire::PARKED_OPEN_FIRE_CHANCE;
+    }
+    1.0
+}
+
+/// Whether `player` could qualify for parked-quiet odds once their speed is verified parked
+/// (listed in `duel_policy` with non-hostile loss or in `arms.pilots`, not friend/hostile/locking/attacking/closing,
+/// and no recorded shot in sightings).
+pub fn may_qualify_for_parked_odds(
+    player: &NearbyShipSummary,
+    limits: &SafetyLimits,
+    hull_hp: f64,
+) -> bool {
+    if player.friend
+        || player.attacking_me
+        || player.targeting_me
+        || player.closing
+        || is_known_hostile_pilot(player, limits)
+        || limits
+            .sightings
+            .as_ref()
+            .and_then(|s| s.recent_shot_ms(&player.ball_id))
+            .is_some()
+    {
+        return false;
+    }
+    let is_of_our_hull = |policy: &&Arc<DuelPolicy>| (policy.us_hull_hp - hull_hp).abs() < 0.5;
+    if let Some(loss) = limits
+        .duel_policy
+        .as_ref()
+        .filter(is_of_our_hull)
+        .and_then(|policy| policy.loss_to(&player.ship_name, &player.name))
+    {
+        let base = if limits.in_fight {
+            group_fire::PROBABLE_LOSS.max(limits.leave_on_sight_above)
+        } else {
+            limits.leave_on_sight_above
+        };
+        let ceiling = base.max(limits.max_death_chance);
+        return ceiling >= 1.0 || loss <= ceiling;
+    }
+    limits.arms.knows_pilot(player)
+}
+
+/// Estimated harm in `[0.0, 1.0]` from a Leap escape into the sun at `snapshot`.
+/// Uses `snapshot.external_k` when sunlit, or `snapshot.thermal_model.sunlit_external_k` when in shade
+/// with known hot sunlight outside. Returns `0.0` when cold, mild, at post-landing sentinel temperature,
+/// or heat-immune.
+pub fn escape_heat_harm(snapshot: &SafetySnapshot, sunlit_k: f64) -> f64 {
+    if snapshot.heat_immune
+        || !snapshot.internal_k.is_finite()
+        || !snapshot.overheat_at_k.is_finite()
+        || snapshot.overheat_at_k <= 0.0
+    {
+        return 0.0;
+    }
+    let outside_k = if snapshot.external_k.is_finite()
+        && snapshot.external_k >= sunlit_k
+        && !ghost_world::thermal::is_post_landing_sentinel_temp(snapshot.external_k)
+    {
+        snapshot.external_k
+    } else if let Some(model) = snapshot.thermal_model
+        && model.sunlit_external_k.is_finite()
+        && model.sunlit_external_k >= sunlit_k
+        && !ghost_world::thermal::is_post_landing_sentinel_temp(model.sunlit_external_k)
+    {
+        model.sunlit_external_k
+    } else {
+        return 0.0;
+    };
+    let eq_k = outside_k + ghost_world::thermal::DEFAULT_LEAP_HEAT_OFFSET_K;
+    if eq_k <= snapshot.overheat_at_k && snapshot.internal_k < snapshot.overheat_at_k {
+        return 0.0;
+    }
+    let tau_s = snapshot.tau_s.unwrap_or(ghost_world::thermal::DEFAULT_TAU_HEAT_S).max(1.0);
+    let escape_s = 20.0;
+    let peak_k = ghost_world::thermal::predict_temp_after(snapshot.internal_k, eq_k, escape_s, tau_s);
+    let grace_rate = ghost_world::thermal::grace_fill_rate_per_s(
+        peak_k,
+        snapshot.overheat_at_k,
+        ghost_world::thermal::HEAT_GRACE_FILL_S,
+    );
+    let projected_grace = if snapshot.heat_triggered {
+        1.0
+    } else {
+        (snapshot.heat_grace.clamp(0.0, 1.0) + grace_rate * escape_s).clamp(0.0, 1.0)
+    };
+    let cap = snapshot.shell_points_cap.max(1.0);
+    let shell_fraction = (snapshot.shell_points / cap).clamp(0.0, 1.0);
+    let overheat_factor = ((peak_k - snapshot.overheat_at_k) / snapshot.overheat_at_k).clamp(0.0, 1.0);
+    let injury_risk = if snapshot.heat_triggered {
+        1.0
+    } else {
+        projected_grace.max(overheat_factor)
+    };
+    (injury_risk * (0.20 + 0.80 * shell_fraction)).clamp(0.0, 1.0)
+}
+
+fn fire_chances_for(
+    players: &[NearbyShipSummary],
+    limits: &SafetyLimits,
+    hull_hp: f64,
+) -> std::collections::HashMap<String, f64> {
+    players
+        .iter()
+        .map(|p| (p.ball_id.clone(), player_open_fire_chance(p, limits, hull_hp)))
+        .collect()
+}
+
 fn group_fire(snapshot: &SafetySnapshot, limits: &SafetyLimits) -> Option<Exposure> {
     let leap_out_mps = snapshot.leap_out_mps.filter(|_| !limits.keep_distance)?;
     let hull_left = snapshot.hull_hp - snapshot.hull_damage;
@@ -3921,8 +4095,18 @@ fn group_fire(snapshot: &SafetySnapshot, limits: &SafetyLimits) -> Option<Exposu
         limits.max_death_chance
     };
     let active = players_for_limits(&snapshot.all_players, limits);
-    let danger = Exposure::with_dodge(&active, &limits.arms, hull_left, leap_out_mps, 0.0, snapshot.dodge_profile())
-        .with_max_death_chance(effective_max_death);
+    let danger = Exposure::with_odds(
+        &active,
+        &limits.arms,
+        hull_left,
+        leap_out_mps,
+        0.0,
+        snapshot.dodge_profile(),
+        |p| player_open_fire_chance(p, limits, snapshot.hull_hp),
+    )
+    .with_max_death_chance(effective_max_death)
+    .with_explicit_max_death_chance(limits.explicit_max_death_chance)
+    .with_heat_death_chance(escape_heat_harm(snapshot, limits.sunlit_k));
     Some(Exposure { held_s: group_fire::hold_left_s(snapshot.since_landing_s), ..danger })
 }
 
@@ -3947,7 +4131,8 @@ pub async fn see_company(
     let mut players = players_for_limits(&snap.all_players, limits);
     players.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
     place_ships(client, here, &mut players).await;
-    Some(Company::new(here, players, limits.arms.clone(), danger))
+    let fire_chances = fire_chances_for(&players, limits, snap.hull_hp);
+    Some(Company::new(here, players, limits.arms.clone(), danger).with_fire_chances(fire_chances))
 }
 
 /// The players around the ship where `world` has them, like [`see_company`] without asking the game.
@@ -3957,7 +4142,8 @@ pub fn company_in(
     limits: &SafetyLimits,
 ) -> Option<Company> {
     let players = players_for_limits(&players_in(world, snap), limits);
-    Some(Company::new(snap.position?, players, limits.arms.clone(), snap.danger.as_ref()?))
+    let fire_chances = fire_chances_for(&players, limits, snap.hull_hp);
+    Some(Company::new(snap.position?, players, limits.arms.clone(), snap.danger.as_ref()?).with_fire_chances(fire_chances))
 }
 
 /// The players around the ship, each with the position that `world` knows of them.
@@ -4570,13 +4756,19 @@ pub struct HoldBlocker {
 pub fn danger_meanwhile_detail(
     players: &[NearbyShipSummary],
     snap: &SafetySnapshot,
-    arms: &Arms,
+    limits: &SafetyLimits,
     busy_s: f64,
-    max_death_chance: f64,
 ) -> Option<(String, Vec<HoldBlocker>)> {
     let now = snap.danger.as_ref()?;
-    let danger = Exposure::with_dodge(players, arms, now.hull_left, now.leap_out_mps, busy_s, snap.dodge_profile())
-        .with_max_death_chance(max_death_chance);
+    let danger = Exposure::with_dodge(
+        players,
+        &limits.arms,
+        now.hull_left,
+        now.leap_out_mps,
+        busy_s,
+        snap.dodge_profile(),
+    )
+    .with_max_death_chance(limits.max_death_chance);
     if !danger.must_leave() {
         return None;
     }

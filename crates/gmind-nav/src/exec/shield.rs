@@ -130,13 +130,7 @@ pub fn shield_hold_detail(
     let (why, blockers) = match snap.danger {
         // Live-verified: a ship behind its own raised Displacement Shield cannot fire until it drops
         // its shield (at least MIN_SHIELD_DROP_S = 8.0 s, counted in Exposure::with_dodge).
-        Some(_) => danger_meanwhile_detail(
-            &active,
-            snap,
-            &limits.arms,
-            DROPS_S,
-            limits.max_death_chance,
-        )?,
+        Some(_) => danger_meanwhile_detail(&active, snap, limits, DROPS_S)?,
         // Without a Leap to get away by, their distance decides.
         None => {
             let reason = active.iter().find_map(|player| player_refusal_reason(player, limits))?;

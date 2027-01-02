@@ -9,10 +9,9 @@
 
 use crate::arbiter::{ArbiterWorld, CommandProposal, ResourceSlot, ShipCommand, execute_arbiter_command};
 use crate::daemon::{EventSignals, now_ms};
-use crate::group_fire::Arms;
 use crate::runner::RunOptions;
 pub(crate) use gmind_spec::safety::{HoldBlocker, danger_meanwhile_detail};
-use crate::safety::{NearbyShipSummary, SafetyLimits, SafetySnapshot};
+use crate::safety::{SafetyLimits, SafetySnapshot};
 use crate::step::{FlightTo, Step};
 use anyhow::Result;
 use ghost_world::shapes::{Vec3, norm, sub};
@@ -305,17 +304,7 @@ impl HoldStuckTracker {
 /// kill it before it got away.
 pub(crate) fn danger_meanwhile(snap: &SafetySnapshot, limits: &SafetyLimits, busy_s: f64) -> Option<String> {
     let active = crate::safety::players_for_limits(&snap.all_players, limits);
-    danger_meanwhile_for(&active, snap, &limits.arms, busy_s, limits.max_death_chance)
-}
-
-pub(crate) fn danger_meanwhile_for(
-    players: &[NearbyShipSummary],
-    snap: &SafetySnapshot,
-    arms: &Arms,
-    busy_s: f64,
-    max_death_chance: f64,
-) -> Option<String> {
-    danger_meanwhile_detail(players, snap, arms, busy_s, max_death_chance).map(|(why, _)| why)
+    danger_meanwhile_detail(&active, snap, limits, busy_s).map(|(why, _)| why)
 }
 
 

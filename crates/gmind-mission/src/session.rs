@@ -6131,15 +6131,25 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let beside_parked = active_step_beside_parked(&self.state.goals, snap.solar_system_id);
         if beside_parked {
             limits.beside_parked = true;
-            if snap.all_players.iter().any(|p| !p.speed_known) {
-                Box::pin(crate::safety::verify_unknown_player_speeds(
-                    self.client,
-                    &mut snap,
-                    &mut self.observed_ship_samples,
-                    Duration::from_secs(1),
-                ))
-                .await;
-            }
+        }
+        let active_threat = !snap.aggressors.is_empty()
+            || !snap.stronger.is_empty()
+            || snap.all_players.iter().any(|p| p.attacking_me || p.targeting_me);
+        let needs_speed = (beside_parked && snap.all_players.iter().any(|p| !p.speed_known))
+            || (!active_threat
+                && snap.all_players.iter().any(|p| {
+                    !p.speed_known && crate::safety::may_qualify_for_parked_odds(p, &limits, snap.hull_hp)
+                }));
+        if needs_speed {
+            Box::pin(crate::safety::verify_unknown_player_speeds(
+                self.client,
+                &mut snap,
+                &mut self.observed_ship_samples,
+                Duration::from_secs(1),
+            ))
+            .await;
+            crate::safety::rejudge_company(&mut snap, &limits);
+        } else if beside_parked || (snap.thermal_model.is_some() && !snap.all_players.is_empty()) {
             crate::safety::rejudge_company(&mut snap, &limits);
         }
         // Tick-1 defensive duel promotion: when a calm ship with defend/fight policy is attacked by an
@@ -6647,7 +6657,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
     async fn world_state(&mut self, snap: &mut SafetySnapshot, extras: &LiveTickExtras) -> WorldState {
         let mut ws =
             build_live_world_state_from_tick(self.client, snap, extras, &self.options.overlay, &mut self.polls).await;
-        snap.thermal_model = Some(ws.thermal_model());
         let system = snap.solar_system_id;
         self.options.no_shade.leave_out(system, &mut ws);
         if !ws.no_shade.is_empty() && self.atlas.system_mut(system).forget_shades(&ws) {
@@ -6713,6 +6722,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 self.position_forecast_active = true;
             }
         }
+        let mut model = ws.thermal_model();
+        if !ghost_world::thermal::is_sunlight(snap.external_k) {
+            model.sunlit_external_k = snap
+                .position
+                .and_then(|pos| crate::exec::route::estimate_sunlit_external_k(snap, pos, &self.options))
+                .or_else(|| snap.position.and_then(|pos| self.atlas.predicted_sunlit_k(system, pos)))
+                .unwrap_or(0.0);
+        }
+        snap.thermal_model = Some(model);
         ws.leaves_contacts = self.escape.active && self.escape.from_someone;
         // Modules that came back with the ship's power would count as offline for up to a minute.
         if !self.was_powered && ws.ship_powered {
@@ -11799,9 +11817,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
         danger_meanwhile_detail(
             &active_players,
             &world.snap,
-            &limits.arms,
+            &limits,
             usual_s(win, self.polls.stacks()),
-            limits.max_death_chance,
         )
     }
 

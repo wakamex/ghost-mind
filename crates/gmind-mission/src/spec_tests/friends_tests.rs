@@ -314,6 +314,9 @@ mod tests {
         with_peaceful_strangers.danger = Some(crate::group_fire::Exposure {
             death_chance: 0.00462,
             max_death_chance: 0.15,
+            explicit_max_death_chance: false,
+            heat_death_chance: 0.0,
+            has_active_threat: true,
             damage_at_escape: 2_110.8,
             hull_left: 5_584.0,
             seconds_to_safety: 11.3,
@@ -419,6 +422,9 @@ mod tests {
         snap.danger = Some(crate::group_fire::Exposure {
             death_chance: 0.00462,
             max_death_chance: 0.15,
+            explicit_max_death_chance: false,
+            heat_death_chance: 0.0,
+            has_active_threat: true,
             damage_at_escape: 2_110.8,
             hull_left: 5_584.0,
             seconds_to_safety: 11.3,
